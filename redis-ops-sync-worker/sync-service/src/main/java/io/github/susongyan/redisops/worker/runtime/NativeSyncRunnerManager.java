@@ -4,6 +4,8 @@ import io.github.susongyan.redisops.worker.domain.WorkerSyncTask;
 import io.github.susongyan.redisops.worker.persistence.WorkerSyncStatePort;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
@@ -19,6 +21,8 @@ import java.time.Duration;
 
 @Component
 public class NativeSyncRunnerManager {
+    private static final Logger log = LoggerFactory.getLogger(NativeSyncRunnerManager.class);
+
     private final WorkerSyncStatePort sync;
     private final SyncTaskRunnerFactory runners;
     private final Map<Long, ManagedRunner> active = new ConcurrentHashMap<>();
@@ -192,13 +196,22 @@ public class NativeSyncRunnerManager {
 
     public void renewLeases() {
         for (ManagedRunner managed : new ArrayList<>(active.values())) {
-            if (!renew(managed)) {
+            try {
+                if (renew(managed))
+                    continue;
                 try {
                     managed.runner().revokeLease();
                     managed.runner().cancel();
                 } finally {
                     remove(managed, "LEASE_LOST", "runtime lease renewal failed", true);
                 }
+            } catch (RuntimeException error) {
+                // The outcome is unknown (database unreachable, reply lost), not a lost lease: the
+                // runner keeps its current LeaseGuard deadline and stops on its own when that
+                // elapses, and the next tick retries. Letting this escape would suppress every
+                // later execution of the scheduled task and strand all tasks on this worker while
+                // the process heartbeat keeps reporting it online.
+                log.warn("lease renewal outcome unknown for task {}: {}", managed.taskId(), safe(error));
             }
         }
     }

@@ -89,6 +89,33 @@ class NativeSyncRunnerManagerTest {
     }
 
     @Test
+    void keepsRenewingWhenRenewalOutcomeIsUnknown() {
+        WorkerSyncStatePort sync = mock(WorkerSyncStatePort.class);
+        stubRuntimeClaim(sync);
+        FakeRunner failing = new FakeRunner();
+        FakeRunner healthy = new FakeRunner();
+        AtomicInteger created = new AtomicInteger();
+        NativeSyncRunnerManager manager = new NativeSyncRunnerManager(sync,
+                (task, recovery) -> created.getAndIncrement() == 0 ? failing : healthy, 2);
+        manager.prepare(task(1), "worker", 30, false);
+        manager.prepare(task(2), "worker", 30, false);
+        when(sync.renewRuntime(eq(1L), anyString(), anyLong(), anyString(), anyLong()))
+                .thenThrow(new IllegalStateException("connection reset while renewing"));
+        when(sync.renewRuntime(eq(2L), anyString(), anyLong(), anyString(), anyLong())).thenReturn(true);
+
+        manager.renewLeases();
+        manager.renewLeases();
+
+        // An unknown outcome is not a lost lease: the first runner keeps its own LeaseGuard
+        // deadline and stays managed, the loop survives, and the healthy task renews every tick.
+        assertEquals(2, manager.activeCount());
+        assertEquals(0, failing.cancelled.get());
+        assertFalse(failing.closed.get());
+        verify(sync, times(2)).renewRuntime(eq(2L), anyString(), anyLong(), anyString(), anyLong());
+        verify(sync, never()).releaseRuntime(anyLong(), anyString(), anyString(), any());
+    }
+
+    @Test
     void startFailsClosedWhenImmediateLeaseRenewalFails() {
         WorkerSyncStatePort sync = mock(WorkerSyncStatePort.class);
         stubRuntimeClaim(sync);
