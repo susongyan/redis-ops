@@ -504,6 +504,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                     Thread.sleep(100);
                 updateChannelThrottled("RUNNING");
             } catch (SocketTimeoutException timeout) {
+                // The session already acknowledged the idle link before rethrowing the timeout.
                 if (finishing)
                     return;
                 try {

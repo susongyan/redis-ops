@@ -731,6 +731,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                     while (!cancelled.get() && spool.bytes() >= limits.spoolLimitBytes() * 9 / 10)
                         Thread.sleep(100);
                 } catch (SocketTimeoutException timeout) {
+                    // The session already acknowledged the idle link before rethrowing the timeout.
                     if (finishing)
                         return;
                     try {

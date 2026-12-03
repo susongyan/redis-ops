@@ -5,6 +5,7 @@ import io.github.susongyan.redisops.worker.protocol.*;
 import java.io.*;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.time.Duration;
 import java.util.function.LongConsumer;
 
@@ -60,7 +61,17 @@ public final class SourceReplicationSession implements AutoCloseable {
     public ReplicationCommand readCommand(boolean bounded) throws IOException {
         if (commands == null)
             throw new IllegalStateException("replication command stream has not started");
-        return bounded ? commands.readBounded() : commands.read();
+        try {
+            return bounded ? commands.readBounded() : commands.read();
+        } catch (SocketTimeoutException idle) {
+            // An idle link still has to be acknowledged: the master drops replicas whose last
+            // REPLCONF ACK is older than repl-timeout, and without replication traffic this
+            // timeout is the only place that runs. The timeout is rethrown unchanged so the
+            // runner keeps its idle handling (heartbeat, master refresh); a failed write escapes
+            // as an IOException so the runner reconnects as on any read failure.
+            handshake.acknowledge(commands.offset());
+            throw idle;
+        }
     }
 
     public void acknowledge(long offset) throws IOException {
