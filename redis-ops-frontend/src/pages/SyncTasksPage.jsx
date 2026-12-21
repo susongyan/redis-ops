@@ -39,6 +39,7 @@ import {
   isAssignedWorkerOffline,
   buildStartWorkerPayload,
 } from '../syncWorkerStatus.js'
+import { bandwidthLimitState } from '../syncLimitStatus.js'
 import { previewSyncKeys } from '../syncKeyRules.js'
 
 const PRECHECK_NOTE_PREVIEW_COUNT = 4
@@ -98,6 +99,14 @@ const statusMeta = {
 }
 const mib = 1024 * 1024
 const gib = 1024 * 1024 * 1024
+// 限速与存储: both limits pace the incremental applier of the whole task (one ApplyPacer per task
+// in the worker, shared by every channel of a cluster task); the stricter of ops/s and bytes/s binds.
+const LIMIT_SECTION_NOTE = '两项限速只约束增量阶段的写入（全量 RESTORE 不受限速影响），谁严谁生效；都是任务级，集群任务的所有通道共用一个额度'
+const LIMIT_FIELD_HELP = {
+  ops: '增量阶段整个任务每秒写入目标的命令数上限',
+  bandwidth: '增量阶段整个任务每秒写入目标的字节数上限（按源端复制流的字节计）。值大的任务会先撞带宽而不是 ops/s；默认 1024（1 GiB/s），按源端吞吐调整',
+  spool: '增量落后时本地缓冲（spool）的磁盘上限，达到 90% 暂停从源端读取；持续落后会先撑满它',
+}
 const capabilityMeta = {
   SUPPORTED: ['直接同步', 'success'],
   TRANSFORMABLE: ['转换后同步', 'warning'],
@@ -486,7 +495,7 @@ export default function SyncTasksPage() {
       sourceDb: 0,
       targetDb: 0,
       rateLimitOps: 50000,
-      bandwidthLimitMiB: 100,
+      bandwidthLimitMiB: 1024,
       spoolLimitGiB: 50,
       fullApplyConcurrency: 4,
       fullApplyPipelineSize: DEFAULT_APPLY_PIPELINE_SIZE,
@@ -971,19 +980,20 @@ export default function SyncTasksPage() {
           </Row>
 
           <h3>限速与存储</h3>
+          <div className="muted" style={{ marginBottom: 16 }}>{LIMIT_SECTION_NOTE}</div>
           <Row gutter={16}>
             <Col span={8}>
-              <Form.Item name="rateLimitOps" label="最大 ops/s" rules={[{ required: true }]}>
+              <Form.Item name="rateLimitOps" label="最大 ops/s" extra={LIMIT_FIELD_HELP.ops} rules={[{ required: true }]}>
                 <InputNumber min={1} style={{ width: '100%' }} />
               </Form.Item>
             </Col>
             <Col span={8}>
-              <Form.Item name="bandwidthLimitMiB" label="带宽 MiB/s" rules={[{ required: true }]}>
+              <Form.Item name="bandwidthLimitMiB" label="带宽 MiB/s" extra={LIMIT_FIELD_HELP.bandwidth} rules={[{ required: true }]}>
                 <InputNumber min={1} style={{ width: '100%' }} />
               </Form.Item>
             </Col>
             <Col span={8}>
-              <Form.Item name="spoolLimitGiB" label="Spool 上限 GiB" rules={[{ required: true }]}>
+              <Form.Item name="spoolLimitGiB" label="Spool 上限 GiB" extra={LIMIT_FIELD_HELP.spool} rules={[{ required: true }]}>
                 <InputNumber min={1} style={{ width: '100%' }} />
               </Form.Item>
             </Col>
@@ -1109,19 +1119,20 @@ export default function SyncTasksPage() {
               </Form.Item>
             </Col>
           </Row>
+          <div className="muted" style={{ marginBottom: 16 }}>{LIMIT_SECTION_NOTE}</div>
           <Row gutter={16}>
             <Col span={8}>
-              <Form.Item name="rateLimitOps" label="最大 ops/s" rules={[{ required: true }]}>
+              <Form.Item name="rateLimitOps" label="最大 ops/s" extra={LIMIT_FIELD_HELP.ops} rules={[{ required: true }]}>
                 <InputNumber min={1} style={{ width: '100%' }} />
               </Form.Item>
             </Col>
             <Col span={8}>
-              <Form.Item name="bandwidthLimitMiB" label="带宽 MiB/s" rules={[{ required: true }]}>
+              <Form.Item name="bandwidthLimitMiB" label="带宽 MiB/s" extra={LIMIT_FIELD_HELP.bandwidth} rules={[{ required: true }]}>
                 <InputNumber min={1} style={{ width: '100%' }} />
               </Form.Item>
             </Col>
             <Col span={8}>
-              <Form.Item name="spoolLimitGiB" label="Spool GiB" rules={[{ required: true }]}>
+              <Form.Item name="spoolLimitGiB" label="Spool GiB" extra={LIMIT_FIELD_HELP.spool} rules={[{ required: true }]}>
                 <InputNumber min={1} style={{ width: '100%' }} />
               </Form.Item>
             </Col>
@@ -1730,6 +1741,19 @@ export default function SyncTasksPage() {
           key={`metrics-${metricFlash}`}
           className={`sync-live-panel ${metricFlash > 0 ? 'sync-live-panel-updated' : ''}`}
         >
+          {(() => {
+            const pinned = detail && bandwidthLimitState(detail.task, detail.metrics)
+            if (!pinned) return null
+            return (
+              <Alert
+                type="warning"
+                showIcon
+                style={{ marginBottom: 12 }}
+                message="正在被带宽限速"
+                description={`目标应用 ${pinned.appliedText} 已顶到任务限值 ${pinned.limitText}，而源吞吐 ${pinned.sourceText} 更高，Offset Gap 只会增长。在“同步参数”里调大带宽（必要时连同最大 ops/s），下一批生效。`}
+              />
+            )
+          })()}
           {detail?.metrics?.[0] ? (
             <Descriptions
               bordered
@@ -1755,7 +1779,7 @@ export default function SyncTasksPage() {
                 },
                 {
                   key: 'target',
-                  label: <TipLabel label="目标应用" tip="Worker 当前向目标 Redis 成功应用数据的速度。" />,
+                  label: <TipLabel label="目标应用" tip="Worker 当前向目标 Redis 成功应用数据的速度。顶在带宽限值附近且低于源吞吐时，说明正被带宽限速。" />,
                   children: `${(detail.metrics[0].targetApplyBytesPerSecond / mib).toFixed(1)} MiB/s`,
                 },
                 {
