@@ -92,7 +92,9 @@ spool 前面的一层内存预读缓存，不是绕盘旁路；它能省下的�
   更直接的"被限速耗时"指标归到任务级 Prometheus 指标（ADR-055）。
 - `next` 的 250 ms 上限不变 → 暂停/取消/租约检查的节律不变；PAUSE 期间不调 `next`，恢复后从游标续读。
 - 90% 的 spool 背压仍在两个 runner 的读循环里（`ClusterSyncTaskRunner.java:1142`、
-  `StandaloneSyncTaskRunner.java:748`），不受影响。
+  `StandaloneSyncTaskRunner.java:748`），不受影响。2026-12-19 修订（[ADR-053](ADR-053-absolute-expiry-rewriting.md)
+  文末）：等待改为只在事务外、停下时封掉活动段、空闲的写线程也 prune，超硬限由写前
+  `BLOCKED_SPOOL_LIMIT_EXCEEDED` 封任务——否则限额低于段大小 ÷ 0.9 时读线程冻在 90% 线上。
 
 ## 没选的做法
 

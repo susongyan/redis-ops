@@ -748,8 +748,16 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                 currentSource.acknowledge(command.endOffset());
                 watermark.read();
                 refreshSourceMasterIfNeeded();
-                while (!cancelled.get() && spool.bytes() >= limits.spoolLimitBytes() * 9 / 10)
-                    Thread.sleep(100);
+                // The wait for room ends where the applier can catch up to. Never inside a transaction:
+                // its commands are applied as a whole, so what lies behind an open MULTI gives no space
+                // back until its EXEC is read. The rest of it is read on, within the tenth of the limit
+                // the wait leaves (more than that blocks the task, in the spool's append). What the wait
+                // seals comes back as soon as it is applied; the idle applier asks for it.
+                if (!inbox.insideTransaction())
+                    while (!cancelled.get() && spool.bytes() >= limits.spoolLimitBytes() * 9 / 10) {
+                        spool.sealActiveSegment();
+                        Thread.sleep(100);
+                    }
                 updateChannelThrottled("RUNNING");
             } catch (SocketTimeoutException timeout) {
                 // The session already acknowledged the idle link before rethrowing the timeout.
@@ -822,9 +830,12 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             }
             List<ReplicationCommand> batch = inbox.next(incrementalBatchSize(),
                     TimeUnit.MILLISECONDS.toNanos(250));
-            if (batch.isEmpty())
+            if (batch.isEmpty()) {
                 flushDeferredCursorIfDue();
-            else
+                // The prune behind the last batch may have been throttled, and a reader waiting on the
+                // spool limit for the space of what it sealed has nothing else to wait for.
+                pruneSpoolThrottled();
+            } else
                 applyBatchWhenAllowed(batch);
             if (finishing && (reader == null || reader.isDone()) && inbox.drained()) {
                 assertCompleteTransactionInput();

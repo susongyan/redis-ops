@@ -137,6 +137,96 @@ class EncryptedSpoolTest {
     }
 
     @Test
+    void aSealedActiveSegmentGivesItsSpaceBackOnceApplied(@TempDir Path path) throws Exception {
+        for (SpoolEncryption mode : MODES) {
+            Path directory = forMode(path, mode);
+            Clock clock = new Clock();
+            try (EncryptedSpool spool = spool(directory, 35, mode)) {
+                spool.nanoTime = clock;
+                spool.prepare();
+                for (int i = 1; i <= 5; i++)
+                    spool.append(sized(i, i)); // two to a segment: 1-2 and 3-4 closed, 5 active
+                long held = spool.bytes();
+                // What a reader waiting on the spool limit does: the active segment is left behind as a
+                // rotation leaves one - whole, on disk, and known from memory.
+                spool.sealActiveSegment();
+                assertEquals(5, spool.durableEndOffset(), mode.name());
+                assertEquals(held, spool.bytes(), mode.name() + ": sealing alone frees nothing");
+                spool.pruneCommandsThrough(4);
+                assertEquals(List.of(segmentName(mode, 2)), segments(spool.directory()),
+                        mode.name() + ": past the cursor, it stays until it is applied");
+                clock.tick();
+                spool.pruneCommandsThrough(5);
+                assertEquals(List.of(), segments(spool.directory()),
+                        mode.name() + ": applied through its last record, its space is back");
+                assertEquals(0, spool.bytes(), mode.name());
+                // The next append opens a fresh segment: the seal left nothing empty behind.
+                spool.append(sized(6, 6));
+                assertEquals(List.of(segmentName(mode, 3)), segments(spool.directory()), mode.name());
+                assertEquals(List.of(6L), ends(drain(spool, new EncryptedSpool.ReplayCursor(), 5, 6, 100, 1 << 20)));
+            }
+        }
+    }
+
+    @Test
+    void sealingWithNothingToSealChangesNothing(@TempDir Path path) throws Exception {
+        try (EncryptedSpool spool = plain(path, 36)) {
+            spool.prepare();
+            spool.sealActiveSegment(); // nothing appended yet: not even a segment is opened
+            assertEquals(List.of(), segments(spool.directory()));
+            spool.append(sized(1, 1));
+            spool.sealActiveSegment();
+            spool.sealActiveSegment(); // nothing appended since: nothing to close again
+            spool.append(sized(2, 2)); // a fresh segment behind the sealed one
+            assertEquals(List.of("commands-00000000.pseg", "commands-00000001.pseg"), segments(spool.directory()));
+            assertEquals(List.of(1L, 2L), ends(drain(spool, new EncryptedSpool.ReplayCursor(), 0, 2, 100, 1 << 20)));
+        }
+        // Sealed and then closed is a clean close all the same; nothing to seal behind a close.
+        EncryptedSpool closed = plain(path, 36);
+        closed.prepare();
+        closed.append(sized(3, 3));
+        closed.sealActiveSegment();
+        closed.close();
+        assertDoesNotThrow(closed::sealActiveSegment);
+        try (EncryptedSpool reopened = plain(path, 36)) {
+            reopened.prepare();
+            assertEquals(3, reopened.durableEndOffset());
+        }
+    }
+
+    @Test
+    void aRecordThatDoesNotFitUnderTheLimitBlocksTheTaskAndIsNotWritten(@TempDir Path path) throws Exception {
+        long record;
+        try (EncryptedSpool measuring = plain(path.resolve("measured"), 37)) {
+            measuring.prepare();
+            measuring.append(sized(1, 1));
+            measuring.append(sized(2, 2));
+            record = recordBytes(measuring.directory(), "commands-00000000.pseg") / 2;
+        }
+        long limit = 3 * record;
+        try (EncryptedSpool spool = new EncryptedSpool(path.resolve("limited"), 38, null, KEY, SpoolEncryption.NONE,
+                TWO_RECORD_SEGMENT_BYTES, limit)) {
+            spool.prepare();
+            for (int i = 1; i <= 3; i++)
+                spool.append(sized(i, i));
+            assertEquals(limit, spool.bytes());
+            // Not an I/O failure, which a reader's reconnect would retry into a spool just as full: the
+            // task is blocked on it, and the record is neither written nor counted.
+            SyncBlockedException blocked = assertThrows(SyncBlockedException.class,
+                    () -> spool.append(sized(4, 4)));
+            assertEquals("BLOCKED_SPOOL_LIMIT_EXCEEDED", blocked.reason());
+            assertEquals(limit, spool.bytes());
+            assertEquals(List.of("commands-00000000.pseg", "commands-00000001.pseg"), segments(spool.directory()));
+            assertEquals(List.of(1L, 2L, 3L),
+                    ends(drain(spool, new EncryptedSpool.ReplayCursor(), 0, 3, 100, 1 << 20)));
+            // Room comes back, and the same record goes in.
+            spool.pruneCommandsThrough(3);
+            spool.append(sized(4, 4));
+            assertEquals(List.of(4L), ends(drain(spool, new EncryptedSpool.ReplayCursor(), 3, 4, 100, 1 << 20)));
+        }
+    }
+
+    @Test
     void replayReturnsExactlyTheRecordsAfterTheCursor(@TempDir Path directory) throws Exception {
         for (SpoolEncryption mode : MODES) {
             try (EncryptedSpool spool = spool(forMode(directory, mode), 35, mode)) {
@@ -1183,6 +1273,10 @@ class EncryptedSpoolTest {
 
     private static String extension(SpoolEncryption mode) {
         return mode == SpoolEncryption.NONE ? "pseg" : "seg";
+    }
+
+    private static String segmentName(SpoolEncryption mode, int number) {
+        return String.format("commands-%08d.%s", number, extension(mode));
     }
 
     /** The names of the segment files of a spool directory, in order. */

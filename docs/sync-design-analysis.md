@@ -99,7 +99,7 @@ epoch（fullSyncEpoch）隔离不同轮全量；generation 隔离同任务不同
 ## 8. 背压与限流（四层）
 
 1. `IncrementalInbox`：没有内存队列，命令不驻留内存——读线程只写 spool，写线程按游标回放（ADR-054；取代 ADR-049 的队列与溢出/恢复两态，`INCREMENTAL_OVERFLOW` / `INCREMENTAL_RESUMED` 事件与 `sync_inbox_*` 计数器随之删除）。是否被限速看通道表：本通道目标速率贴着任务限速而源速率更高即是被限速（限速是任务级的，多通道同时落后时把各通道 target 速率相加再比），各项都低于限值 = 目标真的慢；
-2. spool 水位：≥ `spool_limit_bytes`×90% 时读循环 sleep（`ClusterSyncTaskRunner.java:1142`、`StandaloneSyncTaskRunner.java:748`）——读线程只受这里背压，从这里才传导到源端；
+2. spool 水位：≥ `spool_limit_bytes`×90% 时读循环停下（`ClusterSyncTaskRunner.Channel.readLoop`、`StandaloneSyncTaskRunner.readLoop`），**只在事务外停**：停下时把活动段封掉（`EncryptedSpool.sealActiveSegment`），applier 应用到段尾、prune 删掉它之后空间才回来，空闲的写线程也 prune（ADR-053，2026-12-19 修订；此前活动段只靠轮转关闭，限额 < 段大小 ÷ 0.9 时读线程会冻在线上）。一条记录或未闭合事务的余下部分放不进限额 → 写前抛 `BLOCKED_SPOOL_LIMIT_EXCEEDED`，任务 BLOCKED 而不是重连重写——读线程只受这里背压，从这里才传导到源端；
 3. 源端复制积压：读线程停读后 ACK 停在原地，压力落在源端的 replica 输出缓冲（Redis 5 默认 `slave 256mb 64mb 60`），撑爆即断链；重连答 FULLRESYNC 就是 `BLOCKED_REQUIRES_FULL_RESYNC`；
 4. 应用限速：`ApplyPacer` 按批计——每批按 ops、带宽两个限额各折算一个纳秒额度取大者，一批只 park 一次；批的条数上限 `min(配置值, max(1, ops 限额 / 5))`（ADR-049）。
 

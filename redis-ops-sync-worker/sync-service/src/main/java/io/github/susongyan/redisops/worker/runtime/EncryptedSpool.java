@@ -518,6 +518,15 @@ public final class EncryptedSpool implements AutoCloseable {
                 + (encryption == SpoolEncryption.NONE ? 0L : (long) IV_BYTES + TAG_BYTES);
         boolean beyondBatch;
         synchronized (this) {
+            // Before anything is written. A record that does not fit under the limit is neither a fault of
+            // the disk nor mended by a reconnect - the source would send the same record into a spool as
+            // full - so the reader blocks the task on it, and nothing half-counted is left behind. The
+            // runners wait at nine tenths of the limit and never inside a transaction, which keeps the
+            // tenth for one record, or for the rest of an open one.
+            if (bytes + recordBytes > limitBytes)
+                throw new SyncBlockedException("BLOCKED_SPOOL_LIMIT_EXCEEDED", "sync spool limit exceeded: "
+                        + bytes + " bytes are held and a record of " + recordBytes
+                        + " bytes does not fit under " + limitBytes);
             if (commandOutput == null || activeRecordBytes > 0 && segmentSize + recordBytes > segmentBytes)
                 rotate();
             long recordStart = segmentSize;
@@ -554,12 +563,35 @@ public final class EncryptedSpool implements AutoCloseable {
             markPositionLocked(activeSegment, recordStart, command.endOffset());
             if (fsyncIntervalMillis == 0)
                 forceActiveLocked();
-            ensureLimit();
             // Read under the lock: the timer's flush moves syncedBytes from its own thread.
             beyondBatch = fsyncIntervalMillis > 0 && appendedBytes - syncedBytes >= fsyncBatchBytes;
         }
         if (beyondBatch)
             flushDurable();
+    }
+
+    /**
+     * Closes the active segment where it stands, whole and on disk, as a rotation leaves one; the next
+     * append opens a fresh segment, so nothing empty is left behind. For a reader that waits on the
+     * spool limit: space comes back only as closed segments are deleted behind the applier
+     * ({@link #pruneCommandsThrough}), and the active segment closed only when the next record did not
+     * fit it - so under a limit below {@code segmentBytes / 0.9} that one segment could hold the spool
+     * over the line for good. One fdatasync per wait. Nothing to do when nothing was appended since
+     * the last seal or rotation, and after {@link #close()}.
+     */
+    public void sealActiveSegment() throws IOException {
+        synchronized (this) {
+            if (closed || commandOutput == null || activeRecordBytes == 0)
+                return;
+            forceActiveLocked();
+            commandOutput.close();
+            commandOutput = null;
+            commandFile = null;
+            segmentTails.put(activeSegment, new SegmentTail(activeTailEnd, activeRecordBytes));
+            activeSegment = -1;
+            activeTailEnd = -1;
+            activeRecordBytes = 0;
+        }
     }
 
     /** Derives the worst-case on-disk record read limit for a configured maximum RESP frame size. */

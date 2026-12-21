@@ -1139,8 +1139,18 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                     source.acknowledge(command.endOffset());
                     watermark.read();
                     updateChannelThrottled();
-                    while (!cancelled.get() && spool.bytes() >= limits.spoolLimitBytes() * 9 / 10)
-                        Thread.sleep(100);
+                    // The wait for room ends where the applier can catch up to. Never inside a
+                    // transaction: its commands are applied as a whole, so what lies behind an open
+                    // MULTI gives no space back until its EXEC is read. The rest of it is read on,
+                    // within the tenth of the limit the wait leaves (more than that blocks the channel,
+                    // in the spool's append). What the wait seals comes back as soon as it is applied;
+                    // the idle applier asks for it. Nine tenths of this channel's own limit, the one
+                    // its spool is held to: of the task's, the spool's would have blocked first.
+                    if (!inbox.insideTransaction())
+                        while (!cancelled.get() && spool.bytes() >= spoolLimit * 9 / 10) {
+                            spool.sealActiveSegment();
+                            Thread.sleep(100);
+                        }
                 } catch (SocketTimeoutException timeout) {
                     // The session already acknowledged the idle link before rethrowing the timeout.
                     if (finishing)
@@ -1184,9 +1194,12 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                 }
                 List<ReplicationCommand> batch = inbox.next(incrementalBatchSize(),
                         TimeUnit.MILLISECONDS.toNanos(250));
-                if (batch.isEmpty())
+                if (batch.isEmpty()) {
                     flushDeferredCursorIfDue();
-                else
+                    // The prune behind the last batch may have been throttled, and a reader waiting on
+                    // the spool limit for the space of what it sealed has nothing else to wait for.
+                    spool.pruneCommandsThrough(persisted);
+                } else
                     applyBatch(batch);
                 if (readerLost()) {
                     // readLoop only returns on its own while finishing, cancelled or stopped. Done

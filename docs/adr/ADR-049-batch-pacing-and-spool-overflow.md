@@ -11,6 +11,11 @@
 > `INCREMENTAL_RESUMED` 事件与 `sync_inbox_overflow_total` / `sync_inbox_resumed_total` 一并删除。第 1 节（限速
 > 按批）与第 3 节（游标回放与定位标记）不变，第 3 节的回放路径现在是增量的唯一路径。
 
+> **2026-12-19 修订（[ADR-053](ADR-053-absolute-expiry-rewriting.md) 文末）**：spool 90% 背压的等待改为只在事务外
+> 暂停、暂停时封掉活动段（否则限额低于段大小 ÷ 0.9 时读线程冻在线上；第 2 节表里"90% 背压不变"的那一行
+> 不再成立），空闲的写线程也 prune；超过硬限由"写后抛 `IllegalStateException`、读线程重连重写同一条记录"
+> 改为写前 `BLOCKED_SPOOL_LIMIT_EXCEEDED`。
+
 ## 背景
 
 增量链路上有两件事在 2026-12-09 的实测里（HEAD `2d83fa2`，8 vCPU KVM、无 AES-NI、timer slack 50µs，私有

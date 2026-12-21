@@ -261,9 +261,46 @@ durableEnd），`RECOVERING_PSYNC` → `RECOVERING_SPOOL`：从 backlog 重发 1
 个值 0 个不一致。这是一轮的数字；另一轮同量级（从 33,453,762 续传、重发 112.1 MB、读线程 8.2 s
 取完、kill 后 ≈52 s 追平、301 万键一致）。
 
-**顺带发现的一个产品侧隐患（未修，待定）**：同一测试第一次跑时 harness 把 spool 限额照抄成 64 MiB，
-读线程在 90% 背压处（`spool.bytes() ≥ 0.9 × 限额`）永久暂停、既不失败也不出事件——空间只由 prune 删
-**已关闭**的段释放，而活动段只在下一条记录放不下时才轮转（默认 256 MiB），所以限额 < 284 MiB（= 256
-MiB ÷ 0.9）时活动段能独自越过 90% 线。生产默认 50 GiB 不会碰到；platform 侧任何正数都收。修法二选一：
-暂停时把活动段封掉（保持用户设的限额，多一次 fdatasync），或把有效限额的下限抬到 ⌈段大小 ÷ 0.9⌉
-（与 cluster runner 现有的 `max(segmentBytes, …)` 下限同一思路）。
+**顺带发现的一个产品侧隐患（2026-12-19 已修，方案 1）**：同一测试第一次跑时 harness 把 spool 限额照抄成 64 MiB，
+读线程在 90% 背压处（`spool.bytes() ≥ 0.9 × 限额`）永久暂停、既不失败也不出事件（实测冻在 spool=60,398,023
+字节、received 71,075,012）——空间只由 prune 删**已关闭**的段释放，而活动段只在下一条记录放不下时才轮转
+（默认 256 MiB），所以限额 < 284 MiB（= 256 MiB ÷ 0.9）时活动段能独自越过 90% 线。生产默认 50 GiB 不会碰到；
+platform 侧任何正数都收。读代码发现只封段还不够活，一并改了四处，外加 cluster 一处对齐（零 DDL、零契约、
+零 spool 格式变更）：
+
+1. **暂停时封掉活动段**（`EncryptedSpool.sealActiveSegment()`）：按轮转的方式关掉——强制 fdatasync、段尾记入
+   `segmentTails`，不开新段（下一次 append 自然开，不留空文件）；没写过或已关闭时是空操作。applier 应用到段尾
+   后 prune 即可删除，空间回来读线程继续。每次等待多一次 fdatasync，每个"暂停→恢复"周期多一次建段 + 目录 fsync。
+2. **只在事务外暂停**：读循环只在 `!inbox.insideTransaction()` 时看 90% 线。否则封掉的段尾落在未闭合的 MULTI
+   里——命令被 `transactionBatcher` 缓存、`applied` 不推进、prune 永不删，而 EXEC 又没读，照样冻死。事务余下
+   部分照读，越线幅度以事务剩余大小为界，由 90% 线留的 10% 兜着；余下部分 > 10% 限额走第 4 条。
+3. **空闲时也 prune**：携带批次之后的 prune 有 1 s 节流（250 ms 一批的节拍下多数时候被节流掉），而那之后
+   `deferredCursor` 不脏、空闲分支原本只刷游标——封掉的段应用完后没人删。两个 runner 的 apply 循环空闲分支各加
+   一次 prune（standalone `pruneSpoolThrottled()`，cluster `spool.pruneCommandsThrough(persisted)`），节拍仍 ≤1
+   次/秒。PAUSE 期间不 prune（那时没有东西会变成可删）。
+4. **硬限改为写前检查并 BLOCKED**：原先 `ensureLimit()` 在**写入并计数之后**抛 `IllegalStateException`，落进
+   读循环的 `catch (Exception)` → `reconnect()` → 在未推进的 `receivedOffset` 处 PSYNC → 同一条记录再 append →
+   再抛。活体（修复前的代码树 `68446c9`，512 KiB 限额、5,000 条小命令后跟一条 230 KB 的事务）：任务停在
+   INCR_SYNCING、lastError="source read interrupted: IllegalStateException: sync spool limit exceeded"、
+   永不到 BLOCKED，spool 以 ≈118 MB/s 增长（11.5 s 内 40 MB → 1.4 GB，回环下每秒约 500 轮重连重写这一条记录），
+   直到盘满——此前说的"硬限至少是可见失败"是错的。现在 `append` 写前判 `bytes + recordBytes > limitBytes`
+   就抛 `SyncBlockedException("BLOCKED_SPOOL_LIMIT_EXCEEDED", …)`，读循环既有的
+   `catch (RespProtocolException | SyncBlockedException)` 把它变成带 reason 的 BLOCKED：同一场景一次封在
+   BLOCKED、spool 406,882 字节（≤ 512 KiB）、received 不再动、目标没有这条记录。触发条件：单条记录 > 10%
+   限额，或未闭合事务的余下部分 > 10% 限额。`writeRdb` 的 `ensureLimit()`（RDB 写完之后）与 `prepare()` 的
+   限额检查（启动时已超）保持原样。
+5. **cluster 的等待线对齐到本通道限额**：通道 spool 的硬限是 `max(segmentBytes, 限额 ÷ 源主节点数)`，等待线
+   原先拿整任务限额算 9/10，多通道时通道硬限先到、走第 4 条的旧路径。现在比的是本通道 `spoolLimit × 9/10`；
+   下限 `max(segmentBytes, …)` 本身没动。
+
+小限额下的动态：读线程在 ≥ 0.9×限额处停下并封段，applier 以限速应用该段，prune（≤1 次/秒，空闲时也做）在
+`persisted ≥ 段尾` 后删掉它，读线程再往新段里读——一轮约 0.9×限额的记录，周期 = 应用这段的时间 + ≤1 s 的
+prune 节流，背压由此传导到源端复制缓冲。验证：`EncryptedSpoolTest` +3（封掉的段随 prune 释放、空操作与关闭
+之后、放不下的记录写前 BLOCKED）；standalone IT `waitsOutASmallSpoolLimitAndReadsOnAsTheApplierFreesIt`
+（512 KiB 限额、1 MiB 段、限速 1 万 ops/s、3.3 万条突发含 300 个小事务，spool 峰值落在 90% 线与限额之间，
+整条 8 s）与 `aRecordThatDoesNotFitUnderTheSpoolLimitBlocksTheTaskOnce`（第 4 条的场景，BLOCKED 后 1 s 内
+received 与 spool 不再变）；cluster IT `waitsOutASmallSpoolLimitOnAChannelAndReadsOnAsTheApplierFreesIt`
+（通道限额落到 1 MiB 下限、6 万条，整条 13.6 s）；两个 IT 类整类回归 18 条 / 32 条各 0 失败（3 / 11 条门控
+跳过）。对照：三条 IT 放到修复前的代码树上都是超时——两条小限额
+IT 是 received=applied 冻在线上、phase=CAUGHT_UP、error=null（standalone），`spoolBytes=472176` 不动
+（cluster）；硬限那条是上面的重连循环。

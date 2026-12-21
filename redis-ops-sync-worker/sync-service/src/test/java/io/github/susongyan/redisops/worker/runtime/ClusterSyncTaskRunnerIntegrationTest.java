@@ -48,6 +48,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -813,6 +814,100 @@ class ClusterSyncTaskRunnerIntegrationTest {
                 assertEquals(SPILLED + 2, sourceKeys.size());
                 for (int i = 0; i < SPILLED; i += 1_000)
                     assertEquals("value-" + i, targetCommands.get("{spill}:key:" + i));
+                assertTrue("INCR_SYNCING".equals(runner.phase()) || "CAUGHT_UP".equals(runner.phase()),
+                        runner.phase());
+            } finally {
+                runner.close();
+                sourceNodeClient.shutdown();
+            }
+        } finally {
+            sourceClient.shutdown();
+            targetClient.shutdown();
+        }
+    }
+
+    /**
+     * A spool limit under what a channel's spool is held to (ADR-053, the live finding of 2026-12-19): a
+     * channel's limit is {@code max(segment bytes, task limit / source masters)}, here the 1 MiB segment,
+     * and the reader waits at nine tenths of it. The active segment used to close only when the next
+     * record did not fit it, so that one segment held the channel over the line for good: received
+     * froze, nothing failed. The wait now seals the active segment and goes by the channel's own limit -
+     * not the task's, under which the channel's spool would have blocked first - and the idle applier
+     * prunes; the burst on one hash tag gets through in rounds of wait and resume, the spool never past
+     * the channel's limit.
+     */
+    @Test
+    void waitsOutASmallSpoolLimitOnAChannelAndReadsOnAsTheApplierFreesIt() throws Exception {
+        long segmentBytes = 1024 * 1024L;
+        long spoolLimit = 512 * 1024L;
+        // What the channel's spool is held to: the task's limit is under the segment, so the floor wins.
+        long channelLimit = Math.max(segmentBytes, spoolLimit / SOURCE_PORTS.size());
+        int burst = 60_000;
+        flushMasters(SOURCE_PORTS);
+        flushMasters(TARGET_PORTS);
+        RedisClusterClient sourceClient = clusterClient(SOURCE_PORTS);
+        RedisClusterClient targetClient = clusterClient(TARGET_PORTS);
+        try (var source = sourceClient.connect(); var target = targetClient.connect()) {
+            var sourceCommands = source.sync();
+            var targetCommands = target.sync();
+            sourceCommands.set("{limit}:full", "copied");
+            WorkerSyncTask task = task(217, 1, 2, "epoch-cluster-spool-limit",
+                    v3() ? "{\"policyVersion\":\"v3\",\"allowSafeSplit\":true}" : "{}", "[\"*\"]", 100, 10_000,
+                    spoolLimit);
+            WorkerSyncExecutionPort sync = mock(WorkerSyncExecutionPort.class);
+            WorkerRedisConnectionProfilePort profiles = clusterProfiles();
+            // The source master of the hash tag's slot, on a connection of its own: its replication
+            // offset is what the channel has to receive.
+            var resolver = new RedisDataEndpointResolver(5000);
+            int slot = RedisSlot.of("{limit}:full");
+            var sourceMaster = resolver.resolveClusterMasters(profiles.get(1)).stream()
+                    .filter(range -> range.slotStart() <= slot && slot <= range.slotEnd()).findFirst()
+                    .orElseThrow();
+            RedisClient sourceNodeClient = RedisClient
+                    .create("redis://" + sourceMaster.endpoint().host() + ":" + sourceMaster.endpoint().port());
+            var sourceNode = sourceNodeClient.connect();
+            ClusterSyncTaskRunner runner = runner(task, false, profiles, keyRing(), sync,
+                    new SplitKeySettings(0, 64 * 1024, 128, 0, false));
+            try {
+                runner.prepare();
+                runner.leaseAcquired(runtime(task.id(), 1));
+                runner.start();
+                await(() -> "copied".equals(targetCommands.get("{limit}:full"))
+                        && "CAUGHT_UP".equals(runner.phase()), runner);
+
+                int reserved = reservedKeyCount("__redis_ops_sync_*");
+                long before = masterOffset(sourceNode);
+                long started = System.nanoTime();
+                source.setAutoFlushCommands(false);
+                List<RedisFuture<String>> replies = new ArrayList<>();
+                for (int i = 0; i < burst; i++)
+                    replies.add(source.async().set("{limit}:key:" + i, "value-" + i));
+                source.flushCommands();
+                assertTrue(LettuceFutures.awaitAll(Duration.ofSeconds(20), replies.toArray(new RedisFuture[0])),
+                        "the source did not take the burst");
+                source.setAutoFlushCommands(true);
+                long burstEnd = masterOffset(sourceNode);
+                // Three times the channel's limit on the wire, half as much again in the spool.
+                assertTrue(burstEnd - before > 2 * channelLimit, "the burst must fill the spool several times over: "
+                        + (burstEnd - before) + " bytes against a channel limit of " + channelLimit);
+                AtomicLong peak = new AtomicLong();
+                await(() -> {
+                    peak.accumulateAndGet(runner.spoolBytes(), Math::max);
+                    return targetCommands.dbsize() == sourceCommands.dbsize() + reserved;
+                }, runner);
+                long seconds = (System.nanoTime() - started) / 1_000_000_000;
+                assertTrue(peak.get() >= channelLimit * 9 / 10, "the reader must have waited on the limit: the spool "
+                        + "peaked at " + peak.get() + " bytes, the line is " + channelLimit * 9 / 10);
+                assertTrue(peak.get() <= channelLimit,
+                        "the spool passed the channel's limit: " + peak.get() + " bytes");
+                assertTrue(seconds >= 2, "the catch-up runs at the applier's rate: " + seconds + " s");
+                Set<String> sourceKeys = new HashSet<>(sourceCommands.keys("*"));
+                Set<String> targetKeys = new HashSet<>(targetCommands.keys("*"));
+                targetKeys.removeIf(key -> key.startsWith("__redis_ops_sync_"));
+                assertEquals(sourceKeys, targetKeys, "the target must hold exactly the source's keys");
+                assertEquals(burst + 1, sourceKeys.size());
+                for (int i = 0; i < burst; i += 1_000)
+                    assertEquals("value-" + i, targetCommands.get("{limit}:key:" + i));
                 assertTrue("INCR_SYNCING".equals(runner.phase()) || "CAUGHT_UP".equals(runner.phase()),
                         runner.phase());
             } finally {
@@ -1755,12 +1850,19 @@ class ClusterSyncTaskRunnerIntegrationTest {
 
     private static WorkerSyncTask task(long id, long sourceClusterId, long targetClusterId, String epoch,
             String policy, String includes, int incrementalApplyPipelineSize, long rateLimitOps) {
+        return task(id, sourceClusterId, targetClusterId, epoch, policy, includes, incrementalApplyPipelineSize,
+                rateLimitOps, 64L * 1024 * 1024);
+    }
+
+    private static WorkerSyncTask task(long id, long sourceClusterId, long targetClusterId, String epoch,
+            String policy, String includes, int incrementalApplyPipelineSize, long rateLimitOps,
+            long spoolLimitBytes) {
         Instant now = Instant.now();
         return new WorkerSyncTask(id, "SYNC-CLUSTER-IT-" + id, null, sourceClusterId, targetClusterId,
                 "MIGRATION", "FULL_AND_INCREMENTAL", SyncContractStatus.STARTING, "NATIVE_JAVA", 0, 0,
                 includes, "[]", policy, "FLUSH",
                 rateLimitOps,
-                100_000_000, 64 * 1024 * 1024, 4, 8, incrementalApplyPipelineSize, "START", true,
+                100_000_000, spoolLimitBytes, 4, 8, incrementalApplyPipelineSize, "START", true,
                 "cluster integration", null, epoch, null, null, 0, now, now, null);
     }
 

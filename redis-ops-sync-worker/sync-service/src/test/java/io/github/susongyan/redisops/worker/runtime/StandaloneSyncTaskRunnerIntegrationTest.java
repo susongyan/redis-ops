@@ -50,6 +50,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -1707,6 +1708,177 @@ class StandaloneSyncTaskRunnerIntegrationTest {
     }
 
     /**
+     * A spool limit under the segment size (ADR-053, the live finding of 2026-12-19): the reader waits
+     * at nine tenths of it, and the room it waits for comes back only as the applier deletes closed
+     * segments behind itself. The active segment used to close only when the next record did not fit
+     * it, so under a limit that low the one segment held the spool over the line for good: received
+     * froze at the line, nothing failed, and the task looked alive. The wait now seals the active
+     * segment - never inside a transaction, whose commands are applied as a whole - and the idle
+     * applier prunes behind itself; the burst gets through in several rounds of wait and resume at
+     * the applier's rate, and the spool never passes its limit.
+     */
+    @Test
+    void waitsOutASmallSpoolLimitAndReadsOnAsTheApplierFreesIt() throws Exception {
+        long spoolLimit = 512 * 1024L; // half the segment size: a seal is the only way its room comes back
+        int plain = 30_000;
+        int transactions = 300;
+        RedisClient sourceClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6390"));
+        RedisClient targetClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6391"));
+        WorkerSyncTask task = task(221, "epoch-spool-limit", "[\"*\"]", "[]",
+                v3() ? "{\"policyVersion\":\"v3\",\"allowSafeSplit\":true}" : "{}", 100, 10_000, spoolLimit);
+        WorkerRedisConnectionProfilePort profiles = clusterId -> new WorkerRedisConnectionProfile(clusterId,
+                WorkerClusterMode.STANDALONE, List.of("127.0.0.1:" + (clusterId == 1 ? 6390 : 6391)),
+                null, null, "NONE", null);
+        WorkerSyncExecutionPort sync = mock(WorkerSyncExecutionPort.class);
+        try (var source = sourceClient.connect(); var target = targetClient.connect()) {
+            var control = source.sync();
+            control.flushall();
+            target.sync().flushall();
+            control.set("limit:full", "copied");
+            var runner = new StandaloneSyncTaskRunner(task, false, profiles, sync,
+                    mock(SyncRunnerStateReporter.class),
+                    new SpoolKeyProvider("v1:" + Base64.getEncoder().encodeToString(new byte[32])),
+                    new RedisDataEndpointResolver(5000), new ObjectMapper(), dataDirectory, 1024 * 1024,
+                    Duration.ofSeconds(5), Duration.ofSeconds(10), 4, 32, 8, 100, 4 * 1024 * 1024L,
+                    64 * 1024 * 1024L, Duration.ofSeconds(2), Duration.ofSeconds(1), splitSettings(),
+                    new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
+            try {
+                runner.prepare();
+                runner.leaseAcquired(runtime(task.id(), 1));
+                runner.start();
+                await(() -> "copied".equals(target.sync().get("limit:full"))
+                        && "CAUGHT_UP".equals(runner.phase()), runner);
+
+                int reserved = target.sync().keys("__redis_ops_sync_*").size();
+                long before = masterOffset(control);
+                long started = System.nanoTime();
+                source.setAutoFlushCommands(false);
+                List<RedisFuture<?>> replies = new ArrayList<>();
+                for (int i = 0; i < plain; i++)
+                    replies.add(source.async().set("limit:" + i, "value-" + i));
+                // Small transactions between the plain writes: the reader reads each one through to
+                // its EXEC even past the line, and the rest of the burst waits outside them.
+                for (int t = 0; t < transactions; t++) {
+                    source.async().multi();
+                    for (int i = 0; i < 10; i++)
+                        source.async().set("limit:tx:" + t + ":" + i, "value-" + i);
+                    replies.add(source.async().exec());
+                }
+                source.flushCommands();
+                assertTrue(LettuceFutures.awaitAll(Duration.ofSeconds(20), replies.toArray(new RedisFuture[0])),
+                        "the source did not take the burst");
+                source.setAutoFlushCommands(true);
+                long burstEnd = masterOffset(control);
+                // Three times the limit on the wire, half as much again in the spool (32 bytes a record more).
+                assertTrue(burstEnd - before > 2 * spoolLimit, "the burst must fill the spool several times over: "
+                        + (burstEnd - before) + " bytes against a limit of " + spoolLimit);
+                AtomicLong peak = new AtomicLong();
+                await(() -> {
+                    peak.accumulateAndGet(runner.spoolBytes(), Math::max);
+                    return target.sync().dbsize() == source.sync().dbsize() + reserved;
+                }, runner);
+                long seconds = (System.nanoTime() - started) / 1_000_000_000;
+                assertTrue(peak.get() >= spoolLimit * 9 / 10, "the reader must have waited on the limit: the spool "
+                        + "peaked at " + peak.get() + " bytes, the line is " + spoolLimit * 9 / 10);
+                assertTrue(peak.get() <= spoolLimit, "the spool passed its limit: " + peak.get() + " bytes");
+                assertTrue(seconds >= 2, "the catch-up runs at the applier's rate: " + seconds + " s");
+                Set<String> sourceKeys = new HashSet<>(control.keys("*"));
+                Set<String> targetKeys = new HashSet<>(target.sync().keys("*"));
+                targetKeys.removeIf(key -> key.startsWith("__redis_ops_sync_"));
+                assertEquals(sourceKeys, targetKeys, "the target must hold exactly the source's keys");
+                assertEquals(plain + 10 * transactions + 1, sourceKeys.size());
+                assertEquals(control.mget("limit:0", "limit:" + (plain - 1), "limit:tx:0:0",
+                        "limit:tx:" + (transactions - 1) + ":9"),
+                        target.sync().mget("limit:0", "limit:" + (plain - 1), "limit:tx:0:0",
+                                "limit:tx:" + (transactions - 1) + ":9"));
+                assertTrue("INCR_SYNCING".equals(runner.phase()) || "CAUGHT_UP".equals(runner.phase()),
+                        runner.phase());
+            } finally {
+                runner.close();
+            }
+        } finally {
+            sourceClient.shutdown();
+            targetClient.shutdown();
+        }
+    }
+
+    /**
+     * The limit is hard where the wait leaves it: a record that does not fit under it blocks the task
+     * once, with a reason, and is neither written nor counted (ADR-053, 2026-12-19). The check used to
+     * come after the write, as an IllegalStateException: the reader's reconnect PSYNCed at the offset it
+     * had not advanced and appended the same record again, for as long as the disk lasted. Here it is
+     * the rest of a transaction that outruns the tenth of the limit: the reader reads a transaction
+     * through to its EXEC, as its commands are applied as a whole.
+     */
+    @Test
+    void aRecordThatDoesNotFitUnderTheSpoolLimitBlocksTheTaskOnce() throws Exception {
+        long spoolLimit = 512 * 1024L;
+        String large = "x".repeat(230 * 1024);
+        RedisClient sourceClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6390"));
+        RedisClient targetClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6391"));
+        WorkerSyncTask task = task(222, "epoch-spool-limit-exceeded", "[\"*\"]", "[]",
+                v3() ? "{\"policyVersion\":\"v3\",\"allowSafeSplit\":true}" : "{}", 100, 10_000, spoolLimit);
+        WorkerRedisConnectionProfilePort profiles = clusterId -> new WorkerRedisConnectionProfile(clusterId,
+                WorkerClusterMode.STANDALONE, List.of("127.0.0.1:" + (clusterId == 1 ? 6390 : 6391)),
+                null, null, "NONE", null);
+        SyncRunnerStateReporter reporter = mock(SyncRunnerStateReporter.class);
+        WorkerSyncExecutionPort sync = mock(WorkerSyncExecutionPort.class);
+        try (var source = sourceClient.connect(); var target = targetClient.connect()) {
+            var control = source.sync();
+            control.flushall();
+            target.sync().flushall();
+            control.set("limit:full", "copied");
+            var runner = new StandaloneSyncTaskRunner(task, false, profiles, sync, reporter,
+                    new SpoolKeyProvider("v1:" + Base64.getEncoder().encodeToString(new byte[32])),
+                    new RedisDataEndpointResolver(5000), new ObjectMapper(), dataDirectory, 1024 * 1024,
+                    Duration.ofSeconds(5), Duration.ofSeconds(10), 4, 32, 8, 100, 4 * 1024 * 1024L,
+                    64 * 1024 * 1024L, Duration.ofSeconds(2), Duration.ofSeconds(1), splitSettings(),
+                    new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
+            try {
+                runner.prepare();
+                runner.leaseAcquired(runtime(task.id(), 1));
+                runner.start();
+                await(() -> "copied".equals(target.sync().get("limit:full"))
+                        && "CAUGHT_UP".equals(runner.phase()), runner);
+
+                // 5,000 small records, about 400 KB in the spool and so under the line, then one of 230 KB.
+                control.multi();
+                for (int i = 0; i < 5_000; i++)
+                    control.set("limit:tx:" + i, "value-" + i);
+                control.set("limit:large", large);
+                control.exec();
+                await(() -> "BLOCKED".equals(runner.phase()), runner);
+                assertTrue(runner.lastFailure().matches(".+: sync spool limit exceeded: [0-9]+ bytes are held and a "
+                        + "record of [0-9]+ bytes does not fit under " + spoolLimit), runner.lastFailure());
+                verify(reporter).transition(eq(task.id()), eq(SyncContractStatus.BLOCKED), isNull(),
+                        eq("BLOCKED_SPOOL_LIMIT_EXCEEDED"), anyString(), anyString());
+                long held = runner.spoolBytes();
+                assertTrue(held <= spoolLimit, "nothing of the record was written: " + held + " bytes");
+                assertNull(target.sync().get("limit:large"), "a transaction without its EXEC is not applied");
+
+                // Once: the reader is done and stays done; nothing reconnects to append the record again.
+                long received = receivedOffset(runner);
+                Thread.sleep(1000);
+                assertEquals(received, receivedOffset(runner), "the received offset must not move again");
+                assertEquals(held, runner.spoolBytes(), "the spool must not grow again");
+            } finally {
+                runner.close();
+            }
+        } finally {
+            sourceClient.shutdown();
+            targetClient.shutdown();
+        }
+    }
+
+    /** What the reader had taken, as the runner's diagnostics report it. */
+    private static long receivedOffset(StandaloneSyncTaskRunner runner) {
+        java.util.regex.Matcher progress = java.util.regex.Pattern.compile("received=(\\d+), applied=(\\d+)")
+                .matcher(runner.diagnostics());
+        assertTrue(progress.find(), runner.diagnostics());
+        return Long.parseLong(progress.group(1));
+    }
+
+    /**
      * Waits until the reader has taken everything the source had replicated at {@code through}, and
      * returns how far the applier is behind that in replication bytes.
      */
@@ -2568,12 +2740,18 @@ class StandaloneSyncTaskRunnerIntegrationTest {
 
     private static WorkerSyncTask task(long id, String epoch, String includes, String excludes, String policy,
             int incrementalApplyPipelineSize, long rateLimitOps) {
+        return task(id, epoch, includes, excludes, policy, incrementalApplyPipelineSize, rateLimitOps,
+                50 * 1024 * 1024L);
+    }
+
+    private static WorkerSyncTask task(long id, String epoch, String includes, String excludes, String policy,
+            int incrementalApplyPipelineSize, long rateLimitOps, long spoolLimitBytes) {
         Instant now = Instant.now();
         return new WorkerSyncTask(id, "SYNC-IT-" + id, null, 1, 2, "MIGRATION", "FULL_AND_INCREMENTAL",
                 SyncContractStatus.STARTING, "NATIVE_JAVA", 0, 0,
                 includes, excludes, policy, "PRESERVE",
                 rateLimitOps,
-                100_000_000, 50 * 1024 * 1024, 4, 8, incrementalApplyPipelineSize, "START", true, "integration",
+                100_000_000, spoolLimitBytes, 4, 8, incrementalApplyPipelineSize, "START", true, "integration",
                 null, epoch, null, null, 0, now, now, null);
     }
 
