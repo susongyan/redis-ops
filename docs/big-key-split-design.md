@@ -78,6 +78,79 @@ RDB 解析
 
 同时补录存量缺口：`full-apply-queue-max-bytes`（已实现但缺文档）写入 yml 注释与 env example。
 
+### 4.1 全量 apply 参数全景（2026-11-18 补录）
+
+`full-apply-*` 是一组共同治理全量 RDB 回放流水线的参数，全部定义于
+`sync-service/application.yml:66-94`（`sync.engine.*` 前缀，均可用环境变量覆盖）。先看数据流与
+参数挂载点，各参数的含义自然清晰：
+
+```
+RDB 解析线程 ──submit──▶ apply 队列 ──▶ N 个 lane 线程 ──按批──▶ 目标 Redis
+                        (反压缓冲)      (每通道 N=并发数)     (pipeline 攒批)
+      拆分 key 绕开队列与 lane：每通道单写线程串行重建（§3、§7.1），不参与下图吞吐参数
+```
+
+**① 流水线吞吐**
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `full-apply-concurrency` | 4 | 每通道 apply lane（恢复池工作线程）数。lane 同时是进度上报维度（`FullSyncProgressTracker` 按 lane 记录，即进度表"每通道 N+1 行"的 N） |
+| `full-apply-queue-capacity` | 2000 | apply 队列**条目数**上限：解析线程生产、lane 消费，队满 submit 阻塞形成反压，防止解析把 worker 内存吃爆。多通道时按通道均分，但下限对齐并发数：`max(ceil(2000/通道数), 并发数)`（`ClusterSyncTaskRunner.java:127-132`） |
+| `full-apply-pipeline-size` | 100 | 每条 lane 向目标发命令时管道内攒多少条再批量 flush，摊薄网络往返 |
+
+**② 队列字节预算**
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `full-apply-queue-max-bytes` | 64MB | 队列在条目数之外的**字节维**限额——条数挡不住"2000 个大 key"的堆积。排队编码字节达限即阻塞 submit；oversized 单条按 `min(bytes, limit)` 独占全部许可、队列排空后放行（§1 问题 1 的语义）。多通道同样均分（下限 1KB，`ClusterSyncTaskRunner.java:129`） |
+
+**③ 批量写与超时**
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `full-apply-transaction-max-bytes` | 4MB | 事务/批量单批字节上限；只切批、不切单条（单条超限独立成批，§1 问题 3）。拆分路径的 `full-apply-split-batch-bytes` 非正值时继承此值 |
+| `full-apply-socket-timeout-ms` | 5 分钟 | 所有目标命令连接（两 Runner、双恢复池、ClusterTargetRouter、precheck 会话）的读超时（§7.4）。必须明显大于最慢单命令的耗时——一条接近容量上限的大 key RESTORE 在繁忙 master 上可能很慢，调小会误判超时 |
+
+**④ 大 key 拆分**（本方案新增，路由详见 §3 / §5.2）
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `full-apply-max-restore-bytes` | 64MB | wire 尺寸分界线：≤ 此值的 key 走 RESTORE（快、原子）；超过的**可拆集合**走元素级重建（私有临时 key + 原子 RENAME）。**0 = 完全禁用拆分**，全部走 RESTORE（旧行为）。判定用 wire（压缩后）尺寸，见 §5.2"路由尺寸" |
+| `full-apply-split-batch-bytes` | 0（继承 4MB） | 拆分元素单批字节上限；非正值继承 `full-apply-transaction-max-bytes` |
+| `full-apply-split-batch-commands` | 512 | 拆分元素单批命令数上限；与字节上限先到先切批（§7.2） |
+| `full-apply-split-hard-cap-bytes` | 480MB | **总兜底**：拆分或 RESTORE 任一路径都超过此值的 key 直接跳过+告警+记任务事件（§5.3）。必须低于目标 `proto-max-bulk-len`（默认 512MB，480 = 留 32MB 余量），否则单命令本身会被目标拒绝；precheck 校验 + 元素级防御双重兜底 |
+
+**⑤ 解析容错与预检**
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `full-apply-unsupported-type-policy` | FAIL | 解析级不支持类型（MODULE_2）的处理：`FAIL` 任务失败（默认 fail-closed）/ `SKIP` 跳过该 key 继续。老 MODULE（type 6）无长度前缀、技术上不可跳过，不受此开关控制（§5.3） |
+| `full-apply-precheck-sample-keys` | 5000 | precheck 每源节点 SCAN 采样预算（SCAN + TYPE/MEMORY USAGE 逐 key 探测）。发现的大 key/不支持类型**只 WARN**、不翻转预检结论；0 关闭采样。`proto-max-bulk-len` 校验不受此开关控制——split 启用即校验（§5.3 可选性设计） |
+
+**并发的三层解析（任务值 > yml 兜底；2026-11-18 补）**
+
+`full-apply-concurrency` 与 `full-apply-pipeline-size` 存在任务级覆盖：控制表 `sync_task` 行上的
+`full_apply_concurrency` / `full_apply_pipeline_size` 列，由 platform 建/改任务时写入
+（范围校验 1–64，不传写默认 4 = `SyncTask.DEFAULT_FULL_APPLY_CONCURRENCY`，
+`SyncService.java:112-113`）。worker 侧解析规则（`ClusterSyncTaskRunner.java:122`）：
+
+```java
+int taskConcurrency = task.fullApplyConcurrency() > 0 ? task.fullApplyConcurrency() : fullConcurrency;
+```
+
+- 任务行值 > 0 时优先生效；yml/环境变量只是行值为 0（直插 DB、历史遗留行）时的**兜底**。
+  platform 正常流程总会写入具体值，所以兜底几乎不生效——调优应优先走任务级配置
+  （改任务即可生效，无需动 worker）；
+- 作用域是**每通道**而非任务全局：每个源 master 一个 `Channel`，各自独立建恢复池并传入同一
+  taskConcurrency（`ClusterSyncTaskRunner.java:131,602,626`；两池实现为
+  `Executors.newFixedThreadPool(concurrency)`，`FullRestorePool.java:76`、
+  `ClusterFullRestorePool.java:42`）。实际 apply 线程总数 = 并发数 × 通道数（源 master 个数），
+  再被目标拓扑（写按目标 master 连接串行化）与 `max-concurrent-tasks`（默认 2）封顶。
+
+**设计主线**：条目数 + 字节数双维反压保护 worker 内存；按 wire 体积分流避免单命令超过目标
+bulk-len 上限；拆批参数控制重建阶段的批次粒度；5 分钟读超时给大 RESTORE 留足余量。默认组合
+（并发 4 / 队列 2000 / pipeline 100）即同步性能基准所用的默认参数组。
+
 ## 5. 解析侧设计（sync-protocol）
 
 ### 5.1 事件模型扩展
