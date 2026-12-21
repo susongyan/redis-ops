@@ -33,6 +33,39 @@ import { api } from '../api.js'
 import { syncWorkerStatus, workerRegistryStatus, syncWorkerOptions, workerAddress, workerHealthUrl } from '../syncWorkerStatus.js'
 import { previewSyncKeys } from '../syncKeyRules.js'
 
+const PRECHECK_NOTE_PREVIEW_COUNT = 4
+
+const PrecheckCheckNote = ({ row }) => {
+  const [expanded, setExpanded] = useState(false)
+  const notes = [
+    ...(row.risks || []).map((risk) => (
+      <Tag color="warning" key={risk.command} style={{ marginTop: 6 }}>
+        {risk.command} · 历史 {risk.calls} 次 · {risk.reason}
+      </Tag>
+    )),
+    ...(row.findings || []).map((finding) => (
+      <Tag color="error" key={`${finding.kind}-${finding.type}`} style={{ marginTop: 6 }}>
+        {finding.kind === 'UNSUPPORTED_TYPE' ? '不支持类型' : '超硬上限'} · {finding.type}
+        {` · ${finding.count} 个`}
+        {finding.maxBytes > 0 ? ` · 最大 ${skipBytes(finding.maxBytes)}` : ''}
+      </Tag>
+    )),
+  ]
+  const collapsible = notes.length > PRECHECK_NOTE_PREVIEW_COUNT
+  return (
+    <div>
+      <div>{row.message}</div>
+      {collapsible && !expanded ? notes.slice(0, PRECHECK_NOTE_PREVIEW_COUNT) : notes}
+      {collapsible && (
+        <Button type="link" size="small" style={{ paddingLeft: 0, height: 'auto' }}
+          onClick={() => setExpanded(!expanded)}>
+          {expanded ? '收起' : `展开全部 ${notes.length} 项详情`}
+        </Button>
+      )}
+    </div>
+  )
+}
+
 const timeText = value => (value ? new Date(value).toLocaleString() : '—')
 const editableFullApplyStatuses = new Set(['CREATED', 'CHECKING', 'READY', 'FAILED', 'BLOCKED'])
 const terminalStatuses = new Set(['FINISHED', 'CANCELLED'])
@@ -1344,26 +1377,7 @@ export default function SyncTasksPage() {
                   width: 100,
                   render: (value) => <Tag color={value === 'PASSED' ? 'success' : value === 'WARNING' ? 'warning' : 'error'}>{value}</Tag>,
                 },
-                {
-                  title: '说明',
-                  render: (_, row) => (
-                    <div>
-                      <div>{row.message}</div>
-                      {(row.risks || []).map((risk) => (
-                        <Tag color="warning" key={risk.command} style={{ marginTop: 6 }}>
-                          {risk.command} · 历史 {risk.calls} 次 · {risk.reason}
-                        </Tag>
-                      ))}
-                      {(row.findings || []).map((finding) => (
-                        <Tag color="error" key={`${finding.kind}-${finding.type}`} style={{ marginTop: 6 }}>
-                          {finding.kind === 'UNSUPPORTED_TYPE' ? '不支持类型' : '超硬上限'} · {finding.type}
-                          {` · ${finding.count} 个`}
-                          {finding.maxBytes > 0 ? ` · 最大 ${skipBytes(finding.maxBytes)}` : ''}
-                        </Tag>
-                      ))}
-                    </div>
-                  ),
-                },
+                { title: '说明', render: (_, row) => <PrecheckCheckNote row={row} /> },
               ]}
             />
           </>
