@@ -17,7 +17,8 @@ export default function RelationsPage(){
   const save=async()=>{try{const v=await form.validateFields();editing?await api.updateRelation(editing.id,editing.version,v):await api.createRelation(v);message.success('保存成功');setOpen(false);load()}catch(e){if(!e.errorFields)message.error(e.message)}}
   const remove=async r=>{try{await api.deleteRelation(r.id,r.version);message.success('已删除');load()}catch(e){message.error(e.message)}}
   const show=async r=>{try{setDetail(await api.relation(r.id))}catch(e){message.error(e.message)}}
-  const reloadDetail=async()=>{if(detail?.relation)await show(detail.relation)}
+  // 工单动作会改关系行(active_side/status),刷新详情时连列表一起拉新
+  const reloadDetail=async()=>{await Promise.all([detail?.relation?show(detail.relation):null,load()])}
   // 操作面板打开期间 5s 轮询刷新详情(停写追平阶段要看正向任务 RPO 的实时值)
   useEffect(()=>{if(!failoverOpen||!detail?.relation)return;const id=detail.relation.id;const timer=setInterval(async()=>{try{setDetail(await api.relation(id))}catch{/*轮询失败静默,下轮再试*/}},5000);return()=>clearInterval(timer)},[failoverOpen,detail?.relation?.id])
   const columns=[{title:'关系名称',dataIndex:'name',render:(v,r)=><Button type="link" onClick={()=>show(r)}>{v}</Button>},{title:'主集群',dataIndex:'primaryClusterId',render:name},{title:'备集群',dataIndex:'standbyClusterId',render:name},{title:'承载方',dataIndex:'activeSide',render:v=>{const m=activeSideMeta(v);return <Tag color={m.color}>{m.label}</Tag>}},{title:'目标 RPO',dataIndex:'desiredRpoSeconds',render:v=>`${v}s`},{title:'状态',dataIndex:'status',render:v=><Tag color={v==='ACTIVE'?'green':v==='SWITCHING'?'orange':'default'}>{v}</Tag>},{title:'操作',fixed:'right',width:96,align:'center',render:(_,r)=><Space><IconActionButton action="edit" onClick={()=>edit(r)}/><Popconfirm title="确认删除关系？" onConfirm={()=>remove(r)}><IconActionButton action="delete"/></Popconfirm></Space>}]
