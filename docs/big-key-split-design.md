@@ -64,7 +64,7 @@ RDB 解析
 
 ## 4. 配置项
 
-新增到 `sync.engine`（`application.yml` / `application-p2.yml` / `deploy/conf/redis-ops.env.example`）：
+新增到 `sync.engine`（`application.yml` / `deploy/conf/redis-ops.env.example`）：
 
 | 参数 | 环境变量 | 默认值 | 说明 |
 |------|----------|--------|------|

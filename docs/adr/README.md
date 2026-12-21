@@ -1,5 +1,25 @@
 # Architecture Decision Records
 
+- [ADR-055 任务级可选的增量内存直通：追平之后增量命令只在内存里转接，不再落盘](ADR-055-task-level-memory-incremental-buffer.md)
+- [ADR-054 砍掉增量内存队列：读线程只写 spool，写线程只用游标回放](ADR-054-spool-only-incremental-inbox.md)
+- [ADR-053 相对 TTL 命令按源端时钟改写为绝对过期时间](ADR-053-absolute-expiry-rewriting.md)
+- [ADR-052 恢复先续传探测，源端无法续传的通道在本 epoch 内重做全量](ADR-052-resume-continuation-probe-and-channel-full-redo.md)
+- [ADR-051 增量复制帧、参数、事务与 Spool 限额解耦与链路加固](ADR-051-incremental-replication-frame-and-transaction-limits.md)
+- [ADR-050 并发槽位与租约解耦，以及控制作业等待延后](ADR-050-slot-accounting-and-control-job-deferral.md)
+- [ADR-049 限速按批计，队列满时读线程改写 spool](ADR-049-batch-pacing-and-spool-overflow.md)
+- [ADR-048 spool 组提交，以及回放与清理提速](ADR-048-spool-group-commit.md)
+- [ADR-047 本地 spool 目录绑定 full_sync_epoch](ADR-047-epoch-bound-spool-directory.md)
+- [ADR-046 目标端 `FLUSH` 改用实时拓扑解析并禁止零节点静默成功](ADR-046-target-flush-live-topology.md)
+- [ADR-045 降级迁移增量阶段按目标端版本改写业务命令](ADR-045-downgrade-incremental-rewriting.md)
+- [ADR-044 补齐命令表缺口，并收口预检查的历史命令风险](ADR-044-command-table-gaps.md)
+- [ADR-043 去掉写向源端的 RPO 心跳，改用只读的复制偏移水位](ADR-043-source-offset-watermark.md)
+- [ADR-042 迁移任务可从高版本迁到低版本，预检查改为列明风险](ADR-042-downgrade-migration-precheck.md)
+- [ADR-041 全量负载按目标端版本编码，失败原因完整记录](ADR-041-target-version-payload-encoding.md)
+- [ADR-040 目标侧两键模型与不确定批次的重放语义](ADR-040-target-two-key-replay-model.md)
+
+ADR-040 onward are the sync-worker decisions kept in the `redis-ops-sync` split repository and
+flowed back here; ADR-001 to ADR-039 were written in this repository.
+
 - [ADR-039 同步跳过日志与任务事件携带 Redis Key 名](ADR-039-key-names-in-operational-logs.md)
 - [ADR-038 用户触发的长任务在接收实例进程内执行](ADR-038-in-process-local-job-runner.md)
 - [ADR-037 数据库会话时区交由数据库自身决定](ADR-037-database-session-timezone.md)

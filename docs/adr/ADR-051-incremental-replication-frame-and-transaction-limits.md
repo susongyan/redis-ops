@@ -9,7 +9,7 @@
 
 ## 背景
 
-线上任务 81（`p2:6380` → `p1:6380`，Redis 5.0.4，`policy=v3`）在 RDB 下载完毕、进入 `RESTORING` 后，后台增量读线程 `readLoop`（全量与增量阶段复用同一读取路径，负责实时消费源端复制流并写入本地 spool）在已正常读取 130+ MiB 命令后，因单条增量命令触发裸异常 `RespProtocolException("REPLICATION_FRAME_LIMIT")` 进入终态 `FAILED`。
+线上任务 81（源集群 → 目标集群，Redis 5.0.4，`policy=v3`）在 RDB 下载完毕、进入 `RESTORING` 后，后台增量读线程 `readLoop`（全量与增量阶段复用同一读取路径，负责实时消费源端复制流并写入本地 spool）在已正常读取 130+ MiB 命令后，因单条增量命令触发裸异常 `RespProtocolException("REPLICATION_FRAME_LIMIT")` 进入终态 `FAILED`。
 
 沿整条增量链路逐段核查后，确认四类相互叠加的结构性问题：
 

@@ -9,7 +9,7 @@
 
 ## 1. 系统定位与协作模型
 
-三系统分工：**Platform**（管理端，业务控制面）→ **MySQL 控制表**（唯一协作媒介）→ **sync worker**（独立部署的数据面）→ **前端**（`redis-ops-frontend`，展示）。worker 不依赖 Platform 源码，只通过 `redis-ops-sync-contract`（0.3.2）共享枚举/策略/能力判定，通过 MySQL 表接收指令、回写状态。Worker 不执行 schema migration，升级顺序固定为 Platform 先行（README）。
+三系统分工：**Platform**（管理端，业务控制面）→ **MySQL 控制表**（唯一协作媒介）→ **sync worker**（独立部署的数据面）→ **前端**（`redis-ops-frontend`，展示）。worker 不依赖 Platform 源码，只通过 `redis-ops-sync-contract`（0.3.4）共享枚举/策略/能力判定，通过 MySQL 表接收指令、回写状态。Worker 不执行 schema migration，升级顺序固定为 Platform 先行（README）。
 
 ```
 Platform ──写──▶ async_job / sync_task ──轮询──▶ SyncControlWorker（500ms）

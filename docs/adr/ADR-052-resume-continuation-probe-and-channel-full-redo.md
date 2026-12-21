@@ -11,7 +11,7 @@
 
 ## 背景
 
-线上任务 81（`p2:6380` → `p1:6380`，集群源，3 个通道）在 RDB 已落盘、`RESTORING` 中途失败后恢复，
+线上任务 81（源集群 → 目标集群，集群源，3 个通道）在 RDB 已落盘、`RESTORING` 中途失败后恢复，
 暴露出恢复路径的两个结构性问题（用户原话：“如果全量写入阶段失败，如果这个时候 resume 是先判断
 checkpoint 还在 backlog 范围内吗，不然写入完 backlog 还是超过了，最终还是会断开”）：
 
@@ -19,7 +19,7 @@ checkpoint 还在 backlog 范围内吗，不然写入完 backlog 还是超过了
    无游标 → **重放整份 RDB（可能数小时）→ replaySpool → PSYNC**”。源端 backlog 在重放期间持续前进，
    等 PSYNC 时偏移早已掉出 backlog，源端答 FULLRESYNC 且不落在我们的偏移上 → 确定性
    `BLOCKED_REQUIRES_FULL_RESYNC`。几小时 RESTORE 全部白做，唯一出口是人工“重新全量”（新 epoch，
-   所有通道从 0 开始）。有游标的通道同样暴露：任务 81 的 `.222` 通道先回放了 ≈682 MB spool 再 PSYNC。
+   所有通道从 0 开始）。有游标的通道同样暴露：任务 81 的一个通道先回放了 ≈682 MB spool 再 PSYNC。
 2. **无游标的通道撞缺口只能 BLOCKED**。它丢的只是时间——目标上的槽位是“一次不完整的 RESTORE”，
    重做全量是唯一出路，但代码把它当成与有游标的通道同样的终态。跨主机接管（旧 worker 死在别处，
    新主机没有 spool）更是必然 BLOCKED（“channel has no target checkpoint or local full RDB spool”）。
@@ -109,7 +109,7 @@ replaySpool()；applyLive()
   “已接收/解析/写入”的真实本次进度；单机 `applyRdb` 里的惰性 `startReceiving(-1)` 分支随之消失。
 - **未启动的 tracker 不写 FAILED**：`FullSyncProgressTracker` 加 `attemptStarted`（`startReceiving` /
   `rdbReceived` 置位），`failed()` 在未置位时直接返回。恢复 runner 里已完成全量的通道不再被改成 FAILED
-  （任务 81 的 `.222`）。
+  （任务 81 的那个通道）。
 - **状态在 RESUMING 那步选对**：`NativeSyncCoordinator.resume` 改为
   `fullSyncEpoch == null || service.hasUnfinishedFullProgress(taskId, epoch) ? FULL_SYNCING : INCR_SYNCING`；
   新端口方法 `WorkerSyncStatePort.hasUnfinishedFullProgress`（`lane=-1 AND status<>'COMPLETED'`）。
