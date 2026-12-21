@@ -6,14 +6,20 @@ import io.github.susongyan.redisops.worker.domain.WorkerSyncRuntime;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncMetricSnapshot;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncTask;
 import io.github.susongyan.redisops.worker.persistence.WorkerSyncExecutionPort;
+import io.lettuce.core.Consumer;
 import io.lettuce.core.ExpireArgs;
 import io.lettuce.core.LettuceFutures;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisFuture;
 import io.lettuce.core.RedisURI;
+import io.lettuce.core.XAddArgs;
 import io.lettuce.core.XReadArgs;
 import io.lettuce.core.api.StatefulRedisConnection;
 import io.lettuce.core.api.sync.RedisCommands;
+import io.lettuce.core.codec.StringCodec;
+import io.lettuce.core.output.StatusOutput;
+import io.lettuce.core.protocol.CommandArgs;
+import io.lettuce.core.protocol.ProtocolKeyword;
 import org.junit.jupiter.api.Test;
 import org.opentest4j.AssertionFailedError;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
@@ -22,6 +28,7 @@ import org.mockito.ArgumentCaptor;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
@@ -744,6 +751,228 @@ class StandaloneSyncTaskRunnerIntegrationTest {
         } finally {
             sourceClient.shutdown();
             targetClient.shutdown();
+        }
+    }
+
+    /**
+     * ADR-042 §2, the rows added on 2026-12-08: a 7.x master propagates a {@code XREADGROUP … NOACK}
+     * that meets a new consumer as one transaction, {@code XGROUP CREATECONSUMER} (6.2) and
+     * {@code XGROUP SETID key group id ENTRIESREAD n} (7.0), and a target before 6.2 refuses both at
+     * EXEC with an {@code ERR}. Under the v3 policy, which replays a source transaction, the task
+     * blocks on it, nothing took effect, the record counts both refusals and names the first with the
+     * releases of its arguments, and the consumer stays on the source. Disposable instances only
+     * (source 6390 on 7.x, target 6391 before 6.2).
+     */
+    @Test
+    void anoackReadThatMeetsANewConsumerBlocksATargetBefore62WithTheRecord() throws Exception {
+        RedisClient sourceClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6390"));
+        RedisClient targetClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6391"));
+        try (var source = sourceClient.connect(); var target = targetClient.connect()) {
+            String sourceVersion = infoField(source.sync().info("server"), "redis_version");
+            String targetVersion = infoField(target.sync().info("server"), "redis_version");
+            assumeTrue(major(sourceVersion) >= 7 && olderThan(targetVersion, 6, 2),
+                    "a 7.x source and a target before 6.2 are needed, not " + sourceVersion + " -> "
+                            + targetVersion);
+            source.sync().flushall();
+            target.sync().flushall();
+            source.sync().set("plain", "copied");
+            Wired wired = wired(205, "epoch-xgroup-noack", "{\"policyVersion\":\"v3\",\"allowSafeSplit\":true}");
+            var runner = wired.runner();
+            try {
+                runner.prepare();
+                runner.leaseAcquired(runtime(205, 1));
+                runner.start();
+                await(() -> "copied".equals(target.sync().get("plain")), runner);
+
+                // The stream and its group reach the target: XADD with the id the master generated
+                // and XGROUP CREATE without ENTRIESREAD are forms 5.0.7 reads.
+                source.sync().xadd("dg:st", Map.of("f", "one"));
+                await(() -> Long.valueOf(1L).equals(target.sync().xlen("dg:st")), runner);
+                source.sync().xgroupCreate(XReadArgs.StreamOffset.from("dg:st", "0-0"), "g");
+                await(() -> target.sync().xinfoGroups("dg:st").size() == 1, runner);
+                assertTrue(target.sync().xinfoConsumers("dg:st", "g").isEmpty());
+                // The application wrote none of the 6.2 / 7.0 syntax: the master adds it when it
+                // serves the read (7.0.10 t_stream.c, streamPropagateConsumerCreation and
+                // streamPropagateGroupID).
+                source.sync().xreadgroup(Consumer.from("g", "dg-consumer-77f1"), XReadArgs.Builder.noack(),
+                        XReadArgs.StreamOffset.lastConsumed("dg:st"));
+                await(() -> "BLOCKED".equals(runner.phase()), runner);
+                // Both commands of the transaction were refused at EXEC: nothing took effect, both
+                // are counted, and the first is named with the releases of its arguments.
+                String versions = "CREATECONSUMER 6.2 起；CREATE / SETID 的 ENTRIESREAD 7.0 起";
+                String refusal = "the target kept refusing a command of the batch: "
+                        + "target rejected XGROUP at index 0 (ERR, nothing applied)；参数版本：" + versions;
+                assertTrue(runner.lastFailure().endsWith(": " + refusal), runner.lastFailure());
+                verify(wired.reporter()).transition(eq(205L), eq(SyncContractStatus.BLOCKED), isNull(),
+                        eq("BLOCKED_TARGET_COMMAND_REJECTED"), eq(runner.lastFailure()),
+                        startsWith("sync runner blocked ("));
+                verify(wired.sync()).appendTaskEvent(eq(205L), anyString(),
+                        eq("TARGET_COMMAND_REJECTED key=dg:st command=XGROUP error=ERR index=0 rejected=2"
+                                + " 参数版本：" + versions));
+                // The consumer exists on the source only. Its name is an argument, not a key: no
+                // record repeats it.
+                assertEquals(1, source.sync().xinfoConsumers("dg:st", "g").size());
+                assertTrue(target.sync().xinfoConsumers("dg:st", "g").isEmpty());
+                var events = ArgumentCaptor.<String>captor();
+                verify(wired.sync(), atLeastOnce()).appendTaskEvent(eq(205L), anyString(), events.capture());
+                assertTrue(events.getAllValues().stream().noneMatch(line -> line.contains("dg-consumer-77f1")),
+                        events.getAllValues().toString());
+            } finally {
+                runner.close();
+            }
+        } finally {
+            sourceClient.shutdown();
+            targetClient.shutdown();
+        }
+    }
+
+    /**
+     * The same read under a policy that replays no source transaction (v1, v2): the worker refuses
+     * the {@code MULTI} the master wrapped the two commands in, before either {@code XGROUP} form
+     * reaches the target. The task blocks all the same, with the other record: an unsupported
+     * command named {@code MULTI} with its argument count, no version sentence, nothing refused on
+     * the target. Disposable instances only (source 6390 on 7.x, target 6391 before 6.2).
+     */
+    @Test
+    void theSameReadBlocksOnTheMultiItselfUnderAPolicyWithoutTransactions() throws Exception {
+        RedisClient sourceClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6390"));
+        RedisClient targetClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6391"));
+        try (var source = sourceClient.connect(); var target = targetClient.connect()) {
+            String sourceVersion = infoField(source.sync().info("server"), "redis_version");
+            String targetVersion = infoField(target.sync().info("server"), "redis_version");
+            assumeTrue(major(sourceVersion) >= 7 && olderThan(targetVersion, 6, 2),
+                    "a 7.x source and a target before 6.2 are needed, not " + sourceVersion + " -> "
+                            + targetVersion);
+            source.sync().flushall();
+            target.sync().flushall();
+            source.sync().set("plain", "copied");
+            Wired wired = wired(207, "epoch-xgroup-noack-v1", "{}");
+            var runner = wired.runner();
+            try {
+                runner.prepare();
+                runner.leaseAcquired(runtime(207, 1));
+                runner.start();
+                await(() -> "copied".equals(target.sync().get("plain")), runner);
+                source.sync().xadd("dg:st", Map.of("f", "one"));
+                await(() -> Long.valueOf(1L).equals(target.sync().xlen("dg:st")), runner);
+                source.sync().xgroupCreate(XReadArgs.StreamOffset.from("dg:st", "0-0"), "g");
+                await(() -> target.sync().xinfoGroups("dg:st").size() == 1, runner);
+                source.sync().xreadgroup(Consumer.from("g", "dg-consumer-77f1"), XReadArgs.Builder.noack(),
+                        XReadArgs.StreamOffset.lastConsumed("dg:st"));
+                await(() -> "BLOCKED".equals(runner.phase()), runner);
+                assertTrue(runner.lastFailure().matches(".+: command MULTI at offset [0-9]+ \\(0 arguments\\) "
+                        + "cannot be applied"), runner.lastFailure());
+                verify(wired.reporter()).transition(eq(207L), eq(SyncContractStatus.BLOCKED), isNull(),
+                        eq("BLOCKED_UNSUPPORTED_COMMAND"), eq(runner.lastFailure()),
+                        startsWith("sync runner blocked ("));
+                var events = ArgumentCaptor.<String>captor();
+                verify(wired.sync(), atLeastOnce()).appendTaskEvent(eq(207L), anyString(), events.capture());
+                assertTrue(events.getAllValues().stream().noneMatch(line -> line.contains("参数版本")),
+                        events.getAllValues().toString());
+                assertEquals(1, source.sync().xinfoConsumers("dg:st", "g").size());
+                assertTrue(target.sync().xinfoConsumers("dg:st", "g").isEmpty());
+            } finally {
+                runner.close();
+            }
+        } finally {
+            sourceClient.shutdown();
+            targetClient.shutdown();
+        }
+    }
+
+    /** A task {@code id} on the standalone pair 6390 → 6391 under the given command policy. */
+    private record Wired(StandaloneSyncTaskRunner runner, SyncRunnerStateReporter reporter,
+            WorkerSyncExecutionPort sync) {
+    }
+
+    private Wired wired(long taskId, String epoch, String policy) {
+        WorkerSyncTask task = task(taskId, epoch, "[\"*\"]", "[]", policy);
+        WorkerRedisConnectionProfilePort profiles = clusterId -> new WorkerRedisConnectionProfile(clusterId,
+                WorkerClusterMode.STANDALONE, List.of("127.0.0.1:" + (clusterId == 1 ? 6390 : 6391)),
+                null, null, "NONE", null);
+        SyncRunnerStateReporter reporter = mock(SyncRunnerStateReporter.class);
+        WorkerSyncExecutionPort sync = mock(WorkerSyncExecutionPort.class);
+        return new Wired(new StandaloneSyncTaskRunner(task, false, profiles, sync, reporter,
+                new SpoolKeyProvider("v1:" + Base64.getEncoder().encodeToString(new byte[32])),
+                new RedisDataEndpointResolver(5000), new ObjectMapper(), dataDirectory, 1024 * 1024,
+                Duration.ofSeconds(5), Duration.ofSeconds(10), 4, 32, 8, 100, 4 * 1024 * 1024L,
+                64 * 1024 * 1024L, Duration.ofSeconds(2), Duration.ofSeconds(1), splitSettings(),
+                new io.micrometer.core.instrument.simple.SimpleMeterRegistry()), reporter, sync);
+    }
+
+    /**
+     * ADR-042 §2, the row added on 2026-12-08: an {@code XSETID} with {@code ENTRIESADDED} /
+     * {@code MAXDELETEDID} travels as the application wrote it (7.0.10 {@code t_stream.c} rewrites
+     * nothing of it), and a target below 7.0 takes {@code XSETID} with exactly three arguments. The
+     * task blocks on it and the record names the release of the options. Disposable instances only
+     * (source 6390 on 7.x, target 6391 before 7.0).
+     */
+    @Test
+    void anXsetidWithThe70OptionsBlocksATargetBelow70WithTheRecord() throws Exception {
+        RedisClient sourceClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6390"));
+        RedisClient targetClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6391"));
+        try (var source = sourceClient.connect(); var target = targetClient.connect()) {
+            String sourceVersion = infoField(source.sync().info("server"), "redis_version");
+            String targetVersion = infoField(target.sync().info("server"), "redis_version");
+            assumeTrue(major(sourceVersion) >= 7 && olderThan(targetVersion, 7, 0),
+                    "a 7.x source and a target before 7.0 are needed, not " + sourceVersion + " -> "
+                            + targetVersion);
+            source.sync().flushall();
+            target.sync().flushall();
+            source.sync().set("plain", "copied");
+            WorkerSyncTask task = task(206, "epoch-xsetid");
+            WorkerRedisConnectionProfilePort profiles = clusterId -> new WorkerRedisConnectionProfile(clusterId,
+                    WorkerClusterMode.STANDALONE, List.of("127.0.0.1:" + (clusterId == 1 ? 6390 : 6391)),
+                    null, null, "NONE", null);
+            SyncRunnerStateReporter reporter = mock(SyncRunnerStateReporter.class);
+            WorkerSyncExecutionPort sync = mock(WorkerSyncExecutionPort.class);
+            var runner = new StandaloneSyncTaskRunner(task, false, profiles, sync, reporter,
+                    new SpoolKeyProvider("v1:" + Base64.getEncoder().encodeToString(new byte[32])),
+                    new RedisDataEndpointResolver(5000), new ObjectMapper(), dataDirectory, 1024 * 1024,
+                    Duration.ofSeconds(5), Duration.ofSeconds(10), 4, 32, 8, 100, 4 * 1024 * 1024L,
+                    64 * 1024 * 1024L, Duration.ofSeconds(2), Duration.ofSeconds(1), splitSettings(),
+                    new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
+            try {
+                runner.prepare();
+                runner.leaseAcquired(runtime(task.id(), 1));
+                runner.start();
+                await(() -> "copied".equals(target.sync().get("plain")), runner);
+
+                // The stream itself arrives first: an XADD with an explicit id is the same on 5.0.7.
+                source.sync().xadd("dg:xs", new XAddArgs().id("1-0"), Map.of("f", "one"));
+                await(() -> Long.valueOf(1L).equals(target.sync().xlen("dg:xs")), runner);
+                // The entries_added of a stream with one entry is 1: 7.0.10 accepts the option.
+                assertEquals("OK", source.sync().dispatch(RawKeyword.XSETID, new StatusOutput<>(StringCodec.UTF8),
+                        new CommandArgs<String, String>(StringCodec.UTF8).addKey("dg:xs").add("1-0")
+                                .add("ENTRIESADDED").add(1L)));
+                await(() -> "BLOCKED".equals(runner.phase()), runner);
+                String versions = "ENTRIESADDED / MAXDELETEDID 7.0 起";
+                String refusal = "the target kept refusing a command of the batch: "
+                        + "target rejected XSETID at index 0 (ERR, nothing applied)；参数版本：" + versions;
+                assertTrue(runner.lastFailure().endsWith(": " + refusal), runner.lastFailure());
+                verify(reporter).transition(eq(task.id()), eq(SyncContractStatus.BLOCKED), isNull(),
+                        eq("BLOCKED_TARGET_COMMAND_REJECTED"), eq(runner.lastFailure()),
+                        startsWith("sync runner blocked ("));
+                verify(sync).appendTaskEvent(eq(task.id()), anyString(),
+                        eq("TARGET_COMMAND_REJECTED key=dg:xs command=XSETID error=ERR index=0 rejected=1"
+                                + " 参数版本：" + versions));
+                assertEquals(Long.valueOf(1L), target.sync().xlen("dg:xs"), "the stream arrived before");
+            } finally {
+                runner.close();
+            }
+        } finally {
+            sourceClient.shutdown();
+            targetClient.shutdown();
+        }
+    }
+
+    /** A command this Lettuce has no typed method for: {@code XSETID} with its 7.0 options. */
+    private enum RawKeyword implements ProtocolKeyword {
+        XSETID;
+
+        @Override
+        public byte[] getBytes() {
+            return name().getBytes(StandardCharsets.US_ASCII);
         }
     }
 

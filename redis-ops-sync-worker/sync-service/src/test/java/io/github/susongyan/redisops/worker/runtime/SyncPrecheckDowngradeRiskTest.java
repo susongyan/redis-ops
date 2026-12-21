@@ -126,6 +126,44 @@ class SyncPrecheckDowngradeRiskTest {
 
     @Test
     @SuppressWarnings("unchecked")
+    void anoackReadOfAStreamIsARiskOnlyWhenTheSourceIs62OrLater() throws Exception {
+        // Since 6.2 a master propagates XGROUP CREATECONSUMER for an XREADGROUP ... NOACK that meets a
+        // new consumer, since 7.0 XGROUP SETID key group id ENTRIESREAD n when such a read delivers a
+        // new entry, and a target before 6.2 refuses both (ADR-042 §2, the three stream rows added on
+        // 2026-12-08). Since 7.0 INFO commandstats splits container commands by subcommand
+        // ("XGROUP CREATE", "XGROUP CREATECONSUMER", "XGROUP DELCONSUMER"), never emitting bare
+        // "XGROUP"; DELCONSUMER stays out. XSETID below 7.0 takes exactly three arguments. A 6.0 source
+        // has none of those forms.
+        history.putAll(Map.of("XREADGROUP", 7L, "XGROUP CREATE", 4L, "XGROUP DELCONSUMER", 3L, "XSETID", 2L));
+        List<Map<String, Object>> checks = new ArrayList<>();
+        var executor = fixture("7.0.10", "5.0.7");
+        executor.downgradeRisk(checks, downgrade("7.0.10", "5.0.7"), executor.sourceCommands(task()));
+        assertEquals("WARNING", checks.get(0).get("status"));
+        assertEquals("源端历史统计里的 3 种写入，目标端 5.0.7 不认识 7.0.10 传播出来的形式（见下）；"
+                + "同步期间再来一条，任务就 BLOCKED，不能跳过，只能停写后重新全量。"
+                + "降级迁移建议在源端停写（只读窗口）之后做，全量追平后直接切换；历史调用不代表同步期间一定发生",
+                checks.get(0).get("message"));
+        var risks = (List<Map<String, Object>>) checks.get(0).get("risks");
+        assertEquals(List.of("XREADGROUP|7|XGROUP CREATECONSUMER 原样传播（6.2 起；带 NOACK 的 XREADGROUP 遇到新消费者，"
+                + "或应用直接写），目标端回 unknown subcommand；CREATE / SETID 带 ENTRIESREAD 的原样传播（7.0 起；"
+                + "带 NOACK 的 XREADGROUP 读到新条目、带 LASTID 的 XCLAIM 没认领到条目时源端自己传播，或应用直接写），"
+                + "目标端回 unknown subcommand",
+                "XGROUP CREATE|4|CREATE / SETID 带 ENTRIESREAD 的原样传播（7.0 起；带 NOACK 的 XREADGROUP 读到新条目、"
+                        + "带 LASTID 的 XCLAIM 没认领到条目时源端自己传播，或应用直接写），目标端回 unknown subcommand",
+                "XSETID|2|带 ENTRIESADDED / MAXDELETEDID 的原样传播（7.0 起），参数个数错误"),
+                risks.stream().map(risk -> risk.get("command") + "|" + risk.get("calls") + "|" + risk.get("reason"))
+                        .toList());
+        checks = new ArrayList<>();
+        executor = fixture("6.0.20", "5.0.7");
+        executor.downgradeRisk(checks, downgrade("6.0.20", "5.0.7"), executor.sourceCommands(task()));
+        assertEquals(Map.of("name", "DOWNGRADE_RISK", "status", "PASSED", "message",
+                "源端历史统计里没有目标端 5.0.7 不认识的写入（按命令名看，分不出参数）；"
+                        + "增量阶段出现 SET … EX/PX 这类写入仍会阻塞；历史调用不代表同步期间一定发生"),
+                checks.get(0));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
     void aDowngradeListsEveryRefusedWriteWithTheVersions() throws Exception {
         history.putAll(Map.of("SETEX", 5L, "SET", 9L, "GET", 3L));
         var executor = fixture("7.0.10", "5.0.7");

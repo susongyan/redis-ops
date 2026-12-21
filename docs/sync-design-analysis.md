@@ -101,7 +101,7 @@ epoch（fullSyncEpoch）隔离不同轮全量；generation 隔离同任务不同
 
 ## 9. 可观测性
 
-- **RPO**（ADR-043，`已实现`）：worker 不再向**源端**写任何数据（ADR-043 之前是每秒写一个心跳 key、沿复制流回来时提取时间戳）。读线程在**只读**连接上至多每秒读一次 `INFO replication`（`SourceOffsetWatermark`），记下源的 `master_replid` / `master_repl_offset`；采样时读数不超过 3 s、复制 id 相同且目标已应用的 offset 覆盖它，才算证明 `rpoSeconds = 0`（`rpoMethod = OFFSET_WATERMARK`，confidence `HIGH`）。其余情况 RPO 为空（`OFFSET_THROUGHPUT`，`MEDIUM`），只给按 offset 差/吞吐算出的估算；读数失败只计指标、退避 5 s 重试、每通道每分钟至多一条告警与任务事件，不影响任务状态。
+- **RPO**（ADR-043，`已实现`）：worker 不再向**源端**写任何数据（ADR-043 之前是每秒写一个心跳 key、沿复制流回来时提取时间戳）。读线程在**只读**连接上至多每秒读一次 `INFO replication`（`SourceOffsetWatermark`），记下源的 `master_replid` / `master_repl_offset`；采样时读数不超过 3 s、复制 id 相同且目标已应用的 offset 覆盖它，才算证明 `rpoSeconds = 0`（`rpoMethod = OFFSET_WATERMARK`，confidence `HIGH`）。其余情况 RPO 为空（`OFFSET_THROUGHPUT`，`MEDIUM`），只给按 offset 差/吞吐算出的估算；读数失败只计指标、退避 5 s 重试、每通道每分钟至多一条告警与任务事件，不影响任务状态。每次采样把结论（0 或空）同时写回任务的 `last_rpo_seconds`（不带状态与版本的观测列，集群任务取全部通道都证明才为 0），所以列表与详情头部的 RPO 等于最新一条采样；暂停期间应用停、采样不停，源端一有新写入 RPO 即为空。
 - 全量进度按 lane 级 stage/bytes/keys 每秒聚合入库（`FullSyncProgressTracker`）；指标、事件流水（sync_task_event）、Prometheus 端点齐备。
 
 ## 10. 设计评价

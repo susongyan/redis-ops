@@ -18,13 +18,22 @@ import java.util.stream.Collectors;
  * {@code INFO commandstats} that can lead there. It cannot see the arguments, so a name is listed
  * whenever one of its forms is refused. An {@code EXPIRE … NX} of 7.0 is among them: it travels
  * as {@code PEXPIREAT key <ms> NX}, the condition stays, and a target below 7.0 refuses it for
- * the argument count.
+ * the argument count. So are a stream's consumer groups: a master since 6.2 propagates
+ * {@code XGROUP CREATECONSUMER} for an {@code XREADGROUP … NOACK} that meets a new consumer, and
+ * since 7.0 {@code XGROUP SETID key group id ENTRIESREAD n} whenever such a read delivers a new
+ * entry — which is why {@code XREADGROUP} and {@code XCLAIM} are named beside {@code XGROUP},
+ * although the worker replays neither. Since 7.0 {@code INFO commandstats} reports a container
+ * command by subcommand ({@code cmdstat_xgroup|create}, turned into {@code XGROUP CREATE} by the
+ * reader) instead of bare {@code XGROUP}, while 6.2 still reports {@code XGROUP}; both forms are
+ * listed so 7.0+ sources match {@code XGROUP CREATE}, {@code XGROUP SETID} and
+ * {@code XGROUP CREATECONSUMER} specifically and leave {@code XGROUP DELCONSUMER} /
+ * {@code DESTROY} out.
  *
  * <p>
  * A row applies to a pair of versions when the source is at least {@code sourceAtLeast} and the
  * target below {@code targetBelow}. The thresholds were read from 5.0.7, 6.0.20, 6.2.24, 7.0.10,
  * 7.2.17, 7.4.12 and 8.2.12 ({@code t_string.c}, {@code t_list.c}, {@code t_stream.c},
- * {@code expire.c}).
+ * {@code expire.c}, {@code server.c}).
  */
 public final class DowngradeRefusals {
 
@@ -54,7 +63,14 @@ public final class DowngradeRefusals {
             new Row(new String[]{"XADD", "XTRIM"}, v(6, 2), v(6, 2),
                     "带 MINID / LIMIT 的原样传播，XADD 还会带 NOMKSTREAM（6.2 起）"),
             new Row(new String[]{"EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT"}, v(7, 0), v(7, 0),
-                    "带 NX / XX / GT / LT 的传播成 PEXPIREAT k <毫秒> <条件>（条件 7.0 起）"));
+                    "带 NX / XX / GT / LT 的传播成 PEXPIREAT k <毫秒> <条件>（条件 7.0 起）"),
+            new Row(new String[]{"XGROUP", "XGROUP CREATECONSUMER", "XREADGROUP"}, v(6, 2), v(6, 2),
+                    "XGROUP CREATECONSUMER 原样传播（6.2 起；带 NOACK 的 XREADGROUP 遇到新消费者，或应用直接写），"
+                            + "目标端回 unknown subcommand"),
+            new Row(new String[]{"XGROUP", "XGROUP CREATE", "XGROUP SETID", "XREADGROUP", "XCLAIM"}, v(7, 0), v(7, 0),
+                    "CREATE / SETID 带 ENTRIESREAD 的原样传播（7.0 起；带 NOACK 的 XREADGROUP 读到新条目、带 LASTID "
+                            + "的 XCLAIM 没认领到条目时源端自己传播，或应用直接写），目标端回 unknown subcommand"),
+            new Row(new String[]{"XSETID"}, v(7, 0), v(7, 0), "带 ENTRIESADDED / MAXDELETEDID 的原样传播（7.0 起），参数个数错误"));
 
     private DowngradeRefusals() {
     }
@@ -116,6 +132,8 @@ public final class DowngradeRefusals {
             Map.entry("XTRIM", "MINID / LIMIT 6.2 起"),
             Map.entry("PEXPIREAT", "条件参数 NX / XX / GT / LT 7.0 起（7.0 起的源端把 EXPIRE / PEXPIRE / EXPIREAT "
                     + "改写成 PEXPIREAT 再传播，条件原样保留）"),
+            Map.entry("XGROUP", "CREATECONSUMER 6.2 起；CREATE / SETID 的 ENTRIESREAD 7.0 起"),
+            Map.entry("XSETID", "ENTRIESADDED / MAXDELETEDID 7.0 起"),
             Map.entry("RESTORE", "负载里的 RDB 版本或值类型高于目标端能读的；增量阶段原样转发，不按目标端重编码"));
 
     private static int[] v(int major, int minor) {

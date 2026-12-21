@@ -88,7 +88,7 @@ class TargetCommandRejectedExceptionTest {
     void anErrNamesTheVersionsOfTheArgumentsOnlyWhereAFormHasSome() {
         // Every form the table of ADR-042 §2 lists, under the name the target saw.
         for (String command : List.of("SET", "ZADD", "LPOP", "RPOP", "LMOVE", "COPY", "XADD", "XTRIM",
-                "PEXPIREAT", "RESTORE"))
+                "PEXPIREAT", "RESTORE", "XGROUP", "XSETID"))
             assertFalse(TargetCommandRejectedException.parameterVersions(command, "ERR").isEmpty(), command);
         // 7.0 keeps the condition when it propagates an EXPIRE as PEXPIREAT; a target below 7.0
         // refuses it for the argument count, an ERR, and the record names the option's release.
@@ -103,6 +103,21 @@ class TargetCommandRejectedExceptionTest {
                 + "再传播，条件原样保留）", conditional.eventLine());
         assertEquals(TargetCommandRejectedException.parameterVersions("LPOP", "ERR"),
                 TargetCommandRejectedException.parameterVersions("lpop", "ERR"), "the source's case is not relied on");
+        // A 7.0 master serves an XREADGROUP ... NOACK that meets a new consumer as one transaction,
+        // XGROUP CREATECONSUMER and XGROUP SETID ... ENTRIESREAD; a target before 6.2 refuses both at
+        // EXEC. The first is named, both are counted, nothing took effect, and the record names what
+        // each argument is.
+        var xgroup = TargetCommandRejectedException.execTime(0,
+                command("XGROUP", "CREATECONSUMER", "k", "g", "c"),
+                new RespValue.Error(
+                        "ERR Unknown subcommand or wrong number of arguments for 'CREATECONSUMER'. Try XGROUP HELP."))
+                .beside(0).withRejected(2);
+        assertEquals("target rejected XGROUP at index 0 (ERR, nothing applied)；参数版本：CREATECONSUMER 6.2 起；"
+                + "CREATE / SETID 的 ENTRIESREAD 7.0 起", xgroup.getMessage());
+        assertEquals("TARGET_COMMAND_REJECTED key=k command=XGROUP error=ERR index=0 rejected=2"
+                + " 参数版本：CREATECONSUMER 6.2 起；CREATE / SETID 的 ENTRIESREAD 7.0 起", xgroup.eventLine());
+        assertEquals("ENTRIESADDED / MAXDELETEDID 7.0 起",
+                TargetCommandRejectedException.parameterVersions("XSETID", "ERR"));
         // No other error class: OOM, LOADING and the like are not about the arguments.
         assertEquals("", TargetCommandRejectedException.parameterVersions("SET", "OOM"));
         assertEquals("", TargetCommandRejectedException.parameterVersions("SET", "WRONGTYPE"));
