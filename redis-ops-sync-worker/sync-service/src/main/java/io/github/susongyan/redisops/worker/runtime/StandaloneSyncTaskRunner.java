@@ -86,7 +86,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     private WorkerRedisConnectionProfile sourceProfile;
     private WorkerRedisConnectionProfile targetProfile;
     private TargetCommandSession target;
-    private TargetCommandSession heartbeatSource;
+    private volatile SourceHeartbeat heartbeat;
     private EncryptedSpool spool;
     private CommandPlanner planner;
     private SourceExecutionBatcher transactionBatcher;
@@ -100,7 +100,6 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     private long lastMetricReceived;
     private long lastMetricApplied;
     private Instant lastMetricAt = Instant.now();
-    private long lastHeartbeatWriteNanos;
     private long lastSourceMasterCheckNanos;
     private boolean caughtUp;
     private volatile long lastAppliedHeartbeatMillis;
@@ -180,8 +179,10 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             prepareSpool();
             target = new TargetCommandSession(targetProfile, targetEndpoint, originalTask.targetDb(), originalTask.id(),
                     connectTimeout, fullApplySocketTimeout);
-            heartbeatSource = new TargetCommandSession(sourceProfile, sourceEndpoint, originalTask.sourceDb(),
-                    originalTask.id(), connectTimeout, fullApplySocketTimeout);
+            heartbeat = new SourceHeartbeat(this::openHeartbeatSession, this::refreshSourceEndpoint,
+                    meters.counter("sync_source_heartbeat_deferred_total", "channel", CHANNEL),
+                    failure -> sync.appendTaskEvent(originalTask.id(), "sync:" + targetFence.workerId(),
+                            "SOURCE_HEARTBEAT_DEFERRED error=" + SourceHeartbeat.describe(failure)));
             target.assertReservedNamespaceAvailable();
             if (!recovery)
                 // A fresh start carries a new full sync epoch and supersedes the finished attempt.
@@ -370,7 +371,8 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         closeSource();
         workers.shutdownNow();
         closeQuietly(target);
-        closeQuietly(heartbeatSource);
+        if (heartbeat != null)
+            heartbeat.close();
         closeQuietly(spool);
         closeQuietly(sourceProfile);
         closeQuietly(targetProfile);
@@ -936,17 +938,17 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     }
 
     private void maybeWriteHeartbeat() throws IOException {
-        long now = System.nanoTime();
-        if (now - lastHeartbeatWriteNanos < TimeUnit.SECONDS.toNanos(1))
-            return;
         leaseGuard.assertValid();
-        try {
-            heartbeatSource.writeHeartbeat(System.currentTimeMillis());
-        } catch (IOException error) {
-            reopenHeartbeatSource();
-            heartbeatSource.writeHeartbeat(System.currentTimeMillis());
-        }
-        lastHeartbeatWriteNanos = now;
+        heartbeat.write();
+    }
+
+    private TargetCommandSession openHeartbeatSession() throws IOException {
+        return new TargetCommandSession(sourceProfile, sourceEndpoint, originalTask.sourceDb(),
+                originalTask.id(), connectTimeout, fullApplySocketTimeout);
+    }
+
+    private void refreshSourceEndpoint() throws IOException {
+        sourceEndpoint = endpoints.resolvePrimary(sourceProfile);
     }
 
     private SourceReplicationSession openSource() throws IOException {
@@ -1022,14 +1024,6 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         }
     }
 
-    private void reopenHeartbeatSource() throws IOException {
-        closeQuietly(heartbeatSource);
-        RedisEndpoint current = endpoints.resolvePrimary(sourceProfile);
-        sourceEndpoint = current;
-        heartbeatSource = new TargetCommandSession(sourceProfile, current, originalTask.sourceDb(),
-                originalTask.id(), connectTimeout, fullApplySocketTimeout);
-    }
-
     private void refreshSourceMasterIfNeeded() throws IOException {
         if (sourceProfile.mode() != WorkerClusterMode.SENTINEL)
             return;
@@ -1053,7 +1047,9 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             replicationId = continued.replicationId();
         source.continueCommands(offset);
         source.readTimeout(Duration.ofSeconds(1));
-        reopenHeartbeatSource();
+        // The heartbeat session still points at the old master: drop it, the next write reopens
+        // against sourceEndpoint.
+        heartbeat.reset();
         sync.appendTaskEvent(originalTask.id(), "sync:" + targetFence.workerId(),
                 "SOURCE_MASTER_CHANGED from=" + address(previous) + " to=" + address(sourceEndpoint));
     }

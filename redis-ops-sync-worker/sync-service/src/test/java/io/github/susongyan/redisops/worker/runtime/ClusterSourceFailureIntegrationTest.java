@@ -12,6 +12,7 @@ import io.lettuce.core.api.sync.RedisCommands;
 import io.lettuce.core.cluster.RedisClusterClient;
 import io.lettuce.core.cluster.api.StatefulRedisClusterConnection;
 import io.lettuce.core.cluster.api.sync.RedisAdvancedClusterCommands;
+import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
@@ -47,6 +48,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -142,6 +144,33 @@ class ClusterSourceFailureIntegrationTest {
     }
 
     @Test
+    void transientlyRejectedHeartbeatIsDeferredAndReplicationContinues() throws Exception {
+        try (var fixture = new Fixture(215)) {
+            fixture.startAndCatchUp();
+            // A Cluster answers CLUSTERDOWN to every write for about one node timeout while a
+            // master is FAIL-flagged; the replication link itself keeps delivering.
+            fixture.proxy.rejectEveryHeartbeatWith("-CLUSTERDOWN The cluster is down\r\n");
+            await(() -> fixture.deferredHeartbeats() >= 3, "the refused heartbeats to be deferred");
+            assertHealthy(fixture.runner);
+            verify(reporter, never()).transition(eq(fixture.taskId), eq(SyncContractStatus.FAILED), any(), any(),
+                    any(), any());
+
+            fixture.source().set("during-clusterdown", "copied");
+            awaitHealthy(() -> "copied".equals(fixture.target().get("during-clusterdown")), fixture.runner,
+                    "replication while the source refuses the heartbeat");
+            // Operators learn why the lag grows, at most once a minute per channel.
+            verify(fixture.port).appendTaskEvent(eq(fixture.taskId), any(),
+                    contains("SOURCE_HEARTBEAT_DEFERRED error=CLUSTERDOWN"));
+
+            fixture.proxy.stopRejectingHeartbeats();
+            int rejected = fixture.proxy.rejectedHeartbeats();
+            await(() -> fixture.proxy.forwardedHeartbeats() >= 1, "a heartbeat once the source accepts them again");
+            assertEquals(rejected, fixture.proxy.rejectedHeartbeats());
+            assertHealthy(fixture.runner);
+        }
+    }
+
+    @Test
     void interruptedSourceConnectionResumesFromTheBacklog() throws Exception {
         try (var fixture = new Fixture(214)) {
             fixture.startAndCatchUp();
@@ -229,6 +258,8 @@ class ClusterSourceFailureIntegrationTest {
         private final StatefulRedisClusterConnection<String, String> targetConnection = targetClient.connect();
         private final long taskId;
         private final ClusterSyncTaskRunner runner;
+        private final WorkerSyncExecutionPort port = mock(WorkerSyncExecutionPort.class);
+        private final SimpleMeterRegistry meters = new SimpleMeterRegistry();
 
         Fixture(long taskId) throws IOException {
             this.taskId = taskId;
@@ -242,11 +273,17 @@ class ClusterSourceFailureIntegrationTest {
                         endpoints(TARGET_PORTS), null, null, "NONE", null);
             };
             runner = new ClusterSyncTaskRunner(task(taskId), false, profiles,
-                    mock(WorkerSyncExecutionPort.class), reporter, new SpoolKeyProvider(keyRing()),
+                    port, reporter, new SpoolKeyProvider(keyRing()),
                     new RedisDataEndpointResolver(5000), new ObjectMapper(), dataDirectory, 1024 * 1024,
                     Duration.ofSeconds(5), Duration.ofSeconds(10), 4, 32, 8, 4 * 1024 * 1024L,
                     64 * 1024 * 1024L, Duration.ofSeconds(2), Duration.ofMillis(200),
-                    new SplitKeySettings(0, 64 * 1024, 128, 0, false), new SimpleMeterRegistry());
+                    new SplitKeySettings(0, 64 * 1024, 128, 0, false), meters);
+        }
+
+        /** Heartbeats the runner gave up on for this tick (transient refusal or IO failure), all channels. */
+        double deferredHeartbeats() {
+            return meters.find("sync_source_heartbeat_deferred_total").counters().stream()
+                    .mapToDouble(Counter::count).sum();
         }
 
         void startAndCatchUp() throws Exception {
@@ -282,7 +319,8 @@ class ClusterSourceFailureIntegrationTest {
     /**
      * TCP proxy between the runner and the source. Everything is forwarded byte for byte except
      * what a test sabotages: one PSYNC answered with a canned FULLRESYNC, replication connections
-     * dropped, or heartbeat writes rejected with an error reply.
+     * dropped, or heartbeat writes rejected with an error reply (the default -ERR, or a
+     * transient one such as -CLUSTERDOWN).
      */
     private static final class SourceProxy implements AutoCloseable {
         private static final byte[] HEARTBEAT_PREFIX = "__redis_ops_sync_hb__:".getBytes(StandardCharsets.US_ASCII);
@@ -300,6 +338,7 @@ class ClusterSourceFailureIntegrationTest {
         private final AtomicInteger psyncs = new AtomicInteger();
         private volatile boolean answerFullResync;
         private volatile CountDownLatch psyncGate;
+        private volatile byte[] heartbeatError = HEARTBEAT_ERROR;
 
         SourceProxy(int upstreamPort) throws IOException {
             this.upstreamPort = upstreamPort;
@@ -335,6 +374,16 @@ class ClusterSourceFailureIntegrationTest {
 
         void rejectEveryHeartbeat() {
             heartbeatsToReject.set(Integer.MAX_VALUE);
+        }
+
+        /** Answers every heartbeat with the given RESP error, e.g. what a FAIL-flagged Cluster returns. */
+        void rejectEveryHeartbeatWith(String error) {
+            heartbeatError = error.getBytes(StandardCharsets.US_ASCII);
+            heartbeatsToReject.set(Integer.MAX_VALUE);
+        }
+
+        void stopRejectingHeartbeats() {
+            heartbeatsToReject.set(0);
         }
 
         void rejectNextHeartbeat() {
@@ -427,7 +476,7 @@ class ClusterSourceFailureIntegrationTest {
                     } else if ("SET".equalsIgnoreCase(name) && startsWith(command.get(1), HEARTBEAT_PREFIX)) {
                         if (heartbeatsToReject.getAndUpdate(remaining -> Math.max(0, remaining - 1)) > 0) {
                             rejectedHeartbeats.incrementAndGet();
-                            toClient.write(HEARTBEAT_ERROR);
+                            toClient.write(heartbeatError);
                             toClient.flush();
                             continue;
                         }

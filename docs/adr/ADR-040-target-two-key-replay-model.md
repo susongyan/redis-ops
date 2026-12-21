@@ -146,6 +146,15 @@ ADR-025 / ADR-026 中"未确认批次只能阻塞核实，不能自动重放非�
   重放这批，已生效部分重复一次（第 4 节的边界内）；原因未修会再次阻塞。不自动跳过，本文
   不提供按 key / 按命令的跳过清单。
 
+同一张分类表也约束 worker 自己发往**源端**的心跳写（`SET hb … PX`，不在数据路径上，只是 RPO
+水位）：失败后关会话、重解析端点、重开一次（覆盖源端切换后的 `MOVED`）；仍失败时，IO 异常或
+瞬时类不失败也不阻塞任务——下一个心跳周期（≤1 秒）再试，lag 从最后一次成功的心跳继续增长，
+计数 `sync_source_heartbeat_deferred_total`（tag `channel`），每通道每分钟至多一条任务事件
+`SOURCE_HEARTBEAT_DEFERRED error=<错误类或异常名>`；永久类（含未分类）照旧 FAILED 并清理保留键，
+端点解析被阻塞（`BLOCKED_CLUSTER_TOPOLOGY*`）照旧 BLOCKED。起因是真实数据初始化时实测到：源
+集群一个 master 卡顿超过 `cluster-node-timeout` 即对全部写回 `CLUSTERDOWN`，几秒后自愈，复制
+链路并未中断，旧实现却在第二次心跳失败时把任务判成 FAILED。
+
 ### 7. 旧 Writer 的排斥边界（修订 ADR-002）
 
 ADR-002 承诺"旧 Worker 的事务要么在新 fence 前完整生效，要么在 EXEC 时冲突失败；不会与
@@ -243,15 +252,24 @@ cursor 住在目标上，清库即失去恢复事实，不能靠重放补救。
   5 秒、暂停、完成、drain 前补写，每次补写 2 次往返；spool 只裁剪到已持久化的 offset；
   `finish()` 在阶段已终结或仍有待写 cursor 时失败关闭。集群通道自己的心跳键落在锚点 slot 上，
   每秒一次作为含目标命令的批次写入 cursor，所以集群上待写 cursor 实际不超过 1 秒。
-- `sync-protocol`：错误回复分类表（永久 / 瞬时）。
+- `sync-protocol`：错误回复分类表（永久 / 瞬时）；`RedisErrorException` 携带错误原文并可按表分类，
+  `TargetCommandSession.failOnError` 改为抛它（消息格式不变）。
+- `SourceHeartbeat`：两种 runner 共用的源端心跳——1 秒节流、失败后重解析端点重试一次、瞬时类与
+  IO 异常推迟到下个周期并计数（第 6 节末段）；`ClusterSyncTaskRunner` / `StandaloneSyncTaskRunner`
+  的手写心跳逻辑并入其中。
 - `SyncCapabilitiesInfoContributor`：`batchConfirmationVersion = 3`。
 - 删除 `PendingTargetBatch`、`PendingTargetBatchTest`、`BLOCKED_TARGET_BATCH_UNCONFIRMED`。
 
 测试（改 Flyway/Mapper 不涉及；租约、fence、命令策略变更必须有测试）：
 
-- 单元：错误分类表；cursor 值解析对 pending / 异常值抛 `BLOCKED_RESERVED_NAMESPACE`；
-  空计划批次不立即写、下个非空批次覆盖、空闲 5 秒单独写、drain 前补写；IO 重发最多一次；
-  `NativeSyncRunnerManagerTest` 的 drain 用例保留。
+- 单元：错误分类表；`RedisErrorException` 的消息格式与分类；cursor 值解析对 pending / 异常值抛
+  `BLOCKED_RESERVED_NAMESPACE`；空计划批次不立即写、下个非空批次覆盖、空闲 5 秒单独写、drain 前
+  补写；IO 重发最多一次；`NativeSyncRunnerManagerTest` 的 drain 用例保留；`SourceHeartbeatTest`
+  以假时钟覆盖节流、重试一次、瞬时类 / IO 推迟并计数、报告限频、永久类与阻塞照旧抛出、关闭后不再写。
+- 真实 Redis：`ClusterSourceFailureIntegrationTest.transientlyRejectedHeartbeatIsDeferredAndReplicationContinues`
+  ——源端对心跳持续回 `CLUSTERDOWN` 期间任务保持健康、复制照常、有计数与事件，源端恢复后心跳
+  自动续上；`rejectedHeartbeatFailsTheTask`（`-ERR`）与 `onceRejectedHeartbeatIsRetriedAndReplicationContinues`
+  语义不变。
 - 需要真实 Redis 的（沿用现有 opt-in 环境变量）：批次中间崩溃 → 接管后从 cursor 重放、
   INCR 恰好多一次；连续空批次后空闲 → cursor 一次性推进到最新 offset、目标无业务写入；
   apply 后 cursor 写丢失 → 重连只补写 cursor、不重发；pipeline 中途断连 →

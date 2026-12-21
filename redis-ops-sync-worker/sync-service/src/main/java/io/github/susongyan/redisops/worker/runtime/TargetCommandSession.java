@@ -1,6 +1,7 @@
 package io.github.susongyan.redisops.worker.runtime;
 
 import io.github.susongyan.redisops.worker.protocol.CommandPlan;
+import io.github.susongyan.redisops.worker.protocol.RedisErrorException;
 import io.github.susongyan.redisops.worker.protocol.RespCodec;
 import io.github.susongyan.redisops.worker.protocol.RespProtocolException;
 import io.github.susongyan.redisops.worker.protocol.RespValue;
@@ -20,7 +21,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 
-public final class TargetCommandSession implements AutoCloseable {
+public final class TargetCommandSession implements AutoCloseable, SourceHeartbeat.Session {
     private final Socket socket;
     private final RespCodec codec;
     private final byte[] checkpointKey;
@@ -891,7 +892,7 @@ public final class TargetCommandSession implements AutoCloseable {
 
     private static void failOnError(RespValue value, String command) {
         if (value instanceof RespValue.Error error)
-            throw new RespProtocolException(command + " failed: " + error.value());
+            throw new RedisErrorException(command, error.value());
     }
 
     private static byte[] bytes(String value) {

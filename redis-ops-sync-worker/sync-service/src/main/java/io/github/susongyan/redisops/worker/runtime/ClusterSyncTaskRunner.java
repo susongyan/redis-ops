@@ -514,14 +514,13 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         private volatile RedisEndpoint sourceEndpoint;
         private volatile SourceReplicationSession source;
         private volatile TargetCommandSession singleTarget;
-        private volatile TargetCommandSession heartbeatSource;
+        private volatile SourceHeartbeat heartbeat;
         private volatile ClusterTargetRouter routedTarget;
         private volatile Future<?> pipeline;
         private volatile Future<?> reader;
         private volatile TargetFence channelFence;
         private long lastMetricNanos;
         private long lastSummaryNanos;
-        private long lastHeartbeatNanos;
         private long lastHeartbeatMillis;
         private long lastReceivedMetric;
         private long lastAppliedMetric;
@@ -568,7 +567,16 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             else
                 singleTarget = new TargetCommandSession(targetProfile, endpoints.resolvePrimary(targetProfile),
                         task.targetDb(), task.id(), connectTimeout, fullApplySocketTimeout, spec.channel());
-            heartbeatSource = heartbeatSession();
+            heartbeat = new SourceHeartbeat(this::heartbeatSession, this::reconnectEndpoint,
+                    meters.counter("sync_source_heartbeat_deferred_total", "channel", spec.channel()),
+                    failure -> {
+                        // At most once a minute per channel: it explains a growing lag without a
+                        // task event of any other kind.
+                        String line = "SOURCE_HEARTBEAT_DEFERRED error=" + SourceHeartbeat.describe(failure);
+                        log.warn("Cluster sync task {} channel {}: {}", task.id(), spec.channel(), line);
+                        if (channelFence != null)
+                            targetEvent(line);
+                    });
         }
 
         private void setFence(TargetFence fence) {
@@ -824,7 +832,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                         throw failure;
                     }
                     source.acknowledge(command.endOffset());
-                    writeHeartbeat();
+                    heartbeat.write();
                     updateChannelThrottled();
                     while (!cancelled.get() && spool.bytes() >= limits.spoolLimitBytes() * 9 / 10)
                         Thread.sleep(100);
@@ -836,7 +844,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                     // here would vanish into the reader Future and leave the applier polling an
                     // empty queue.
                     try {
-                        writeHeartbeat();
+                        heartbeat.write();
                     } catch (Exception heartbeatFailure) {
                         stopped.set(true);
                         channelFailed(this, heartbeatFailure);
@@ -1098,23 +1106,6 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                     connectTimeout, fullApplySocketTimeout, spec.channel());
         }
 
-        private void writeHeartbeat() throws IOException {
-            long now = System.nanoTime();
-            if (now - lastHeartbeatNanos < TimeUnit.SECONDS.toNanos(1))
-                return;
-            try {
-                heartbeatSource.writeHeartbeat(System.currentTimeMillis());
-            } catch (Exception error) {
-                // Redis error replies surface as RespProtocolException (MOVED after a source
-                // failover), not as IOException: re-resolve the endpoint and retry those too.
-                closeQuietly(heartbeatSource);
-                reconnectEndpoint();
-                heartbeatSource = heartbeatSession();
-                heartbeatSource.writeHeartbeat(System.currentTimeMillis());
-            }
-            lastHeartbeatNanos = now;
-        }
-
         private int selectedDatabase(ReplicationCommand command) {
             try {
                 return Integer.parseInt(new String(command.arguments().get(1), StandardCharsets.US_ASCII));
@@ -1286,7 +1277,8 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         private void release() {
             closeQuietly(source);
             closeQuietly(singleTarget);
-            closeQuietly(heartbeatSource);
+            if (heartbeat != null)
+                heartbeat.close();
             closeQuietly(routedTarget);
             closeQuietly(spool);
         }
