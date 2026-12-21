@@ -36,6 +36,11 @@ public final class TargetCommandSession implements AutoCloseable, SourceOffsetWa
             "full_progress");
     /** DEL commands in flight per pipelined chunk of deleteKeys. */
     private static final int DELETE_PIPELINE = 1000;
+    /**
+     * Wire chunk bounds for pipelined/MULTI writes so large batches/transactions never deadlock TCP buffers (ADR-051).
+     */
+    static final int PIPELINE_IO_CHUNK_COMMANDS = 1000;
+    static final long PIPELINE_IO_CHUNK_BYTES = 1024L * 1024;
 
     public TargetCommandSession(WorkerRedisConnectionProfile profile, int database, long taskId,
             Duration connectTimeout, Duration socketTimeout)
@@ -823,29 +828,81 @@ public final class TargetCommandSession implements AutoCloseable, SourceOffsetWa
             LeaseGuard leaseGuard) throws IOException {
         rejectDestructive(commands);
         leaseGuard.assertValid();
-        codec.writeCommandBuffered(bytes("MULTI"));
-        for (CommandPlan.PlannedCommand planned : commands)
-            codec.writeCommandBuffered(planned.arguments().toArray(byte[][]::new));
-        codec.writeCommandBuffered(bytes("EXEC"));
-        codec.writeCommandBuffered(bytes("WATCH"), fenceKey, checkpointKey);
-        codec.writeCommandBuffered(bytes("GET"), fenceKey);
-        codec.flush();
-        expectOk(codec.read(), "MULTI");
         TargetCommandRejectedException queueTime = null;
         int rejected = 0;
-        for (int i = 0; i < commands.size(); i++) {
-            RespValue queued = codec.read();
-            if (queued instanceof RespValue.Error error) {
-                rejected++;
-                if (queueTime == null)
-                    queueTime = TargetCommandRejectedException.queueTime(i, commands.get(i), queued);
-            } else if (queueTime == null)
-                expectQueued(queued);
+        RespValue applied;
+        RespValue rearmed;
+        RespValue fenceValue;
+        boolean multiUncommitted = false;
+        try {
+            if (commands.isEmpty() || chunkEnd(commands, 0) == commands.size()) {
+                multiUncommitted = true;
+                codec.writeCommandBuffered(bytes("MULTI"));
+                for (CommandPlan.PlannedCommand planned : commands)
+                    codec.writeCommandBuffered(planned);
+                codec.writeCommandBuffered(bytes("EXEC"));
+                codec.writeCommandBuffered(bytes("WATCH"), fenceKey, checkpointKey);
+                codec.writeCommandBuffered(bytes("GET"), fenceKey);
+                codec.flush();
+                expectOk(codec.read(), "MULTI");
+                for (int i = 0; i < commands.size(); i++) {
+                    RespValue queued = codec.read();
+                    if (queued instanceof RespValue.Error) {
+                        rejected++;
+                        if (queueTime == null)
+                            queueTime = TargetCommandRejectedException.queueTime(i, commands.get(i), queued);
+                    } else if (queueTime == null)
+                        expectQueued(queued);
+                }
+                leaseGuard.assertValid();
+                applied = codec.read();
+                rearmed = codec.read();
+                fenceValue = codec.read();
+                multiUncommitted = false;
+            } else {
+                multiUncommitted = true;
+                int offset = 0;
+                while (offset < commands.size()) {
+                    leaseGuard.assertValid();
+                    int end = chunkEnd(commands, offset);
+                    boolean first = offset == 0;
+                    boolean last = end == commands.size();
+                    if (first)
+                        codec.writeCommandBuffered(bytes("MULTI"));
+                    for (int i = offset; i < end; i++)
+                        codec.writeCommandBuffered(commands.get(i));
+                    if (last) {
+                        codec.writeCommandBuffered(bytes("EXEC"));
+                        codec.writeCommandBuffered(bytes("WATCH"), fenceKey, checkpointKey);
+                        codec.writeCommandBuffered(bytes("GET"), fenceKey);
+                    }
+                    codec.flush();
+                    if (first)
+                        expectOk(codec.read(), "MULTI");
+                    for (int i = offset; i < end; i++) {
+                        RespValue queued = codec.read();
+                        if (queued instanceof RespValue.Error) {
+                            rejected++;
+                            if (queueTime == null)
+                                queueTime = TargetCommandRejectedException.queueTime(i, commands.get(i), queued);
+                        } else if (queueTime == null)
+                            expectQueued(queued);
+                    }
+                    offset = end;
+                }
+                leaseGuard.assertValid();
+                applied = codec.read();
+                rearmed = codec.read();
+                fenceValue = codec.read();
+                multiUncommitted = false;
+            }
+        } catch (IOException | RuntimeException failure) {
+            // Never leave a half-open MULTI on a socket after a mid-chunk lease loss or protocol error;
+            // closing causes Redis to discard the uncommitted transaction cleanly.
+            if (multiUncommitted)
+                close();
+            throw failure;
         }
-        leaseGuard.assertValid();
-        RespValue applied = codec.read();
-        RespValue rearmed = codec.read();
-        RespValue fenceValue = codec.read();
         expectOk(rearmed, "WATCH");
         assertFenceValue(fenceValue, expectedFence);
         if (queueTime != null)
@@ -870,29 +927,51 @@ public final class TargetCommandSession implements AutoCloseable, SourceOffsetWa
     }
 
     /**
-     * Cluster target: every command of one node batch in a single flush without MULTI (the batch
-     * spans slots, so no transaction is possible), then every reply read back in order
-     * (ADR-040 §3 step 2). All replies are consumed before an error is reported, so the
-     * connection stays usable; an IO failure leaves it unfit for reuse and the caller closes it.
+     * Cluster target: commands of one node batch written in bounded wire chunks (ADR-051) without
+     * MULTI (the batch spans slots, so no transaction is possible), draining each chunk's replies
+     * before flushing the next so large batches never deadlock TCP buffers. Small batches fit in one
+     * chunk (1 flush / 1 RTT, ADR-040 §3 step 2). All replies are consumed before an error is
+     * reported, so the connection stays usable; an IO failure leaves it unfit for reuse and the
+     * caller closes it.
      */
     void applyPipeline(List<CommandPlan.PlannedCommand> commands, LeaseGuard leaseGuard) throws IOException {
         rejectDestructive(commands);
         leaseGuard.assertValid();
-        for (CommandPlan.PlannedCommand planned : commands)
-            codec.writeCommandBuffered(planned.arguments().toArray(byte[][]::new));
-        codec.flush();
         TargetCommandRejectedException rejected = null;
         int rejectedCount = 0;
-        for (int i = 0; i < commands.size(); i++) {
-            RespValue reply = codec.read();
-            if (!(reply instanceof RespValue.Error))
-                continue;
-            rejectedCount++;
-            if (rejected == null)
-                rejected = TargetCommandRejectedException.execTime(i, commands.get(i), reply);
+        int offset = 0;
+        while (offset < commands.size()) {
+            if (offset > 0)
+                leaseGuard.assertValid();
+            int end = chunkEnd(commands, offset);
+            for (int i = offset; i < end; i++)
+                codec.writeCommandBuffered(commands.get(i));
+            codec.flush();
+            for (int i = offset; i < end; i++) {
+                RespValue reply = codec.read();
+                if (!(reply instanceof RespValue.Error))
+                    continue;
+                rejectedCount++;
+                if (rejected == null)
+                    rejected = TargetCommandRejectedException.execTime(i, commands.get(i), reply);
+            }
+            offset = end;
         }
         if (rejected != null)
             throw rejected.withRejected(rejectedCount);
+    }
+
+    private static int chunkEnd(List<CommandPlan.PlannedCommand> commands, int offset) {
+        int end = offset;
+        long chunkBytes = 0;
+        while (end < commands.size() && end - offset < PIPELINE_IO_CHUNK_COMMANDS) {
+            long cmdBytes = commands.get(end).encodedBytes();
+            if (end > offset && chunkBytes + cmdBytes > PIPELINE_IO_CHUNK_BYTES)
+                break;
+            chunkBytes += cmdBytes;
+            end++;
+        }
+        return end;
     }
 
     /**
@@ -921,9 +1000,7 @@ public final class TargetCommandSession implements AutoCloseable, SourceOffsetWa
 
     private static void rejectDestructive(List<CommandPlan.PlannedCommand> commands) {
         for (var planned : commands) {
-            String name = new String(planned.arguments().get(0), StandardCharsets.US_ASCII)
-                    .toUpperCase(Locale.ROOT);
-            if (io.github.susongyan.redisops.sync.contract.SyncCommandCapabilities.destructive(name))
+            if (io.github.susongyan.redisops.sync.contract.SyncCommandCapabilities.destructive(planned.commandName()))
                 throw new SyncBlockedException("BLOCKED_DESTRUCTIVE_BATCH_CONFIRMATION",
                         "database-wide deletion would erase the batch confirmation state");
         }

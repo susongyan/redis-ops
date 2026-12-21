@@ -217,4 +217,91 @@ class CommandPlannerTest {
             assertEquals(CommandPlan.Disposition.BLOCK, plan.disposition(), name);
         }
     }
+
+    @Test
+    void adr051ChunksSafeSplitDelUnlinkAndMsetBySlotSizeAndPreservesOrder() {
+        // Standalone DEL/UNLINK: 1200 keys -> 512 + 512 + 176 (instead of 1200 single-key commands).
+        var standalone = new CommandPlanner(new KeyFilter(List.of("*"), List.of()), false);
+        for (String verb : List.of("DEL", "UNLINK")) {
+            var args = new java.util.ArrayList<byte[]>(1201);
+            args.add(b(verb));
+            for (int i = 0; i < 1200; i++)
+                args.add(b("k:" + i));
+            CommandPlan plan = standalone.plan(new ReplicationCommand(verb, args, 0, 1));
+            assertEquals(CommandPlan.Disposition.APPLY, plan.disposition());
+            assertEquals(3, plan.commands().size());
+            assertEquals(513, plan.commands().get(0).arguments().size());
+            assertEquals(513, plan.commands().get(1).arguments().size());
+            assertEquals(177, plan.commands().get(2).arguments().size());
+            assertTrue(plan.commands().stream().allMatch(c -> c.slot() == -1 && verb.equals(c.commandName())));
+        }
+
+        // Cluster DEL: groups by slot, at most 512 keys per slot chunk.
+        var cluster = new CommandPlanner(new KeyFilter(List.of("*"), List.of()), true);
+        var clusterArgs = new java.util.ArrayList<byte[]>(1200);
+        clusterArgs.add(b("DEL"));
+        for (int i = 0; i < 600; i++)
+            clusterArgs.add(b("{s1}:k" + i));
+        for (int i = 0; i < 10; i++)
+            clusterArgs.add(b("{s2}:k" + i));
+        CommandPlan clusterPlan = cluster.plan(new ReplicationCommand("DEL", clusterArgs, 0, 1));
+        assertEquals(CommandPlan.Disposition.APPLY, clusterPlan.disposition());
+        assertEquals(3, clusterPlan.commands().size());
+        int slot1 = RedisSlot.of(b("{s1}:k0"));
+        int slot2 = RedisSlot.of(b("{s2}:k0"));
+        assertEquals(513, clusterPlan.commands().get(0).arguments().size());
+        assertEquals(slot1, clusterPlan.commands().get(0).slot());
+        assertEquals(89, clusterPlan.commands().get(1).arguments().size());
+        assertEquals(slot1, clusterPlan.commands().get(1).slot());
+        assertEquals(11, clusterPlan.commands().get(2).arguments().size());
+        assertEquals(slot2, clusterPlan.commands().get(2).slot());
+
+        // MSET chunking by pair count (>512) and byte size (>4 MiB) while preserving duplicate-key order.
+        var msetPairs = new java.util.ArrayList<byte[]>(1 + 600 * 2);
+        msetPairs.add(b("MSET"));
+        for (int i = 0; i < 600; i++) {
+            msetPairs.add(b("dup"));
+            msetPairs.add(b("v" + i));
+        }
+        CommandPlan msetCountPlan = standalone.plan(new ReplicationCommand("MSET", msetPairs, 0, 1));
+        assertEquals(2, msetCountPlan.commands().size());
+        assertEquals(1 + 512 * 2, msetCountPlan.commands().get(0).arguments().size());
+        assertEquals("v511", new String(msetCountPlan.commands().get(0).arguments().get(1024), StandardCharsets.UTF_8));
+        assertEquals(1 + 88 * 2, msetCountPlan.commands().get(1).arguments().size());
+        assertEquals("v512", new String(msetCountPlan.commands().get(1).arguments().get(2), StandardCharsets.UTF_8));
+        assertEquals("v599", new String(msetCountPlan.commands().get(1).arguments().get(176), StandardCharsets.UTF_8));
+
+        byte[] threeMib = new byte[3 * 1024 * 1024];
+        CommandPlan msetBytePlan = standalone.plan(new ReplicationCommand("MSET",
+                List.of(b("MSET"), b("big1"), threeMib, b("big2"), threeMib), 0, 1));
+        assertEquals(2, msetBytePlan.commands().size());
+        assertEquals(3, msetBytePlan.commands().get(0).arguments().size());
+        assertEquals(3, msetBytePlan.commands().get(1).arguments().size());
+    }
+
+    @Test
+    void adr051StreamingWriteRespAndCrc32MatchRespCodecByteForByte() throws Exception {
+        ReplicationCommand cmd = new ReplicationCommand("SET",
+                List.of(b("SET"), b("k:\u0000\r\n"), new byte[]{0, 1, 2, (byte) 0xff, 13, 10}), 10, 40);
+        var expectedOut = new java.io.ByteArrayOutputStream();
+        var codec = new RespCodec(new java.io.ByteArrayInputStream(new byte[0]), expectedOut);
+        codec.writeCommandBuffered(cmd.arguments().toArray(byte[][]::new));
+        codec.flush();
+        byte[] expected = expectedOut.toByteArray();
+
+        var streamedOut = new java.io.ByteArrayOutputStream();
+        cmd.writeResp(streamedOut);
+        assertArrayEquals(expected, streamedOut.toByteArray());
+        assertEquals(expected.length, cmd.encodedBytes());
+        var crc = new java.util.zip.CRC32();
+        crc.update(expected);
+        assertEquals(crc.getValue(), cmd.respCrc32());
+
+        var planned = new CommandPlan.PlannedCommand(-1, cmd.arguments());
+        var plannedOut = new java.io.ByteArrayOutputStream();
+        planned.writeResp(plannedOut);
+        assertArrayEquals(expected, plannedOut.toByteArray());
+        assertEquals(expected.length, planned.encodedBytes());
+        assertEquals("SET", planned.commandName());
+    }
 }

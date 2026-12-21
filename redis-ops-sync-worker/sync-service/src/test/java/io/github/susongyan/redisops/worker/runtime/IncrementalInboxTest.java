@@ -405,6 +405,37 @@ class IncrementalInboxTest {
         }
     }
 
+    @Test
+    void queuedStateBatchesByReplayBatchBytesAndHandsOversizedCommandAlone(@TempDir Path directory) throws Exception {
+        try (EncryptedSpool spool = new EncryptedSpool(directory, 88, null, new byte[32], SpoolEncryption.NONE,
+                1024 * 1024, LIMIT_BYTES)) {
+            spool.prepare();
+            AtomicLong received = new AtomicLong();
+            AtomicLong applied = new AtomicLong();
+            long batchMaxBytes = 1000;
+            IncrementalInbox inbox = new IncrementalInbox(spool, received, applied::get, 64, 32L * MIB,
+                    batchMaxBytes, FROZEN, count -> {
+                    }, count -> {
+                    }, line -> {
+                    });
+            // Two ~410-byte commands fit under 1000 bytes; the third pushes over -> cut at 2.
+            byte[] medium = "x".repeat(380).getBytes(StandardCharsets.US_ASCII);
+            byte[] oversized = "y".repeat(2500).getBytes(StandardCharsets.US_ASCII);
+            inbox.publish(new ReplicationCommand("SET", List.of(ascii("SET"), ascii("k1"), medium), 0, 1));
+            inbox.publish(new ReplicationCommand("SET", List.of(ascii("SET"), ascii("k2"), medium), 1, 2));
+            inbox.publish(new ReplicationCommand("SET", List.of(ascii("SET"), ascii("k3"), medium), 2, 3));
+            inbox.publish(new ReplicationCommand("SET", List.of(ascii("SET"), ascii("big"), oversized), 3, 4));
+            inbox.publish(new ReplicationCommand("SET", List.of(ascii("SET"), ascii("k5"), ascii("v")), 4, 5));
+            assertEquals(IncrementalInbox.State.QUEUED, inbox.state());
+
+            assertEquals(List.of(1L, 2L), ends(inbox.next(16, NO_WAIT)), "first two fit under 1000B");
+            assertEquals(List.of(3L), ends(inbox.next(16, NO_WAIT)), "third stops before oversized fourth");
+            assertEquals(List.of(4L), ends(inbox.next(16, NO_WAIT)), "oversized command handed alone, never starving");
+            assertEquals(List.of(5L), ends(inbox.next(16, NO_WAIT)), "subsequent command flows normally");
+            assertTrue(inbox.next(16, NO_WAIT).isEmpty());
+        }
+    }
+
     private static Path forMode(Path directory, SpoolEncryption mode) throws IOException {
         return Files.createDirectories(directory.resolve(mode.name()));
     }

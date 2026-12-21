@@ -85,6 +85,8 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
     private TargetDialectRewriter dialectRewriter = TargetDialectRewriter.NOOP;
     /** ADR-044 §3: whether every target master is Redis 7.0+ and can load Redis Functions. */
     private boolean targetSupportsFunctions = true;
+    /** Incremental frame, argument, transaction, and batch size ceilings (ADR-051); set before prepare(). */
+    private ReplicationLimits replicationLimits = ReplicationLimits.defaults();
     private final SplitKeySettings splitSettings;
     private final io.micrometer.core.instrument.MeterRegistry meters;
 
@@ -293,6 +295,15 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
     @Override
     public void updateLimits(WorkerSyncTask task) {
         limits = task;
+        applyPacer.limitsUpdated(task.rateLimitOps(), task.bandwidthLimitBytesPerSecond());
+    }
+
+    /**
+     * Per-frame, transaction, and incremental batch size ceilings (ADR-051). To be called before
+     * {@link #prepare()}; the defaults are {@link ReplicationLimits#defaults()}.
+     */
+    public void configureReplicationLimits(ReplicationLimits replicationLimits) {
+        this.replicationLimits = Objects.requireNonNull(replicationLimits, "replication limits are required");
     }
 
     /**
@@ -412,9 +423,11 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
     private void beforeApply() {
         while (!cancelled.get()) {
             leaseGuard.assertValid();
-            if (!paused.get()) {
-                activeApplies.incrementAndGet();
-                return;
+            synchronized (applyGate) {
+                if (!paused.get()) {
+                    activeApplies.incrementAndGet();
+                    return;
+                }
             }
             LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
         }
@@ -605,7 +618,10 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             this.sourceEndpoint = spec.endpoint();
             this.planner = new CommandPlanner(filter, targetProfile.mode() == WorkerClusterMode.CLUSTER,
                     commandPolicy(), task.sourceDb(), targetSupportsFunctions);
-            this.transactionBatcher = commandPolicy().supportsTransactions() ? new SourceExecutionBatcher() : null;
+            this.transactionBatcher = commandPolicy().supportsTransactions()
+                    ? new SourceExecutionBatcher(replicationLimits.transactionMaxCommands(),
+                            replicationLimits.transactionMaxBytes())
+                    : null;
             this.transactionPlanner = new SourceTransactionPlanner(filter,
                     targetProfile.mode() == WorkerClusterMode.CLUSTER,
                     commandPolicy(), task.sourceDb());
@@ -613,13 +629,14 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                     task.fullSyncEpoch(), recovery, spoolKeys.taskKey(task.id()), spoolKeys.encryption(),
                     segmentBytes, spoolLimit);
             this.spool.fsyncPolicy(fsyncIntervalMillis, fsyncBatchBytes);
-            if (transactionBatcher != null)
-                this.spool.limitCommandRecordReads(32L * 1024 * 1024);
+            this.spool.limitCommandReads(replicationLimits.spoolRecordReadLimitBytes(),
+                    replicationLimits.maxArguments());
             // The fence is published by the pipeline thread, after this constructor: an overflow before
             // that has no actor to tell of.
             var overflowTotal = meters.counter("sync_inbox_overflow_total", "channel", spec.channel());
             var resumedTotal = meters.counter("sync_inbox_resumed_total", "channel", spec.channel());
             this.inbox = new IncrementalInbox(spool, received, applied::get,
+                    replicationLimits.incrementalBatchMaxBytes(),
                     count -> overflowTotal.increment(count), count -> resumedTotal.increment(count),
                     line -> {
                         if (channelFence != null)
@@ -912,7 +929,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                     if (finishing && inbox.isEmpty() && !inbox.insideTransaction()
                             && (transactionBatcher == null || !transactionBatcher.hasOpenTransaction()))
                         return;
-                    ReplicationCommand command = source.readCommand(transactionBatcher != null);
+                    ReplicationCommand command = source.readCommand();
                     inbox.publish(command);
                     source.acknowledge(command.endOffset());
                     watermark.read();
@@ -983,6 +1000,8 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                     if (transactionBatcher != null) {
                         try {
                             transactionBatcher.endOfInput();
+                        } catch (SourceTransactionAssembler.AssemblyException incomplete) {
+                            throw new SyncBlockedException(incomplete.reason(), incomplete.detail());
                         } catch (IllegalStateException incomplete) {
                             throw new SyncBlockedException(incomplete.getMessage(), "source ended inside transaction");
                         }
@@ -1028,12 +1047,13 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             // Every path here has the full data and its checkpoint on the target.
             live = true;
             int batchSize = incrementalBatchSize();
+            long batchMaxBytes = replicationLimits.incrementalBatchMaxBytes();
             var batch = new ArrayList<ReplicationCommand>(batchSize);
             long[] batchBytes = {0};
-            spool.forEachCommandAfter(applied.get(), transactionBatcher == null ? Long.MAX_VALUE : 32L * 1024 * 1024,
+            spool.forEachCommandAfter(applied.get(),
                     command -> {
                         // The byte cap stays: a spool batch is not bounded by the live queue's budget.
-                        if (!batch.isEmpty() && batchBytes[0] + command.encodedBytes() > 1024 * 1024) {
+                        if (!batch.isEmpty() && batchBytes[0] + command.encodedBytes() > batchMaxBytes) {
                             applyBatch(batch);
                             batch.clear();
                             batchBytes[0] = 0;
@@ -1053,8 +1073,8 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         private void applyBatch(List<ReplicationCommand> commands) throws IOException {
             // A pause that lands while a batch is in hand, or between taking a batch and asking for
             // the permission, keeps the applier here until the resume: an idle poll can still return
-            // a command for a moment after the pause. It takes the same turns as the apply loop
-            // meanwhile.
+            // a command for a moment after the pause. Pacing runs outside activeApplies (ADR-051) so
+            // a large command under a low bandwidth limit never holds pause() or shutdown drain().
             while (paused.get() && !cancelled.get() && !stopped.get())
                 pausedTurn();
             if (transactionBatcher == null) {
@@ -1064,6 +1084,8 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             final List<SourceTransactionAssembler.Unit> units;
             try {
                 units = transactionBatcher.accept(commands, applied.get(), incrementalBatchSize());
+            } catch (SourceTransactionAssembler.AssemblyException invalid) {
+                throw new SyncBlockedException(invalid.reason(), invalid.detail());
             } catch (IllegalStateException invalid) {
                 throw new SyncBlockedException(invalid.getMessage(), "source transaction cannot be assembled");
             }
@@ -1072,18 +1094,108 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                     applyOrdinaryBatch(unit.commands());
                     continue;
                 }
+                var result = transactionPlanner.plan(unit, sourceDatabase);
+                if (result.plan().disposition() == CommandPlan.Disposition.BLOCK)
+                    throw new SyncBlockedException(result.plan().reason(), "source transaction cannot be applied");
+                CommandPlan plan = TargetEncodingResolver.rewriteForTarget(dialectRewriter, result.plan());
+                var observations = new SyncCommandObservations.Batch();
+                observations.transaction(unit, plan);
+                paceAndCommit(plan.commands(), unit.endOffset(), result.sourceDatabase(), unit.commands().size(),
+                        ApplyPacer.encodedBytes(unit.commands()), observations);
+            }
+        }
+
+        private void applyOrdinaryBatch(List<ReplicationCommand> commands) throws IOException {
+            int maxCommands = incrementalBatchSize();
+            long maxBytes = replicationLimits.incrementalBatchMaxBytes();
+            var observations = new SyncCommandObservations.Batch();
+            List<CommandPlan.PlannedCommand> planned = new ArrayList<>();
+            long plannedWireBytes = 0;
+            long pacedSourceBytes = 0;
+            int db = sourceDatabase;
+            ReplicationCommand last = null;
+            for (ReplicationCommand command : commands) {
+                if (command.endOffset() <= applied.get())
+                    continue;
+                CommandPlan plan;
+                if ("SELECT".equals(command.name())) {
+                    db = selectedDatabase(command);
+                    plan = CommandPlan.skip();
+                } else if (db == task.sourceDb()) {
+                    plan = planner.plan(command);
+                } else {
+                    plan = CommandPlan.skip();
+                }
+                if (plan.disposition() == CommandPlan.Disposition.BLOCK)
+                    throw new SyncBlockedException(plan.reason() != null && plan.reason().startsWith("BLOCKED_")
+                            ? plan.reason()
+                            : "BLOCKED_UNSUPPORTED_COMMAND",
+                            command.name() + " at offset " + command.endOffset()
+                                    + command.argumentCountLabel() + ": " + plan.reason());
+                plan = TargetEncodingResolver.rewriteForTarget(dialectRewriter, plan);
+                List<CommandPlan.PlannedCommand> cmdPlanned = plan.commands();
+                long cmdPlannedBytes = 0;
+                for (CommandPlan.PlannedCommand item : cmdPlanned)
+                    cmdPlannedBytes += item.encodedBytes();
+                if (!cmdPlanned.isEmpty() && !planned.isEmpty()
+                        && (planned.size() + cmdPlanned.size() > maxCommands
+                                || plannedWireBytes + cmdPlannedBytes > maxBytes)) {
+                    paceAndCommit(planned, last.endOffset(), db, planned.size(), pacedSourceBytes, observations);
+                    planned = new ArrayList<>();
+                    plannedWireBytes = 0;
+                    pacedSourceBytes = 0;
+                    observations = new SyncCommandObservations.Batch();
+                    last = null;
+                }
+                planned.addAll(cmdPlanned);
+                plannedWireBytes += cmdPlannedBytes;
+                observations.ordinary(command, plan);
+                if (!cmdPlanned.isEmpty())
+                    pacedSourceBytes += ApplyPacer.encodedBytes(command);
+                last = command;
+                if (!planned.isEmpty() && (planned.size() >= maxCommands || plannedWireBytes >= maxBytes)) {
+                    paceAndCommit(planned, last.endOffset(), db, planned.size(), pacedSourceBytes, observations);
+                    planned = new ArrayList<>();
+                    plannedWireBytes = 0;
+                    pacedSourceBytes = 0;
+                    observations = new SyncCommandObservations.Batch();
+                    last = null;
+                }
+            }
+            if (last != null)
+                paceAndCommit(planned, last.endOffset(), db, planned.size(), pacedSourceBytes, observations);
+        }
+
+        private void paceAndCommit(List<CommandPlan.PlannedCommand> planned, long endOffset, int nextSourceDatabase,
+                long paceOps, long paceBytes, SyncCommandObservations.Batch observations) throws IOException {
+            while (true) {
+                while (paused.get() && !cancelled.get() && !stopped.get())
+                    pausedTurn();
+                if (cancelled.get() || stopped.get())
+                    throw new CancellationException("Cluster channel stopped before target apply");
+                leaseGuard.assertValid();
+                boolean acquired = applyPacer.acquire(paceOps, paceBytes, limits.rateLimitOps(),
+                        limits.bandwidthLimitBytesPerSecond(), () -> {
+                            if (paused.get() || cancelled.get() || stopped.get())
+                                return true;
+                            leaseGuard.assertValid();
+                            return false;
+                        });
+                if (!acquired) {
+                    if (paused.get() && !cancelled.get() && !stopped.get()) {
+                        pausedTurn();
+                        continue;
+                    }
+                    throw new CancellationException("Cluster channel stopped while pacing target apply");
+                }
+                if (paused.get() && !cancelled.get() && !stopped.get()) {
+                    pausedTurn();
+                    continue;
+                }
                 beforeApply();
                 try {
-                    var result = transactionPlanner.plan(unit, sourceDatabase);
-                    if (result.plan().disposition() == CommandPlan.Disposition.BLOCK)
-                        throw new SyncBlockedException(result.plan().reason(), "source transaction cannot be applied");
-                    CommandPlan plan = TargetEncodingResolver.rewriteForTarget(dialectRewriter, result.plan());
-                    applyPacer.acquire(unit.commands().size(), ApplyPacer.encodedBytes(unit.commands()),
-                            limits.rateLimitOps(), limits.bandwidthLimitBytesPerSecond());
-                    sourceDatabase = result.sourceDatabase();
-                    boolean deferred = commit(plan.commands(), unit.endOffset());
-                    var observations = new SyncCommandObservations.Batch();
-                    observations.transaction(unit, plan);
+                    sourceDatabase = nextSourceDatabase;
+                    boolean deferred = commit(planned, endOffset);
                     observations.confirmed();
                     caughtUp &= deferred;
                     updateChannelThrottled();
@@ -1091,52 +1203,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                 } finally {
                     afterApply();
                 }
-            }
-        }
-
-        private void applyOrdinaryBatch(List<ReplicationCommand> commands) throws IOException {
-            var observations = new SyncCommandObservations.Batch();
-            beforeApply();
-            try {
-                List<CommandPlan.PlannedCommand> planned = new ArrayList<>();
-                long plannedBytes = 0;
-                ReplicationCommand last = null;
-                for (ReplicationCommand command : commands) {
-                    if (command.endOffset() <= applied.get())
-                        continue;
-                    CommandPlan plan;
-                    if ("SELECT".equals(command.name())) {
-                        sourceDatabase = selectedDatabase(command);
-                        plan = CommandPlan.skip();
-                    } else if (sourceDatabase == task.sourceDb()) {
-                        plan = planner.plan(command);
-                    } else {
-                        plan = CommandPlan.skip();
-                    }
-                    if (plan.disposition() == CommandPlan.Disposition.BLOCK)
-                        throw new SyncBlockedException(plan.reason() != null && plan.reason().startsWith("BLOCKED_")
-                                ? plan.reason()
-                                : "BLOCKED_UNSUPPORTED_COMMAND",
-                                command.name() + " at offset " + command.endOffset()
-                                        + command.argumentCountLabel() + ": " + plan.reason());
-                    plan = TargetEncodingResolver.rewriteForTarget(dialectRewriter, plan);
-                    planned.addAll(plan.commands());
-                    observations.ordinary(command, plan);
-                    if (!plan.commands().isEmpty())
-                        plannedBytes += ApplyPacer.encodedBytes(command);
-                    last = command;
-                }
-                if (last == null)
-                    return;
-                applyPacer.acquire(planned.size(), plannedBytes, limits.rateLimitOps(),
-                        limits.bandwidthLimitBytesPerSecond());
-                boolean deferred = commit(planned, last.endOffset());
-                observations.confirmed();
-                caughtUp &= deferred;
-                updateChannelThrottled();
-                spool.pruneCommandsThrough(persisted);
-            } finally {
-                afterApply();
+                return;
             }
         }
 
@@ -1147,6 +1214,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         private SourceReplicationSession openSource() throws IOException {
             SourceReplicationSession session = new SourceReplicationSession(sourceProfile, sourceEndpoint,
                     connectTimeout);
+            session.configureFrameLimits(replicationLimits.maxFrameBytes(), replicationLimits.maxArguments());
             session.acknowledgeUpTo(spool, applied::get);
             return session;
         }

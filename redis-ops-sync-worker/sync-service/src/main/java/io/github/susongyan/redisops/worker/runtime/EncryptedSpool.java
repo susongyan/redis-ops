@@ -2,6 +2,7 @@ package io.github.susongyan.redisops.worker.runtime;
 
 import io.github.susongyan.redisops.worker.protocol.RdbTransferReader;
 import io.github.susongyan.redisops.worker.protocol.ReplicationCommand;
+import io.github.susongyan.redisops.worker.protocol.ReplicationCommandReader;
 import io.github.susongyan.redisops.worker.protocol.RespCodec;
 import io.github.susongyan.redisops.worker.protocol.RespProtocolException;
 import org.slf4j.Logger;
@@ -12,6 +13,7 @@ import javax.crypto.CipherInputStream;
 import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 import java.io.*;
+import java.nio.ByteBuffer;
 import java.security.GeneralSecurityException;
 import java.nio.charset.StandardCharsets;
 import java.nio.channels.ClosedChannelException;
@@ -27,6 +29,8 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.LongConsumer;
 import java.util.function.LongSupplier;
+import java.util.zip.CRC32;
+import java.util.zip.CheckedInputStream;
 
 public final class EncryptedSpool implements AutoCloseable {
     // SunJCE's AES/GCM Cipher.update() buffers all input and emits nothing until doFinal, and its
@@ -51,6 +55,9 @@ public final class EncryptedSpool implements AutoCloseable {
     /** [startOffset][endOffset][crc32][respLen] ahead of the RESP bytes of a plain record. */
     private static final int PLAIN_HEADER_BYTES = 28;
     private static final int TAG_BYTES = 16;
+    /** Worst-case per-record framing overhead across plain and AES-GCM segments (28 + 12 + 16). */
+    public static final long MAX_RECORD_OVERHEAD_BYTES = (long) PLAIN_HEADER_BYTES + IV_BYTES + TAG_BYTES;
+    private static final int CIPHER_STREAM_CHUNK_BYTES = 64 * 1024;
     private static final int READ_BUFFER_BYTES = 256 * 1024;
     public static final long DEFAULT_FSYNC_INTERVAL_MILLIS = 200;
     public static final long DEFAULT_FSYNC_BATCH_BYTES = 1024 * 1024;
@@ -81,6 +88,7 @@ public final class EncryptedSpool implements AutoCloseable {
     private final long segmentBytes;
     private final long limitBytes;
     private long commandRecordReadLimit = Long.MAX_VALUE;
+    private int commandMaxArguments = ReplicationCommandReader.HARD_MAX_ARGUMENTS;
     private DataOutputStream commandOutput;
     private FileOutputStream commandFile;
     private int segment;
@@ -89,6 +97,7 @@ public final class EncryptedSpool implements AutoCloseable {
     private long bytes;
     private FileChannel lockChannel;
     private FileLock directoryLock;
+    private boolean prepared;
     /** When an appended record is made durable (ADR-048 §2): 0 = with every record. */
     private long fsyncIntervalMillis = DEFAULT_FSYNC_INTERVAL_MILLIS;
     private long fsyncBatchBytes = DEFAULT_FSYNC_BATCH_BYTES;
@@ -189,23 +198,29 @@ public final class EncryptedSpool implements AutoCloseable {
             closeLock();
             throw new SpoolLockedException("sync spool is already owned by another process");
         }
-        wipeFreshEpochDirectory();
-        Path marker = directory.resolve(CLEAN_CLOSE_MARKER);
-        if (Files.exists(marker)) {
-            durableEndOffset = cleanCloseEnd(marker);
-            // Gone before anything is appended: left in place it would vouch for the tail this run leaves.
-            Files.deleteIfExists(marker);
-            fsyncDirectory();
-        } else {
-            durableEndOffset = truncateTornTail();
+        try {
+            wipeFreshEpochDirectory();
+            Path marker = directory.resolve(CLEAN_CLOSE_MARKER);
+            if (Files.exists(marker)) {
+                durableEndOffset = cleanCloseEnd(marker);
+                // Gone before anything is appended: left in place it would vouch for the tail this run leaves.
+                Files.deleteIfExists(marker);
+                fsyncDirectory();
+            } else {
+                durableEndOffset = truncateTornTail();
+            }
+            bytes = directoryBytes();
+            if (bytes > limitBytes)
+                throw new IllegalStateException("sync spool already exceeds configured limit");
+            segment = existingSegments().stream().mapToInt(this::segmentNumber).max().orElse(-1) + 1;
+            prepared = true;
+            if (fsyncIntervalMillis > 0)
+                fsyncTimer = FSYNC_TIMER.scheduleWithFixedDelay(this::flushOnTimer, fsyncIntervalMillis,
+                        fsyncIntervalMillis, TimeUnit.MILLISECONDS);
+        } catch (IOException | RuntimeException failure) {
+            closeLock();
+            throw failure;
         }
-        bytes = directoryBytes();
-        if (bytes > limitBytes)
-            throw new IllegalStateException("sync spool already exceeds configured limit");
-        segment = existingSegments().stream().mapToInt(this::segmentNumber).max().orElse(-1) + 1;
-        if (fsyncIntervalMillis > 0)
-            fsyncTimer = FSYNC_TIMER.scheduleWithFixedDelay(this::flushOnTimer, fsyncIntervalMillis,
-                    fsyncIntervalMillis, TimeUnit.MILLISECONDS);
     }
 
     /**
@@ -408,31 +423,46 @@ public final class EncryptedSpool implements AutoCloseable {
      * acknowledged to the source - no earlier than the next flush (ADR-048 §2): by the timer every
      * {@code fsync interval}, by the batch rule once {@code fsync batch bytes} are appended without
      * one, or with every record when the interval is 0.
+     *
+     * <p>
+     * Streams the header and RESP payload directly into the segment (or through chunked AES-GCM
+     * encryption) so large commands never allocate full-frame temporary byte arrays (ADR-051).
      */
     public void append(ReplicationCommand command) throws IOException {
-        byte[] record = encode(command);
-        long recordBytes = Integer.BYTES + record.length
-                + (encryption == SpoolEncryption.NONE ? 0 : IV_BYTES + TAG_BYTES);
+        long encodedLen = command.encodedBytes();
+        if (encodedLen <= 0 || encodedLen > Integer.MAX_VALUE - MAX_RECORD_OVERHEAD_BYTES)
+            throw new RespProtocolException("sync spool record exceeds maximum supported size: " + encodedLen);
+        int respLen = (int) encodedLen;
+        int plainLen = PLAIN_HEADER_BYTES + respLen;
+        long crc32 = command.respCrc32();
+        long recordBytes = Integer.BYTES + (long) plainLen
+                + (encryption == SpoolEncryption.NONE ? 0L : (long) IV_BYTES + TAG_BYTES);
         boolean beyondBatch;
         synchronized (this) {
-            if (commandOutput == null || segmentSize > 0 && segmentSize + recordBytes > segmentBytes)
+            if (commandOutput == null || activeRecordBytes > 0 && segmentSize + recordBytes > segmentBytes)
                 rotate();
             long recordStart = segmentSize;
             if (encryption == SpoolEncryption.NONE) {
-                commandOutput.writeInt(record.length);
-                commandOutput.write(record);
+                commandOutput.writeInt(plainLen);
+                commandOutput.writeLong(command.startOffset());
+                commandOutput.writeLong(command.endOffset());
+                commandOutput.writeLong(crc32);
+                commandOutput.writeInt(respLen);
+                command.writeResp(commandOutput);
             } else {
                 byte[] iv = randomIv();
-                byte[] encrypted;
-                try {
-                    Cipher cipher = cipher(Cipher.ENCRYPT_MODE, iv, aad("command:" + activeSegment));
-                    encrypted = cipher.doFinal(record);
-                } catch (Exception error) {
-                    throw new IOException("cannot encrypt sync spool record", error);
-                }
-                commandOutput.writeInt(IV_BYTES + encrypted.length);
+                Cipher cipher = cipher(Cipher.ENCRYPT_MODE, iv, aad("command:" + activeSegment));
+                commandOutput.writeInt(IV_BYTES + plainLen + TAG_BYTES);
                 commandOutput.write(iv);
-                commandOutput.write(encrypted);
+                GcmEncryptingOutputStream gcm = new GcmEncryptingOutputStream(cipher, commandOutput);
+                ByteBuffer header = ByteBuffer.allocate(PLAIN_HEADER_BYTES);
+                header.putLong(command.startOffset());
+                header.putLong(command.endOffset());
+                header.putLong(crc32);
+                header.putInt(respLen);
+                gcm.write(header.array(), 0, PLAIN_HEADER_BYTES);
+                command.writeResp(gcm);
+                gcm.finish();
             }
             // The file ends on a record boundary from here: a replay captures its size under this lock.
             commandOutput.flush();
@@ -453,23 +483,11 @@ public final class EncryptedSpool implements AutoCloseable {
             flushDurable();
     }
 
-    /** The sealed unit of a record, [startOffset][endOffset][crc32][respLen][RESP]. */
-    private byte[] encode(ReplicationCommand command) throws IOException {
-        ByteArrayOutputStream plain = new ByteArrayOutputStream();
-        try (DataOutputStream data = new DataOutputStream(plain)) {
-            data.writeLong(command.startOffset());
-            data.writeLong(command.endOffset());
-            ByteArrayOutputStream wire = new ByteArrayOutputStream();
-            new RespCodec(InputStream.nullInputStream(), wire)
-                    .writeCommand(command.arguments().toArray(byte[][]::new));
-            byte[] encoded = wire.toByteArray();
-            java.util.zip.CRC32 crc = new java.util.zip.CRC32();
-            crc.update(encoded);
-            data.writeLong(crc.getValue());
-            data.writeInt(encoded.length);
-            data.write(encoded);
-        }
-        return plain.toByteArray();
+    /** Derives the worst-case on-disk record read limit for a configured maximum RESP frame size. */
+    public static long maxRecordBytesForFrame(long maxFrameBytes) {
+        if (maxFrameBytes < 1)
+            throw new IllegalArgumentException("maxFrameBytes must be positive");
+        return Math.addExact(maxFrameBytes, MAX_RECORD_OVERHEAD_BYTES);
     }
 
     /**
@@ -503,9 +521,14 @@ public final class EncryptedSpool implements AutoCloseable {
     }
 
     public void limitCommandRecordReads(long maxBytes) {
-        if (maxBytes < 1)
+        limitCommandReads(maxBytes, commandMaxArguments);
+    }
+
+    public void limitCommandReads(long maxRecordBytes, int maxArguments) {
+        if (maxRecordBytes < 1 || maxArguments < 1 || maxArguments > ReplicationCommandReader.HARD_MAX_ARGUMENTS)
             throw new IllegalArgumentException("invalid spool record read limit");
-        commandRecordReadLimit = maxBytes;
+        commandRecordReadLimit = maxRecordBytes;
+        commandMaxArguments = maxArguments;
     }
 
     @FunctionalInterface
@@ -904,7 +927,7 @@ public final class EncryptedSpool implements AutoCloseable {
             }
             if (key != null)
                 Arrays.fill(key, (byte) 0);
-            if (durable && directoryLock != null)
+            if (prepared && durable && directoryLock != null)
                 markCleanLocked();
             closeLock();
         }
@@ -974,16 +997,26 @@ public final class EncryptedSpool implements AutoCloseable {
     }
 
     private ReplicationCommand decodeCommand(byte[] plain) throws IOException {
-        try (DataInputStream data = new DataInputStream(new ByteArrayInputStream(plain))) {
-            long start = data.readLong();
-            long end = data.readLong();
-            long expectedCrc = data.readLong();
-            int length = data.readInt();
-            if (length < 0 || length > plain.length)
-                throw new RespProtocolException("invalid command spool payload");
-            byte[] wire = data.readNBytes(length);
-            return decodeCommand(start, end, expectedCrc, wire);
-        }
+        if (plain.length < PLAIN_HEADER_BYTES)
+            throw new RespProtocolException("invalid command spool payload");
+        long start = readOffset(plain, 0);
+        long end = readOffset(plain, 8);
+        long expectedCrc = readOffset(plain, 16);
+        int length = ((plain[24] & 0xFF) << 24) | ((plain[25] & 0xFF) << 16)
+                | ((plain[26] & 0xFF) << 8) | (plain[27] & 0xFF);
+        if (length <= 0 || length > plain.length - PLAIN_HEADER_BYTES)
+            throw new RespProtocolException("invalid command spool payload");
+        CRC32 crc = new CRC32();
+        crc.update(plain, PLAIN_HEADER_BYTES, length);
+        if (crc.getValue() != expectedCrc)
+            throw new RespProtocolException("sync spool record CRC mismatch");
+        ByteArrayInputStream wire = new ByteArrayInputStream(plain, PLAIN_HEADER_BYTES, length);
+        List<byte[]> arguments = new RespCodec(wire, OutputStream.nullOutputStream())
+                .readCommandArguments(length, commandMaxArguments);
+        if (wire.available() != 0)
+            throw new RespProtocolException("spooled command has trailing bytes: " + wire.available());
+        String name = new String(arguments.get(0), StandardCharsets.US_ASCII);
+        return new ReplicationCommand(name, arguments, start, end);
     }
 
     /** The payload of a plain record straight off the segment: [crc32][respLen][RESP]. */
@@ -991,31 +1024,20 @@ public final class EncryptedSpool implements AutoCloseable {
             throws IOException {
         long expectedCrc = input.readLong();
         int length = input.readInt();
-        if (length < 0 || length > payload - 12)
+        if (length <= 0 || length > payload - 12)
             throw new RespProtocolException("invalid command spool payload");
-        byte[] wire = new byte[length];
-        input.readFully(wire);
-        skipFully(input, payload - 12 - length);
-        return decodeCommand(startOffset, endOffset, expectedCrc, wire);
-    }
-
-    private ReplicationCommand decodeCommand(long start, long end, long expectedCrc, byte[] wire)
-            throws IOException {
-        java.util.zip.CRC32 crc = new java.util.zip.CRC32();
-        crc.update(wire);
+        CRC32 crc = new CRC32();
+        LimitedInputStream limited = new LimitedInputStream(input, length);
+        CheckedInputStream checked = new CheckedInputStream(limited, crc);
+        List<byte[]> arguments = new RespCodec(checked, OutputStream.nullOutputStream())
+                .readCommandArguments(length, commandMaxArguments);
+        if (limited.remaining() != 0)
+            throw new RespProtocolException("spooled command has trailing bytes: " + limited.remaining());
         if (crc.getValue() != expectedCrc)
             throw new RespProtocolException("sync spool record CRC mismatch");
-        var value = new RespCodec(new ByteArrayInputStream(wire), OutputStream.nullOutputStream()).read();
-        if (!(value instanceof io.github.susongyan.redisops.worker.protocol.RespValue.Array array))
-            throw new RespProtocolException("spooled command is not an array");
-        List<byte[]> arguments = new ArrayList<>();
-        for (var item : array.values()) {
-            if (!(item instanceof io.github.susongyan.redisops.worker.protocol.RespValue.Bulk bulk))
-                throw new RespProtocolException("spooled command argument is not bulk");
-            arguments.add(bulk.value());
-        }
+        skipFully(input, payload - 12 - length);
         String name = new String(arguments.get(0), StandardCharsets.US_ASCII);
-        return new ReplicationCommand(name, arguments, start, end);
+        return new ReplicationCommand(name, arguments, startOffset, endOffset);
     }
 
     private void rotate() throws IOException {
@@ -1179,9 +1201,16 @@ public final class EncryptedSpool implements AutoCloseable {
                 int length = input.readInt();
                 remaining -= Integer.BYTES;
                 if (plainSegment) {
-                    if (length < PLAIN_HEADER_BYTES || length > limitBytes || length > maxRecordBytes
-                            || length > commandRecordReadLimit || length > remaining)
-                        throw new RespProtocolException("invalid plaintext spool record length");
+                    if (length < PLAIN_HEADER_BYTES || length > remaining)
+                        throw new RespProtocolException("invalid plaintext spool record length=" + length
+                                + " (remaining=" + remaining + ", segment=" + path.getFileName()
+                                + ", position=" + recordOffset + ")");
+                    long effectiveMax = Math.min(Math.min(limitBytes, maxRecordBytes), commandRecordReadLimit);
+                    if (length > effectiveMax)
+                        throw new SpoolRecordLimitExceededException("plaintext spool record length=" + length
+                                + " exceeds read limit=" + effectiveMax + " (segment=" + path.getFileName()
+                                + ", position=" + recordOffset
+                                + "; raise sync.engine.replication-max-frame-bytes)");
                     long startOffset = input.readLong();
                     long endOffset = input.readLong();
                     int payload = length - 2 * Long.BYTES;
@@ -1198,9 +1227,16 @@ public final class EncryptedSpool implements AutoCloseable {
                     position = recordOffset + Integer.BYTES + length;
                     continue;
                 }
-                if (length < IV_BYTES + TAG_BYTES || length > limitBytes || length > maxRecordBytes
-                        || length > commandRecordReadLimit || length > remaining)
-                    throw new RespProtocolException("invalid encrypted spool record length");
+                if (length < IV_BYTES + TAG_BYTES || length > remaining)
+                    throw new RespProtocolException("invalid encrypted spool record length=" + length
+                            + " (remaining=" + remaining + ", segment=" + path.getFileName()
+                            + ", position=" + recordOffset + ")");
+                long effectiveMax = Math.min(Math.min(limitBytes, maxRecordBytes), commandRecordReadLimit);
+                if (length > effectiveMax)
+                    throw new SpoolRecordLimitExceededException("encrypted spool record length=" + length
+                            + " exceeds read limit=" + effectiveMax + " (segment=" + path.getFileName()
+                            + ", position=" + recordOffset
+                            + "; raise sync.engine.replication-max-frame-bytes)");
                 byte[] iv = input.readNBytes(IV_BYTES);
                 byte[] encrypted = input.readNBytes(length - IV_BYTES);
                 if (iv.length != IV_BYTES || encrypted.length != length - IV_BYTES)
@@ -1302,6 +1338,10 @@ public final class EncryptedSpool implements AutoCloseable {
                     whole[0] = recordOffset + Integer.BYTES + length;
                 }
             });
+        } catch (SpoolRecordLimitExceededException exceeded) {
+            // Complete on-disk record exceeding a lowered configured read limit must fail closed
+            // rather than be truncated as a torn tail (ADR-051).
+            throw exceeded;
         } catch (EOFException | RespProtocolException | SpoolAuthenticationException torn) {
             cut = whole[0];
         }
@@ -1357,6 +1397,122 @@ public final class EncryptedSpool implements AutoCloseable {
     private static final class SpoolAuthenticationException extends IOException {
         SpoolAuthenticationException(String message, Throwable cause) {
             super(message, cause);
+        }
+    }
+
+    /** Caps reads from an underlying stream to an exact byte length without copying into a buffer. */
+    private static final class LimitedInputStream extends InputStream {
+        private final InputStream delegate;
+        private int remaining;
+
+        LimitedInputStream(InputStream delegate, int limit) {
+            this.delegate = delegate;
+            this.remaining = limit;
+        }
+
+        int remaining() {
+            return remaining;
+        }
+
+        @Override
+        public int read() throws IOException {
+            if (remaining <= 0)
+                return -1;
+            int value = delegate.read();
+            if (value >= 0)
+                remaining--;
+            return value;
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            if (len == 0)
+                return 0;
+            if (remaining <= 0)
+                return -1;
+            int count = delegate.read(b, off, Math.min(len, remaining));
+            if (count > 0)
+                remaining -= count;
+            return count;
+        }
+    }
+
+    /**
+     * Streams plaintext bytes into an AES-GCM {@link Cipher} in chunks and writes ciphertext straight
+     * to {@code sink}, avoiding full-frame temporary plaintext and ciphertext arrays (ADR-051).
+     */
+    private static final class GcmEncryptingOutputStream extends OutputStream {
+        private final Cipher cipher;
+        private final OutputStream sink;
+        private final byte[] inBuf = new byte[CIPHER_STREAM_CHUNK_BYTES];
+        private byte[] outBuf;
+        private int inPos;
+
+        GcmEncryptingOutputStream(Cipher cipher, OutputStream sink) {
+            this.cipher = cipher;
+            this.sink = sink;
+            this.outBuf = new byte[cipher.getOutputSize(CIPHER_STREAM_CHUNK_BYTES)];
+        }
+
+        @Override
+        public void write(int b) throws IOException {
+            if (inPos == inBuf.length)
+                flushChunk();
+            inBuf[inPos++] = (byte) b;
+        }
+
+        @Override
+        public void write(byte[] b, int off, int len) throws IOException {
+            while (len > 0) {
+                if (inPos == 0 && len >= inBuf.length) {
+                    int step = Math.min(len, inBuf.length);
+                    encryptChunk(b, off, step);
+                    off += step;
+                    len -= step;
+                } else {
+                    int space = inBuf.length - inPos;
+                    int copy = Math.min(space, len);
+                    System.arraycopy(b, off, inBuf, inPos, copy);
+                    inPos += copy;
+                    off += copy;
+                    len -= copy;
+                    if (inPos == inBuf.length)
+                        flushChunk();
+                }
+            }
+        }
+
+        void finish() throws IOException {
+            if (inPos > 0)
+                flushChunk();
+            try {
+                int outNeeded = cipher.getOutputSize(0);
+                if (outBuf.length < outNeeded)
+                    outBuf = new byte[outNeeded];
+                int n = cipher.doFinal(outBuf, 0);
+                if (n > 0)
+                    sink.write(outBuf, 0, n);
+            } catch (GeneralSecurityException error) {
+                throw new IOException("cannot encrypt sync spool record", error);
+            }
+        }
+
+        private void flushChunk() throws IOException {
+            encryptChunk(inBuf, 0, inPos);
+            inPos = 0;
+        }
+
+        private void encryptChunk(byte[] src, int off, int len) throws IOException {
+            try {
+                int outNeeded = cipher.getOutputSize(len);
+                if (outBuf.length < outNeeded)
+                    outBuf = new byte[outNeeded];
+                int n = cipher.update(src, off, len, outBuf, 0);
+                if (n > 0)
+                    sink.write(outBuf, 0, n);
+            } catch (GeneralSecurityException error) {
+                throw new IOException("cannot encrypt sync spool record", error);
+            }
         }
     }
 

@@ -127,6 +127,49 @@ class StandaloneSyncTaskRunnerFactoryTest {
         }
     }
 
+    @Test
+    void validatesReplicationLimitsBoundariesAndInjectsThemIntoBothRunners() {
+        ReplicationLimits defaults = ReplicationLimits.defaults();
+        assertEquals(128 * 1024 * 1024, defaults.maxFrameBytes());
+        assertEquals(1_048_576, defaults.maxArguments());
+        assertEquals(100_000, defaults.transactionMaxCommands());
+        assertEquals(128L * 1024 * 1024, defaults.transactionMaxBytes());
+        assertEquals(4L * 1024 * 1024, defaults.incrementalBatchMaxBytes());
+        assertEquals(128L * 1024 * 1024 + 56, defaults.spoolRecordReadLimitBytes());
+
+        assertThrows(IllegalArgumentException.class, () -> new ReplicationLimits(1023, 100, 100, 1024, 1024));
+        assertThrows(IllegalArgumentException.class,
+                () -> new ReplicationLimits(512 * 1024 * 1024 + 1, 100, 100, 1024, 1024));
+        assertThrows(IllegalArgumentException.class, () -> new ReplicationLimits(1024, 15, 100, 1024, 1024));
+        assertThrows(IllegalArgumentException.class, () -> new ReplicationLimits(1024, 10_000_001, 100, 1024, 1024));
+        assertThrows(IllegalArgumentException.class, () -> new ReplicationLimits(1024, 100, 0, 1024, 1024));
+        assertThrows(IllegalArgumentException.class, () -> new ReplicationLimits(1024, 100, 1_000_001, 1024, 1024));
+        assertThrows(IllegalArgumentException.class, () -> new ReplicationLimits(1024, 100, 100, 1023, 1024));
+        assertThrows(IllegalArgumentException.class,
+                () -> new ReplicationLimits(1024, 100, 100, 512L * 1024 * 1024 + 1, 1024));
+        assertThrows(IllegalArgumentException.class, () -> new ReplicationLimits(1024, 100, 100, 1024, 1023));
+        assertThrows(IllegalArgumentException.class,
+                () -> new ReplicationLimits(1024, 100, 100, 1024, 512L * 1024 * 1024 + 1));
+
+        ReplicationLimits custom = new ReplicationLimits(64 * 1024 * 1024, 200_000, 50_000, 32L * 1024 * 1024,
+                2L * 1024 * 1024);
+        var config = new ReplicationLimitsConfig(custom.maxFrameBytes(), custom.maxArguments(),
+                custom.transactionMaxCommands(), custom.transactionMaxBytes(), custom.incrementalBatchMaxBytes(),
+                16L * 1024 * 1024);
+        assertEquals(custom, config.limits());
+
+        for (WorkerClusterMode mode : List.of(WorkerClusterMode.CLUSTER, WorkerClusterMode.STANDALONE)) {
+            var factory = new StandaloneSyncTaskRunnerFactory(profiles(mode, WorkerClusterMode.STANDALONE), null, null,
+                    null, new RedisDataEndpointResolver(1000), new com.fasterxml.jackson.databind.ObjectMapper(),
+                    new io.micrometer.core.instrument.simple.SimpleMeterRegistry(), Path.of("data"), 1024, 200,
+                    1048576L, 1000, 300000, 4, 10, 1, 100, 4 * 1024 * 1024L, 64 * 1024 * 1024L,
+                    new SplitKeySettingsConfig(0, 0, 128, 4 * 1024 * 1024L, 0, 0, "FAIL", 5000), config, 2000, 1000);
+            SyncTaskRunner runner = factory.create(task(), false);
+            assertEquals(custom,
+                    org.springframework.test.util.ReflectionTestUtils.getField(runner, "replicationLimits"));
+        }
+    }
+
     private static StandaloneSyncTaskRunnerFactory factory(int concurrency, int queueCapacity,
             int pipelineSize) {
         return factory(null, concurrency, queueCapacity, pipelineSize, 100);

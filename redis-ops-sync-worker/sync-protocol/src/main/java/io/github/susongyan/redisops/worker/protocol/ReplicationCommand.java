@@ -1,8 +1,13 @@
 package io.github.susongyan.redisops.worker.protocol;
 
+import java.io.IOException;
+import java.io.OutputStream;
 import java.util.List;
+import java.util.zip.CRC32;
 
 public record ReplicationCommand(String name, List<byte[]> arguments, long startOffset, long endOffset) {
+    static final byte[] CRLF = {'\r', '\n'};
+
     public ReplicationCommand {
         name = name.toUpperCase(java.util.Locale.ROOT);
         arguments = arguments.stream().map(byte[]::clone).toList();
@@ -11,12 +16,42 @@ public record ReplicationCommand(String name, List<byte[]> arguments, long start
     public List<byte[]> arguments() {
         return arguments.stream().map(byte[]::clone).toList();
     }
+    /** Read-only internal view for protocol-package planners; callers must never mutate any array. */
+    List<byte[]> rawArguments() {
+        return arguments;
+    }
     /** RESP wire size without creating argument copies or an encoded buffer. */
     public long encodedBytes() {
-        long size = 3L + Integer.toString(arguments.size()).length();
+        long size = 3L + asciiDigits(arguments.size());
         for (byte[] argument : arguments)
-            size += 5L + Integer.toString(argument.length).length() + argument.length;
+            size += 5L + asciiDigits(argument.length) + argument.length;
         return size;
+    }
+    /** Streams the RESP2 array encoding directly to {@code out} without cloning arguments. */
+    public void writeResp(OutputStream out) throws IOException {
+        byte[] header = new byte[16];
+        int length = formatHeader((byte) '*', arguments.size(), header);
+        out.write(header, 0, length);
+        for (byte[] argument : arguments) {
+            length = formatHeader((byte) '$', argument.length, header);
+            out.write(header, 0, length);
+            out.write(argument);
+            out.write(CRLF);
+        }
+    }
+    /** Computes the CRC32 of the RESP2 wire encoding without allocating an intermediate frame buffer. */
+    public long respCrc32() {
+        CRC32 crc = new CRC32();
+        byte[] header = new byte[16];
+        int length = formatHeader((byte) '*', arguments.size(), header);
+        crc.update(header, 0, length);
+        for (byte[] argument : arguments) {
+            length = formatHeader((byte) '$', argument.length, header);
+            crc.update(header, 0, length);
+            crc.update(argument, 0, argument.length);
+            crc.update(CRLF, 0, CRLF.length);
+        }
+        return crc.getValue();
     }
     public int argumentCount() {
         return arguments.size();
@@ -29,5 +64,35 @@ public record ReplicationCommand(String name, List<byte[]> arguments, long start
     public String argumentCountLabel() {
         int count = arguments.size() - 1;
         return " (" + Math.max(count, 0) + (count == 1 ? " argument)" : " arguments)");
+    }
+
+    static int asciiDigits(int value) {
+        int digits = 1;
+        for (int v = value; v >= 10; v /= 10)
+            digits++;
+        return digits;
+    }
+
+    static int formatHeader(byte prefix, int value, byte[] buf) {
+        buf[0] = prefix;
+        int pos = 1;
+        if (value == 0) {
+            buf[pos++] = '0';
+        } else {
+            int start = pos;
+            int v = value;
+            while (v > 0) {
+                buf[pos++] = (byte) ('0' + (v % 10));
+                v /= 10;
+            }
+            for (int left = start, right = pos - 1; left < right; left++, right--) {
+                byte tmp = buf[left];
+                buf[left] = buf[right];
+                buf[right] = tmp;
+            }
+        }
+        buf[pos++] = '\r';
+        buf[pos++] = '\n';
+        return pos;
     }
 }

@@ -97,6 +97,19 @@ sync:
     # replication stream). A task row's incremental_apply_pipeline_size, set by the platform when the
     # task is created or its limits are updated, overrides it; the task row is re-read on every batch.
     incremental-apply-pipeline-size: ${SYNC_ENGINE_INCREMENTAL_APPLY_PIPELINE_SIZE:1000}
+    # Byte cap for one ordinary incremental batch across live queue, overflow replay, and recovery
+    # replay (ADR-051; aligns with full-apply-transaction-max-bytes). A single oversized command
+    # passes alone without starving the channel.
+    incremental-apply-batch-max-bytes: ${SYNC_ENGINE_INCREMENTAL_APPLY_BATCH_MAX_BYTES:4194304}
+    # Per-command incremental RESP frame ceilings, enforced uniformly across v1/v2/v3 policies and
+    # spool replay (ADR-051). The spool per-record read limit is derived automatically as
+    # replication-max-frame-bytes + 56 bytes so read and replay never drift. When raising above
+    # 128 MiB (up to 512 MiB), size worker JVM heap (-Xmx) proportionally (at least ~3x per active task).
+    replication-max-frame-bytes: ${SYNC_ENGINE_REPLICATION_MAX_FRAME_BYTES:134217728}
+    replication-max-arguments: ${SYNC_ENGINE_REPLICATION_MAX_ARGUMENTS:1048576}
+    # Source MULTI...EXEC transaction assembly ceilings (ADR-051), decoupled from single-frame size.
+    transaction-max-commands: ${SYNC_ENGINE_TRANSACTION_MAX_COMMANDS:100000}
+    transaction-max-bytes: ${SYNC_ENGINE_TRANSACTION_MAX_BYTES:134217728}
     full-apply-transaction-max-bytes: ${SYNC_ENGINE_FULL_APPLY_TRANSACTION_MAX_BYTES:4194304}
     # Byte budget of the full-apply queue (in addition to its item count): submits block once the
     # queued encoded bytes reach this limit, so one huge key cannot pile up behind more of them.

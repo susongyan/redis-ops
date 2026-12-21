@@ -53,6 +53,9 @@ public final class SourceReplicationSession implements AutoCloseable {
     private volatile int readTimeoutMillis;
     /** Whether the next command read is the first behind a diskless RDB on this link. */
     private boolean behindDisklessRdb;
+    /** Bounded frame limits applied uniformly across every command policy (ADR-051). */
+    private volatile int maxFrameBytes = ReplicationCommandReader.DEFAULT_MAX_FRAME_BYTES;
+    private volatile int maxArguments = ReplicationCommandReader.DEFAULT_MAX_ARGUMENTS;
 
     public SourceReplicationSession(WorkerRedisConnectionProfile profile, Duration connectTimeout) throws IOException {
         this(profile, RedisEndpoint.parse(profile.seedEndpoints().get(0)), connectTimeout);
@@ -128,13 +131,23 @@ public final class SourceReplicationSession implements AutoCloseable {
         return bytes;
     }
 
+    /** Configures the per-frame RESP limits enforced once the command stream starts (ADR-051). */
+    public void configureFrameLimits(int maxFrameBytes, int maxArguments) {
+        if (maxFrameBytes < 1 || maxFrameBytes > ReplicationCommandReader.HARD_MAX_FRAME_BYTES
+                || maxArguments < 1 || maxArguments > ReplicationCommandReader.HARD_MAX_ARGUMENTS)
+            throw new IllegalArgumentException("INVALID_REPLICATION_READ_LIMIT");
+        this.maxFrameBytes = maxFrameBytes;
+        this.maxArguments = maxArguments;
+    }
+
     public void continueCommands(long initialOffset) {
         startCommands(initialOffset);
     }
 
     private void startCommands(long initialOffset) {
         CountingInputStream counting = new CountingInputStream(input);
-        commands = new ReplicationCommandReader(new RespCodec(counting, output), counting, initialOffset);
+        commands = new ReplicationCommandReader(new RespCodec(counting, output), counting, initialOffset,
+                maxFrameBytes, maxArguments);
         streamBaseOffset = initialOffset;
     }
 
@@ -201,7 +214,7 @@ public final class SourceReplicationSession implements AutoCloseable {
 
     private ReplicationCommand readOnce(boolean bounded) throws IOException {
         try {
-            return bounded ? commands.readBounded() : commands.read();
+            return commands.read();
         } catch (SocketTimeoutException idle) {
             // An idle link still has to be acknowledged: the master drops replicas whose last
             // REPLCONF ACK is older than repl-timeout, and without replication traffic this

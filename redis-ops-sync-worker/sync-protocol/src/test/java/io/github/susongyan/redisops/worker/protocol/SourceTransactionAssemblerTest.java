@@ -74,6 +74,60 @@ class SourceTransactionAssemblerTest {
         assertEquals(15, command(1, "MULTI").encodedBytes());
         assertEquals(27, command(1, "SET", "a", "b").encodedBytes());
     }
+
+    @Test
+    void defaultAssemblerAdmitsOver10kCommandsAndOver16MiBAndEnforcesHardLimits() {
+        var countAssembler = new SourceTransactionAssembler();
+        long offset = 0;
+        countAssembler.accept(command(++offset, "MULTI"));
+        for (int i = 0; i < 12_000; i++)
+            countAssembler.accept(command(++offset, "INCR", "k"));
+        var countUnit = countAssembler.accept(command(++offset, "EXEC")).orElseThrow();
+        assertEquals(12_000, countUnit.commands().size());
+
+        var bytesAssembler = new SourceTransactionAssembler();
+        bytesAssembler.accept(command(1, "MULTI"));
+        byte[] big = new byte[20 * 1024 * 1024];
+        bytesAssembler.accept(new ReplicationCommand("SET",
+                java.util.List.of("SET".getBytes(StandardCharsets.US_ASCII), "k".getBytes(StandardCharsets.US_ASCII),
+                        big),
+                2, 2 + big.length));
+        var bytesUnit = bytesAssembler.accept(command(3 + big.length, "EXEC")).orElseThrow();
+        assertEquals(1, bytesUnit.commands().size());
+
+        assertDoesNotThrow(() -> new SourceTransactionAssembler(SourceTransactionAssembler.HARD_MAX_COMMANDS,
+                SourceTransactionAssembler.HARD_MAX_BYTES));
+        assertEquals("INVALID_TRANSACTION_LIMIT", assertThrows(IllegalArgumentException.class,
+                () -> new SourceTransactionAssembler(SourceTransactionAssembler.HARD_MAX_COMMANDS + 1, 1024))
+                .getMessage());
+        assertEquals("INVALID_TRANSACTION_LIMIT", assertThrows(IllegalArgumentException.class,
+                () -> new SourceTransactionAssembler(10, SourceTransactionAssembler.HARD_MAX_BYTES + 1))
+                .getMessage());
+    }
+
+    @Test
+    void assemblyExceptionKeepsMachineCodeAndCarriesSafeDiagnosticsAndBatcherHonorsCustomLimits() {
+        var assembler = new SourceTransactionAssembler(2, 100);
+        assembler.accept(command(10, "MULTI"));
+        assembler.accept(command(20, "SET", "secret-key-1", "secret-val-1"));
+        var ex = assertThrows(SourceTransactionAssembler.AssemblyException.class,
+                () -> assembler.accept(command(30, "HSET", "secret-key-2", "secret-field", "a".repeat(80))));
+        assertEquals("BLOCKED_TRANSACTION_LIMIT", ex.getMessage());
+        assertEquals("BLOCKED_TRANSACTION_LIMIT", ex.reason());
+        assertTrue(ex.detail().contains("command=HSET"), ex.detail());
+        assertTrue(ex.detail().contains("bufferedCommands=1"), ex.detail());
+        assertTrue(ex.detail().contains("transactionMaxBytes=100"), ex.detail());
+        assertTrue(ex.detail().contains("offset=30"), ex.detail());
+        assertFalse(ex.detail().contains("secret-"), ex.detail());
+
+        var batcher = new SourceExecutionBatcher(2, 1024);
+        var batchError = assertThrows(SourceTransactionAssembler.AssemblyException.class,
+                () -> batcher.accept(java.util.List.of(command(1, "MULTI"), command(2, "INCR", "a"),
+                        command(3, "INCR", "b"), command(4, "INCR", "c"), command(5, "EXEC")), 0));
+        assertEquals("BLOCKED_TRANSACTION_LIMIT", batchError.reason());
+        assertTrue(batchError.detail().contains("transactionMaxCommands=2"), batchError.detail());
+    }
+
     private ReplicationCommand command(long offset, String... args) {
         return new ReplicationCommand(args[0],
                 Arrays.stream(args).map(a -> a.getBytes(StandardCharsets.UTF_8)).toList(),

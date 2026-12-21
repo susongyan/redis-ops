@@ -93,6 +93,78 @@ class StandaloneTransactionExecutionTest {
             verify(fixture.target, times(3)).writeCursor(any(), any());
         }
     }
+
+    @Test
+    void ordinaryBatchSubBatchesByExpandedCountAndBytesWhilePreservingSelectDatabase() throws Exception {
+        try (var fixture = new Fixture()) {
+            var filter = new KeyFilter(List.of("biz:*"), List.of());
+            var splitPolicy = new SyncCommandPolicy(true, true, Set.of(), "v3");
+            ReflectionTestUtils.setField(fixture.runner, "planner", new CommandPlanner(filter, false, splitPolicy));
+            fixture.runner.configureReplicationLimits(new ReplicationLimits(128 * 1024 * 1024, 1_048_576, 100_000,
+                    128L * 1024 * 1024, 1024L));
+            when(fixture.task.incrementalApplyPipelineSize()).thenReturn(100);
+
+            String medium = "m".repeat(450);
+            String huge = "h".repeat(2000);
+            fixture.apply(
+                    command(1, "SET", "biz:a", medium),
+                    command(2, "SET", "biz:b", medium),
+                    command(3, "SELECT", "1"),
+                    command(4, "SET", "biz:db1", medium),
+                    command(5, "SELECT", "0"),
+                    command(6, "SET", "biz:c", medium),
+                    command(7, "SET", "biz:big", huge),
+                    command(8, "SELECT", "2"),
+                    command(9, "SET", "biz:db2", "ignored"));
+            // DB 2 stays active across calls until another SELECT switches back to sourceDb (0).
+            fixture.apply(command(10, "SET", "biz:still-db2", "ignored"));
+
+            // Switch back to DB 0 and exercise expanded-count sub-batching (1025-key DEL -> 3 SAFE_SPLIT chunks >
+            // maxCommands=2).
+            fixture.runner.configureReplicationLimits(new ReplicationLimits(128 * 1024 * 1024, 1_048_576, 100_000,
+                    128L * 1024 * 1024, 64L * 1024 * 1024));
+            when(fixture.task.incrementalApplyPipelineSize()).thenReturn(2);
+            List<byte[]> delArgs = new ArrayList<>(1026);
+            delArgs.add("DEL".getBytes(StandardCharsets.UTF_8));
+            for (int i = 0; i < 1025; i++)
+                delArgs.add(("biz:d" + i).getBytes(StandardCharsets.UTF_8));
+            fixture.apply(
+                    command(11, "SELECT", "0"),
+                    command(12, "SET", "biz:pre", "1"),
+                    new ReplicationCommand("DEL", delArgs, 13, 13),
+                    command(14, "SET", "biz:post", "2"));
+
+            @SuppressWarnings("unchecked")
+            ArgumentCaptor<List<CommandPlan.PlannedCommand>> batches = ArgumentCaptor.forClass(List.class);
+            var checkpoints = ArgumentCaptor.forClass(TargetCheckpoint.class);
+            verify(fixture.target, times(6)).applyMulti(batches.capture(), any(), any());
+            verify(fixture.target, times(6)).writeCursor(checkpoints.capture(), any());
+
+            assertEquals(List.of(2, 1, 1, 1, 3, 1),
+                    batches.getAllValues().stream().map(List::size).toList());
+            assertEquals(List.of(5L, 6L, 7L, 12L, 13L, 14L),
+                    checkpoints.getAllValues().stream().map(TargetCheckpoint::appliedOffset).toList());
+            assertTrue(checkpoints.getAllValues().stream().allMatch(c -> c.sourceDatabase() == 0));
+        }
+    }
+
+    @Test
+    void transactionLimitAssemblyExceptionMapsToBlockedReasonWithSafeDetail() throws Exception {
+        try (var fixture = new Fixture()) {
+            ReflectionTestUtils.setField(fixture.runner, "transactionBatcher", new SourceExecutionBatcher(10, 120));
+            var blocked = assertThrows(SyncBlockedException.class, () -> fixture.apply(
+                    command(1, "MULTI"),
+                    command(2, "SET", "biz:secret-key", "secret-val-" + "x".repeat(120)),
+                    command(3, "EXEC")));
+            assertEquals("BLOCKED_TRANSACTION_LIMIT", blocked.reason());
+            assertTrue(blocked.getMessage().contains("command=SET"), blocked.getMessage());
+            assertTrue(blocked.getMessage().contains("transactionMaxBytes=120"), blocked.getMessage());
+            assertTrue(blocked.getMessage().contains("offset=2"), blocked.getMessage());
+            assertFalse(blocked.getMessage().contains("secret-key"), blocked.getMessage());
+            assertFalse(blocked.getMessage().contains("secret-val"), blocked.getMessage());
+            verifyNoInteractions(fixture.target);
+        }
+    }
     private ReplicationCommand[] ordinaryCommands(int count) {
         ReplicationCommand[] commands = new ReplicationCommand[count];
         for (int i = 0; i < count; i++)

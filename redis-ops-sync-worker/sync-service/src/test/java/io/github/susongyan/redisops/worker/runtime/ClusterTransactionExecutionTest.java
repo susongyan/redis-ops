@@ -62,6 +62,84 @@ class ClusterTransactionExecutionTest {
             verifyNoInteractions(fixture.target);
         }
     }
+
+    @Test
+    void ordinaryBatchSubBatchesByExpandedCountAndBytesWhilePreservingSelectDatabase(@TempDir Path directory)
+            throws Exception {
+        ReplicationLimits byteTight = new ReplicationLimits(128 * 1024 * 1024, 1_048_576, 100_000,
+                128L * 1024 * 1024, 1024L);
+        try (var fixture = new Fixture(directory, byteTight, 100)) {
+            String medium = "m".repeat(450);
+            String huge = "h".repeat(2000);
+            fixture.apply(
+                    command(1, "SET", "{s}:a", medium),
+                    command(2, "SET", "{s}:b", medium),
+                    command(3, "SELECT", "1"),
+                    command(4, "SET", "{s}:db1", medium),
+                    command(5, "SELECT", "0"),
+                    command(6, "SET", "{s}:c", medium),
+                    command(7, "SET", "{s}:big", huge),
+                    command(8, "SELECT", "2"),
+                    command(9, "SET", "{s}:db2", "ignored"));
+            assertEquals(2, ((Integer) ReflectionTestUtils.getField(fixture.channel, "sourceDatabase")).intValue());
+            fixture.apply(command(10, "SET", "{s}:still-db2", "ignored"));
+
+            // Now widen batch bytes and exercise expanded-count sub-batching with a 4-slot DEL (> maxCommands=3).
+            fixture.runner.configureReplicationLimits(new ReplicationLimits(128 * 1024 * 1024, 1_048_576, 100_000,
+                    128L * 1024 * 1024, 64L * 1024 * 1024));
+            when(fixture.task.incrementalApplyPipelineSize()).thenReturn(3);
+            List<String> distinctSlotKeys = distinctSlotKeys(4);
+            fixture.apply(
+                    command(11, "SELECT", "0"),
+                    command(12, "SET", "{s}:pre", "1"),
+                    command(13, "DEL", distinctSlotKeys.get(0), distinctSlotKeys.get(1), distinctSlotKeys.get(2),
+                            distinctSlotKeys.get(3)),
+                    command(14, "SET", "{s}:post", "2"));
+
+            @SuppressWarnings("unchecked")
+            ArgumentCaptor<List<CommandPlan.PlannedCommand>> batches = ArgumentCaptor.forClass(List.class);
+            var checkpoints = ArgumentCaptor.forClass(TargetCheckpoint.class);
+            verify(fixture.target, times(6)).apply(batches.capture(), checkpoints.capture(), any(), any());
+
+            assertEquals(List.of(2, 1, 1, 1, 4, 1),
+                    batches.getAllValues().stream().map(List::size).toList());
+            assertEquals(List.of(5L, 6L, 7L, 12L, 13L, 14L),
+                    checkpoints.getAllValues().stream().map(TargetCheckpoint::appliedOffset).toList());
+            assertTrue(checkpoints.getAllValues().stream().allMatch(c -> c.sourceDatabase() == 0));
+        }
+    }
+
+    @Test
+    void transactionLimitAssemblyExceptionMapsToBlockedReasonWithSafeDetail(@TempDir Path directory) throws Exception {
+        ReplicationLimits strictTxn = new ReplicationLimits(128 * 1024 * 1024, 1_048_576, 2, 1024L,
+                4L * 1024 * 1024);
+        try (var fixture = new Fixture(directory, strictTxn, 100)) {
+            var blocked = assertThrows(SyncBlockedException.class, () -> fixture.apply(
+                    command(1, "MULTI"),
+                    command(2, "INCR", "{biz}:secret1"),
+                    command(3, "INCR", "{biz}:secret2"),
+                    command(4, "INCR", "{biz}:secret3"),
+                    command(5, "EXEC")));
+            assertEquals("BLOCKED_TRANSACTION_LIMIT", blocked.reason());
+            assertTrue(blocked.getMessage().contains("command=INCR"), blocked.getMessage());
+            assertTrue(blocked.getMessage().contains("transactionMaxCommands=2"), blocked.getMessage());
+            assertTrue(blocked.getMessage().contains("offset=4"), blocked.getMessage());
+            assertFalse(blocked.getMessage().contains("secret"), blocked.getMessage());
+            verifyNoInteractions(fixture.target);
+        }
+    }
+
+    private static List<String> distinctSlotKeys(int count) {
+        List<String> keys = new ArrayList<>(count);
+        Set<Integer> slots = new HashSet<>();
+        for (int i = 0; keys.size() < count; i++) {
+            String key = "k:" + i;
+            if (slots.add(RedisSlot.of(key)))
+                keys.add(key);
+        }
+        return keys;
+    }
+
     private ReplicationCommand command(long offset, String... args) {
         return new ReplicationCommand(args[0],
                 Arrays.stream(args).map(s -> s.getBytes(StandardCharsets.UTF_8)).toList(), offset, offset);
@@ -70,20 +148,26 @@ class ClusterTransactionExecutionTest {
         final ClusterTargetRouter target = mock(ClusterTargetRouter.class,
                 withSettings().mockMaker("mock-maker-inline"));
         final EncryptedSpool spool = mock(EncryptedSpool.class, withSettings().mockMaker("mock-maker-inline"));
+        final WorkerSyncTask task = mock(WorkerSyncTask.class, withSettings().mockMaker("mock-maker-inline"));
+        final ClusterSyncTaskRunner runner;
         final Object channel;
         Fixture(Path directory) throws Exception {
-            var task = mock(WorkerSyncTask.class, withSettings().mockMaker("mock-maker-inline"));
+            this(directory, ReplicationLimits.defaults(), 100);
+        }
+        Fixture(Path directory, ReplicationLimits replicationLimits, int incrementalBatchSize) throws Exception {
             when(task.id()).thenReturn(17L);
             when(task.fullSyncEpoch()).thenReturn("test-epoch");
             when(task.commandPolicyJson()).thenReturn("{\"policyVersion\":\"v3\",\"allowSafeSplit\":true}");
+            when(task.incrementalApplyPipelineSize()).thenReturn(incrementalBatchSize);
             var keys = mock(SpoolKeyProvider.class);
             when(keys.taskKey(17)).thenReturn(new byte[32]);
             when(keys.encryption()).thenReturn(SpoolEncryption.AES_GCM);
-            var runner = new ClusterSyncTaskRunner(task, false, null, mock(WorkerSyncExecutionPort.class),
+            runner = new ClusterSyncTaskRunner(task, false, null, mock(WorkerSyncExecutionPort.class),
                     mock(SyncRunnerStateReporter.class), keys, null, new ObjectMapper(), directory, 1024,
                     Duration.ofSeconds(1), Duration.ofSeconds(10), 1, 1, 1, 100, 1024, 64 * 1024 * 1024L, Duration.ZERO,
                     Duration.ofSeconds(1), new SplitKeySettings(0, 64 * 1024, 128, 0, false),
                     new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
+            runner.configureReplicationLimits(replicationLimits);
             var profile = new WorkerRedisConnectionProfile(1, WorkerClusterMode.CLUSTER, List.of("127.0.0.1:6379"),
                     null, null, "NONE", null);
             ReflectionTestUtils.setField(runner, "sourceProfile", profile);

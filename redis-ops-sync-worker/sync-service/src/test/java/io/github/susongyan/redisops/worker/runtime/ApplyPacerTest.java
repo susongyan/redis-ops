@@ -163,6 +163,64 @@ class ApplyPacerTest {
         assertEquals(0, ApplyPacer.encodedBytes(List.of()));
     }
 
+    @Test
+    void abortableAcquireSlicesLongWaitAndAbortsWithoutClaimingNewDebt() {
+        Clock clock = new Clock();
+        // Batch 1: 128 MiB at 1 MiB/s -> schedules 128 seconds of debt.
+        assertTrue(clock.pacer.acquire(1, 128 * MIB, OFF, MIB, () -> false));
+        // Batch 2: abort turns true after the very first 200ms slice.
+        AtomicBoolean abort = new AtomicBoolean(false);
+        ApplyPacer slicedPacer = new ApplyPacer(clock.now::get, wait -> {
+            clock.waits.add(wait);
+            clock.now.addAndGet(wait);
+            abort.set(true);
+        });
+        assertTrue(slicedPacer.acquire(1, 128 * MIB, OFF, MIB, () -> false));
+        assertFalse(slicedPacer.acquire(1, 1024, OFF, MIB, abort::get));
+        // Parked for exactly one slice (200ms), never the full 128 seconds.
+        assertEquals(List.of(ApplyPacer.MAX_PARK_SLICE_NANOS), clock.waits);
+    }
+
+    @Test
+    void limitsUpdatedShortensAndUnblocksInFlightLongWaitWithinOneSlice() throws Exception {
+        // Fake clock test: relaxing 1 MiB/s -> 128 MiB/s trims 128s debt down to 1s; disabling unblocks immediately.
+        AtomicLong now = new AtomicLong(10_000_000_000L);
+        List<Long> waits = new ArrayList<>();
+        ApplyPacer[] holder = new ApplyPacer[1];
+        holder[0] = new ApplyPacer(now::get, wait -> {
+            waits.add(wait);
+            now.addAndGet(wait);
+            if (waits.size() == 1)
+                // Operator raises bandwidth from 1 MiB/s to 256 MiB/s (0.5s slice -> 300ms remaining after 200ms).
+                holder[0].limitsUpdated(OFF, 256 * MIB);
+        });
+        assertTrue(holder[0].acquire(1, 128 * MIB, OFF, MIB, () -> false));
+        assertTrue(holder[0].acquire(1, 1024, OFF, MIB, () -> false));
+        assertEquals(List.of(200 * MILLI, 200 * MILLI, 100 * MILLI), waits);
+
+        // Live wall-clock test: disabling the limit wakes a thread stuck on a 128s wait within one slice.
+        ApplyPacer live = new ApplyPacer();
+        assertTrue(live.acquire(1, 128 * MIB, OFF, MIB, () -> false));
+        CountDownLatch started = new CountDownLatch(1);
+        AtomicBoolean acquired = new AtomicBoolean(false);
+        AtomicLong waitedNanos = new AtomicLong();
+        Thread applier = new Thread(() -> {
+            started.countDown();
+            long begin = System.nanoTime();
+            acquired.set(live.acquire(1, 1024, OFF, MIB, () -> false));
+            waitedNanos.set(System.nanoTime() - begin);
+        });
+        applier.start();
+        assertTrue(started.await(5, TimeUnit.SECONDS));
+        Thread.sleep(50);
+        live.limitsUpdated(OFF, OFF);
+        applier.join(TimeUnit.SECONDS.toMillis(5));
+        assertFalse(applier.isAlive());
+        assertTrue(acquired.get());
+        assertTrue(waitedNanos.get() < TimeUnit.MILLISECONDS.toNanos(600),
+                "expected wake-up within one 200ms slice, waited " + waitedNanos.get() / 1_000_000 + "ms");
+    }
+
     private static ReplicationCommand command(long startOffset, long endOffset) {
         return new ReplicationCommand("SET",
                 List.of("key".getBytes(StandardCharsets.US_ASCII), "value".getBytes(StandardCharsets.US_ASCII)),

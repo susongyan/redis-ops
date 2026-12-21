@@ -21,6 +21,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.*;
@@ -91,6 +92,8 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     /** When the spool makes an appended record durable (ADR-048 §2); the factory sets it before prepare(). */
     private long fsyncIntervalMillis = EncryptedSpool.DEFAULT_FSYNC_INTERVAL_MILLIS;
     private long fsyncBatchBytes = EncryptedSpool.DEFAULT_FSYNC_BATCH_BYTES;
+    /** Incremental frame, argument, transaction, and batch size ceilings (ADR-051); set before prepare(). */
+    private ReplicationLimits replicationLimits = ReplicationLimits.defaults();
     private volatile SourceReplicationSession source;
     private volatile RedisEndpoint sourceEndpoint;
     private volatile RedisEndpoint targetEndpoint;
@@ -194,7 +197,8 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             planner = new CommandPlanner(filter, false, commandPolicy(), originalTask.sourceDb(),
                     dialect.targetSupportsFunctions());
             if (commandPolicy().supportsTransactions()) {
-                transactionBatcher = new SourceExecutionBatcher();
+                transactionBatcher = new SourceExecutionBatcher(replicationLimits.transactionMaxCommands(),
+                        replicationLimits.transactionMaxBytes());
                 transactionPlanner = new SourceTransactionPlanner(filter, false, commandPolicy(),
                         originalTask.sourceDb());
             }
@@ -385,6 +389,15 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     @Override
     public void updateLimits(WorkerSyncTask task) {
         limits = task;
+        applyPacer.limitsUpdated(task.rateLimitOps(), task.bandwidthLimitBytesPerSecond());
+    }
+
+    /**
+     * Per-frame, transaction, and incremental batch size ceilings (ADR-051). To be called before
+     * {@link #prepare()}; the defaults are {@link ReplicationLimits#defaults()}.
+     */
+    public void configureReplicationLimits(ReplicationLimits replicationLimits) {
+        this.replicationLimits = Objects.requireNonNull(replicationLimits, "replication limits are required");
     }
 
     /**
@@ -613,7 +626,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                         && (transactionBatcher == null || !transactionBatcher.hasOpenTransaction()))
                     return;
                 // Checked here, the last wait being over: the inbox never waits for the applier.
-                ReplicationCommand command = currentSource.readCommand(transactionBatcher != null);
+                ReplicationCommand command = currentSource.readCommand();
                 leaseGuard.assertValid();
                 inbox.publish(command);
                 currentSource.acknowledge(command.endOffset());
@@ -662,12 +675,13 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         live = true;
         leaseGuard.assertValid();
         int batchSize = incrementalBatchSize();
+        long batchMaxBytes = replicationLimits.incrementalBatchMaxBytes();
         var batch = new java.util.ArrayList<ReplicationCommand>(batchSize);
         long[] batchBytes = {0};
-        spool.forEachCommandAfter(appliedOffset.get(), transactionBatcher == null ? Long.MAX_VALUE : 32L * 1024 * 1024,
+        spool.forEachCommandAfter(appliedOffset.get(),
                 command -> {
                     // The byte cap stays: a spool batch is not bounded by the live queue's budget.
-                    if (!batch.isEmpty() && batchBytes[0] + command.encodedBytes() > 1024 * 1024) {
+                    if (!batch.isEmpty() && batchBytes[0] + command.encodedBytes() > batchMaxBytes) {
                         applyBatchWhenAllowed(batch);
                         batch.clear();
                         batchBytes[0] = 0;
@@ -723,43 +737,44 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     private void applyBatchWhenAllowed(List<ReplicationCommand> commands) throws IOException {
         // A pause that lands while a batch is in hand, or between taking a batch and asking for the
         // permission, keeps the applier here until the resume: an idle poll can still return a
-        // command for a moment after the pause. It takes the same turns as the apply loop meanwhile.
+        // command for a moment after the pause. Pacing runs outside activeApplies (ADR-051) so a
+        // large command under a low bandwidth limit never holds pause() or shutdown drain().
         while (paused.get() && !cancelled.get() && !stoppedByFailure.get())
             pausedTurn();
-        waitForApplyPermission();
-        try {
-            applyBatch(commands);
-        } finally {
-            targetApplyFinished();
-        }
+        applyBatch(commands, true);
     }
 
+    /** Un-gated entry kept for reflection unit tests that invoke applyBatch without a live lease. */
     private void applyBatch(List<ReplicationCommand> commands) throws IOException {
+        applyBatch(commands, false);
+    }
+
+    private void applyBatch(List<ReplicationCommand> commands, boolean gated) throws IOException {
         if (transactionBatcher == null) {
-            applyOrdinaryBatch(commands);
+            applyOrdinaryBatch(commands, gated);
             return;
         }
         final List<SourceTransactionAssembler.Unit> units;
         try {
             units = transactionBatcher.accept(commands, appliedOffset.get(), incrementalBatchSize());
+        } catch (SourceTransactionAssembler.AssemblyException invalid) {
+            throw new SyncBlockedException(invalid.reason(), invalid.detail());
         } catch (IllegalStateException invalid) {
             throw new SyncBlockedException(invalid.getMessage(), "source transaction cannot be assembled");
         }
         for (var unit : units) {
             if (!unit.transaction()) {
-                applyOrdinaryBatch(unit.commands());
+                applyOrdinaryBatch(unit.commands(), gated);
                 continue;
             }
             var result = transactionPlanner.plan(unit, sourceDatabase);
             if (result.plan().disposition() == CommandPlan.Disposition.BLOCK)
                 throw new SyncBlockedException(result.plan().reason(), "source transaction cannot be applied");
             CommandPlan plan = TargetEncodingResolver.rewriteForTarget(dialectRewriter, result.plan());
-            applyPacer.acquire(unit.commands().size(), ApplyPacer.encodedBytes(unit.commands()),
-                    limits.rateLimitOps(), limits.bandwidthLimitBytesPerSecond());
-            sourceDatabase = result.sourceDatabase();
             var observations = new SyncCommandObservations.Batch();
             observations.transaction(unit, plan);
-            commitPlanned(plan.commands(), unit.endOffset(), observations);
+            paceAndCommit(plan.commands(), unit.endOffset(), result.sourceDatabase(), unit.commands().size(),
+                    ApplyPacer.encodedBytes(unit.commands()), observations, gated);
         }
     }
 
@@ -768,25 +783,31 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             return;
         try {
             transactionBatcher.endOfInput();
+        } catch (SourceTransactionAssembler.AssemblyException incomplete) {
+            throw new SyncBlockedException(incomplete.reason(), incomplete.detail());
         } catch (IllegalStateException incomplete) {
             throw new SyncBlockedException(incomplete.getMessage(), "source ended inside transaction");
         }
     }
 
-    private void applyOrdinaryBatch(List<ReplicationCommand> commands) throws IOException {
+    private void applyOrdinaryBatch(List<ReplicationCommand> commands, boolean gated) throws IOException {
+        int maxCommands = incrementalBatchSize();
+        long maxBytes = replicationLimits.incrementalBatchMaxBytes();
         var observations = new SyncCommandObservations.Batch();
         var planned = new java.util.ArrayList<CommandPlan.PlannedCommand>();
+        long plannedBytes = 0;
         long operations = 0;
         long sourceBytes = 0;
+        int db = sourceDatabase;
         ReplicationCommand last = null;
         for (ReplicationCommand command : commands) {
             if (command.endOffset() <= appliedOffset.get())
                 continue;
             CommandPlan plan;
             if ("SELECT".equals(command.name())) {
-                sourceDatabase = selectedDatabase(command);
+                db = selectedDatabase(command);
                 plan = CommandPlan.skip();
-            } else if (sourceDatabase == originalTask.sourceDb()) {
+            } else if (db == originalTask.sourceDb()) {
                 plan = planner.plan(command);
             } else {
                 plan = CommandPlan.skip();
@@ -798,17 +819,84 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                         "command " + command.name() + " at offset " + command.endOffset()
                                 + command.argumentCountLabel() + " cannot be applied");
             plan = TargetEncodingResolver.rewriteForTarget(dialectRewriter, plan);
-            planned.addAll(plan.commands());
+            List<CommandPlan.PlannedCommand> cmdPlanned = plan.commands();
+            long cmdPlannedBytes = 0;
+            for (CommandPlan.PlannedCommand item : cmdPlanned)
+                cmdPlannedBytes += item.encodedBytes();
+            if (!cmdPlanned.isEmpty() && !planned.isEmpty()
+                    && (planned.size() + cmdPlanned.size() > maxCommands
+                            || plannedBytes + cmdPlannedBytes > maxBytes)) {
+                paceAndCommit(planned, last.endOffset(), db, operations, sourceBytes, observations, gated);
+                planned = new java.util.ArrayList<>();
+                plannedBytes = 0;
+                observations = new SyncCommandObservations.Batch();
+                operations = 0;
+                sourceBytes = 0;
+                last = null;
+            }
+            planned.addAll(cmdPlanned);
+            plannedBytes += cmdPlannedBytes;
             observations.ordinary(command, plan);
             operations++;
             sourceBytes += ApplyPacer.encodedBytes(command);
             last = command;
+            if (!planned.isEmpty() && (planned.size() >= maxCommands || plannedBytes >= maxBytes)) {
+                paceAndCommit(planned, last.endOffset(), db, operations, sourceBytes, observations, gated);
+                planned = new java.util.ArrayList<>();
+                plannedBytes = 0;
+                observations = new SyncCommandObservations.Batch();
+                operations = 0;
+                sourceBytes = 0;
+                last = null;
+            }
         }
-        if (last == null)
+        if (last != null)
+            paceAndCommit(planned, last.endOffset(), db, operations, sourceBytes, observations, gated);
+    }
+
+    private void paceAndCommit(List<CommandPlan.PlannedCommand> planned, long endOffset, int nextSourceDatabase,
+            long operations, long sourceBytes, SyncCommandObservations.Batch observations, boolean gated)
+            throws IOException {
+        if (!gated) {
+            applyPacer.acquire(operations, sourceBytes, limits.rateLimitOps(),
+                    limits.bandwidthLimitBytesPerSecond());
+            sourceDatabase = nextSourceDatabase;
+            commitPlanned(planned, endOffset, observations);
             return;
-        applyPacer.acquire(operations, sourceBytes, limits.rateLimitOps(),
-                limits.bandwidthLimitBytesPerSecond());
-        commitPlanned(planned, last.endOffset(), observations);
+        }
+        while (true) {
+            while (paused.get() && !cancelled.get() && !stoppedByFailure.get())
+                pausedTurn();
+            if (cancelled.get() || stoppedByFailure.get())
+                throw new CancellationException("sync runner stopped before target apply");
+            leaseGuard.assertValid();
+            boolean acquired = applyPacer.acquire(operations, sourceBytes, limits.rateLimitOps(),
+                    limits.bandwidthLimitBytesPerSecond(), () -> {
+                        if (paused.get() || cancelled.get() || stoppedByFailure.get())
+                            return true;
+                        leaseGuard.assertValid();
+                        return false;
+                    });
+            if (!acquired) {
+                if (paused.get() && !cancelled.get() && !stoppedByFailure.get()) {
+                    pausedTurn();
+                    continue;
+                }
+                throw new CancellationException("sync runner stopped while pacing target apply");
+            }
+            if (paused.get() && !cancelled.get() && !stoppedByFailure.get()) {
+                pausedTurn();
+                continue;
+            }
+            waitForApplyPermission();
+            try {
+                sourceDatabase = nextSourceDatabase;
+                commitPlanned(planned, endOffset, observations);
+            } finally {
+                targetApplyFinished();
+            }
+            return;
+        }
     }
 
     private void commitPlanned(List<CommandPlan.PlannedCommand> planned, long endOffset,
@@ -1027,6 +1115,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     private SourceReplicationSession openSourceSession() throws IOException {
         SourceReplicationSession session = new SourceReplicationSession(sourceProfile, sourceEndpoint,
                 connectTimeout);
+        session.configureFrameLimits(replicationLimits.maxFrameBytes(), replicationLimits.maxArguments());
         session.acknowledgeUpTo(spool, appliedOffset::get);
         return session;
     }
@@ -1331,8 +1420,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         EncryptedSpool primary = new EncryptedSpool(dataDirectory, originalTask.id(), null,
                 originalTask.fullSyncEpoch(), recovery, spoolKeys.taskKey(originalTask.id()),
                 spoolKeys.encryption(), segmentBytes, originalTask.spoolLimitBytes());
-        if (transactionBatcher != null)
-            primary.limitCommandRecordReads(32L * 1024 * 1024);
+        primary.limitCommandReads(replicationLimits.spoolRecordReadLimitBytes(), replicationLimits.maxArguments());
         primary.fsyncPolicy(fsyncIntervalMillis, fsyncBatchBytes);
         try {
             primary.prepare();
@@ -1346,14 +1434,14 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             spool = new EncryptedSpool(takeoverDirectory, originalTask.id(), null,
                     originalTask.fullSyncEpoch(), recovery, spoolKeys.taskKey(originalTask.id()),
                     spoolKeys.encryption(), segmentBytes, originalTask.spoolLimitBytes());
-            if (transactionBatcher != null)
-                spool.limitCommandRecordReads(32L * 1024 * 1024);
+            spool.limitCommandReads(replicationLimits.spoolRecordReadLimitBytes(), replicationLimits.maxArguments());
             spool.fsyncPolicy(fsyncIntervalMillis, fsyncBatchBytes);
             spool.prepare();
         }
         var overflowTotal = meters.counter("sync_inbox_overflow_total", "channel", CHANNEL);
         var resumedTotal = meters.counter("sync_inbox_resumed_total", "channel", CHANNEL);
         inbox = new IncrementalInbox(spool, receivedOffset, appliedOffset::get,
+                replicationLimits.incrementalBatchMaxBytes(),
                 count -> overflowTotal.increment(count), count -> resumedTotal.increment(count),
                 this::targetEvent);
     }

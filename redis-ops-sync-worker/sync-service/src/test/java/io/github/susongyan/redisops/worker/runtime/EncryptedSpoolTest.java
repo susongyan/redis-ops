@@ -823,6 +823,141 @@ class EncryptedSpoolTest {
         }
     }
 
+    @Test
+    void streamingRoundTripsOver16MiBAndOverSegmentBytesWithoutFourByteEmptySegments(@TempDir Path directory)
+            throws Exception {
+        byte[] large = new byte[17 * 1024 * 1024 + 13];
+        for (int i = 0; i < large.length; i += 4099)
+            large[i] = (byte) (i * 31 + 7);
+        long bigLimit = 128L * 1024 * 1024;
+        long smallSegment = 16L * 1024 * 1024; // smaller than the 17 MiB record
+        for (SpoolEncryption mode : MODES) {
+            Path parent = forMode(directory, mode);
+            try (EncryptedSpool spool = new EncryptedSpool(parent, 101, null, KEY, mode, smallSegment, bigLimit)) {
+                spool.limitCommandReads(EncryptedSpool.maxRecordBytesForFrame(32L * 1024 * 1024), 1_048_576);
+                spool.prepare();
+                spool.append(command("SET", "huge", 1, 100, large));
+                spool.append(command("INCR", "after", 101, 120));
+                // First record exceeded segmentBytes on a brand-new segment: must occupy segment 0 alone,
+                // never rotating out a phantom 4-byte .pseg before writing it.
+                List<String> files = segments(spool.directory());
+                assertEquals(List.of("commands-00000000." + extension(mode),
+                        "commands-00000001." + extension(mode)), files, mode.toString());
+                assertTrue(Files.size(spool.directory().resolve(files.get(0))) > large.length,
+                        mode + ": segment 0 holds the oversized record rather than a 4-byte empty header");
+
+                List<ReplicationCommand> replayed = spool.commandsAfter(0);
+                assertEquals(List.of(100L, 120L), ends(replayed), mode.toString());
+                assertArrayEquals(large, replayed.get(0).arguments().get(2), mode.toString());
+                assertEquals("INCR", replayed.get(1).name(), mode.toString());
+            }
+        }
+    }
+
+    @Test
+    void limitCommandReadsEnforcesDerivedFrameCeilingAndArgumentLimitOnReplay(@TempDir Path directory)
+            throws Exception {
+        ReplicationCommand exact = command("SET", "k", 1, 10, "a".repeat(200).getBytes(StandardCharsets.US_ASCII));
+        ReplicationCommand plusOne = command("SET", "k", 11, 20, "a".repeat(201).getBytes(StandardCharsets.US_ASCII));
+        long exactFrameBytes = exact.encodedBytes();
+        assertEquals(exactFrameBytes + 1, plusOne.encodedBytes());
+
+        // AES_GCM record length is respLen + 56 == maxRecordBytesForFrame(respLen): F admitted, F+1 rejected.
+        Path aesParent = forMode(directory, SpoolEncryption.AES_GCM);
+        try (EncryptedSpool spool = spool(aesParent, 102, SpoolEncryption.AES_GCM, 1024 * 1024)) {
+            spool.prepare();
+            spool.append(exact);
+            spool.limitCommandReads(EncryptedSpool.maxRecordBytesForFrame(exactFrameBytes), 64);
+            assertEquals(List.of(10L), ends(spool.commandsAfter(0)));
+
+            spool.append(plusOne);
+            var exceeded = assertThrows(SpoolRecordLimitExceededException.class,
+                    () -> spool.commandsAfter(0));
+            assertTrue(exceeded.getMessage().contains("raise sync.engine.replication-max-frame-bytes"),
+                    exceeded.getMessage());
+        }
+
+        // Plaintext mode: maxRecordBytesForFrame(F) admits F; exact record length admits L and rejects L+1.
+        Path plainParent = forMode(directory, SpoolEncryption.NONE);
+        try (EncryptedSpool spool = spool(plainParent, 103, SpoolEncryption.NONE, 1024 * 1024)) {
+            spool.prepare();
+            spool.append(exact);
+            spool.limitCommandReads(EncryptedSpool.maxRecordBytesForFrame(exactFrameBytes), 64);
+            assertEquals(List.of(10L), ends(spool.commandsAfter(0)));
+            long exactPlainRecordLength = Files.size(spool.directory().resolve("commands-00000000.pseg")) - 4 - 4;
+            spool.limitCommandReads(exactPlainRecordLength, 64);
+            assertEquals(List.of(10L), ends(spool.commandsAfter(0)));
+            spool.append(plusOne);
+            assertThrows(SpoolRecordLimitExceededException.class, () -> spool.commandsAfter(0));
+        }
+
+        // Argument count limit enforced on replay in both encryption modes.
+        ReplicationCommand fiveArgs = new ReplicationCommand("DEL",
+                List.of("DEL".getBytes(StandardCharsets.US_ASCII), "a".getBytes(StandardCharsets.US_ASCII),
+                        "b".getBytes(StandardCharsets.US_ASCII), "c".getBytes(StandardCharsets.US_ASCII),
+                        "d".getBytes(StandardCharsets.US_ASCII)),
+                1, 30);
+        for (SpoolEncryption mode : MODES) {
+            Path parent = forMode(directory.resolve("arglimit"), mode);
+            try (EncryptedSpool spool = spool(parent, 104, mode, 1024 * 1024)) {
+                spool.prepare();
+                spool.append(fiveArgs);
+                spool.limitCommandReads(1024 * 1024, 5);
+                assertEquals(1, spool.commandsAfter(0).size(), mode.toString());
+                spool.limitCommandReads(1024 * 1024, 4);
+                RespProtocolException err = assertThrows(RespProtocolException.class, () -> spool.commandsAfter(0),
+                        mode.toString());
+                assertTrue(err.getMessage().startsWith("REPLICATION_ARGUMENT_LIMIT:"), err.getMessage());
+            }
+        }
+    }
+
+    @Test
+    void loweredReadLimitFailsPrepareWithoutTruncatingCompleteRecordsWhileRealTornTailsStillTruncate(
+            @TempDir Path directory) throws Exception {
+        for (SpoolEncryption mode : MODES) {
+            Path parent = forMode(directory, mode);
+            Path segment;
+            long intactSize;
+            try (EncryptedSpool writer = spool(parent, 105, mode, 1024 * 1024)) {
+                writer.fsyncPolicy(0, 1024);
+                writer.prepare();
+                writer.append(command("INCR", "small", 1, 10));
+                writer.append(sized(11, 20)); // ~430+ bytes on disk
+                segment = writer.directory().resolve("commands-00000000." + extension(mode));
+                intactSize = Files.size(segment);
+            }
+            // Simulate crash restart (no .clean marker) with a lowered read limit smaller than the second record.
+            Path marker = parent.resolve("105").resolve(".clean");
+            Files.deleteIfExists(marker);
+            try (EncryptedSpool lowered = spool(parent, 105, mode, 1024 * 1024)) {
+                lowered.limitCommandReads(128, 1024);
+                assertThrows(SpoolRecordLimitExceededException.class, lowered::prepare, mode.toString());
+            }
+            // Complete on-disk record MUST NOT be truncated as a torn tail!
+            assertEquals(intactSize, Files.size(segment), mode + ": lowered limit must not truncate intact segment");
+
+            // Raising the limit back recovers every intact record cleanly.
+            try (EncryptedSpool restored = spool(parent, 105, mode, 1024 * 1024)) {
+                restored.limitCommandReads(4096, 1024);
+                restored.prepare();
+                assertEquals(20L, restored.durableEndOffset(), mode.toString());
+                assertEquals(List.of(10L, 20L), ends(restored.commandsAfter(0)), mode.toString());
+            }
+
+            // Now append a genuine torn tail (bogus huge length header > remaining bytes) and verify truncation still
+            // works.
+            Files.deleteIfExists(marker);
+            Files.write(segment, new byte[]{0x7f, 0x00, 0x00, 0x01, 0x42, 0x43}, StandardOpenOption.APPEND);
+            try (EncryptedSpool torn = spool(parent, 105, mode, 1024 * 1024)) {
+                torn.limitCommandReads(4096, 1024);
+                torn.prepare();
+                assertEquals(intactSize, Files.size(segment), mode + ": real torn tail is still cut back");
+                assertEquals(List.of(10L, 20L), ends(torn.commandsAfter(0)), mode.toString());
+            }
+        }
+    }
+
     /** Everything from behind {@code afterOffset} up to {@code throughOffset}, whatever calls it takes. */
     private static List<ReplicationCommand> drain(EncryptedSpool spool, EncryptedSpool.ReplayCursor cursor,
             long afterOffset, long throughOffset, int maxCommands, long maxBatchBytes) throws IOException {

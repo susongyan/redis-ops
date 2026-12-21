@@ -14,6 +14,9 @@ import java.util.*;
  */
 public final class CommandPlanner {
     private static final byte[] INTERNAL_NAMESPACE = "__redis_ops_sync_".getBytes(StandardCharsets.US_ASCII);
+    static final int MAX_SPLIT_KEYS_PER_COMMAND = 512;
+    static final int MAX_SPLIT_MSET_PAIRS = 512;
+    static final long MAX_SPLIT_MSET_BYTES = 4L * 1024 * 1024;
     private final KeyFilter filter;
     private final boolean clusterTarget;
     private final SyncCommandPolicy policy;
@@ -40,7 +43,7 @@ public final class CommandPlanner {
     }
 
     public CommandPlan plan(ReplicationCommand command) {
-        List<byte[]> args = command.arguments();
+        List<byte[]> args = command.rawArguments();
         if (args.isEmpty())
             return CommandPlan.block("empty replication command");
         String name = command.name();
@@ -184,35 +187,81 @@ public final class CommandPlanner {
         if (args.size() < 2)
             return CommandPlan.skip();
         List<CommandPlan.PlannedCommand> result = new ArrayList<>();
-        for (int i = 1; i < args.size(); i++)
-            if (filter.accepts(args.get(i)) && !internalKey(args.get(i))) {
-                List<byte[]> one = List.of(args.get(0), args.get(i));
-                result.add(new CommandPlan.PlannedCommand(clusterTarget ? RedisSlot.of(args.get(i)) : -1, one));
-            }
-        return result.isEmpty() ? CommandPlan.skip() : new CommandPlan(CommandPlan.Disposition.APPLY, result, null);
-    }
-    private CommandPlan splitMset(List<byte[]> args) {
-        if (args.size() < 3 || args.size() % 2 == 0)
-            return CommandPlan.block("invalid MSET argument count");
         Map<Integer, List<byte[]>> groups = new LinkedHashMap<>();
-        for (int i = 1; i < args.size(); i += 2) {
+        byte[] verb = args.get(0);
+        for (int i = 1; i < args.size(); i++) {
             byte[] key = args.get(i);
             if (!filter.accepts(key) || internalKey(key))
                 continue;
             int slot = clusterTarget ? RedisSlot.of(key) : -1;
             List<byte[]> group = groups.computeIfAbsent(slot, x -> {
-                var list = new ArrayList<byte[]>();
-                list.add(args.get(0));
+                var list = new ArrayList<byte[]>(16);
+                list.add(verb);
                 return list;
             });
             group.add(key);
-            group.add(args.get(i + 1));
+            if (group.size() - 1 >= MAX_SPLIT_KEYS_PER_COMMAND) {
+                result.add(new CommandPlan.PlannedCommand(slot, group));
+                groups.remove(slot);
+            }
         }
-        if (groups.isEmpty())
-            return CommandPlan.skip();
-        return new CommandPlan(CommandPlan.Disposition.APPLY,
-                groups.entrySet().stream().map(x -> new CommandPlan.PlannedCommand(x.getKey(), x.getValue())).toList(),
-                null);
+        for (var entry : groups.entrySet())
+            result.add(new CommandPlan.PlannedCommand(entry.getKey(), entry.getValue()));
+        return result.isEmpty() ? CommandPlan.skip() : new CommandPlan(CommandPlan.Disposition.APPLY, result, null);
+    }
+    private CommandPlan splitMset(List<byte[]> args) {
+        if (args.size() < 3 || args.size() % 2 == 0)
+            return CommandPlan.block("invalid MSET argument count");
+        List<CommandPlan.PlannedCommand> result = new ArrayList<>();
+        Map<Integer, MsetChunk> groups = new LinkedHashMap<>();
+        byte[] verb = args.get(0);
+        // Upper bound of the array header plus the verb's bulk header and bytes.
+        long verbBytes = 8L + 5L + ReplicationCommand.asciiDigits(verb.length) + verb.length;
+        for (int i = 1; i < args.size(); i += 2) {
+            byte[] key = args.get(i);
+            if (!filter.accepts(key) || internalKey(key))
+                continue;
+            byte[] value = args.get(i + 1);
+            int slot = clusterTarget ? RedisSlot.of(key) : -1;
+            long pairBytes = (5L + ReplicationCommand.asciiDigits(key.length) + key.length)
+                    + (5L + ReplicationCommand.asciiDigits(value.length) + value.length);
+            MsetChunk chunk = groups.get(slot);
+            // A chunk always takes at least one pair, even a pair larger than the byte budget.
+            if (chunk != null && chunk.bytes + pairBytes > MAX_SPLIT_MSET_BYTES) {
+                result.add(new CommandPlan.PlannedCommand(slot, chunk.args));
+                groups.remove(slot);
+                chunk = null;
+            }
+            if (chunk == null) {
+                chunk = new MsetChunk(verb, verbBytes);
+                groups.put(slot, chunk);
+            }
+            chunk.add(key, value, pairBytes);
+            if (chunk.pairs >= MAX_SPLIT_MSET_PAIRS) {
+                result.add(new CommandPlan.PlannedCommand(slot, chunk.args));
+                groups.remove(slot);
+            }
+        }
+        for (var entry : groups.entrySet())
+            result.add(new CommandPlan.PlannedCommand(entry.getKey(), entry.getValue().args));
+        return result.isEmpty() ? CommandPlan.skip() : new CommandPlan(CommandPlan.Disposition.APPLY, result, null);
+    }
+    private static final class MsetChunk {
+        final List<byte[]> args = new ArrayList<>(16);
+        int pairs;
+        long bytes;
+
+        MsetChunk(byte[] verb, long verbBytes) {
+            args.add(verb);
+            this.bytes = verbBytes;
+        }
+
+        void add(byte[] key, byte[] value, long pairBytes) {
+            args.add(key);
+            args.add(value);
+            pairs++;
+            bytes += pairBytes;
+        }
     }
     private CommandPlan apply(List<byte[]> args, int slot) {
         return new CommandPlan(CommandPlan.Disposition.APPLY,

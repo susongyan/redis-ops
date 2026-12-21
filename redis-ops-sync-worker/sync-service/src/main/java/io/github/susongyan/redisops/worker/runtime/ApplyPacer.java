@@ -2,7 +2,9 @@ package io.github.susongyan.redisops.worker.runtime;
 
 import io.github.susongyan.redisops.worker.protocol.ReplicationCommand;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.LockSupport;
+import java.util.function.BooleanSupplier;
 import java.util.function.LongConsumer;
 import java.util.function.LongSupplier;
 
@@ -13,13 +15,21 @@ import java.util.function.LongSupplier;
  * the allowance - which held a 50,000 ops/s task near 12,000 ops/s (ADR-049).
  * <p>
  * The schedule never runs behind: time nobody uses is not credit for a later burst. The limits are passed in on every
- * call, so a changed task row applies to the next batch.
+ * call, so a changed task row applies to the next batch. Long waits (e.g. a 128 MiB command under a low bandwidth
+ * ceiling) slice into at most {@value #MAX_PARK_SLICE_NANOS} ns chunks so pause, shutdown drain, and live limit
+ * increases respond within a slice (ADR-051).
  */
 final class ApplyPacer {
+    static final long MAX_PARK_SLICE_NANOS = TimeUnit.MILLISECONDS.toNanos(200);
+
     private final LongSupplier nanoTime;
     private final LongConsumer parker;
     /** Start of the slice the next batch may take. Guarded by {@code this}. */
     private long nextFreeNanos = Long.MIN_VALUE;
+    /** Last claimed slice, so {@link #limitsUpdated} can shorten an already-scheduled wait when limits rise. */
+    private long lastSliceStartNanos = Long.MIN_VALUE;
+    private long lastOperations;
+    private long lastBytes;
 
     ApplyPacer() {
         this(System::nanoTime, LockSupport::parkNanos);
@@ -47,11 +57,61 @@ final class ApplyPacer {
         synchronized (this) {
             long now = nanoTime.getAsLong();
             long start = Math.max(now, nextFreeNanos);
+            lastSliceStartNanos = start;
+            lastOperations = operations;
+            lastBytes = bytes;
             nextFreeNanos = start + slice;
             wait = start - now;
         }
         if (wait > 0)
             parker.accept(wait);
+    }
+
+    /**
+     * Sliceable, abort-aware variant of {@link #acquire(long, long, long, long)} (ADR-051). Parks in
+     * slices of at most {@value #MAX_PARK_SLICE_NANOS} ns until the schedule opens, returning
+     * {@code false} without claiming a new slice when {@code abortWait} turns true or the calling
+     * thread is interrupted.
+     */
+    boolean acquire(long operations, long bytes, long rateLimitOps, long bandwidthLimitBytesPerSecond,
+            BooleanSupplier abortWait) {
+        long slice = Math.max(nanosFor(operations, rateLimitOps), nanosFor(bytes, bandwidthLimitBytesPerSecond));
+        if (slice <= 0)
+            return !abortWait.getAsBoolean() && !Thread.currentThread().isInterrupted();
+        while (true) {
+            if (abortWait.getAsBoolean() || Thread.currentThread().isInterrupted())
+                return false;
+            long wait;
+            synchronized (this) {
+                long now = nanoTime.getAsLong();
+                if (now >= nextFreeNanos) {
+                    lastSliceStartNanos = now;
+                    lastOperations = operations;
+                    lastBytes = bytes;
+                    nextFreeNanos = now + slice;
+                    return true;
+                }
+                wait = nextFreeNanos - now;
+            }
+            parker.accept(Math.min(wait, MAX_PARK_SLICE_NANOS));
+        }
+    }
+
+    /**
+     * Recomputes the end of the most recently claimed slice when task limits are updated at runtime:
+     * relaxing or disabling a limit pulls {@code nextFreeNanos} closer so a waiting applier wakes
+     * within one park slice instead of sitting out the old debt.
+     */
+    void limitsUpdated(long rateLimitOps, long bandwidthLimitBytesPerSecond) {
+        synchronized (this) {
+            if (lastSliceStartNanos == Long.MIN_VALUE)
+                return;
+            long revisedSlice = Math.max(nanosFor(lastOperations, rateLimitOps),
+                    nanosFor(lastBytes, bandwidthLimitBytesPerSecond));
+            long revisedFree = revisedSlice <= 0 ? lastSliceStartNanos : lastSliceStartNanos + revisedSlice;
+            if (revisedFree < nextFreeNanos)
+                nextFreeNanos = revisedFree;
+        }
     }
 
     /** Nanoseconds a batch of {@code units} takes at {@code perSecond}, rounded up; zero when the limit is off. */

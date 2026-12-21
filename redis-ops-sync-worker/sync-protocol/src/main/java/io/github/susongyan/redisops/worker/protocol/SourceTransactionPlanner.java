@@ -32,7 +32,7 @@ public final class SourceTransactionPlanner {
         int slot = -1;
         boolean crossSlot = false;
         for (var command : unit.commands()) {
-            var args = command.arguments();
+            var args = command.rawArguments();
             if (command.name().equals("SELECT")) {
                 try {
                     if (args.size() != 2 || args.get(1).length == 0 || args.get(1).length > 10)

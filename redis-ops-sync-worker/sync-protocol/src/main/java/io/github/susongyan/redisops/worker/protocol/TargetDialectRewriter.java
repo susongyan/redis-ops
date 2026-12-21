@@ -103,7 +103,7 @@ public final class TargetDialectRewriter {
 
     /** Returns replacement command(s), or {@code null} if {@code command} stays unchanged. */
     private List<CommandPlan.PlannedCommand> rewriteCommand(CommandPlan.PlannedCommand command) {
-        List<byte[]> args = command.arguments();
+        List<byte[]> args = command.rawArguments();
         if (args.isEmpty())
             return null;
         String name = asciiUpper(args.get(0));

@@ -388,6 +388,31 @@ class SourceReplicationSessionTest {
         }
     }
 
+    @Test
+    void enforcesConfiguredFrameLimitsEvenOnUnboundedReadCommandCall() throws Exception {
+        try (ScriptedMaster master = new ScriptedMaster()) {
+            WorkerRedisConnectionProfile profile = profile(master);
+            SourceReplicationSession session = new SourceReplicationSession(profile, Duration.ofSeconds(5));
+            session.configureFrameLimits(48, 64);
+            session.readTimeout(Duration.ofSeconds(2));
+            try {
+                assertEquals(new ReplicationReply.Continue(REPLICATION_ID),
+                        session.start(profile, REPLICATION_ID, 4242));
+                session.continueCommands(4242);
+                master.sendCommand("SET", "secret-key", "x".repeat(80));
+                // Calling readCommand() (v1/v2 path, without bounded=true) still enforces configureFrameLimits!
+                var error = assertThrows(io.github.susongyan.redisops.worker.protocol.RespProtocolException.class,
+                        session::readCommand);
+                assertTrue(error.getMessage().startsWith("REPLICATION_FRAME_LIMIT:"), error.getMessage());
+                assertTrue(error.getMessage().contains("command=SET"), error.getMessage());
+                assertTrue(error.getMessage().contains("offset=4243"), error.getMessage());
+                assertFalse(error.getMessage().contains("secret-key"), error.getMessage());
+            } finally {
+                session.close();
+            }
+        }
+    }
+
     /** One command off the link into the spool, as the runner does; its end offset. */
     private static long stream(ScriptedMaster master, SourceReplicationSession session, EncryptedSpool spool)
             throws IOException {

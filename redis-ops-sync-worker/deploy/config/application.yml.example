@@ -44,4 +44,13 @@ sync:
     full-apply-concurrency: 4
     full-apply-queue-capacity: 2000
     full-apply-pipeline-size: 100
+    incremental-apply-pipeline-size: 1000
+    incremental-apply-batch-max-bytes: 4194304
+    # Incremental RESP frame / argument / MULTI...EXEC ceilings (ADR-051).
+    # Spool read limit is derived automatically as replication-max-frame-bytes + 56.
+    # Raise worker JVM -Xmx proportionally if setting replication-max-frame-bytes up to 536870912 (512 MiB).
+    replication-max-frame-bytes: 134217728
+    replication-max-arguments: 1048576
+    transaction-max-commands: 100000
+    transaction-max-bytes: 134217728
     full-apply-transaction-max-bytes: 4194304

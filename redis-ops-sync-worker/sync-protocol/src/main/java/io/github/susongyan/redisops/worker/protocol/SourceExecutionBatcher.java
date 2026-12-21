@@ -7,8 +7,16 @@ import java.util.List;
 public final class SourceExecutionBatcher {
     /** Ordinary commands per unit when the caller names no size; one unit becomes one target transaction. */
     public static final int DEFAULT_BATCH_SIZE = 1000;
-    private final SourceTransactionAssembler transactions = new SourceTransactionAssembler();
+    private final SourceTransactionAssembler transactions;
     private long consumedOffset = -1;
+
+    public SourceExecutionBatcher() {
+        this(SourceTransactionAssembler.DEFAULT_MAX_COMMANDS, SourceTransactionAssembler.DEFAULT_MAX_BYTES);
+    }
+
+    public SourceExecutionBatcher(int transactionMaxCommands, long transactionMaxBytes) {
+        this.transactions = new SourceTransactionAssembler(transactionMaxCommands, transactionMaxBytes);
+    }
 
     public List<SourceTransactionAssembler.Unit> accept(List<ReplicationCommand> commands, long committedOffset) {
         return accept(commands, committedOffset, DEFAULT_BATCH_SIZE);

@@ -33,63 +33,140 @@ public final class RespCodec {
         };
     }
 
+    /**
+     * Bounded flat RESP2 command decoding returning raw argument arrays directly (skipping the
+     * {@link RespValue.Bulk} double-clone). Checks declared counts and byte budgets before
+     * allocating.
+     */
+    public List<byte[]> readCommandArguments(int maxBytes, int maxArguments) throws IOException {
+        int marker = input.read();
+        if (marker < 0)
+            throw new EOFException("RESP stream ended");
+        return readCommandArgumentsWithMarker(marker, maxBytes, maxArguments, -1L);
+    }
+
     /** Replication-only bounded flat RESP2 command decoding; check lengths before allocation. */
     RespValue readCommandWithMarker(int marker, int maxBytes, int maxArguments) throws IOException {
-        if (maxBytes < 1 || maxArguments < 1)
-            throw new IllegalArgumentException("INVALID_RESP_COMMAND_LIMIT");
-        if (marker != '*')
-            throw new RespProtocolException("INVALID_REPLICATION_FRAME");
-        var frame = new CommandFrame(maxBytes - 1);
-        int count = frame.length();
-        if (count < 1 || count > maxArguments)
-            throw new RespProtocolException("REPLICATION_ARGUMENT_LIMIT");
-        List<RespValue> arguments = new ArrayList<>(Math.min(count, 16));
-        for (int i = 0; i < count; i++) {
-            if (frame.read() != '$')
-                throw new RespProtocolException("INVALID_REPLICATION_ARGUMENT");
-            int length = frame.length();
-            if (length > frame.remaining - 2 || i == 0 && (length == 0 || length > 64))
-                throw new RespProtocolException("REPLICATION_FRAME_LIMIT");
-            byte[] value = readExactly(length);
-            frame.remaining -= length;
-            if (frame.read() != '\r' || frame.read() != '\n')
-                throw new RespProtocolException("INVALID_REPLICATION_ARGUMENT");
+        List<byte[]> raw = readCommandArgumentsWithMarker(marker, maxBytes, maxArguments, -1L);
+        List<RespValue> arguments = new ArrayList<>(raw.size());
+        for (byte[] value : raw)
             arguments.add(new RespValue.Bulk(value));
-        }
         return new RespValue.Array(arguments);
     }
 
-    private final class CommandFrame {
-        private int remaining;
-        private CommandFrame(int remaining) {
-            this.remaining = remaining;
+    /**
+     * Bounded flat RESP2 command decoding with zero-leak diagnostics (ADR-041 §2 / ADR-051): error
+     * messages include only sanitized command verb, counts, byte sizes, limits, and stream offset —
+     * never any key or value bytes.
+     */
+    List<byte[]> readCommandArgumentsWithMarker(int marker, int maxBytes, int maxArguments, long streamOffset)
+            throws IOException {
+        if (maxBytes < 1 || maxArguments < 1)
+            throw new IllegalArgumentException("INVALID_RESP_COMMAND_LIMIT");
+        if (marker != '*')
+            throw new RespProtocolException("INVALID_REPLICATION_FRAME" + offsetSuffix(streamOffset));
+        var frame = new CommandFrame(maxBytes, maxBytes - 1, streamOffset);
+        int count = frame.length("?", -1, 0);
+        if (count < 1 || count > maxArguments)
+            throw new RespProtocolException("REPLICATION_ARGUMENT_LIMIT: declared arguments=" + count
+                    + " limit=" + maxArguments + offsetSuffix(streamOffset));
+        List<byte[]> arguments = new ArrayList<>(Math.min(count, 64));
+        String commandName = "?";
+        for (int i = 0; i < count; i++) {
+            if (frame.read(commandName, i, count) != '$')
+                throw new RespProtocolException("INVALID_REPLICATION_ARGUMENT" + offsetSuffix(streamOffset));
+            int length = frame.length(commandName, i, count);
+            if (i == 0 && (length == 0 || length > 64))
+                throw new RespProtocolException("REPLICATION_FRAME_LIMIT: command name length=" + length
+                        + " out of range 1..64" + offsetSuffix(streamOffset));
+            if (length > frame.remaining - 2)
+                throw new RespProtocolException(formatFrameLimit(commandName, i, count, length,
+                        Math.max(frame.remaining - 2, 0), maxBytes - frame.remaining, maxBytes, streamOffset));
+            byte[] value = readExactly(length);
+            frame.remaining -= length;
+            if (frame.read(commandName, i, count) != '\r' || frame.read(commandName, i, count) != '\n')
+                throw new RespProtocolException("INVALID_REPLICATION_ARGUMENT" + offsetSuffix(streamOffset));
+            if (i == 0)
+                commandName = sanitizeCommandName(value);
+            arguments.add(value);
         }
-        private int read() throws IOException {
+        return arguments;
+    }
+
+    private final class CommandFrame {
+        private final int maxFrameBytes;
+        private final long streamOffset;
+        private int remaining;
+        private CommandFrame(int maxFrameBytes, int remaining, long streamOffset) {
+            this.maxFrameBytes = maxFrameBytes;
+            this.remaining = remaining;
+            this.streamOffset = streamOffset;
+        }
+        private int read(String commandName, int argIndex, int count) throws IOException {
             if (remaining <= 0)
-                throw new RespProtocolException("REPLICATION_FRAME_LIMIT");
+                throw new RespProtocolException(formatFrameLimit(commandName, argIndex, count, -1L, 0,
+                        maxFrameBytes - remaining, maxFrameBytes, streamOffset));
             int value = input.read();
             if (value < 0)
                 throw new EOFException("replication frame ended");
             remaining--;
             return value;
         }
-        private int length() throws IOException {
+        private int length(String commandName, int argIndex, int count) throws IOException {
             long value = 0;
             int digits = 0;
             while (true) {
-                int next = read();
+                int next = read(commandName, argIndex, count);
                 if (next == '\r') {
-                    if (digits == 0 || read() != '\n')
-                        throw new RespProtocolException("INVALID_REPLICATION_LENGTH");
+                    if (digits == 0 || read(commandName, argIndex, count) != '\n')
+                        throw new RespProtocolException("INVALID_REPLICATION_LENGTH" + offsetSuffix(streamOffset));
                     return (int) value;
                 }
                 if (next < '0' || next > '9' || ++digits > 10)
-                    throw new RespProtocolException("INVALID_REPLICATION_LENGTH");
+                    throw new RespProtocolException("INVALID_REPLICATION_LENGTH" + offsetSuffix(streamOffset));
                 value = value * 10 + next - '0';
                 if (value > Integer.MAX_VALUE)
-                    throw new RespProtocolException("REPLICATION_FRAME_LIMIT");
+                    throw new RespProtocolException(formatFrameLimit(commandName, argIndex, count, value,
+                            Math.max(remaining, 0), maxFrameBytes - remaining, maxFrameBytes, streamOffset));
             }
         }
+    }
+
+    private static String sanitizeCommandName(byte[] raw) {
+        if (raw == null || raw.length == 0)
+            return "?";
+        for (byte b : raw) {
+            int c = b & 0xff;
+            if (c < 0x21 || c > 0x7e)
+                return "?";
+        }
+        int len = Math.min(raw.length, 32);
+        char[] chars = new char[len];
+        for (int i = 0; i < len; i++) {
+            int c = raw[i] & 0xff;
+            chars[i] = (c >= 'a' && c <= 'z') ? (char) (c - 32) : (char) c;
+        }
+        return new String(chars);
+    }
+
+    private static String formatFrameLimit(String commandName, int argIndex, int count, long bulkBytes,
+            int remaining, int consumed, int maxFrameBytes, long streamOffset) {
+        StringBuilder sb = new StringBuilder("REPLICATION_FRAME_LIMIT: command=").append(commandName);
+        if (argIndex >= 0) {
+            sb.append(" argIndex=").append(argIndex);
+            if (count > 0)
+                sb.append('/').append(count);
+        }
+        if (bulkBytes >= 0)
+            sb.append(" bulkBytes=").append(bulkBytes).append(" exceeds remaining=").append(remaining);
+        sb.append(" (consumedBytes=").append(consumed).append(", maxFrameBytes=").append(maxFrameBytes);
+        if (streamOffset >= 0)
+            sb.append(", offset=").append(streamOffset);
+        return sb.append(')').toString();
+    }
+
+    private static String offsetSuffix(long streamOffset) {
+        return streamOffset >= 0 ? " offset=" + streamOffset : "";
     }
 
     public void writeCommand(byte[]... arguments) throws IOException {
@@ -98,12 +175,19 @@ public final class RespCodec {
     }
 
     public void writeCommandBuffered(byte[]... arguments) throws IOException {
-        output.write(('*' + Integer.toString(arguments.length) + "\r\n").getBytes(StandardCharsets.US_ASCII));
+        byte[] header = new byte[16];
+        int length = ReplicationCommand.formatHeader((byte) '*', arguments.length, header);
+        output.write(header, 0, length);
         for (byte[] argument : arguments) {
-            output.write(('$' + Integer.toString(argument.length) + "\r\n").getBytes(StandardCharsets.US_ASCII));
+            length = ReplicationCommand.formatHeader((byte) '$', argument.length, header);
+            output.write(header, 0, length);
             output.write(argument);
             output.write(CRLF);
         }
+    }
+
+    public void writeCommandBuffered(CommandPlan.PlannedCommand command) throws IOException {
+        command.writeResp(output);
     }
 
     public void flush() throws IOException {
@@ -136,9 +220,9 @@ public final class RespCodec {
         long length = parseLong(line(), "array length");
         if (length == -1)
             return RespValue.NullValue.INSTANCE;
-        if (length < 0 || length > 1_000_000)
+        if (length < 0 || length > ReplicationCommandReader.HARD_MAX_ARGUMENTS)
             throw new RespProtocolException("invalid array length: " + length);
-        List<RespValue> values = new ArrayList<>((int) length);
+        List<RespValue> values = new ArrayList<>((int) Math.min(length, 64));
         for (int i = 0; i < length; i++)
             values.add(read());
         return new RespValue.Array(values);

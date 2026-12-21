@@ -82,7 +82,12 @@ final class IncrementalInbox {
 
     IncrementalInbox(EncryptedSpool spool, AtomicLong received, LongSupplier applied, LongConsumer overflowed,
             LongConsumer resumed, Consumer<String> events) {
-        this(spool, received, applied, DEFAULT_CAPACITY, DEFAULT_BUDGET_BYTES, REPLAY_BATCH_BYTES,
+        this(spool, received, applied, REPLAY_BATCH_BYTES, overflowed, resumed, events);
+    }
+
+    IncrementalInbox(EncryptedSpool spool, AtomicLong received, LongSupplier applied, long replayBatchBytes,
+            LongConsumer overflowed, LongConsumer resumed, Consumer<String> events) {
+        this(spool, received, applied, DEFAULT_CAPACITY, DEFAULT_BUDGET_BYTES, replayBatchBytes,
                 System::nanoTime, overflowed, resumed, events);
     }
 
@@ -221,10 +226,16 @@ final class IncrementalInbox {
 
     private List<ReplicationCommand> takeLocked(int maxCommands) {
         List<ReplicationCommand> batch = new ArrayList<>(Math.min(maxCommands, queue.size()));
+        long batchBytes = 0;
         while (batch.size() < maxCommands && !queue.isEmpty()) {
-            ReplicationCommand command = queue.pollFirst();
-            reservedBytes -= permits(command);
-            batch.add(command);
+            ReplicationCommand next = queue.peekFirst();
+            long nextBytes = next.encodedBytes();
+            if (!batch.isEmpty() && batchBytes + nextBytes > replayBatchBytes)
+                break;
+            queue.pollFirst();
+            reservedBytes -= permits(next);
+            batch.add(next);
+            batchBytes += nextBytes;
         }
         handedThrough = batch.get(batch.size() - 1).endOffset();
         return batch;
