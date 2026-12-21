@@ -18,9 +18,18 @@ spring:
   datasource:
     # No session timezone override: the JDBC session follows the database
     # server timezone; wall times are restamped to UTC on read.
-    url: ${DB_URL:jdbc:mysql://localhost:3306/redis_governance?useUnicode=true&characterEncoding=utf8}
+    # connect/socket timeouts keep a dead pooled connection from blocking a
+    # scheduler thread forever (2026-11-18: one zombie connection wedged the
+    # single scheduling thread and stalled all control-table polling).
+    url: ${DB_URL:jdbc:mysql://localhost:3306/redis_governance?useUnicode=true&characterEncoding=utf8&connectTimeout=3000&socketTimeout=15000}
     username: ${SYNC_DB_USERNAME:${DB_USERNAME:redis_governance}}
     password: ${SYNC_DB_PASSWORD:${DB_PASSWORD:redis_governance}}
+  task:
+    scheduling:
+      # Default 1 lets one blocked job (e.g. a slow DB call) freeze every
+      # @Scheduled poller; 2 keeps control-table polling alive.
+      pool:
+        size: 2
   flyway:
     enabled: ${SYNC_FLYWAY_ENABLED:false}
   jackson:
