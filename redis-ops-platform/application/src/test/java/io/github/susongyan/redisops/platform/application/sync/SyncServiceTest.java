@@ -423,7 +423,7 @@ class SyncServiceTest {
     }
 
     @Test
-    void incrementalPipelineSizeDefaultsTo100AndRejectsValuesOutOfRange() {
+    void applyPipelineSizesDefaultTo1000AndRejectValuesOutOfRange() {
         Fixture fixture = new Fixture();
         when(fixture.clusters.findById(11)).thenReturn(Optional.of(cluster(11, ClusterMode.STANDALONE)));
         when(fixture.clusters.findById(22)).thenReturn(Optional.of(cluster(22, ClusterMode.STANDALONE)));
@@ -436,8 +436,10 @@ class SyncServiceTest {
                     java.util.Set.of(), "v3", "operator");
             ArgumentCaptor<SyncTask> saved = ArgumentCaptor.forClass(SyncTask.class);
             verify(fixture.sync, atLeastOnce()).saveTask(saved.capture(), eq("operator"), anyString());
-            assertEquals(requested == null ? SyncTask.DEFAULT_INCREMENTAL_APPLY_PIPELINE_SIZE : requested,
+            // Neither size is named: both apply pipelines take the default of 1000 (V49 column defaults).
+            assertEquals(requested == null ? 1000 : requested,
                     saved.getValue().incrementalApplyPipelineSize());
+            assertEquals(1000, saved.getValue().fullApplyPipelineSize());
         }
 
         for (int requested : new int[]{0, 10_001}) {

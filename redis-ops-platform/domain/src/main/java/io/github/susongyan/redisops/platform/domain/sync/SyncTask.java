@@ -16,8 +16,8 @@ public record SyncTask(Long id, String taskNo, Long relationId, long sourceClust
     public static final long DEFAULT_BANDWIDTH_LIMIT = 100L * 1024 * 1024;
     public static final long DEFAULT_SPOOL_LIMIT = 50L * 1024 * 1024 * 1024;
     public static final int DEFAULT_FULL_APPLY_CONCURRENCY = 4;
-    public static final int DEFAULT_FULL_APPLY_PIPELINE_SIZE = 100;
-    public static final int DEFAULT_INCREMENTAL_APPLY_PIPELINE_SIZE = 100;
+    public static final int DEFAULT_FULL_APPLY_PIPELINE_SIZE = 1000;
+    public static final int DEFAULT_INCREMENTAL_APPLY_PIPELINE_SIZE = 1000;
 
     public SyncTask {
         resetMode = normalizeResetMode(resetMode);
