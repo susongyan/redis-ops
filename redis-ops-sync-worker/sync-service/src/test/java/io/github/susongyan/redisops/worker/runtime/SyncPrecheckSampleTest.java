@@ -144,4 +144,20 @@ class SyncPrecheckSampleTest {
         assertEquals(0, config.settings().streamHardCapBytes(), "stream cap defaults to unbounded");
         assertEquals(5000, config.precheckSampleKeys());
     }
+
+    @Test
+    void failedCheckMessageCarriesFileSystemExceptionReason() {
+        // A bare "/data/sync" in a FAILED check hides the real cause: getMessage() of a
+        // FileSystemException is only the path, the reason lives in getReason() (often null on
+        // Linux) — the exception class plus reason is what makes the report readable.
+        assertEquals("/data/sync: Permission denied (AccessDeniedException)",
+                SyncPrecheckExecutor.describe(new java.nio.file.AccessDeniedException("/data/sync", null,
+                        "Permission denied")));
+        assertEquals("/data/sync (AccessDeniedException)",
+                SyncPrecheckExecutor.describe(new java.nio.file.AccessDeniedException("/data/sync", null, null)));
+        assertEquals("worker data volume cannot hold one configured spool segment",
+                SyncPrecheckExecutor.describe(new IllegalStateException(
+                        "worker data volume cannot hold one configured spool segment")));
+        assertEquals("NullPointerException", SyncPrecheckExecutor.describe(new NullPointerException()));
+    }
 }

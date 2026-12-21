@@ -15,6 +15,7 @@ import io.github.susongyan.redisops.worker.persistence.WorkerTopologyPort;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
+import java.nio.file.FileSystemException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
@@ -665,9 +666,23 @@ public class SyncPrecheckExecutor {
             checks.add(Map.of("name", name, "status", "PASSED", "message", action.run()));
             return true;
         } catch (Exception e) {
-            checks.add(Map.of("name", name, "status", "FAILED", "message", safe(e.getMessage())));
+            checks.add(Map.of("name", name, "status", "FAILED", "message", safe(describe(e))));
             return false;
         }
+    }
+
+    /**
+     * FileSystemException.getMessage() is only the file path (e.g. "/data/sync"); the reason
+     * ("Permission denied") lives in getReason(), so a bare path in a FAILED check is unreadable.
+     * Exceptions without a message fall back to the class name instead of a generic "unknown error".
+     * Package-private and pure for tests, like {@link #classifySample}.
+     */
+    static String describe(Exception e) {
+        if (e instanceof FileSystemException fileError)
+            return fileError.getFile()
+                    + (fileError.getReason() == null ? "" : ": " + fileError.getReason())
+                    + " (" + e.getClass().getSimpleName() + ")";
+        return e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
     }
     private static String safe(String value) {
         return value == null ? "unknown error" : value.substring(0, Math.min(512, value.length()));
