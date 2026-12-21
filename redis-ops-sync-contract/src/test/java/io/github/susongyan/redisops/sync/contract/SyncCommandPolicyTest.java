@@ -164,12 +164,14 @@ class SyncCommandPolicyTest {
             assertFalse(load.currentlyBlocked());
         }
         var blockFunction = new SyncCommandPolicy(false, true, Set.of("FUNCTION"), "v3");
-        assertEquals("POLICY_BLOCKED", SyncCommandCapabilities.classify("FUNCTION LOAD", false, blockFunction).category());
+        assertEquals("POLICY_BLOCKED",
+                SyncCommandCapabilities.classify("FUNCTION LOAD", false, blockFunction).category());
         assertTrue(SyncCommandCapabilities.classify("FUNCTION LOAD", true, blockFunction).currentlyBlocked());
 
         for (String command : Set.of("MOVE", "SWAPDB", "PFDEBUG", "RESTORE-ASKING", "MIGRATE", "MSETEX",
                 "TRIMSLOTS", "FUNCTION DELETE", "FUNCTION FLUSH", "FUNCTION RESTORE", "SFLUSH")) {
-            var capability = SyncCommandCapabilities.classify(command, false, new SyncCommandPolicy(true, true, Set.of(), "v3"));
+            var capability = SyncCommandCapabilities.classify(command, false,
+                    new SyncCommandPolicy(true, true, Set.of(), "v3"));
             assertEquals("HARD_BLOCKED", capability.category(), command);
             assertTrue(capability.currentlyBlocked(), command);
             assertFalse(capability.configurable(), command);
