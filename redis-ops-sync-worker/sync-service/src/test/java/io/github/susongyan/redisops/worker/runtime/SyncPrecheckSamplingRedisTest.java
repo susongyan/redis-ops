@@ -24,7 +24,7 @@ import io.github.susongyan.redisops.worker.persistence.WorkerAssetReadPort;
  * Live P3 precheck sampling against the scratch fixture on 6390/6391 (start with
  * REDIS_SYNC_IT=true; never point this at a business instance — the test flushes the source db).
  * Module types cannot be planted without a real module, so their classification stays unit-tested;
- * the deterministic live finding is the over-hard-cap key.
+ * the deterministic live findings are the over-hard-cap key and, on a downgrade, the stream.
  */
 @EnabledIfEnvironmentVariable(named = "REDIS_SYNC_IT", matches = "true")
 class SyncPrecheckSamplingRedisTest {
@@ -41,7 +41,7 @@ class SyncPrecheckSamplingRedisTest {
             return new RedisEndpoint("127.0.0.1", (int) (profile.clusterId() == 1 ? 6390 : 6391));
         });
         return new SyncPrecheckExecutor(assets, profiles, null, null, null, new ObjectMapper(), endpoints,
-                split, Path.of("data"), 1024, 300000);
+                split, Path.of("data"), 1024, 300000, false);
     }
 
     private static WorkerSyncTask task() {
@@ -52,13 +52,19 @@ class SyncPrecheckSamplingRedisTest {
                 "test", null, "epoch", null, null, 0, now, now, null);
     }
 
+    private static SyncPrecheckExecutor.VersionVerdict versions(boolean downgrade, String source,
+            String target) {
+        return new SyncPrecheckExecutor.VersionVerdict("", false, downgrade, source, target);
+    }
+
     @SuppressWarnings("unchecked")
-    private Map<String, Object> sampleEntry(SyncPrecheckExecutor executor) throws Exception {
+    private Map<String, Object> sampleEntry(SyncPrecheckExecutor executor,
+            SyncPrecheckExecutor.VersionVerdict version) throws Exception {
         List<Map<String, Object>> checks = new ArrayList<>();
         var method = SyncPrecheckExecutor.class.getDeclaredMethod("sourceKeySampleRisk", List.class,
-                WorkerSyncTask.class);
+                WorkerSyncTask.class, SyncPrecheckExecutor.VersionVerdict.class);
         method.setAccessible(true);
-        method.invoke(executor, checks, task());
+        method.invoke(executor, checks, task(), version);
         return checks.get(0);
     }
 
@@ -84,7 +90,7 @@ class SyncPrecheckSamplingRedisTest {
                 huge.append(alphabet.charAt(random.nextInt(alphabet.length())));
             source.sync().set("huge:str", huge.toString());
 
-            var entry = sampleEntry(executor(8192, 65536));
+            var entry = sampleEntry(executor(8192, 65536), versions(false, "7.0.10", "7.0.10"));
             assertEquals("WARNING", entry.get("status"));
             List<Map<String, Object>> findings = (List<Map<String, Object>>) entry.get("findings");
             assertNotNull(findings);
@@ -107,6 +113,37 @@ class SyncPrecheckSamplingRedisTest {
         } finally {
             sourceClient.shutdown();
             targetClient.shutdown();
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void aStreamIsAFindingThatFailsTheFullSyncOnADowngrade() throws Exception {
+        // The version pair is passed in: what matters live is that TYPE reports "stream" for it.
+        RedisClient sourceClient = RedisClient.create("redis://127.0.0.1:6390");
+        try (var source = sourceClient.connect()) {
+            source.sync().flushall();
+            source.sync().xadd("events", Map.of("a", "1"));
+            source.sync().rpush("plain:list", "x");
+
+            var downgrade = sampleEntry(executor(8192, 65536), versions(true, "7.0.10", "5.0.7"));
+            assertEquals("WARNING", downgrade.get("status"));
+            var findings = (List<Map<String, Object>>) downgrade.get("findings");
+            assertEquals(1, findings.size(), "the list is an ordinary key: " + findings);
+            assertEquals("UNSUPPORTED_TYPE", findings.get(0).get("kind"));
+            assertEquals("stream", findings.get(0).get("type"));
+            assertEquals(1, ((Number) findings.get(0).get("count")).intValue());
+            String message = (String) downgrade.get("message");
+            assertTrue(message.contains("其中 1 个 stream 不是跳过而是全量失败：源端 7.0.10 写出的 stream 目标端 "
+                    + "5.0.7 读不了，worker 不重编码（ADR-041），全量失败时的记录带键名"), message);
+
+            // The same keys towards a target that reads the stream: an ordinary key again.
+            var same = sampleEntry(executor(8192, 65536), versions(false, "7.0.10", "7.0.10"));
+            assertEquals("PASSED", same.get("status"));
+            assertNull(same.get("findings"));
+            assertFalse(((String) same.get("message")).contains("stream 不是"), (String) same.get("message"));
+        } finally {
+            sourceClient.shutdown();
         }
     }
 }

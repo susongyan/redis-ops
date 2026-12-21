@@ -7,7 +7,9 @@ import io.github.susongyan.redisops.sync.contract.SyncCommandPolicy;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncPrecheckReport;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncTask;
 import io.github.susongyan.redisops.worker.domain.WorkerClusterView;
+import io.github.susongyan.redisops.worker.protocol.DowngradeRefusals;
 import io.github.susongyan.redisops.worker.protocol.KeyFilter;
+import io.github.susongyan.redisops.worker.protocol.RdbTarget;
 import io.github.susongyan.redisops.worker.persistence.WorkerAssetReadPort;
 import io.github.susongyan.redisops.worker.persistence.WorkerSyncExecutionPort;
 import io.github.susongyan.redisops.worker.persistence.WorkerSyncStatePort;
@@ -34,13 +36,15 @@ public class SyncPrecheckExecutor {
     private final Path dataDirectory;
     private final long segmentBytes;
     private final java.time.Duration socketTimeout;
+    private final boolean downgradeMigration;
 
     public SyncPrecheckExecutor(WorkerAssetReadPort clusters, WorkerRedisConnectionProfilePort profiles,
             WorkerTopologyPort topology, WorkerSyncStatePort state, WorkerSyncExecutionPort execution,
             ObjectMapper json, RedisDataEndpointResolver endpoints, SplitKeySettingsConfig split,
             @Value("${sync.engine.data-dir:./data/sync}") Path dataDirectory,
             @Value("${sync.engine.segment-bytes:268435456}") long segmentBytes,
-            @Value("${sync.engine.full-apply-socket-timeout-ms:300000}") long socketTimeoutMillis) {
+            @Value("${sync.engine.full-apply-socket-timeout-ms:300000}") long socketTimeoutMillis,
+            @Value("${sync.engine.precheck-downgrade-migration:false}") boolean downgradeMigration) {
         this.clusters = clusters;
         this.profiles = profiles;
         this.topology = topology;
@@ -52,6 +56,7 @@ public class SyncPrecheckExecutor {
         this.dataDirectory = dataDirectory;
         this.segmentBytes = segmentBytes;
         this.socketTimeout = java.time.Duration.ofMillis(socketTimeoutMillis);
+        this.downgradeMigration = downgradeMigration;
     }
 
     public WorkerSyncPrecheckReport execute(WorkerSyncTask task) {
@@ -60,7 +65,8 @@ public class SyncPrecheckExecutor {
         passed &= check(checks, "DISTINCT_CLUSTERS", () -> distinct(task));
         passed &= check(checks, "SOURCE_ASSET", () -> active(task.sourceClusterId()));
         passed &= check(checks, "TARGET_ASSET", () -> active(task.targetClusterId()));
-        passed &= check(checks, "VERSION_COMPATIBILITY", () -> compatibleVersions(task));
+        VersionVerdict version = versionCheck(checks, task);
+        passed &= !version.failed();
         passed &= check(checks, "DATABASE_MAPPING", () -> validDatabases(task));
         passed &= check(checks, "RUNNER_TOPOLOGY", () -> supportedTopology(task));
         passed &= check(checks, "COMMAND_POLICY", () -> commandPolicySummary(task));
@@ -69,10 +75,12 @@ public class SyncPrecheckExecutor {
         passed &= check(checks, "RESERVED_NAMESPACE", () -> reservedNamespace(task));
         passed &= check(checks, "TARGET_RESET_MODE", () -> targetResetMode(task));
         passed &= check(checks, "WORKER_SPOOL_STORAGE", this::spoolStorage);
-        commandHistoryRisk(checks, task);
+        SourceCommands source = sourceCommands(task);
+        commandHistoryRisk(checks, task, source);
+        downgradeRisk(checks, version, source);
         targetDataRisk(checks, task);
         passed &= check(checks, "TARGET_BULK_LIMIT", () -> targetBulkLimit(task));
-        sourceKeySampleRisk(checks, task);
+        sourceKeySampleRisk(checks, task, version);
         Instant checked = Instant.now();
         String report;
         try {
@@ -100,7 +108,30 @@ public class SyncPrecheckExecutor {
             throw new IllegalStateException("source and target clusters must differ");
         return task.sourceClusterId() + " -> " + task.targetClusterId();
     }
-    private String compatibleVersions(WorkerSyncTask task) throws Exception {
+    /** VERSION_COMPATIBILITY; the live version pair also feeds DOWNGRADE_RISK and SOURCE_KEY_SAMPLE. */
+    private VersionVerdict versionCheck(List<Map<String, Object>> checks, WorkerSyncTask task) {
+        VersionVerdict verdict;
+        try {
+            verdict = compatibleVersions(task);
+            checks.add(Map.of("name", "VERSION_COMPATIBILITY", "status", "PASSED", "message", verdict.message()));
+            return verdict;
+        } catch (Exception e) {
+            checks.add(Map.of("name", "VERSION_COMPATIBILITY", "status", "FAILED", "message", safe(describe(e))));
+            return VersionVerdict.FAILED;
+        }
+    }
+
+    /**
+     * Both sides must stay inside the certified range and the command policy's multi-key range.
+     * Disaster recovery requires matching major.minor versions. A migration whose source is newer
+     * than its target passes only with {@code sync.engine.precheck-downgrade-migration} (ADR-042):
+     * the full sync is then re-encoded for the target version (ADR-041) and what the incremental
+     * phase can carry depends on the writes, which DOWNGRADE_RISK lists. Such a downgrade to a
+     * target before 7.0 may not carry a Redis Function library: it is stored in the RDB ahead of
+     * every key, so the full sync would fail on a target that the FLUSH reset mode has by then
+     * already emptied.
+     */
+    VersionVerdict compatibleVersions(WorkerSyncTask task) throws Exception {
         List<String> sourceVersions = liveVersions(task.sourceClusterId(), "source");
         List<String> targetVersions = liveVersions(task.targetClusterId(), "target");
         var policy = commandPolicy(task);
@@ -113,18 +144,125 @@ public class SyncPrecheckExecutor {
                             + " is outside the selected command policy compatibility range");
             }
         }
+        boolean downgrade = false;
         for (String source : sourceVersions) {
             for (String target : targetVersions) {
                 int comparison = compare(version(source), version(target));
                 if (task.relationId() != null && comparison != 0)
                     throw new IllegalStateException("disaster recovery requires matching Redis major.minor versions: "
                             + source + " -> " + target);
-                if (task.relationId() == null && comparison > 0)
-                    throw new IllegalStateException("migration from newer Redis to older Redis is not certified: "
-                            + source + " -> " + target);
+                if (task.relationId() == null && comparison > 0) {
+                    if (!downgradeMigration)
+                        throw new IllegalStateException(
+                                "migration from newer Redis to older Redis is not certified: " + source + " -> "
+                                        + target);
+                    downgrade = true;
+                }
             }
         }
-        return "INFO server: source=" + sourceVersions + " -> target=" + targetVersions;
+        VersionVerdict verdict = new VersionVerdict(
+                "INFO server: source=" + sourceVersions + " -> target=" + targetVersions,
+                false, downgrade, highest(sourceVersions), lowest(targetVersions));
+        if (!downgrade)
+            return verdict;
+        // FUNCTION exists from 7.0: a source before it cannot carry a library.
+        if (verdict.targetBelow(7, 0) && verdict.sourceAtLeast(7, 0))
+            requireNoFunctionLibrary(task, verdict);
+        return verdict.withMessage(verdict.message()
+                + "（降级迁移：全量按目标端版本重编码，增量阶段的风险见 DOWNGRADE_RISK）");
+    }
+
+    /**
+     * The live version pair of one precheck. {@code downgrade} is what brings DOWNGRADE_RISK and
+     * the stream finding of SOURCE_KEY_SAMPLE into the report; the versions are the highest source
+     * and the lowest target, so nothing a node of the pair would refuse is missed.
+     */
+    record VersionVerdict(String message, boolean failed, boolean downgrade, String highestSource,
+            String lowestTarget) {
+        static final VersionVerdict FAILED = new VersionVerdict("", true, false, "0.0", "0.0");
+
+        VersionVerdict withMessage(String message) {
+            return new VersionVerdict(message, failed, downgrade, highestSource, lowestTarget);
+        }
+
+        boolean targetBelow(int major, int minor) {
+            return compare(version(lowestTarget), new int[]{major, minor}) < 0;
+        }
+
+        boolean sourceAtLeast(int major, int minor) {
+            return compare(version(highestSource), new int[]{major, minor}) >= 0;
+        }
+
+        /** Major.minor of the lowest target, e.g. {@code 5.0}. */
+        String targetLabel() {
+            return label(lowestTarget);
+        }
+
+        String sourceLabel() {
+            return label(highestSource);
+        }
+
+        private static String label(String value) {
+            int[] parsed = version(value);
+            return parsed[0] + "." + parsed[1];
+        }
+    }
+
+    private static String highest(List<String> versions) {
+        return versions.stream().max((left, right) -> compare(version(left), version(right))).orElseThrow();
+    }
+
+    private static String lowest(List<String> versions) {
+        return versions.stream().min((left, right) -> compare(version(left), version(right))).orElseThrow();
+    }
+
+    private void requireNoFunctionLibrary(WorkerSyncTask task, VersionVerdict verdict) throws Exception {
+        List<String> found = new ArrayList<>();
+        try (WorkerRedisConnectionProfile profile = profiles.get(task.sourceClusterId())) {
+            if (profile.mode() == WorkerClusterMode.CLUSTER) {
+                for (RedisEndpoint master : sourceMasters(profile))
+                    found.addAll(readFunctionLibraries(profile, master, task.sourceDb(), task.id()));
+            } else {
+                found.addAll(readFunctionLibraries(profile, endpoints.resolvePrimary(profile), task.sourceDb(),
+                        task.id()));
+            }
+        }
+        if (!found.isEmpty())
+            throw new IllegalStateException("source carries a Redis Function library ("
+                    + String.join(", ", found.stream().distinct().toList()) + "), which target Redis "
+                    + verdict.targetLabel() + " does not support: Functions need Redis 7.0");
+    }
+
+    /** One source master's answer, or a failure that names the node: the reader must not guess. */
+    private List<String> readFunctionLibraries(WorkerRedisConnectionProfile profile, RedisEndpoint node,
+            int database, long taskId) {
+        try {
+            return functionLibraries(profile, node, database, taskId);
+        } catch (Exception error) {
+            throw new IllegalStateException("source node " + node.host() + ":" + node.port()
+                    + " Function library cannot be read: " + safe(describe(error)));
+        }
+    }
+
+    /** Package-private so tests can stand in for the round trip. */
+    List<String> functionLibraries(WorkerRedisConnectionProfile profile, RedisEndpoint node, int database,
+            long taskId) throws java.io.IOException {
+        if (profile.mode() == WorkerClusterMode.CLUSTER)
+            try (TargetCommandSession source = TargetCommandSession.clusterSlot(profile, node, taskId,
+                    java.time.Duration.ofSeconds(10), socketTimeout, "precheck-source", 0)) {
+                return source.functionLibraries();
+            }
+        try (TargetCommandSession source = new TargetCommandSession(profile, node, database, taskId,
+                java.time.Duration.ofSeconds(10), socketTimeout)) {
+            return source.functionLibraries();
+        }
+    }
+
+    private Set<RedisEndpoint> sourceMasters(WorkerRedisConnectionProfile profile) throws Exception {
+        Set<RedisEndpoint> masters = new LinkedHashSet<>();
+        for (RedisDataEndpointResolver.ClusterMaster master : endpoints.resolveClusterMasters(profile))
+            masters.add(master.endpoint());
+        return masters;
     }
 
     private List<String> liveVersions(long clusterId, String side) throws Exception {
@@ -405,9 +543,12 @@ public class SyncPrecheckExecutor {
      * Design doc §5.4: informational source sampling ahead of the run. Findings (module types,
      * memory estimates over the hard cap) only surface as a WARNING — the runtime
      * skip+alert+list behaviour of §5.3 remains the correctness backstop — and a sampling failure
-     * degrades to a "sample unavailable" notice instead of failing the precheck.
+     * degrades to a "sample unavailable" notice instead of failing the precheck. On a downgrade
+     * whose target cannot load the source's streams a sampled stream is a finding of another
+     * kind: it is not skipped, it fails the full sync (ADR-042 §3).
      */
-    private void sourceKeySampleRisk(List<Map<String, Object>> checks, WorkerSyncTask task) {
+    private void sourceKeySampleRisk(List<Map<String, Object>> checks, WorkerSyncTask task,
+            VersionVerdict version) {
         try {
             if (!splitEnabled(task)) {
                 checks.add(Map.of("name", "SOURCE_KEY_SAMPLE", "status", "PASSED",
@@ -420,14 +561,21 @@ public class SyncPrecheckExecutor {
                                 + "运行期跳过+告警+清单兜底仍然生效"));
                 return;
             }
-            checks.add(sampleSourceKeys(task));
+            checks.add(sampleSourceKeys(task, version));
         } catch (Exception error) {
             checks.add(Map.of("name", "SOURCE_KEY_SAMPLE", "status", "WARNING",
                     "message", "样本不可用，不影响预检查通过：" + safe(error.getMessage())));
         }
     }
 
-    private Map<String, Object> sampleSourceKeys(WorkerSyncTask task) throws Exception {
+    /**
+     * The sampled entry. A sample only reaches the keys within its budget, so when
+     * {@link #streamUnsupported(VersionVerdict)} holds the message says so whether or not a
+     * stream was found.
+     */
+    private Map<String, Object> sampleSourceKeys(WorkerSyncTask task, VersionVerdict version)
+            throws Exception {
+        boolean streamFailsFull = streamUnsupported(version);
         KeyFilter filter = new KeyFilter(patterns(task.includePatternsJson()),
                 patterns(task.excludePatternsJson()));
         long maxRestoreBytes = split.settings().maxRestoreBytes();
@@ -470,7 +618,8 @@ public class SyncPrecheckExecutor {
                         inScopeKeys += inScope.size();
                         for (TargetCommandSession.KeyProbe probe : source.probeKeys(inScope)) {
                             SampleClass kind = classifySample(probe.type(), probe.memoryBytes(),
-                                    maxRestoreBytes, hardCapBytes, split.settings().streamHardCapBytes());
+                                    maxRestoreBytes, hardCapBytes, split.settings().streamHardCapBytes(),
+                                    streamFailsFull);
                             switch (kind) {
                                 case UNSUPPORTED_TYPE, OVER_HARD_CAP -> {
                                     long[] aggregate = findings.computeIfAbsent(kind + "|" + probe.type(),
@@ -494,6 +643,7 @@ public class SyncPrecheckExecutor {
             }
         }
         long warningCount = findings.values().stream().mapToLong(aggregate -> aggregate[0]).sum();
+        long[] streams = findings.get(SampleClass.UNSUPPORTED_TYPE + "|stream");
         Map<String, Object> entry = new LinkedHashMap<>();
         entry.put("name", "SOURCE_KEY_SAMPLE");
         entry.put("status", findings.isEmpty() ? "PASSED" : "WARNING");
@@ -504,6 +654,7 @@ public class SyncPrecheckExecutor {
                 : "采样 " + nodes + " 节点共扫描 " + scannedKeys + " key（每节点预算 " + budget + "），命中同步范围 "
                         + inScopeKeys + " 个：发现 " + warningCount + " 个 module/不支持类型，或不可拆且超 hard-cap 的 key，"
                         + "同步期这些 key 会被跳过并计入跳过清单，建议建任务前清理或改造（findings 只含数量与类型）")
+                + streamNote(version, streams == null ? 0 : streams[0])
                 + "；可拆集合不受总尺寸限制（流式上限 "
                 + (split.settings().streamHardCapBytes() > 0 ? split.settings().streamHardCapBytes() : "未设限")
                 + "），预计约 " + splitPath + " 个 key 走拆分路径、" + fallback + " 个走回退 RESTORE"
@@ -524,13 +675,14 @@ public class SyncPrecheckExecutor {
     /**
      * Classification of one sampled key (design doc §5.2/§5.3 routing, memory-estimated); pure for
      * tests. Splittable collections stream element by element and are bounded only by the optional
-     * stream cap; whole-value paths are bounded by the hard cap.
+     * stream cap; whole-value paths are bounded by the hard cap. A stream is an unsupported type
+     * when the target cannot load it ({@code streamUnsupported}, ADR-042 §3).
      */
     static SampleClass classifySample(String type, Long memoryBytes, long maxRestoreBytes, long hardCapBytes,
-            long streamHardCapBytes) {
+            long streamHardCapBytes, boolean streamUnsupported) {
         if (type == null || "none".equals(type) || memoryBytes == null)
             return SampleClass.SKIP;
-        if (!SAMPLED_TYPES.contains(type))
+        if (!SAMPLED_TYPES.contains(type) || streamUnsupported && "stream".equals(type))
             return SampleClass.UNSUPPORTED_TYPE;
         boolean splittable = switch (type) {
             case "list", "set", "zset", "hash" -> true;
@@ -544,6 +696,34 @@ public class SyncPrecheckExecutor {
         if (memoryBytes > hardCapBytes)
             return SampleClass.OVER_HARD_CAP;
         return memoryBytes > maxRestoreBytes ? SampleClass.FALLBACK_RESTORE : SampleClass.SKIP;
+    }
+
+    /**
+     * Whether the target cannot load a stream as the source saves it (ADR-042 §3): a stream is RDB
+     * type 15 up to 6.2, 19 in 7.0 – 7.1 and 21 since 7.2, a target loads the types its own RDB
+     * version knows, and the worker has no re-encoding for a stream (ADR-041 §1), so the full sync
+     * fails on such a key instead of skipping it. Read from the highest source and the lowest
+     * target, as DOWNGRADE_RISK is; nothing but a downgrade can be true.
+     */
+    static boolean streamUnsupported(VersionVerdict version) {
+        if (!version.downgrade())
+            return false;
+        return !RdbTarget.of(version.lowestTarget()).loads(RdbTarget.of(version.highestSource()).streamRdbType());
+    }
+
+    /**
+     * The sentence that sets a stream apart from the other findings, for a version pair
+     * {@link #streamUnsupported(VersionVerdict)} holds for; {@code streams} is how many were
+     * sampled. Empty otherwise.
+     */
+    static String streamNote(VersionVerdict version, long streams) {
+        if (!streamUnsupported(version))
+            return "";
+        String form = "源端 " + version.highestSource() + " 写出的 stream 目标端 " + version.lowestTarget()
+                + " 读不了，worker 不重编码（ADR-041）";
+        return streams == 0
+                ? "；" + form + "：这种键全量必失败，预算内没有采到，没采到不代表没有"
+                : "；其中 " + streams + " 个 stream 不是跳过而是全量失败：" + form + "，全量失败时的记录带键名";
     }
 
     private static final Set<String> SAMPLED_TYPES = Set.of("string", "list", "set", "zset", "hash", "stream");
@@ -580,13 +760,14 @@ public class SyncPrecheckExecutor {
                 + ", unknownCommands=BLOCK";
     }
 
-    private void commandHistoryRisk(List<Map<String, Object>> checks, WorkerSyncTask task) {
+    void commandHistoryRisk(List<Map<String, Object>> checks, WorkerSyncTask task,
+            SourceCommands source) {
         try {
-            WorkerClusterView sourceCluster = clusters.get(task.sourceClusterId());
+            if (source.failure() != null)
+                throw source.failure();
             WorkerClusterView targetCluster = clusters.get(task.targetClusterId());
             SyncCommandPolicy policy = commandPolicy(task);
-            Map<String, Long> stats = sourceCommandStats(task, sourceCluster.mode());
-            List<Map<String, Object>> risks = stats.entrySet().stream()
+            List<Map<String, Object>> risks = source.calls().entrySet().stream()
                     .map(entry -> Map.entry(entry,
                             SyncCommandCapabilities.classify(entry.getKey().split(" ", 2)[0],
                                     targetCluster.mode() == WorkerClusterMode.CLUSTER, policy)))
@@ -614,7 +795,61 @@ public class SyncPrecheckExecutor {
         }
     }
 
-    private Map<String, Long> sourceCommandStats(WorkerSyncTask task, WorkerClusterMode mode) throws Exception {
+    /**
+     * ADR-042 §2: the writes in the source's history that the older target refuses in the
+     * incremental phase. Only a downgrade (the switch on, the source newer) gets this entry; like
+     * SOURCE_COMMAND_HISTORY it never flips the verdict.
+     */
+    void downgradeRisk(List<Map<String, Object>> checks, VersionVerdict version, SourceCommands source) {
+        if (!version.downgrade())
+            return;
+        String target = version.lowestTarget(), sourceVersion = version.highestSource();
+        if (source.failure() != null) {
+            checks.add(Map.of("name", "DOWNGRADE_RISK", "status", "WARNING",
+                    "message", "无法读取 INFO commandstats，不影响预检查通过：" + safe(source.failure().getMessage())));
+            return;
+        }
+        List<Map<String, Object>> risks = downgradeRisks(source.calls(), sourceVersion, target);
+        String note = "；历史调用不代表同步期间一定发生";
+        if (risks.isEmpty())
+            checks.add(Map.of("name", "DOWNGRADE_RISK", "status", "PASSED", "message",
+                    "源端历史统计里没有目标端 " + target + " 不认识的写入（按命令名看，分不出参数）；"
+                            + "增量阶段出现 SET … EX/PX 这类写入仍会阻塞" + note));
+        else
+            checks.add(Map.of("name", "DOWNGRADE_RISK", "status", "WARNING", "message",
+                    "源端历史统计里的 " + risks.size() + " 种写入，目标端 " + target + " 不认识 " + sourceVersion
+                            + " 传播出来的形式（见下）；同步期间再来一条，任务就 BLOCKED，不能跳过，只能停写后重新全量。"
+                            + "降级迁移建议在源端停写（只读窗口）之后做，全量追平后直接切换" + note,
+                    "risks", risks));
+    }
+
+    /** One risk entry per history command the target refuses, most called first, at most 50. */
+    static List<Map<String, Object>> downgradeRisks(Map<String, Long> calls, String highestSource,
+            String lowestTarget) {
+        return DowngradeRefusals.refused(calls, highestSource, lowestTarget).stream()
+                .sorted(Comparator.<DowngradeRefusals.Form>comparingLong(
+                        form -> -calls.getOrDefault(form.command(), 0L)).thenComparing(DowngradeRefusals.Form::command))
+                .limit(50)
+                .map(form -> Map.<String, Object>of("command", form.command(),
+                        "calls", calls.getOrDefault(form.command(), 0L), "category", "DOWNGRADE_TARGET_REFUSES",
+                        "reason", form.reason()))
+                .toList();
+    }
+
+    /** The source's {@code INFO commandstats} summed per command name, or the failure of the read. */
+    record SourceCommands(Map<String, Long> calls, Exception failure) {
+    }
+
+    SourceCommands sourceCommands(WorkerSyncTask task) {
+        try {
+            return new SourceCommands(sourceCommandStats(task, clusters.get(task.sourceClusterId()).mode()), null);
+        } catch (Exception error) {
+            return new SourceCommands(Map.of(), error);
+        }
+    }
+
+    /** Package-private so tests can stand in for the round trip. */
+    Map<String, Long> sourceCommandStats(WorkerSyncTask task, WorkerClusterMode mode) throws Exception {
         Map<String, Long> aggregated = new LinkedHashMap<>();
         try (WorkerRedisConnectionProfile profile = profiles.get(task.sourceClusterId())) {
             if (mode == WorkerClusterMode.CLUSTER) {

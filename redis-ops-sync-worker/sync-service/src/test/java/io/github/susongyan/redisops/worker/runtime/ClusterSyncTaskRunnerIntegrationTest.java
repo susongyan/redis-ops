@@ -337,6 +337,8 @@ class ClusterSyncTaskRunnerIntegrationTest {
                 awaitPhase(runner, "BLOCKED");
                 // The channel's own heartbeat may share the batch with the refused command, so the
                 // index and what took effect ahead of it vary; the node is always named.
+                // An ERR of SET names the releases of KEEPTTL and PXAT (ADR-042 §4).
+                String versions = TargetCommandRejectedException.parameterVersions("SET", "ERR");
                 ArgumentCaptor<String> events = ArgumentCaptor.forClass(String.class);
                 verify(sync, atLeastOnce()).appendTaskEvent(eq(task.id()), anyString(), events.capture());
                 String poison = events.getAllValues().stream()
@@ -344,7 +346,8 @@ class ClusterSyncTaskRunnerIntegrationTest {
                         .orElseThrow(() -> new AssertionError(
                                 "no TARGET_COMMAND_REJECTED event among " + events.getAllValues()));
                 assertTrue(poison.matches("TARGET_COMMAND_REJECTED key=\\{a}:ttl command=SET error=ERR "
-                        + "index=\\d+ rejected=\\d+ node=127\\.0\\.0\\.1:75\\d\\d"), poison);
+                        + "index=\\d+ rejected=\\d+ node=127\\.0\\.0\\.1:75\\d\\d"
+                        + java.util.regex.Pattern.quote(" 参数版本：" + versions)), poison);
                 // The reporter gets the chain as the blocked reason's detail; last_error names the
                 // channel and its source in front of it.
                 ArgumentCaptor<String> detail = ArgumentCaptor.forClass(String.class);
@@ -353,7 +356,8 @@ class ClusterSyncTaskRunnerIntegrationTest {
                         startsWith("Cluster channel blocked: "));
                 assertTrue(detail.getValue().matches(".+: the target kept refusing a command of the batch: "
                         + "target rejected SET at index \\d+ \\(ERR, (nothing applied|after other commands "
-                        + "took effect), node 127\\.0\\.0\\.1:75\\d\\d\\)"), detail.getValue());
+                        + "took effect), node 127\\.0\\.0\\.1:75\\d\\d\\)"
+                        + java.util.regex.Pattern.quote("；参数版本：" + versions)), detail.getValue());
                 assertTrue(runner.lastFailure().endsWith("): " + detail.getValue()), runner.lastFailure());
                 assertNull(targetCommands.get("{a}:ttl"), "the refused command must not take effect");
             } finally {

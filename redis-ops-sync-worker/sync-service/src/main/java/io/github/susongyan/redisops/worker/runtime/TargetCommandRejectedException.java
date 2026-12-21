@@ -1,6 +1,7 @@
 package io.github.susongyan.redisops.worker.runtime;
 
 import io.github.susongyan.redisops.worker.protocol.CommandKeySemantics;
+import io.github.susongyan.redisops.worker.protocol.DowngradeRefusals;
 import io.github.susongyan.redisops.worker.protocol.CommandPlan;
 import io.github.susongyan.redisops.worker.protocol.RespValue;
 import io.github.susongyan.redisops.worker.protocol.TargetErrorClass;
@@ -14,6 +15,8 @@ import java.util.List;
  * not kept on purpose: the task event carries the key name, the command name and the error word
  * only. The message and the log line carry the command name too, but not the key: which command
  * was refused tells a newer source's form an older target does not know from a real poison pill.
+ * An {@code ERR} of a command with such a form adds the releases its arguments arrived with
+ * (ADR-042 §4): {@link #parameterVersions}.
  */
 final class TargetCommandRejectedException extends RuntimeException {
     private static final int MAX_COMMAND_NAME = 32;
@@ -30,9 +33,7 @@ final class TargetCommandRejectedException extends RuntimeException {
 
     private TargetCommandRejectedException(int index, String key, String command, String errorWord,
             int rejected, boolean partial, String node) {
-        super("target rejected " + command + " at index " + index + " (" + errorWord + ", "
-                + (partial ? "after other commands took effect" : "nothing applied")
-                + (node == null ? ")" : ", node " + node + ")"));
+        super(message(index, command, errorWord, partial, node));
         this.index = index;
         this.key = key;
         this.command = command;
@@ -122,7 +123,31 @@ final class TargetCommandRejectedException extends RuntimeException {
     /** The task event line (ADR-039 allows the key name; no arguments, no value, no server message). */
     String eventLine() {
         return "TARGET_COMMAND_REJECTED key=" + key + " command=" + command + " error=" + errorWord
-                + " index=" + index + " rejected=" + rejected + (node == null ? "" : " node=" + node);
+                + " index=" + index + " rejected=" + rejected + (node == null ? "" : " node=" + node)
+                + hint(command, errorWord, " ");
+    }
+
+    private static String message(int index, String command, String errorWord, boolean partial, String node) {
+        return "target rejected " + command + " at index " + index + " (" + errorWord + ", "
+                + (partial ? "after other commands took effect" : "nothing applied")
+                + (node == null ? ")" : ", node " + node + ")") + hint(command, errorWord, "；");
+    }
+
+    /** {@code separator + 参数版本：…} when there are versions to name; empty otherwise. */
+    private static String hint(String command, String errorWord, String separator) {
+        String versions = parameterVersions(command, errorWord);
+        return versions.isEmpty() ? "" : separator + "参数版本：" + versions;
+    }
+
+    /**
+     * The releases the arguments of a form of {@code command} that a target below them refuses
+     * arrived with (ADR-042 §4): for an {@code ERR} — a syntax error, an unknown command, a bad
+     * data format — of a command that has such a form. The reader of the record then need not look
+     * up whether the application wrote {@code SETEX} or {@code SET … EX}. No other error class
+     * gets one: {@code OOM}, {@code LOADING} and the like are not about the arguments.
+     */
+    static String parameterVersions(String command, String errorWord) {
+        return "ERR".equals(errorWord) ? DowngradeRefusals.parameterVersions(command) : "";
     }
 
     /** The command name only when it is a plain word: never an argument, never an unreadable byte. */

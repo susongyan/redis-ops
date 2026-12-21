@@ -143,11 +143,14 @@ list 不受影响。2026-12-07 一次性实例 7.0.10 上的 IT 暴露了它，�
 与一段只有 `SETEX` 加 `SET` 的脚本，目标端都落下 `k2` 而没有 `k`。
 
 各选项自哪个版本起，读自 6.0.20 / 6.2.24 / 7.0.10 的 RELEASENOTES。worker 认识的命令（`SET`、
-`ZADD`、`PEXPIREAT`、`LPOP`、`RESTORE`、`XADD`、`LMOVE`、`COPY`）原样发出后被目标端拒绝，按
+`ZADD`、`LPOP`、`RESTORE`、`XADD`、`LMOVE`、`COPY`）原样发出后被目标端拒绝，按
 ADR-040 第 6 节转 `BLOCKED_TARGET_COMMAND_REJECTED`，事件带键名、命令名、错误类与节点。worker
 不认识的命令更早一步按命令策略 `BLOCKED_UNSUPPORTED_COMMAND`，事件只有命令名与偏移
 （`Cluster channel blocked: … (CAUGHT_UP): SETRANGE at offset 49391419: unsupported replication
-command: SETRANGE`），没有键名。两者都阻塞并保留键，不丢数据，也不跳过：阻塞后 cursor 不前进，
+command: SETRANGE`），没有键名。（2026-12-08，[ADR-042](ADR-042-downgrade-migration-precheck.md)
+第 4 节：后一种记录在偏移之后带参数个数，`SETRANGE at offset 49391419 (3 arguments)`；前一种
+的错误类是 `ERR` 时在末尾带一句参数自哪个版本起。同日核对该清单去掉了 `PEXPIREAT`：7.0 的
+`EXPIRE … NX` 传播成不带条件的 `PEXPIREAT`，旧目标端认，见 ADR-042 第 2 节。）两者都阻塞并保留键，不丢数据，也不跳过：阻塞后 cursor 不前进，
 恢复时从同一条重放、再次阻塞，只能重新全量。所以 7.x 源端到更低版本的目标端，只在业务写入本身
 不涉及这些命令与参数时走得通；目标端不低于 6.2 时认 `PXAT`、`KEEPTTL`、`ZADD GT/LT`、`LPOP k n`、
 `LMOVE`、`COPY`，只有 7.0 起的命令与参数会阻塞。在 worker 里改写业务命令（如把 `SET … PXAT` 拆成

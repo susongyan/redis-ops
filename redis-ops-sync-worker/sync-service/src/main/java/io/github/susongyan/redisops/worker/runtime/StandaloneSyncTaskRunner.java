@@ -744,7 +744,8 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                 throw new SyncBlockedException(plan.reason() != null && plan.reason().startsWith("BLOCKED_")
                         ? plan.reason()
                         : "BLOCKED_UNSUPPORTED_COMMAND",
-                        "command " + command.name() + " at offset " + command.endOffset() + " cannot be applied");
+                        "command " + command.name() + " at offset " + command.endOffset()
+                                + command.argumentCountLabel() + " cannot be applied");
             planned.addAll(plan.commands());
             observations.ordinary(command, plan);
             appliedHeartbeat = Math.max(appliedHeartbeat, heartbeatTimestamp(command));

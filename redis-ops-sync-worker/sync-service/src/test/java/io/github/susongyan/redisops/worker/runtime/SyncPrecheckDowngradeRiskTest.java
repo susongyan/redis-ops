@@ -1,0 +1,188 @@
+package io.github.susongyan.redisops.worker.runtime;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.*;
+
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import io.github.susongyan.redisops.sync.contract.SyncContractStatus;
+import io.github.susongyan.redisops.worker.domain.WorkerClusterStatus;
+import io.github.susongyan.redisops.worker.domain.WorkerClusterView;
+import io.github.susongyan.redisops.worker.domain.WorkerSyncTask;
+import io.github.susongyan.redisops.worker.persistence.WorkerAssetReadPort;
+import io.github.susongyan.redisops.worker.persistence.WorkerSyncExecutionPort;
+import io.github.susongyan.redisops.worker.persistence.WorkerTopologyPort;
+import java.nio.file.Path;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+/** DOWNGRADE_RISK of the precheck (ADR-042 §2), from the same history read as SOURCE_COMMAND_HISTORY. */
+class SyncPrecheckDowngradeRiskTest {
+    @TempDir
+    Path data;
+
+    private final WorkerAssetReadPort clusters = mock(WorkerAssetReadPort.class);
+    private final WorkerTopologyPort topology = mock(WorkerTopologyPort.class);
+    private final WorkerSyncExecutionPort execution = mock(WorkerSyncExecutionPort.class);
+    private final RedisDataEndpointResolver endpoints = mock(RedisDataEndpointResolver.class);
+    /** Closed local ports: every check that opens a session fails at once instead of hanging. */
+    private final RedisEndpoint source = new RedisEndpoint("127.0.0.1", 1), target = new RedisEndpoint("127.0.0.1", 2);
+    /** The source's INFO commandstats, per command name. */
+    private final Map<String, Long> history = new LinkedHashMap<>();
+    private Exception failure;
+
+    /** Standalone source and target of the given versions, the downgrade switch on. */
+    private SyncPrecheckExecutor fixture(String sourceVersion, String targetVersion) throws Exception {
+        when(clusters.get(1L)).thenReturn(
+                new WorkerClusterView(1, WorkerClusterMode.STANDALONE, sourceVersion, "source",
+                        WorkerClusterStatus.ACTIVE));
+        when(clusters.get(2L)).thenReturn(
+                new WorkerClusterView(2, WorkerClusterMode.STANDALONE, targetVersion, "target",
+                        WorkerClusterStatus.ACTIVE));
+        doAnswer(call -> ((WorkerRedisConnectionProfile) call.getArgument(0)).clusterId() == 1 ? source : target)
+                .when(endpoints).resolvePrimary(any());
+        doReturn(sourceVersion).when(endpoints).readServerVersion(any(), eq(source));
+        doReturn(targetVersion).when(endpoints).readServerVersion(any(), eq(target));
+        return new SyncPrecheckExecutor(clusters, id -> new WorkerRedisConnectionProfile(id,
+                WorkerClusterMode.STANDALONE, List.of("127.0.0.1:" + (1 + id)), null, null, "NONE", null), topology,
+                null, execution, new ObjectMapper(), endpoints,
+                new SplitKeySettingsConfig(0, 0, 128, 4 * 1024 * 1024L, 0, 0, "FAIL", 5000), data, 1024, 300000,
+                true) {
+            @Override
+            Map<String, Long> sourceCommandStats(WorkerSyncTask task, WorkerClusterMode mode) throws Exception {
+                if (failure != null)
+                    throw failure;
+                return history;
+            }
+
+            @Override
+            List<String> functionLibraries(WorkerRedisConnectionProfile profile, RedisEndpoint node, int database,
+                    long taskId) {
+                return List.of();
+            }
+        };
+    }
+
+    private static WorkerSyncTask task() {
+        Instant now = Instant.now();
+        return new WorkerSyncTask(1L, "SYNC", null, 1, 2, "MIGRATION", "FULL_AND_INCREMENTAL",
+                SyncContractStatus.STARTING, "NATIVE_JAVA", 0, 0, "[\"*\"]", "[]", "{\"policyVersion\":\"v3\"}",
+                "PRESERVE", 50000, 100000000, 1048576, 4, 8, 8, "START", true, "test", null, "epoch", null, null, 0,
+                now, now, null);
+    }
+
+    private static SyncPrecheckExecutor.VersionVerdict downgrade(String source, String target) {
+        return new SyncPrecheckExecutor.VersionVerdict("", false, true, source, target);
+    }
+
+    @Test
+    void risksAreSortedByCallsAndThenByName() {
+        var risks = SyncPrecheckExecutor.downgradeRisks(Map.of("SET", 9L, "SETEX", 5L, "LPOP", 9L, "EXPIRE", 99L),
+                "7.0.10", "5.0.7");
+        assertEquals(List.of("LPOP|9", "SET|9", "SETEX|5"), risks.stream()
+                .map(risk -> risk.get("command") + "|" + risk.get("calls")).toList());
+        assertEquals(List.of("calls", "category", "command", "reason"),
+                risks.get(0).keySet().stream().sorted().toList());
+        assertEquals("DOWNGRADE_TARGET_REFUSES", risks.get(0).get("category"));
+        assertEquals("带个数的 LPOP k n（6.2 起）", risks.get(0).get("reason"));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void aDowngradeListsEveryRefusedWriteWithTheVersions() throws Exception {
+        history.putAll(Map.of("SETEX", 5L, "SET", 9L, "GET", 3L));
+        var executor = fixture("7.0.10", "5.0.7");
+        List<Map<String, Object>> checks = new ArrayList<>();
+        executor.downgradeRisk(checks, downgrade("7.0.10", "5.0.7"), executor.sourceCommands(task()));
+        assertEquals(1, checks.size());
+        var entry = checks.get(0);
+        assertEquals("DOWNGRADE_RISK", entry.get("name"));
+        assertEquals("WARNING", entry.get("status"));
+        assertEquals("源端历史统计里的 2 种写入，目标端 5.0.7 不认识 7.0.10 传播出来的形式（见下）；"
+                + "同步期间再来一条，任务就 BLOCKED，不能跳过，只能停写后重新全量。"
+                + "降级迁移建议在源端停写（只读窗口）之后做，全量追平后直接切换；历史调用不代表同步期间一定发生",
+                entry.get("message"));
+        var risks = (List<Map<String, Object>>) entry.get("risks");
+        assertEquals(List.of("SET|9|带过期的传播成 SET k v PXAT <毫秒>（PXAT 6.2 起；6.2 源端只有应用直接写 EXAT / PXAT "
+                + "才这样，7.0 起 EX / PX 也改写成它）；带 KEEPTTL 的 SET k v KEEPTTL 原样传播（KEEPTTL 6.0 起）",
+                "SETEX|5|传播成 SET k v PXAT <毫秒>（PXAT 6.2 起）"),
+                risks.stream().map(risk -> risk.get("command") + "|" + risk.get("calls") + "|" + risk.get("reason"))
+                        .toList());
+    }
+
+    @Test
+    void nothingRefusedIsPassedButStillWarnsAboutTheArgumentsItCannotSee() throws Exception {
+        history.put("SET", 3L);
+        var executor = fixture("7.4.2", "7.0.10");
+        List<Map<String, Object>> checks = new ArrayList<>();
+        executor.downgradeRisk(checks, downgrade("7.4.2", "7.0.10"), executor.sourceCommands(task()));
+        assertEquals(Map.of("name", "DOWNGRADE_RISK", "status", "PASSED", "message",
+                "源端历史统计里没有目标端 7.0.10 不认识的写入（按命令名看，分不出参数）；"
+                        + "增量阶段出现 SET … EX/PX 这类写入仍会阻塞；历史调用不代表同步期间一定发生"),
+                checks.get(0));
+    }
+
+    @Test
+    void noDowngradeMeansNoEntry() throws Exception {
+        var executor = fixture("7.0.10", "7.0.10");
+        history.put("SETEX", 5L);
+        List<Map<String, Object>> checks = new ArrayList<>();
+        executor.downgradeRisk(checks, SyncPrecheckExecutor.VersionVerdict.FAILED, executor.sourceCommands(task()));
+        executor.downgradeRisk(checks, new SyncPrecheckExecutor.VersionVerdict("", false, false, "5.0.14", "7.0.10"),
+                executor.sourceCommands(task()));
+        assertTrue(checks.isEmpty());
+    }
+
+    @Test
+    void anUnreadableHistoryWarnsBothChecksAndFailsNeither() throws Exception {
+        history.put("SETEX", 5L);
+        failure = new java.io.IOException("Connection reset");
+        var executor = fixture("7.0.10", "5.0.7");
+        List<Map<String, Object>> checks = new ArrayList<>();
+        var commands = executor.sourceCommands(task());
+        executor.commandHistoryRisk(checks, task(), commands);
+        executor.downgradeRisk(checks, downgrade("7.0.10", "5.0.7"), commands);
+        assertEquals(List.of("SOURCE_COMMAND_HISTORY", "DOWNGRADE_RISK"),
+                checks.stream().map(check -> check.get("name")).toList());
+        for (var check : checks) {
+            assertEquals("WARNING", check.get("status"));
+            assertEquals("无法读取 INFO commandstats，不影响预检查通过：Connection reset", check.get("message"));
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void theReportCarriesTheEntryRightAfterTheCommandHistory() throws Exception {
+        history.put("SETEX", 5L);
+        when(execution.savePrecheck(any())).thenAnswer(call -> call.getArgument(0));
+        var json = new ObjectMapper();
+        var report = json.readValue(fixture("7.0.10", "5.0.7").execute(task()).reportJson(),
+                new TypeReference<Map<String, Object>>() {
+                });
+        var checks = (List<Map<String, Object>>) report.get("checks");
+        assertEquals(List.of("DISTINCT_CLUSTERS", "SOURCE_ASSET", "TARGET_ASSET", "VERSION_COMPATIBILITY",
+                "DATABASE_MAPPING", "RUNNER_TOPOLOGY", "COMMAND_POLICY", "SOURCE_CONNECTION", "TARGET_CONNECTION",
+                "RESERVED_NAMESPACE", "TARGET_RESET_MODE", "WORKER_SPOOL_STORAGE", "SOURCE_COMMAND_HISTORY",
+                "DOWNGRADE_RISK", "TARGET_DATA_POLICY", "TARGET_BULK_LIMIT", "SOURCE_KEY_SAMPLE"),
+                checks.stream().map(check -> check.get("name")).toList());
+        assertEquals("INFO server: source=[7.0.10] -> target=[5.0.7]（降级迁移：全量按目标端版本重编码，"
+                + "增量阶段的风险见 DOWNGRADE_RISK）", checks.get(3).get("message"));
+        var risk = checks.get(13);
+        assertEquals("WARNING", risk.get("status"));
+        var risks = (List<Map<String, Object>>) risk.get("risks");
+        assertEquals("SETEX", risks.get(0).get("command"));
+        assertEquals(5, ((Number) risks.get(0).get("calls")).intValue());
+        // The entry never flips the verdict: only the check that opens a session to a closed port fails.
+        assertEquals(List.of("RESERVED_NAMESPACE"),
+                checks.stream().filter(check -> "FAILED".equals(check.get("status")))
+                        .map(check -> check.get("name")).toList());
+        assertEquals(false, report.get("passed"));
+    }
+}

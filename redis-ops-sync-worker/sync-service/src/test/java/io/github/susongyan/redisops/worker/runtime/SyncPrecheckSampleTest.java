@@ -36,7 +36,7 @@ class SyncPrecheckSampleTest {
         WorkerRedisConnectionProfilePort profiles = id -> new WorkerRedisConnectionProfile(id,
                 WorkerClusterMode.STANDALONE, List.of("127.0.0.1:1"), null, null, "NONE", null);
         return new SyncPrecheckExecutor(assets, profiles, null, null, null, new ObjectMapper(), endpoints,
-                split, Path.of("data"), 1024, 300000);
+                split, Path.of("data"), 1024, 300000, false);
     }
 
     private static WorkerSyncTask task(String policyJson) {
@@ -47,13 +47,22 @@ class SyncPrecheckSampleTest {
                 now, now, null);
     }
 
+    /** No downgrade: a stream is an ordinary key. */
+    private static final SyncPrecheckExecutor.VersionVerdict SAME_VERSION = new SyncPrecheckExecutor.VersionVerdict("",
+            false, false, "5.0.14", "7.0.10");
+
+    private static SyncPrecheckExecutor.VersionVerdict downgrade(String source, String target) {
+        return new SyncPrecheckExecutor.VersionVerdict("", false, true, source, target);
+    }
+
     @SuppressWarnings("unchecked")
-    private Map<String, Object> sampleEntry(SyncPrecheckExecutor executor, WorkerSyncTask task) throws Exception {
+    private Map<String, Object> sampleEntry(SyncPrecheckExecutor executor, WorkerSyncTask task,
+            SyncPrecheckExecutor.VersionVerdict version) throws Exception {
         List<Map<String, Object>> checks = new ArrayList<>();
         var method = SyncPrecheckExecutor.class.getDeclaredMethod("sourceKeySampleRisk", List.class,
-                WorkerSyncTask.class);
+                WorkerSyncTask.class, SyncPrecheckExecutor.VersionVerdict.class);
         method.setAccessible(true);
-        method.invoke(executor, checks, task);
+        method.invoke(executor, checks, task, version);
         return checks.get(0);
     }
 
@@ -65,7 +74,7 @@ class SyncPrecheckSampleTest {
 
     @Test
     void samplingSkipsWithoutConnectionsWhenSplittingDisabledByThreshold() throws Exception {
-        var entry = sampleEntry(fixture(0, 5000), task("{\"allowSafeSplit\":true}"));
+        var entry = sampleEntry(fixture(0, 5000), task("{\"allowSafeSplit\":true}"), SAME_VERSION);
         assertEquals("PASSED", entry.get("status"));
         assertTrue(((String) entry.get("message")).contains("拆分未启用"));
     }
@@ -73,14 +82,15 @@ class SyncPrecheckSampleTest {
     @Test
     void samplingSkipsWithoutConnectionsWhenPolicyDisallowsSafeSplit() throws Exception {
         // Jackson leaves allowSafeSplit false when absent — same trap the P1 IT hit.
-        var entry = sampleEntry(fixture(MAX_RESTORE, 5000), task("{\"policyVersion\":\"v3\"}"));
+        var entry = sampleEntry(fixture(MAX_RESTORE, 5000), task("{\"policyVersion\":\"v3\"}"),
+                SAME_VERSION);
         assertEquals("PASSED", entry.get("status"));
         assertTrue(((String) entry.get("message")).contains("拆分未启用"));
     }
 
     @Test
     void samplingSkipsWhenDisabledByBudget() throws Exception {
-        var entry = sampleEntry(fixture(MAX_RESTORE, 0), task("{\"allowSafeSplit\":true}"));
+        var entry = sampleEntry(fixture(MAX_RESTORE, 0), task("{\"allowSafeSplit\":true}"), SAME_VERSION);
         assertEquals("PASSED", entry.get("status"));
         assertTrue(((String) entry.get("message")).contains("采样已关闭"));
     }
@@ -101,35 +111,88 @@ class SyncPrecheckSampleTest {
     void classifySampleCoversModuleTypesOverHardCapAndPathEstimates() {
         // Vanished between SCAN and probe.
         assertEquals(SyncPrecheckExecutor.SampleClass.SKIP,
-                SyncPrecheckExecutor.classifySample("none", null, MAX_RESTORE, HARD_CAP, 0));
+                SyncPrecheckExecutor.classifySample("none", null, MAX_RESTORE, HARD_CAP, 0, false));
         assertEquals(SyncPrecheckExecutor.SampleClass.SKIP,
-                SyncPrecheckExecutor.classifySample("string", null, MAX_RESTORE, HARD_CAP, 0));
+                SyncPrecheckExecutor.classifySample("string", null, MAX_RESTORE, HARD_CAP, 0, false));
         // Module types surface under their module-defined type name, at any size.
         assertEquals(SyncPrecheckExecutor.SampleClass.UNSUPPORTED_TYPE,
-                SyncPrecheckExecutor.classifySample("ReJSON-RL", 100L, MAX_RESTORE, HARD_CAP, 0));
+                SyncPrecheckExecutor.classifySample("ReJSON-RL", 100L, MAX_RESTORE, HARD_CAP, 0, false));
         assertEquals(SyncPrecheckExecutor.SampleClass.UNSUPPORTED_TYPE,
-                SyncPrecheckExecutor.classifySample("graph", 10 * HARD_CAP, MAX_RESTORE, HARD_CAP, 0));
+                SyncPrecheckExecutor.classifySample("graph", 10 * HARD_CAP, MAX_RESTORE, HARD_CAP, 0, false));
         // Un-splittable types over the hard cap: skipped with an alert at runtime.
         assertEquals(SyncPrecheckExecutor.SampleClass.OVER_HARD_CAP,
-                SyncPrecheckExecutor.classifySample("string", HARD_CAP + 1, MAX_RESTORE, HARD_CAP, 0));
+                SyncPrecheckExecutor.classifySample("string", HARD_CAP + 1, MAX_RESTORE, HARD_CAP, 0, false));
         // Splittable collections stream element by element: no total bound unless a stream cap is set.
         assertEquals(SyncPrecheckExecutor.SampleClass.SPLIT_PATH,
-                SyncPrecheckExecutor.classifySample("hash", 10 * HARD_CAP, MAX_RESTORE, HARD_CAP, 0));
+                SyncPrecheckExecutor.classifySample("hash", 10 * HARD_CAP, MAX_RESTORE, HARD_CAP, 0, false));
         assertEquals(SyncPrecheckExecutor.SampleClass.OVER_HARD_CAP,
-                SyncPrecheckExecutor.classifySample("hash", 10 * HARD_CAP, MAX_RESTORE, HARD_CAP, 5 * HARD_CAP));
+                SyncPrecheckExecutor.classifySample("hash", 10 * HARD_CAP, MAX_RESTORE, HARD_CAP, 5 * HARD_CAP, false));
         // Above the split threshold: splittable collections ride the split path.
         assertEquals(SyncPrecheckExecutor.SampleClass.SPLIT_PATH,
-                SyncPrecheckExecutor.classifySample("list", MAX_RESTORE + 1, MAX_RESTORE, HARD_CAP, 0));
+                SyncPrecheckExecutor.classifySample("list", MAX_RESTORE + 1, MAX_RESTORE, HARD_CAP, 0, false));
         assertEquals(SyncPrecheckExecutor.SampleClass.SPLIT_PATH,
-                SyncPrecheckExecutor.classifySample("zset", MAX_RESTORE * 2, MAX_RESTORE, HARD_CAP, 0));
+                SyncPrecheckExecutor.classifySample("zset", MAX_RESTORE * 2, MAX_RESTORE, HARD_CAP, 0, false));
         // Strings and streams are not splittable (P1.5 deferred): fallback RESTORE.
         assertEquals(SyncPrecheckExecutor.SampleClass.FALLBACK_RESTORE,
-                SyncPrecheckExecutor.classifySample("string", MAX_RESTORE + 1, MAX_RESTORE, HARD_CAP, 0));
+                SyncPrecheckExecutor.classifySample("string", MAX_RESTORE + 1, MAX_RESTORE, HARD_CAP, 0, false));
         assertEquals(SyncPrecheckExecutor.SampleClass.FALLBACK_RESTORE,
-                SyncPrecheckExecutor.classifySample("stream", MAX_RESTORE + 1, MAX_RESTORE, HARD_CAP, 0));
+                SyncPrecheckExecutor.classifySample("stream", MAX_RESTORE + 1, MAX_RESTORE, HARD_CAP, 0, false));
         // Ordinary keys stay off every list.
         assertEquals(SyncPrecheckExecutor.SampleClass.SKIP,
-                SyncPrecheckExecutor.classifySample("string", 100L, MAX_RESTORE, HARD_CAP, 0));
+                SyncPrecheckExecutor.classifySample("string", 100L, MAX_RESTORE, HARD_CAP, 0, false));
+    }
+
+    @Test
+    void aStreamIsAFindingOnlyWhenTheTargetCannotLoadIt() {
+        // The full sync fails on such a key: it is a finding whatever its size, before the hard cap.
+        assertEquals(SyncPrecheckExecutor.SampleClass.UNSUPPORTED_TYPE,
+                SyncPrecheckExecutor.classifySample("stream", 100L, MAX_RESTORE, HARD_CAP, 0, true));
+        assertEquals(SyncPrecheckExecutor.SampleClass.UNSUPPORTED_TYPE,
+                SyncPrecheckExecutor.classifySample("stream", MAX_RESTORE + 1, MAX_RESTORE, HARD_CAP, 0, true));
+        // A target that reads the stream leaves it its ordinary class.
+        assertEquals(SyncPrecheckExecutor.SampleClass.FALLBACK_RESTORE,
+                SyncPrecheckExecutor.classifySample("stream", MAX_RESTORE + 1, MAX_RESTORE, HARD_CAP, 0, false));
+        // Every other type keeps its class.
+        assertEquals(SyncPrecheckExecutor.SampleClass.SPLIT_PATH,
+                SyncPrecheckExecutor.classifySample("hash", 10 * HARD_CAP, MAX_RESTORE, HARD_CAP, 0, true));
+        assertEquals(SyncPrecheckExecutor.SampleClass.OVER_HARD_CAP,
+                SyncPrecheckExecutor.classifySample("string", HARD_CAP + 1, MAX_RESTORE, HARD_CAP, 0, true));
+        assertEquals(SyncPrecheckExecutor.SampleClass.SKIP,
+                SyncPrecheckExecutor.classifySample("string", 100L, MAX_RESTORE, HARD_CAP, 0, true));
+    }
+
+    @Test
+    void streamUnsupportedFollowsTheRdbTypeEachReleaseSavesAStreamAs() {
+        // 7.0 – 7.1 save a stream as type 19, which only 7.0 and later load.
+        assertTrue(SyncPrecheckExecutor.streamUnsupported(downgrade("7.0.10", "5.0.7")));
+        assertTrue(SyncPrecheckExecutor.streamUnsupported(downgrade("7.0.10", "6.2.24")));
+        // 7.2 and later save type 21, which 7.2 and later load.
+        assertTrue(SyncPrecheckExecutor.streamUnsupported(downgrade("7.2.17", "7.0.10")));
+        assertTrue(SyncPrecheckExecutor.streamUnsupported(downgrade("7.2.17", "5.0.7")));
+        assertTrue(SyncPrecheckExecutor.streamUnsupported(downgrade("8.2.12", "7.1.0")));
+        assertFalse(SyncPrecheckExecutor.streamUnsupported(downgrade("7.4.12", "7.2.17")));
+        assertFalse(SyncPrecheckExecutor.streamUnsupported(downgrade("8.2.12", "7.4.12")));
+        // A downgrade, but both read the stream of type 15 that 6.2 saves.
+        assertFalse(SyncPrecheckExecutor.streamUnsupported(downgrade("6.2.24", "5.0.7")));
+        // Not a downgrade: never.
+        assertFalse(SyncPrecheckExecutor.streamUnsupported(SAME_VERSION));
+        assertFalse(SyncPrecheckExecutor.streamUnsupported(
+                new SyncPrecheckExecutor.VersionVerdict("", false, false, "8.2.12", "5.0.7")));
+        assertFalse(SyncPrecheckExecutor.streamUnsupported(SyncPrecheckExecutor.VersionVerdict.FAILED));
+    }
+
+    @Test
+    void theStreamNoteTellsAFailedFullSyncFromASkippedKey() {
+        assertEquals("；其中 3 个 stream 不是跳过而是全量失败：源端 7.0.10 写出的 stream 目标端 5.0.7 读不了，"
+                + "worker 不重编码（ADR-041），全量失败时的记录带键名",
+                SyncPrecheckExecutor.streamNote(downgrade("7.0.10", "5.0.7"), 3));
+        // None within the budget is no all-clear: the note stays, the entry does not.
+        assertEquals("；源端 7.0.10 写出的 stream 目标端 5.0.7 读不了，worker 不重编码（ADR-041）："
+                + "这种键全量必失败，预算内没有采到，没采到不代表没有",
+                SyncPrecheckExecutor.streamNote(downgrade("7.0.10", "5.0.7"), 0));
+        assertEquals("", SyncPrecheckExecutor.streamNote(downgrade("7.4.12", "7.2.17"), 0));
+        assertEquals("", SyncPrecheckExecutor.streamNote(SAME_VERSION, 0));
+        assertEquals("", SyncPrecheckExecutor.streamNote(SyncPrecheckExecutor.VersionVerdict.FAILED, 0));
     }
 
     @Test

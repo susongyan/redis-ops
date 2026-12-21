@@ -53,26 +53,60 @@ class TargetCommandRejectedExceptionTest {
         // clue that the form, not the data, is what the target does not know (ADR-040 §6).
         var pxat = TargetCommandRejectedException.execTime(0, command("SET", "k", "v", "PXAT", "1796627543135"),
                 new RespValue.Error("ERR syntax error"));
+        // An ERR adds the releases the arguments arrived with (ADR-042 §4), behind whatever else
+        // the record names: the node, or how much of the batch took effect.
+        String versions = "；参数版本：" + TargetCommandRejectedException.parameterVersions("SET", "ERR");
+        assertEquals("；参数版本：KEEPTTL 6.0 起；PXAT / EXAT 6.2 起（7.0 起的源端把 SETEX、SET … EX/PX "
+                + "改写成 PXAT 再传播）", versions);
         assertEquals("SET", pxat.command());
-        assertEquals("target rejected SET at index 0 (ERR, after other commands took effect)", pxat.getMessage());
-        assertEquals("TARGET_COMMAND_REJECTED key=k command=SET error=ERR index=0 rejected=1", pxat.eventLine());
+        assertEquals("target rejected SET at index 0 (ERR, after other commands took effect)" + versions,
+                pxat.getMessage());
+        assertEquals("TARGET_COMMAND_REJECTED key=k command=SET error=ERR index=0 rejected=1 参数版本："
+                + TargetCommandRejectedException.parameterVersions("SET", "ERR"), pxat.eventLine());
         // A Cluster node pipeline attributes the refusal to its node: in the event and in the message.
         var onNode = pxat.onNode("127.0.0.1:7511");
-        assertEquals("target rejected SET at index 0 (ERR, after other commands took effect, node 127.0.0.1:7511)",
-                onNode.getMessage());
+        assertEquals("target rejected SET at index 0 (ERR, after other commands took effect, node 127.0.0.1:7511)"
+                + versions, onNode.getMessage());
         assertEquals("TARGET_COMMAND_REJECTED key=k command=SET error=ERR index=0 rejected=1"
-                + " node=127.0.0.1:7511", onNode.eventLine());
+                + " node=127.0.0.1:7511 参数版本：" + TargetCommandRejectedException.parameterVersions("SET", "ERR"),
+                onNode.eventLine());
         assertEquals("SET", pxat.atIndex(4).withRejected(2).command());
         // Beside commands that went through it is partial; alone, or where every command of the
         // batch was refused, nothing took effect.
         assertFalse(pxat.beside(0).partial());
-        assertEquals("target rejected SET at index 0 (ERR, nothing applied)", pxat.beside(0).getMessage());
+        assertEquals("target rejected SET at index 0 (ERR, nothing applied)" + versions,
+                pxat.beside(0).getMessage());
         assertTrue(pxat.beside(1).partial());
-        assertEquals("target rejected SET at index 0 (ERR, after other commands took effect)",
+        assertEquals("target rejected SET at index 0 (ERR, after other commands took effect)" + versions,
                 pxat.beside(2).getMessage());
         // Lower case as some sources propagate Lua effects: kept, it is what the stream said.
         assertEquals("set", TargetCommandRejectedException.execTime(0, command("set", "k", "v"),
                 new RespValue.Error("ERR x")).command());
+    }
+
+    @Test
+    void anErrNamesTheVersionsOfTheArgumentsOnlyWhereAFormHasSome() {
+        // Every form the table of ADR-042 §2 lists, under the name the target saw.
+        for (String command : List.of("SET", "ZADD", "LPOP", "RPOP", "LMOVE", "COPY", "XADD", "XTRIM",
+                "RESTORE"))
+            assertFalse(TargetCommandRejectedException.parameterVersions(command, "ERR").isEmpty(), command);
+        assertEquals(TargetCommandRejectedException.parameterVersions("LPOP", "ERR"),
+                TargetCommandRejectedException.parameterVersions("lpop", "ERR"), "the source's case is not relied on");
+        // No other error class: OOM, LOADING and the like are not about the arguments.
+        assertEquals("", TargetCommandRejectedException.parameterVersions("SET", "OOM"));
+        assertEquals("", TargetCommandRejectedException.parameterVersions("SET", "WRONGTYPE"));
+        assertEquals("", TargetCommandRejectedException.parameterVersions("SET", ""));
+        // A command with no such form.
+        assertEquals("", TargetCommandRejectedException.parameterVersions("INCR", "ERR"));
+        assertEquals("", TargetCommandRejectedException.parameterVersions("?", "ERR"));
+        assertEquals("", TargetCommandRejectedException.parameterVersions(null, "ERR"));
+        // The records of a wrong-type poison pill stay as bare as before.
+        var wrongtype = TargetCommandRejectedException.execTime(1, command("SET", "k", "v"),
+                new RespValue.Error("WRONGTYPE Operation against a key holding the wrong kind of value"));
+        assertEquals("target rejected SET at index 1 (WRONGTYPE, after other commands took effect)",
+                wrongtype.getMessage());
+        assertEquals("TARGET_COMMAND_REJECTED key=k command=SET error=WRONGTYPE index=1 rejected=1",
+                wrongtype.eventLine());
     }
 
     @Test

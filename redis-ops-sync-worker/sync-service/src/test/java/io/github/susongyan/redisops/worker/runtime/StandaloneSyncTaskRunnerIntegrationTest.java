@@ -15,6 +15,7 @@ import io.lettuce.core.api.sync.RedisCommands;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.io.TempDir;
+import org.mockito.ArgumentCaptor;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -38,6 +39,7 @@ import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.ArgumentMatchers.startsWith;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
@@ -544,6 +546,65 @@ class StandaloneSyncTaskRunnerIntegrationTest {
     }
 
     /**
+     * ADR-042 §4: a command the worker does not know blocks the task before anything is sent, and
+     * the record names the command, its offset and how many arguments it carried — not the
+     * arguments, which hold the key and the value. Disposable instances only (6390 → 6391).
+     */
+    @Test
+    void anUnknownCommandIsBlockedWithItsArgumentCountInTheRecord() throws Exception {
+        RedisClient sourceClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6390"));
+        RedisClient targetClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6391"));
+        try (var source = sourceClient.connect(); var target = targetClient.connect()) {
+            source.sync().flushall();
+            target.sync().flushall();
+            source.sync().set("plain", "copied");
+            WorkerSyncTask task = task(201, "epoch-unknown-command");
+            WorkerRedisConnectionProfilePort profiles = clusterId -> new WorkerRedisConnectionProfile(clusterId,
+                    WorkerClusterMode.STANDALONE, List.of("127.0.0.1:" + (clusterId == 1 ? 6390 : 6391)),
+                    null, null, "NONE", null);
+            SyncRunnerStateReporter reporter = mock(SyncRunnerStateReporter.class);
+            WorkerSyncExecutionPort sync = mock(WorkerSyncExecutionPort.class);
+            var runner = new StandaloneSyncTaskRunner(task, false, profiles, sync, reporter,
+                    new SpoolKeyProvider("v1:" + Base64.getEncoder().encodeToString(new byte[32])),
+                    new RedisDataEndpointResolver(5000), new ObjectMapper(), dataDirectory, 1024 * 1024,
+                    Duration.ofSeconds(5), Duration.ofSeconds(10), 4, 32, 8, 100, 4 * 1024 * 1024L,
+                    64 * 1024 * 1024L, Duration.ofSeconds(2), Duration.ofSeconds(1), splitSettings(),
+                    new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
+            try {
+                runner.prepare();
+                runner.leaseAcquired(runtime(task.id(), 1));
+                runner.start();
+                await(() -> "copied".equals(target.sync().get("plain")), runner);
+
+                source.sync().setrange("uk:secret-key", 0, "secret-value");
+                await(() -> "BLOCKED".equals(runner.phase()), runner);
+                // SETRANGE key offset value: three arguments beside the name, and none of them in the
+                // record — the name and the offset only.
+                assertTrue(runner.lastFailure()
+                        .matches(".+ command SETRANGE at offset [0-9]+ [(]3 arguments[)] cannot be applied"),
+                        runner.lastFailure());
+                assertFalse(runner.lastFailure().contains("secret"), runner.lastFailure());
+                verify(reporter).transition(eq(task.id()), eq(SyncContractStatus.BLOCKED), isNull(),
+                        eq("BLOCKED_UNSUPPORTED_COMMAND"), eq(runner.lastFailure()),
+                        startsWith("sync runner blocked ("));
+                ArgumentCaptor<String> events = ArgumentCaptor.forClass(String.class);
+                verify(sync, atLeastOnce()).appendTaskEvent(eq(task.id()), anyString(), events.capture());
+                assertTrue(events.getAllValues().stream()
+                        .anyMatch(line -> line.matches("BLOCKED generation=[0-9]+ reason=BLOCKED_UNSUPPORTED_COMMAND")),
+                        events.getAllValues().toString());
+                assertTrue(events.getAllValues().stream().noneMatch(line -> line.contains("secret")),
+                        events.getAllValues().toString());
+                assertNull(target.sync().get("uk:secret-key"), "the blocked command must not reach the target");
+            } finally {
+                runner.close();
+            }
+        } finally {
+            sourceClient.shutdown();
+            targetClient.shutdown();
+        }
+    }
+
+    /**
      * ADR-041 §1: the worker forwards business commands as the source propagated them. A 7.x master
      * rewrites {@code SETEX} into {@code SET key value PXAT <ms>} before it travels, and
      * {@code PXAT} exists from 6.2 only, so an older target refuses the command. The task blocks on
@@ -587,14 +648,18 @@ class StandaloneSyncTaskRunnerIntegrationTest {
                 // The batch holds that one command, so nothing of it was applied. last_error is the
                 // phase and the chain; the reason is the contract's; the poison event carries the
                 // key, the command name as the source propagated it and the error word.
+                // An ERR of SET names the releases of KEEPTTL and PXAT (ADR-042 §4).
                 String refusal = "the target kept refusing a command of the batch: "
-                        + "target rejected SET at index 0 (ERR, nothing applied)";
+                        + "target rejected SET at index 0 (ERR, nothing applied)；参数版本：KEEPTTL 6.0 起；"
+                        + "PXAT / EXAT 6.2 起（7.0 起的源端把 SETEX、SET … EX/PX 改写成 PXAT 再传播）";
                 assertTrue(runner.lastFailure().endsWith(": " + refusal), runner.lastFailure());
                 verify(reporter).transition(eq(task.id()), eq(SyncContractStatus.BLOCKED), isNull(),
                         eq("BLOCKED_TARGET_COMMAND_REJECTED"), eq(runner.lastFailure()),
                         startsWith("sync runner blocked ("));
                 verify(sync).appendTaskEvent(eq(task.id()), anyString(),
-                        eq("TARGET_COMMAND_REJECTED key=dg:ttl command=SET error=ERR index=0 rejected=1"));
+                        eq("TARGET_COMMAND_REJECTED key=dg:ttl command=SET error=ERR index=0 rejected=1"
+                                + " 参数版本：KEEPTTL 6.0 起；PXAT / EXAT 6.2 起"
+                                + "（7.0 起的源端把 SETEX、SET … EX/PX 改写成 PXAT 再传播）"));
                 verify(sync).appendTaskEvent(eq(task.id()), anyString(), startsWith("BLOCKED generation="));
                 assertNull(target.sync().get("dg:ttl"), "the refused command must not take effect");
                 assertEquals("with a ttl", source.sync().get("dg:ttl"));

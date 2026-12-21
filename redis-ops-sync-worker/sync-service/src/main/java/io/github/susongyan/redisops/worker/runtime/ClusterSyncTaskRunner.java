@@ -1056,7 +1056,8 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                         throw new SyncBlockedException(plan.reason() != null && plan.reason().startsWith("BLOCKED_")
                                 ? plan.reason()
                                 : "BLOCKED_UNSUPPORTED_COMMAND",
-                                command.name() + " at offset " + command.endOffset() + ": " + plan.reason());
+                                command.name() + " at offset " + command.endOffset()
+                                        + command.argumentCountLabel() + ": " + plan.reason());
                     throttle(command, plan.commands().size());
                     planned.addAll(plan.commands());
                     observations.ordinary(command, plan);

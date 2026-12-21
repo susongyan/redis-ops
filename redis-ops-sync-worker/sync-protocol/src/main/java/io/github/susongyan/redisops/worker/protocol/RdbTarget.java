@@ -101,6 +101,17 @@ public final class RdbTarget {
         return 12; // 8.0 – 8.4
     }
 
+    /**
+     * The RDB type {@code rdbSaveObject} of this release writes a stream with: 15 up to 6.2, 19 in
+     * 7.0 – 7.1 and 21 since 7.2 ({@code RDB_TYPE_STREAM_LISTPACKS}, {@code _2} and {@code _3} in
+     * each release's {@code src/rdb.c}). Whether a target loads it is {@link #loads}.
+     */
+    public int streamRdbType() {
+        if (major < 7)
+            return 15;
+        return major == 7 && minor < 2 ? 19 : 21;
+    }
+
     /** Whether the server's {@code RESTORE} can load a value of this RDB type. */
     public boolean loads(int rdbType) {
         return rdbType >= 0 && rdbType <= switch (rdbVersion()) {

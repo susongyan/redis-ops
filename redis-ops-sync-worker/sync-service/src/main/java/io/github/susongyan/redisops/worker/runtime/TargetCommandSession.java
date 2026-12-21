@@ -182,6 +182,25 @@ public final class TargetCommandSession implements AutoCloseable, SourceHeartbea
         return Map.copyOf(result);
     }
 
+    /**
+     * Names of the Redis Function libraries on the connected node ({@code FUNCTION LIST}, Redis 7.0
+     * and later; each library replies as an array whose first field is its name). A refusal — ACL,
+     * renamed command — surfaces as the exception; the caller decides whether that may pass.
+     */
+    public List<String> functionLibraries() throws IOException {
+        RespValue response = command("FUNCTION", "LIST");
+        if (!(response instanceof RespValue.Array array))
+            throw new RespProtocolException("FUNCTION LIST returned an unexpected response");
+        List<String> names = new ArrayList<>();
+        for (RespValue library : array.values()) {
+            if (!(library instanceof RespValue.Array fields) || fields.values().isEmpty()
+                    || !(fields.values().get(0) instanceof RespValue.Bulk name))
+                throw new RespProtocolException("FUNCTION LIST returned an unexpected response");
+            names.add(new String(name.value(), StandardCharsets.UTF_8));
+        }
+        return List.copyOf(names);
+    }
+
     public Optional<TargetFence> currentFence() throws IOException {
         RespValue value = command(bytes("GET"), fenceKey);
         if (value == RespValue.NullValue.INSTANCE)

@@ -1,0 +1,126 @@
+package io.github.susongyan.redisops.worker.protocol;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.stream.Collectors;
+
+/**
+ * The writes a master of a newer Redis puts on the replication stream in a form a target below a
+ * version refuses (ADR-042 §2). What arrives at the target follows the source's release, not what
+ * the application sent: since 7.0 {@code SETEX} and {@code SET … EX/PX} travel as
+ * {@code SET k v PXAT <ms>}, since 7.0 an {@code LMPOP} as {@code LPOP k n}, since 6.0 an
+ * {@code INCRBYFLOAT} as {@code SET k <new value> KEEPTTL}. The worker replays such a command as
+ * is, so the target's refusal blocks the task; this table names the commands in the source's
+ * {@code INFO commandstats} that can lead there. It cannot see the arguments, so a name is listed
+ * whenever one of its forms is refused. An {@code EXPIRE … NX} of 7.0 is not among them: it
+ * travels as a plain {@code PEXPIREAT key <ms>}, which every certified target reads.
+ *
+ * <p>
+ * A row applies to a pair of versions when the source is at least {@code sourceAtLeast} and the
+ * target below {@code targetBelow}. The thresholds were read from 5.0.7, 6.0.20, 6.2.24, 7.0.10,
+ * 7.2.17 and 8.2.12 ({@code t_string.c}, {@code t_list.c}, {@code t_stream.c}, {@code expire.c}).
+ */
+public final class DowngradeRefusals {
+
+    /** A command name from the source's history and every form of it the target refuses. */
+    public record Form(String command, String reason) {
+    }
+
+    private record Row(String[] historyCommands, int[] sourceAtLeast, int[] targetBelow, String reason) {
+    }
+
+    private static final List<Row> ROWS = List.of(
+            new Row(new String[]{"SETEX", "PSETEX"}, v(7, 0), v(6, 2),
+                    "传播成 SET k v PXAT <毫秒>（PXAT 6.2 起）"),
+            new Row(new String[]{"SET"}, v(6, 2), v(6, 2),
+                    "带过期的传播成 SET k v PXAT <毫秒>（PXAT 6.2 起；6.2 源端只有应用直接写 EXAT / PXAT 才这样，"
+                            + "7.0 起 EX / PX 也改写成它）"),
+            new Row(new String[]{"INCRBYFLOAT"}, v(6, 0), v(6, 0),
+                    "传播成 SET k <新值> KEEPTTL（KEEPTTL 6.0 起）"),
+            new Row(new String[]{"SET"}, v(6, 0), v(6, 0),
+                    "带 KEEPTTL 的 SET k v KEEPTTL 原样传播（KEEPTTL 6.0 起）"),
+            new Row(new String[]{"ZADD"}, v(6, 2), v(6, 2), "带 GT / LT 的原样传播（6.2 起）"),
+            new Row(new String[]{"LPOP", "RPOP"}, v(6, 2), v(6, 2), "带个数的 LPOP k n（6.2 起）"),
+            new Row(new String[]{"LMPOP", "BLMPOP"}, v(7, 0), v(6, 2),
+                    "传播成 LPOP k n（6.2 起的形式）"),
+            new Row(new String[]{"LMOVE", "BLMOVE", "COPY"}, v(6, 2), v(6, 2),
+                    "LMOVE 原样传播、BLMOVE 传播成 LMOVE，COPY 原样传播（6.2 起）"),
+            new Row(new String[]{"XADD", "XTRIM"}, v(6, 2), v(6, 2),
+                    "带 MINID / LIMIT 的原样传播，XADD 还会带 NOMKSTREAM（6.2 起）"));
+
+    private DowngradeRefusals() {
+    }
+
+    /**
+     * Every command of the history that can reach the target in a refused form, by name; one form
+     * per command, listing each refused form of it. {@code RESTORE} is among them when the source's
+     * RDB version is above the target's: its payload carries the version in the footer. Commands
+     * the table does not name are left to the command policy's own report.
+     *
+     * @param history
+     *            calls per command name, upper case as {@code INFO commandstats} reports them
+     * @param highestSource
+     *            the highest {@code redis_version} among the source's masters
+     * @param lowestTarget
+     *            the lowest {@code redis_version} among the target's masters
+     */
+    public static List<Form> refused(Map<String, Long> history, String highestSource, String lowestTarget) {
+        RdbTarget source = RdbTarget.of(highestSource), target = RdbTarget.of(lowestTarget);
+        List<Form> forms = new ArrayList<>();
+        history.forEach((command, calls) -> {
+            if (calls == null || calls <= 0)
+                return;
+            String reason = ROWS.stream().filter(row -> Arrays.asList(row.historyCommands()).contains(command))
+                    .filter(row -> atLeast(source, row.sourceAtLeast()) && below(target, row.targetBelow()))
+                    .map(Row::reason).collect(Collectors.joining("；"));
+            if (!reason.isEmpty())
+                forms.add(new Form(command, reason));
+        });
+        if (history.getOrDefault("RESTORE", 0L) > 0 && source.rdbVersion() > target.rdbVersion())
+            forms.add(new Form("RESTORE", "负载尾部的 RDB 版本（源端 " + source.rdbVersion() + "、目标端 "
+                    + target.rdbVersion() + "）或值类型目标端拒绝"));
+        forms.sort(Comparator.comparing(Form::command));
+        return forms;
+    }
+
+    /**
+     * Since which release the arguments a target below it refuses exist, by the command name as
+     * the target saw it — the form the source propagated, not what the application wrote
+     * (ADR-042 §4). It goes into the record of a refusal with an {@code ERR}, so that the reader
+     * need not look up whether the {@code SET} refused came from a {@code SETEX}. Empty for a
+     * command without such a form.
+     */
+    public static String parameterVersions(String command) {
+        if (command == null)
+            return "";
+        return PARAMETER_VERSIONS.getOrDefault(command.toUpperCase(Locale.ROOT), "");
+    }
+
+    private static final Map<String, String> PARAMETER_VERSIONS = Map.ofEntries(
+            Map.entry("SET", "KEEPTTL 6.0 起；PXAT / EXAT 6.2 起（7.0 起的源端把 SETEX、SET … EX/PX "
+                    + "改写成 PXAT 再传播）"),
+            Map.entry("ZADD", "GT / LT 6.2 起"),
+            Map.entry("LPOP", "个数参数 6.2 起（7.0 起的源端把带 LEFT 的 LMPOP / BLMPOP 传播成 LPOP k n）"),
+            Map.entry("RPOP", "个数参数 6.2 起（7.0 起的源端把带 RIGHT 的 LMPOP / BLMPOP 传播成 RPOP k n）"),
+            Map.entry("LMOVE", "LMOVE 6.2 起（BLMOVE 传播成它）"),
+            Map.entry("COPY", "COPY 6.2 起"),
+            Map.entry("XADD", "MINID / LIMIT / NOMKSTREAM 6.2 起"),
+            Map.entry("XTRIM", "MINID / LIMIT 6.2 起"),
+            Map.entry("RESTORE", "负载里的 RDB 版本或值类型高于目标端能读的；增量阶段原样转发，不按目标端重编码"));
+
+    private static int[] v(int major, int minor) {
+        return new int[]{major, minor};
+    }
+
+    private static boolean atLeast(RdbTarget version, int[] floor) {
+        return version.major() > floor[0] || version.major() == floor[0] && version.minor() >= floor[1];
+    }
+
+    private static boolean below(RdbTarget version, int[] ceiling) {
+        return version.major() < ceiling[0] || version.major() == ceiling[0] && version.minor() < ceiling[1];
+    }
+}
