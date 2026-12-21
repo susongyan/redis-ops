@@ -40,6 +40,19 @@ import {
   buildStartWorkerPayload,
 } from '../syncWorkerStatus.js'
 import { bandwidthLimitState } from '../syncLimitStatus.js'
+import {
+  BUFFER_MODE_HELP,
+  BUFFER_MODE_LOCKED_NOTE,
+  BUFFER_MODE_MEMORY,
+  BUFFER_MODE_MEMORY_UNFIT,
+  BUFFER_MODE_OPTIONS,
+  BUFFER_MODE_SPOOL,
+  bufferModeEditable,
+  bufferModeLabel,
+  isMemoryBuffer,
+  memoryBufferStateLabel,
+  memoryBufferStates,
+} from '../syncBufferMode.js'
 import { previewSyncKeys } from '../syncKeyRules.js'
 
 const PRECHECK_NOTE_PREVIEW_COUNT = 4
@@ -208,6 +221,7 @@ export default function SyncTasksPage() {
   const includePatterns = Form.useWatch('includePatterns', form) || []
   const excludePatterns = Form.useWatch('excludePatterns', form) || []
   const fullKeyspace = !includePatterns.length || includePatterns.some(pattern => /^\*+$/.test(pattern))
+  const bufferMode = Form.useWatch('bufferMode', form) || BUFFER_MODE_SPOOL
   const keyPreview = previewSyncKeys(keyExamples, includePatterns, excludePatterns)
   useEffect(() => { if (!open) setKeyExamples('') }, [open])
   useEffect(() => {
@@ -501,6 +515,7 @@ export default function SyncTasksPage() {
       fullApplyConcurrency: 4,
       fullApplyPipelineSize: DEFAULT_APPLY_PIPELINE_SIZE,
       incrementalApplyPipelineSize: DEFAULT_APPLY_PIPELINE_SIZE,
+      bufferMode: BUFFER_MODE_SPOOL,
       includePatterns: [],
       excludePatterns: [],
       commandPolicy: {
@@ -541,6 +556,7 @@ export default function SyncTasksPage() {
       fullApplyConcurrency: task.fullApplyConcurrency,
       fullApplyPipelineSize: task.fullApplyPipelineSize,
       incrementalApplyPipelineSize: task.incrementalApplyPipelineSize ?? DEFAULT_APPLY_PIPELINE_SIZE,
+      bufferMode: task.bufferMode || BUFFER_MODE_SPOOL,
     })
   }
 
@@ -554,6 +570,8 @@ export default function SyncTasksPage() {
         fullApplyConcurrency: values.fullApplyConcurrency,
         fullApplyPipelineSize: values.fullApplyPipelineSize,
         incrementalApplyPipelineSize: values.incrementalApplyPipelineSize,
+        // Omitted once it can no longer change: the platform keeps the task's buffer then.
+        ...(bufferModeEditable(tuning) ? { bufferMode: values.bufferMode } : {}),
       })
       message.success('同步参数已更新')
       setTuning(null)
@@ -813,6 +831,11 @@ export default function SyncTasksPage() {
   ]
 
   const fullApplyEditable = !tuning || editableFullApplyStatuses.has(tuning.status)
+  // ADR-055: the buffer is changeable before the precheck only, whatever the apply tuning allows.
+  const modeEditable = bufferModeEditable(tuning)
+  const tuningBufferMode = Form.useWatch('bufferMode', tuningForm) || BUFFER_MODE_SPOOL
+  // Where each MEMORY channel's buffer stands, read off the newest page of events only.
+  const memoryStates = eventPage === 1 ? memoryBufferStates(eventRows) : {}
 
   return (
     <>
@@ -979,6 +1002,14 @@ export default function SyncTasksPage() {
               </Form.Item>
             </Col>
           </Row>
+          <Form.Item name="bufferMode" label="增量缓冲" extra={BUFFER_MODE_HELP[bufferMode]} rules={[{ required: true }]}>
+            <Radio.Group options={BUFFER_MODE_OPTIONS} />
+          </Form.Item>
+          {bufferMode === BUFFER_MODE_MEMORY && (
+            <Alert type="warning" showIcon style={{ marginBottom: 16 }}
+              message="这些场景不适合内存直通，请留在落盘 Spool"
+              description={BUFFER_MODE_MEMORY_UNFIT} />
+          )}
 
           <h3>限速与存储</h3>
           <div className="muted" style={{ marginBottom: 16 }}>{LIMIT_SECTION_NOTE}</div>
@@ -1120,6 +1151,19 @@ export default function SyncTasksPage() {
               </Form.Item>
             </Col>
           </Row>
+          <Form.Item
+            name="bufferMode"
+            label="增量缓冲"
+            extra={!modeEditable ? BUFFER_MODE_LOCKED_NOTE : BUFFER_MODE_HELP[tuningBufferMode]}
+            rules={[{ required: true }]}
+          >
+            <Radio.Group options={BUFFER_MODE_OPTIONS} disabled={!modeEditable} />
+          </Form.Item>
+          {modeEditable && tuningBufferMode === BUFFER_MODE_MEMORY && (
+            <Alert type="warning" showIcon style={{ marginBottom: 16 }}
+              message="这些场景不适合内存直通，请留在落盘 Spool"
+              description={BUFFER_MODE_MEMORY_UNFIT} />
+          )}
           <div className="muted" style={{ marginBottom: 16 }}>{LIMIT_SECTION_NOTE}</div>
           <Row gutter={16}>
             <Col span={8}>
@@ -1352,7 +1396,16 @@ export default function SyncTasksPage() {
                 type="error"
                 showIcon
                 message={blockedReasonLabel(detail.task.blockedReason)}
-                description={detail.task.lastError}
+                description={<>
+                  {detail.task.lastError}
+                  {isMemoryBuffer(detail.task) && detail.task.blockedReason === 'BLOCKED_REQUIRES_FULL_RESYNC' && (
+                    <div>
+                      内存直通任务从“已收到”处续传，内存里未应用的命令随进程消失：缺口 = 停机时长 × 源端写入速率 + 丢失的积压，
+                      全部要由源端 repl-backlog 覆盖。请按“预期最长停机 × 写入速率”调大源端 repl-backlog-size 后重新全量，
+                      或把任务留在落盘 Spool 重建。
+                    </div>
+                  )}
+                </>}
                 style={{ marginBottom: 16 }}
               />
             )}
@@ -1374,6 +1427,20 @@ export default function SyncTasksPage() {
                 { key: 'concurrency', label: 'RESTORE 并发', children: detail.task.fullApplyConcurrency },
                 { key: 'pipeline', label: 'Pipeline', children: detail.task.fullApplyPipelineSize },
                 { key: 'incrementalPipeline', label: '增量 Pipeline', children: detail.task.incrementalApplyPipelineSize ?? DEFAULT_APPLY_PIPELINE_SIZE },
+                {
+                  key: 'bufferMode',
+                  label: <TipLabel label="增量缓冲" tip={isMemoryBuffer(detail.task)
+                    ? '追平后增量命令只在内存里转接，进程内不回落 Spool；重启、长暂停或停读断开后的续传全靠源端 repl-backlog。预算是 worker 级的（默认 JVM 最大堆的 25%）。'
+                    : '增量命令先写本地 Spool 再回放到目标，重启后从 Spool 末尾续传。'} />,
+                  children: (
+                    <Space wrap>
+                      <Tag color={isMemoryBuffer(detail.task) ? 'geekblue' : 'default'}>{bufferModeLabel(detail.task.bufferMode)}</Tag>
+                      {Object.entries(memoryStates).filter(([, state]) => state).map(([channel, state]) => (
+                        <Tag key={channel} color="warning">{channel}：{memoryBufferStateLabel(state)}</Tag>
+                      ))}
+                    </Space>
+                  ),
+                },
                 { key: 'rate', label: '最大 ops/s', children: detail.task.rateLimitOps },
                 { key: 'bandwidth', label: '带宽', children: `${detail.task.bandwidthLimitBytesPerSecond / mib} MiB/s` },
                 {
