@@ -93,9 +93,15 @@ sync:
     # full-apply-transaction-max-bytes. Splitting also requires the task policy allowSafeSplit.
     full-apply-split-batch-bytes: ${SYNC_ENGINE_FULL_APPLY_SPLIT_BATCH_BYTES:0}
     full-apply-split-batch-commands: ${SYNC_ENGINE_FULL_APPLY_SPLIT_BATCH_COMMANDS:512}
-    # Total fallback cap for split or RESTORE; larger values are skipped with an alert and listed
-    # in the task events. MUST stay below the target's proto-max-bulk-len (default 512MB).
+    # Total cap for whole-value paths (fallback RESTORE, un-splittable types, whole-blob decodes);
+    # larger values are skipped with an alert and listed in the task events. MUST stay below the
+    # target's proto-max-bulk-len (default 512MB).
     full-apply-split-hard-cap-bytes: ${SYNC_ENGINE_FULL_APPLY_SPLIT_HARD_CAP_BYTES:503316480}
+    # Optional policy cap for STREAMING splits only (0 = unbounded, the default). Element-wise
+    # rebuilds stream one element/node at a time with per-element limits enforced downstream, so
+    # collections of any wire size are rebuilt by default; set this only to bound how large a
+    # single rebuilt collection may grow.
+    full-apply-split-stream-cap-bytes: ${SYNC_ENGINE_FULL_APPLY_SPLIT_STREAM_CAP_BYTES:0}
     # Parse-level unsupported types (MODULE_2): FAIL (default) fails the task, SKIP skips the key.
     full-apply-unsupported-type-policy: ${SYNC_ENGINE_FULL_APPLY_UNSUPPORTED_TYPE_POLICY:FAIL}
     # Precheck source sampling budget (keys scanned per source node via SCAN + TYPE/MEMORY USAGE);

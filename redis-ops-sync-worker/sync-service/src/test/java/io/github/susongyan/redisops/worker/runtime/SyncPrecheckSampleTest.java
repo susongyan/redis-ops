@@ -30,7 +30,7 @@ class SyncPrecheckSampleTest {
     private static final long HARD_CAP = 65536;
 
     private SyncPrecheckExecutor fixture(long maxRestoreBytes, int sampleKeys) {
-        var split = new SplitKeySettingsConfig(maxRestoreBytes, 4096, 8, 4 * 1024 * 1024L, HARD_CAP,
+        var split = new SplitKeySettingsConfig(maxRestoreBytes, 4096, 8, 4 * 1024 * 1024L, HARD_CAP, 0,
                 "FAIL", sampleKeys);
         // Dead port: any session open would fail and surface as a WARNING, failing the assertions.
         WorkerRedisConnectionProfilePort profiles = id -> new WorkerRedisConnectionProfile(id,
@@ -101,43 +101,47 @@ class SyncPrecheckSampleTest {
     void classifySampleCoversModuleTypesOverHardCapAndPathEstimates() {
         // Vanished between SCAN and probe.
         assertEquals(SyncPrecheckExecutor.SampleClass.SKIP,
-                SyncPrecheckExecutor.classifySample("none", null, MAX_RESTORE, HARD_CAP));
+                SyncPrecheckExecutor.classifySample("none", null, MAX_RESTORE, HARD_CAP, 0));
         assertEquals(SyncPrecheckExecutor.SampleClass.SKIP,
-                SyncPrecheckExecutor.classifySample("string", null, MAX_RESTORE, HARD_CAP));
+                SyncPrecheckExecutor.classifySample("string", null, MAX_RESTORE, HARD_CAP, 0));
         // Module types surface under their module-defined type name, at any size.
         assertEquals(SyncPrecheckExecutor.SampleClass.UNSUPPORTED_TYPE,
-                SyncPrecheckExecutor.classifySample("ReJSON-RL", 100L, MAX_RESTORE, HARD_CAP));
+                SyncPrecheckExecutor.classifySample("ReJSON-RL", 100L, MAX_RESTORE, HARD_CAP, 0));
         assertEquals(SyncPrecheckExecutor.SampleClass.UNSUPPORTED_TYPE,
-                SyncPrecheckExecutor.classifySample("graph", 10 * HARD_CAP, MAX_RESTORE, HARD_CAP));
-        // Over the hard cap: skipped with an alert at runtime regardless of type.
+                SyncPrecheckExecutor.classifySample("graph", 10 * HARD_CAP, MAX_RESTORE, HARD_CAP, 0));
+        // Un-splittable types over the hard cap: skipped with an alert at runtime.
         assertEquals(SyncPrecheckExecutor.SampleClass.OVER_HARD_CAP,
-                SyncPrecheckExecutor.classifySample("string", HARD_CAP + 1, MAX_RESTORE, HARD_CAP));
+                SyncPrecheckExecutor.classifySample("string", HARD_CAP + 1, MAX_RESTORE, HARD_CAP, 0));
+        // Splittable collections stream element by element: no total bound unless a stream cap is set.
+        assertEquals(SyncPrecheckExecutor.SampleClass.SPLIT_PATH,
+                SyncPrecheckExecutor.classifySample("hash", 10 * HARD_CAP, MAX_RESTORE, HARD_CAP, 0));
         assertEquals(SyncPrecheckExecutor.SampleClass.OVER_HARD_CAP,
-                SyncPrecheckExecutor.classifySample("hash", 10 * HARD_CAP, MAX_RESTORE, HARD_CAP));
+                SyncPrecheckExecutor.classifySample("hash", 10 * HARD_CAP, MAX_RESTORE, HARD_CAP, 5 * HARD_CAP));
         // Above the split threshold: splittable collections ride the split path.
         assertEquals(SyncPrecheckExecutor.SampleClass.SPLIT_PATH,
-                SyncPrecheckExecutor.classifySample("list", MAX_RESTORE + 1, MAX_RESTORE, HARD_CAP));
+                SyncPrecheckExecutor.classifySample("list", MAX_RESTORE + 1, MAX_RESTORE, HARD_CAP, 0));
         assertEquals(SyncPrecheckExecutor.SampleClass.SPLIT_PATH,
-                SyncPrecheckExecutor.classifySample("zset", MAX_RESTORE * 2, MAX_RESTORE, HARD_CAP));
+                SyncPrecheckExecutor.classifySample("zset", MAX_RESTORE * 2, MAX_RESTORE, HARD_CAP, 0));
         // Strings and streams are not splittable (P1.5 deferred): fallback RESTORE.
         assertEquals(SyncPrecheckExecutor.SampleClass.FALLBACK_RESTORE,
-                SyncPrecheckExecutor.classifySample("string", MAX_RESTORE + 1, MAX_RESTORE, HARD_CAP));
+                SyncPrecheckExecutor.classifySample("string", MAX_RESTORE + 1, MAX_RESTORE, HARD_CAP, 0));
         assertEquals(SyncPrecheckExecutor.SampleClass.FALLBACK_RESTORE,
-                SyncPrecheckExecutor.classifySample("stream", MAX_RESTORE + 1, MAX_RESTORE, HARD_CAP));
+                SyncPrecheckExecutor.classifySample("stream", MAX_RESTORE + 1, MAX_RESTORE, HARD_CAP, 0));
         // Ordinary keys stay off every list.
         assertEquals(SyncPrecheckExecutor.SampleClass.SKIP,
-                SyncPrecheckExecutor.classifySample("string", 100L, MAX_RESTORE, HARD_CAP));
+                SyncPrecheckExecutor.classifySample("string", 100L, MAX_RESTORE, HARD_CAP, 0));
     }
 
     @Test
     void configValidatesSampleBudgetAndKeepsBatchInheritance() {
         assertThrows(IllegalArgumentException.class,
-                () -> new SplitKeySettingsConfig(MAX_RESTORE, 0, 8, 4 * 1024 * 1024L, HARD_CAP, "FAIL", -1));
-        assertEquals(0, new SplitKeySettingsConfig(MAX_RESTORE, 0, 8, 4 * 1024 * 1024L, HARD_CAP, "FAIL", 0)
+                () -> new SplitKeySettingsConfig(MAX_RESTORE, 0, 8, 4 * 1024 * 1024L, HARD_CAP, 0, "FAIL", -1));
+        assertEquals(0, new SplitKeySettingsConfig(MAX_RESTORE, 0, 8, 4 * 1024 * 1024L, HARD_CAP, 0, "FAIL", 0)
                 .precheckSampleKeys());
-        var config = new SplitKeySettingsConfig(MAX_RESTORE, 0, 8, 4 * 1024 * 1024L, HARD_CAP, "SKIP", 5000);
+        var config = new SplitKeySettingsConfig(MAX_RESTORE, 0, 8, 4 * 1024 * 1024L, HARD_CAP, 0, "SKIP", 5000);
         assertEquals(4 * 1024 * 1024L, config.settings().splitBatchBytes(), "zero batch bytes inherits the cap");
         assertTrue(config.settings().skipUnsupportedTypes());
+        assertEquals(0, config.settings().streamHardCapBytes(), "stream cap defaults to unbounded");
         assertEquals(5000, config.precheckSampleKeys());
     }
 }

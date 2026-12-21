@@ -326,7 +326,7 @@ public final class RdbStreamParser {
         }
         for (long j = recordedElements; j < count; j++) { // phase 2b: stream the remainder unrecorded
             RdbEvent.KeyElement element = readElementStreaming(type, arity);
-            if (position - valueStart > options.hardCapBytes()) {
+            if (options.streamOverCap(position - valueStart)) {
                 discardElements(type, arity, scored, count - j - 1);
                 consumer.accept(skipped(key, type, valueStart, RdbEvent.SkipReason.OVER_HARD_CAP, count));
                 return;
@@ -408,7 +408,7 @@ public final class RdbStreamParser {
             int container = v2 ? (int) readContainer(null) : 1;
             byte[] blob = readString(null);
             List<byte[]> elements = decodeQuicklistNode(type, new QuicklistNode(container, blob));
-            if (position - valueStart > options.hardCapBytes()) {
+            if (options.streamOverCap(position - valueStart)) {
                 long remaining = discardQuicklistNodes(v2, listpack, nodeCount - j - 1);
                 consumer.accept(skipped(key, type, valueStart, RdbEvent.SkipReason.OVER_HARD_CAP,
                         remaining < 0 ? 0 : emitted + elements.size() + remaining));

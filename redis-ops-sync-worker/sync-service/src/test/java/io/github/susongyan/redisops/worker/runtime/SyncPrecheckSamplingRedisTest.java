@@ -31,7 +31,7 @@ class SyncPrecheckSamplingRedisTest {
     private final WorkerAssetReadPort assets = Mockito.mock(WorkerAssetReadPort.class);
 
     private SyncPrecheckExecutor executor(long maxRestoreBytes, long hardCapBytes) throws Exception {
-        var split = new SplitKeySettingsConfig(maxRestoreBytes, 4096, 8, 4 * 1024 * 1024L, hardCapBytes,
+        var split = new SplitKeySettingsConfig(maxRestoreBytes, 4096, 8, 4 * 1024 * 1024L, hardCapBytes, 0,
                 "FAIL", 5000);
         WorkerRedisConnectionProfilePort profiles = id -> new WorkerRedisConnectionProfile(id,
                 WorkerClusterMode.STANDALONE, List.of("127.0.0.1:1"), null, null, "NONE", null);

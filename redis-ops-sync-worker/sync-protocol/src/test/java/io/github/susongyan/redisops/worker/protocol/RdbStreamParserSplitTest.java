@@ -207,9 +207,9 @@ class RdbStreamParserSplitTest {
 
     @Test
     void hardCapMidStreamAbortsOpenSplit() throws Exception {
-        // threshold 150 crosses after element 2; hard cap 300 trips while streaming element 3
+        // threshold 150 crosses after element 2; the stream cap 300 trips while streaming element 3
         Rdb rdb = bigList("mid-abort", 4, 100);
-        List<RdbEvent> events = parse(rdb, new SplitOptions(150, 300, false));
+        List<RdbEvent> events = parse(rdb, new SplitOptions(150, 300, false, 300));
         var begin = (RdbEvent.BigKeyValueBegin) events.get(1);
         assertEquals("mid-abort", new String(begin.key()));
         assertEquals(2, count(events, RdbEvent.KeyElement.class)); // elements 1-2 emitted before the abort
@@ -222,7 +222,22 @@ class RdbStreamParserSplitTest {
     }
 
     @Test
-    void quicklistSkipSumsDeclaredElementsFromNodeHeaders() throws Exception {
+    void oversizeTotalListSplitsFullyWhenStreamUnbounded() throws Exception {
+        // total wire size (~409 bytes) exceeds the 300-byte hard cap; with no stream cap the
+        // whole list still splits — the hard cap governs whole-value paths, not streaming
+        Rdb rdb = bigList("oversize-total", 4, 100);
+        List<RdbEvent> events = parse(rdb, new SplitOptions(150, 300, false));
+        assertEquals(1, count(events, RdbEvent.BigKeyValueBegin.class));
+        assertEquals(4, count(events, RdbEvent.KeyElement.class));
+        assertEquals(0, count(events, RdbEvent.SkippedKey.class));
+        var end = (RdbEvent.BigKeyValueEnd) last(events, RdbEvent.BigKeyValueEnd.class);
+        assertEquals("oversize-total", new String(end.key()));
+        assertEquals(4, end.elementCount());
+        assertEquals(1 + 4 * 102, end.payloadBytes());
+    }
+
+    @Test
+    void oversizeTotalQuicklistSplitsFullyWhenStreamUnbounded() throws Exception {
         Rdb rdb = new Rdb();
         rdb.key("big-ql", TYPE_LIST_QUICKLIST, s -> {
             rdb.length(3);
@@ -231,6 +246,23 @@ class RdbStreamParserSplitTest {
             rdb.string(ziplist("c".repeat(40)));
         });
         List<RdbEvent> events = parse(rdb, new SplitOptions(20, 60, false));
+        assertEquals(3, count(events, RdbEvent.KeyElement.class));
+        assertEquals(0, count(events, RdbEvent.SkippedKey.class));
+        var end = (RdbEvent.BigKeyValueEnd) last(events, RdbEvent.BigKeyValueEnd.class);
+        assertEquals("big-ql", new String(end.key()));
+        assertEquals(3, end.elementCount());
+    }
+
+    @Test
+    void quicklistSkipSumsDeclaredElementsFromNodeHeaders() throws Exception {
+        Rdb rdb = new Rdb();
+        rdb.key("big-ql", TYPE_LIST_QUICKLIST, s -> {
+            rdb.length(3);
+            rdb.string(ziplist("a".repeat(40)));
+            rdb.string(ziplist("b".repeat(40)));
+            rdb.string(ziplist("c".repeat(40)));
+        });
+        List<RdbEvent> events = parse(rdb, new SplitOptions(20, 60, false, 60));
         var skipped = (RdbEvent.SkippedKey) last(events, RdbEvent.SkippedKey.class);
         assertEquals(RdbEvent.SkipReason.OVER_HARD_CAP, skipped.reason());
         // no whole-list total exists in the wire; the count is the sum of node headers
@@ -249,7 +281,7 @@ class RdbStreamParserSplitTest {
             rdb.length(1);
             rdb.string(listpack("z".repeat(40)));
         });
-        List<RdbEvent> events = parse(rdb, new SplitOptions(20, 90, false));
+        List<RdbEvent> events = parse(rdb, new SplitOptions(20, 90, false, 90));
         var skipped = (RdbEvent.SkippedKey) last(events, RdbEvent.SkippedKey.class);
         assertEquals(RdbEvent.SkipReason.OVER_HARD_CAP, skipped.reason());
         assertEquals(4, skipped.estimatedElements()); // 2 (listpack) + 1 (plain) + 1 (listpack)
@@ -267,7 +299,7 @@ class RdbStreamParserSplitTest {
         });
         rdb.key("after", TYPE_STRING, s -> rdb.string("tail"));
         // real trailer CRC: proves the discard consumed every LZF node byte and fed the running crc
-        List<RdbEvent> events = parseCrc(rdb, new SplitOptions(5, 5, false));
+        List<RdbEvent> events = parseCrc(rdb, new SplitOptions(5, 5, false, 5));
         var skipped = (RdbEvent.SkippedKey) last(events, RdbEvent.SkippedKey.class);
         assertEquals(RdbEvent.SkipReason.OVER_HARD_CAP, skipped.reason());
         assertEquals(6, skipped.estimatedElements()); // header sum: 3 nodes x 2 listpack entries
@@ -289,7 +321,7 @@ class RdbStreamParserSplitTest {
             rdb.writeLzfBlob(listpack("z".repeat(40))); // node 4: discarded after the cap trip
         });
         rdb.key("after", TYPE_STRING, s -> rdb.string("tail"));
-        List<RdbEvent> events = parseCrc(rdb, new SplitOptions(5, 200, false));
+        List<RdbEvent> events = parseCrc(rdb, new SplitOptions(5, 200, false, 200));
         var skipped = (RdbEvent.SkippedKey) last(events, RdbEvent.SkippedKey.class);
         assertEquals(RdbEvent.SkipReason.OVER_HARD_CAP, skipped.reason());
         // 2 (node 1, prefix) + 2 (node 2, streamed) + 2 (node 3, decoded at the abort) + 1 (LZF node 4)

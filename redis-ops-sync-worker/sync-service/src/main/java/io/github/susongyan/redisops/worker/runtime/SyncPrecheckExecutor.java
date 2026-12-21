@@ -469,7 +469,7 @@ public class SyncPrecheckExecutor {
                         inScopeKeys += inScope.size();
                         for (TargetCommandSession.KeyProbe probe : source.probeKeys(inScope)) {
                             SampleClass kind = classifySample(probe.type(), probe.memoryBytes(),
-                                    maxRestoreBytes, hardCapBytes);
+                                    maxRestoreBytes, hardCapBytes, split.settings().streamHardCapBytes());
                             switch (kind) {
                                 case UNSUPPORTED_TYPE, OVER_HARD_CAP -> {
                                     long[] aggregate = findings.computeIfAbsent(kind + "|" + probe.type(),
@@ -498,12 +498,14 @@ public class SyncPrecheckExecutor {
         entry.put("status", findings.isEmpty() ? "PASSED" : "WARNING");
         entry.put("message", (findings.isEmpty()
                 ? "采样 " + nodes + " 节点共扫描 " + scannedKeys + " key（每节点预算 " + budget + "），命中同步范围 "
-                        + inScopeKeys + " 个：未发现 module/不支持类型或超 hard-cap（" + hardCapBytes
+                        + inScopeKeys + " 个：未发现 module/不支持类型，或不可拆且超 hard-cap（" + hardCapBytes
                         + "）的 key"
                 : "采样 " + nodes + " 节点共扫描 " + scannedKeys + " key（每节点预算 " + budget + "），命中同步范围 "
-                        + inScopeKeys + " 个：发现 " + warningCount + " 个 module/不支持类型或超 hard-cap 的 key，"
+                        + inScopeKeys + " 个：发现 " + warningCount + " 个 module/不支持类型，或不可拆且超 hard-cap 的 key，"
                         + "同步期这些 key 会被跳过并计入跳过清单，建议建任务前清理或改造（findings 只含数量与类型）")
-                + "；预计约 " + splitPath + " 个 key 走拆分路径、" + fallback + " 个走回退 RESTORE"
+                + "；可拆集合不受总尺寸限制（流式上限 "
+                + (split.settings().streamHardCapBytes() > 0 ? split.settings().streamHardCapBytes() : "未设限")
+                + "），预计约 " + splitPath + " 个 key 走拆分路径、" + fallback + " 个走回退 RESTORE"
                 + "（MEMORY USAGE 为内存估算，wire 尺寸以 LZF 压缩后为准）");
         entry.put("sample", Map.of("nodes", nodes, "scannedKeys", scannedKeys, "inScopeKeys", inScopeKeys,
                 "budgetPerNode", budget));
@@ -518,22 +520,29 @@ public class SyncPrecheckExecutor {
         return entry;
     }
 
-    /** Classification of one sampled key (design doc §5.2/§5.3 routing, memory-estimated); pure for tests. */
-    static SampleClass classifySample(String type, Long memoryBytes, long maxRestoreBytes, long hardCapBytes) {
+    /**
+     * Classification of one sampled key (design doc §5.2/§5.3 routing, memory-estimated); pure for
+     * tests. Splittable collections stream element by element and are bounded only by the optional
+     * stream cap; whole-value paths are bounded by the hard cap.
+     */
+    static SampleClass classifySample(String type, Long memoryBytes, long maxRestoreBytes, long hardCapBytes,
+            long streamHardCapBytes) {
         if (type == null || "none".equals(type) || memoryBytes == null)
             return SampleClass.SKIP;
         if (!SAMPLED_TYPES.contains(type))
             return SampleClass.UNSUPPORTED_TYPE;
+        boolean splittable = switch (type) {
+            case "list", "set", "zset", "hash" -> true;
+            default -> false;
+        };
+        if (splittable) {
+            if (streamHardCapBytes > 0 && memoryBytes > streamHardCapBytes)
+                return SampleClass.OVER_HARD_CAP;
+            return memoryBytes > maxRestoreBytes ? SampleClass.SPLIT_PATH : SampleClass.SKIP;
+        }
         if (memoryBytes > hardCapBytes)
             return SampleClass.OVER_HARD_CAP;
-        if (memoryBytes > maxRestoreBytes) {
-            boolean splittable = switch (type) {
-                case "list", "set", "zset", "hash" -> true;
-                default -> false;
-            };
-            return splittable ? SampleClass.SPLIT_PATH : SampleClass.FALLBACK_RESTORE;
-        }
-        return SampleClass.SKIP;
+        return memoryBytes > maxRestoreBytes ? SampleClass.FALLBACK_RESTORE : SampleClass.SKIP;
     }
 
     private static final Set<String> SAMPLED_TYPES = Set.of("string", "list", "set", "zset", "hash", "stream");

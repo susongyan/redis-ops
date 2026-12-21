@@ -20,13 +20,15 @@ class SplitKeySettingsConfig {
             @Value("${sync.engine.full-apply-split-batch-commands:512}") int splitBatchCommands,
             @Value("${sync.engine.full-apply-transaction-max-bytes:4194304}") long fullApplyTransactionMaxBytes,
             @Value("${sync.engine.full-apply-split-hard-cap-bytes:503316480}") long splitHardCapBytes,
+            @Value("${sync.engine.full-apply-split-stream-cap-bytes:0}") long splitStreamCapBytes,
             @Value("${sync.engine.full-apply-unsupported-type-policy:FAIL}") String unsupportedTypePolicy,
             @Value("${sync.engine.full-apply-precheck-sample-keys:5000}") int precheckSampleKeys) {
         if (precheckSampleKeys < 0)
             throw new IllegalArgumentException("full apply precheck sample keys cannot be negative (0 disables)");
         this.settings = new SplitKeySettings(maxRestoreBytes,
                 splitBatchBytes > 0 ? splitBatchBytes : fullApplyTransactionMaxBytes,
-                splitBatchCommands, splitHardCapBytes, "SKIP".equalsIgnoreCase(unsupportedTypePolicy));
+                splitBatchCommands, splitHardCapBytes, "SKIP".equalsIgnoreCase(unsupportedTypePolicy),
+                splitStreamCapBytes);
         this.precheckSampleKeys = precheckSampleKeys;
     }
 
