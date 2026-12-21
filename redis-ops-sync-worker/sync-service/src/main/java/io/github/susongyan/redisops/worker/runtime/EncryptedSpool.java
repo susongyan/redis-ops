@@ -1,5 +1,6 @@
 package io.github.susongyan.redisops.worker.runtime;
 
+import io.github.susongyan.redisops.worker.protocol.RdbTransferReader;
 import io.github.susongyan.redisops.worker.protocol.ReplicationCommand;
 import io.github.susongyan.redisops.worker.protocol.RespCodec;
 import io.github.susongyan.redisops.worker.protocol.RespProtocolException;
@@ -27,7 +28,8 @@ public final class EncryptedSpool implements AutoCloseable {
     private static final byte[] RDB_MAGIC = {'R', 'S', 'P', '1'};
     private static final byte[] RDB_MAGIC_V2 = {'R', 'S', 'P', '2'};
     private static final byte[] RDB_MAGIC_PLAIN = {'R', 'S', 'P', '3'};
-    private static final int RDB_CHUNK_PLAIN = 256 * 1024;
+    /** The reader's chunk is the largest plain record the spool ever has to validate. */
+    private static final int RDB_CHUNK_PLAIN = RdbTransferReader.CHUNK_BYTES;
     private static final long LEGACY_RDB_ONESHOT_LIMIT = 1024L * 1024 * 1024;
     private static final int IV_BYTES = 12;
     private static final int TAG_BITS = 128;
@@ -538,52 +540,13 @@ public final class EncryptedSpool implements AutoCloseable {
 
     private long writeChunkedFixed(InputStream source, DataOutputStream out, long length, LongConsumer progress)
             throws IOException {
-        byte[] chunk = new byte[RDB_CHUNK_PLAIN];
-        long remaining = length;
-        while (remaining > 0) {
-            int read = source.readNBytes(chunk, 0, (int) Math.min(chunk.length, remaining));
-            if (read == 0)
-                throw new EOFException("truncated fixed-length RDB transfer");
-            writeChunk(out, chunk, read);
-            remaining -= read;
-            progress.accept(length - remaining);
-        }
-        return length;
+        return RdbTransferReader.readFixed(source, length, progress, (chunk, read) -> writeChunk(out, chunk, read));
     }
 
     private long writeChunkedUntilMarker(InputStream source, DataOutputStream out, String markerValue,
             LongConsumer progress) throws IOException {
-        if (!(source instanceof PushbackInputStream input))
-            throw new IllegalArgumentException("diskless RDB source must support pushback");
-        byte[] marker = markerValue.getBytes(StandardCharsets.US_ASCII);
-        byte[] tail = new byte[0];
-        byte[] buffer = new byte[RDB_CHUNK_PLAIN];
-        long written = 0;
-        while (true) {
-            int read = input.read(buffer);
-            if (read < 0)
-                throw new EOFException("diskless RDB EOF marker was not received");
-            byte[] combined = new byte[tail.length + read];
-            System.arraycopy(tail, 0, combined, 0, tail.length);
-            System.arraycopy(buffer, 0, combined, tail.length, read);
-            int markerAt = indexOf(combined, marker);
-            if (markerAt >= 0) {
-                if (markerAt > 0)
-                    writeChunk(out, combined, markerAt);
-                written += markerAt;
-                progress.accept(written);
-                int after = combined.length - markerAt - marker.length;
-                if (after > 0)
-                    input.unread(combined, markerAt + marker.length, after);
-                return written;
-            }
-            int safe = Math.max(0, combined.length - marker.length + 1);
-            if (safe > 0)
-                writeChunk(out, combined, safe);
-            written += safe;
-            progress.accept(written);
-            tail = Arrays.copyOfRange(combined, safe, combined.length);
-        }
+        return RdbTransferReader.readUntilMarker(source, markerValue, progress,
+                (chunk, read) -> writeChunk(out, chunk, read));
     }
 
     private void writeChunk(DataOutputStream out, byte[] plain, int length) throws IOException {
@@ -717,16 +680,6 @@ public final class EncryptedSpool implements AutoCloseable {
             position = 0;
             return true;
         }
-    }
-
-    private static int indexOf(byte[] source, byte[] target) {
-        outer : for (int i = 0; i <= source.length - target.length; i++) {
-            for (int j = 0; j < target.length; j++)
-                if (source[i + j] != target[j])
-                    continue outer;
-            return i;
-        }
-        return -1;
     }
 
     public record FullMetadata(String replicationId, long baseOffset) {

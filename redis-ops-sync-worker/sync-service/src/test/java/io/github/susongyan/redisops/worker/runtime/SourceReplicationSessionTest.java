@@ -56,9 +56,58 @@ class SourceReplicationSessionTest {
         }
     }
 
-    private static SourceReplicationSession connect(ScriptedMaster master, long offset) throws IOException {
-        WorkerRedisConnectionProfile profile = new WorkerRedisConnectionProfile(1L, WorkerClusterMode.STANDALONE,
+    /**
+     * Redis answers a PSYNC before the first byte of its backlog with FULLRESYNC - and a backlog is
+     * created one byte past the offset a full resync was requested at, so a channel that consumed
+     * nothing after its full sync gets this answer on every reconnect. When it names the id the
+     * channel stopped at and starts at that very offset, nothing was written on the source since:
+     * the RDB is drained and the command stream continues as if the source had answered CONTINUE.
+     */
+    @Test
+    void aFullResyncStartingWhereTheChannelStoppedIsDrainedAndTheStreamContinues() throws Exception {
+        byte[] rdb = new byte[300_000];
+        for (int i = 0; i < rdb.length; i++)
+            rdb[i] = (byte) (i % 251);
+        try (ScriptedMaster master = new ScriptedMaster()) {
+            master.answerPsyncWith("+FULLRESYNC " + REPLICATION_ID + " 1888801\r\n",
+                    concat(("$" + rdb.length + "\r\n").getBytes(StandardCharsets.US_ASCII), rdb));
+            WorkerRedisConnectionProfile profile = profile(master);
+            SourceReplicationSession session = new SourceReplicationSession(profile, Duration.ofSeconds(5));
+            try {
+                ReplicationReply reply = session.start(profile, REPLICATION_ID, 1888801);
+                ReplicationReply.FullResync full = (ReplicationReply.FullResync) reply;
+                assertEquals(1888801, full.offset());
+                assertEquals(rdb.length, full.transfer().length());
+                assertTrue(SourceReplicationSession.startsAtOurOffset(full, REPLICATION_ID, 1888801));
+                assertFalse(SourceReplicationSession.startsAtOurOffset(full, REPLICATION_ID, 1888800),
+                        "the channel holds less than the source propagated");
+                assertFalse(SourceReplicationSession.startsAtOurOffset(full, "0".repeat(40), 1888801),
+                        "another replication id says nothing about the data");
+                assertEquals(rdb.length, session.drainRdb(full));
+                session.continueCommands(1888801);
+                session.readTimeout(Duration.ofMillis(300));
+                master.sendCommand("SET", "a", "b");
+                assertEquals(1888801 + 27, session.readCommand().endOffset());
+            } finally {
+                session.close();
+            }
+        }
+    }
+
+    private static byte[] concat(byte[]... parts) {
+        ByteArrayOutputStream all = new ByteArrayOutputStream();
+        for (byte[] part : parts)
+            all.writeBytes(part);
+        return all.toByteArray();
+    }
+
+    private static WorkerRedisConnectionProfile profile(ScriptedMaster master) {
+        return new WorkerRedisConnectionProfile(1L, WorkerClusterMode.STANDALONE,
                 List.of("127.0.0.1:" + master.port()), null, null, "NONE", null);
+    }
+
+    private static SourceReplicationSession connect(ScriptedMaster master, long offset) throws IOException {
+        WorkerRedisConnectionProfile profile = profile(master);
         SourceReplicationSession session = new SourceReplicationSession(profile, Duration.ofSeconds(5));
         session.readTimeout(Duration.ofMillis(300));
         assertEquals(new ReplicationReply.Continue(REPLICATION_ID), session.start(profile, REPLICATION_ID, offset));
@@ -76,6 +125,8 @@ class SourceReplicationSessionTest {
         private final Thread thread;
         private volatile Socket accepted;
         private volatile OutputStream out;
+        private volatile String psyncReply = "+CONTINUE " + REPLICATION_ID + "\r\n";
+        private volatile byte[] afterPsyncReply = new byte[0];
 
         ScriptedMaster() throws IOException {
             thread = new Thread(this::serve, "scripted-replication-master");
@@ -85,6 +136,12 @@ class SourceReplicationSessionTest {
 
         int port() {
             return server.getLocalPort();
+        }
+
+        /** Answers the next PSYNC with {@code reply} and sends {@code followUp} right behind it. */
+        void answerPsyncWith(String reply, byte[] followUp) {
+            psyncReply = reply;
+            afterPsyncReply = followUp;
         }
 
         void sendCommand(String... arguments) throws IOException {
@@ -129,9 +186,13 @@ class SourceReplicationSessionTest {
                     else if (command.startsWith("REPLCONF listening-port")
                             || command.startsWith("REPLCONF capa"))
                         reply("+OK\r\n");
-                    else if (command.startsWith("PSYNC"))
-                        reply("+CONTINUE " + REPLICATION_ID + "\r\n");
-                    else
+                    else if (command.startsWith("PSYNC")) {
+                        reply(psyncReply);
+                        if (afterPsyncReply.length > 0) {
+                            out.write(afterPsyncReply);
+                            out.flush();
+                        }
+                    } else
                         received.add(command); // REPLCONF ACK: a master never answers these on the link
                 }
             } catch (IOException closed) {

@@ -55,6 +55,41 @@ public final class SourceReplicationSession implements AutoCloseable {
         commands = new ReplicationCommandReader(new RespCodec(counting, output), counting, initialOffset);
     }
 
+    /**
+     * Whether a FULLRESYNC answer needs no full sync: it names the replication id the channel
+     * stopped at and starts exactly at the offset the channel stopped at, so nothing was written
+     * on the source since and the RDB it offers is what the target already holds. Redis refuses a
+     * partial resync whenever the requested offset is before the first byte of its backlog, and a
+     * backlog is created one byte past the offset a full resync was requested at. A channel that
+     * consumed nothing after its full sync - a shard without writes, a worker that stopped right
+     * behind the RDB - is therefore always answered this way when it PSYNCs again, while the
+     * backlog exists; the caller then {@link #drainRdb(ReplicationReply.FullResync) drains} it.
+     *
+     * <p>
+     * The id is what makes this safe. It changes whenever the backlog is created or released,
+     * and no write is counted while there is none, so the same id means every write since the
+     * channel's full sync is in the offset it stopped at. A different id at the same offset says
+     * nothing about the data and stays a full resync.
+     */
+    public static boolean startsAtOurOffset(ReplicationReply.FullResync full, String replicationId,
+            long offset) {
+        return offset == full.offset() && full.replicationId().equals(replicationId);
+    }
+
+    /**
+     * Discards the RDB of a full resync that {@link #startsAtOurOffset(ReplicationReply.FullResync,
+     * String, long) starts where the channel stopped}. The command stream then continues at
+     * {@code reply.offset()} exactly as it does behind a spooled RDB.
+     */
+    public long drainRdb(ReplicationReply.FullResync reply) throws IOException {
+        ReplicationReply.RdbTransfer transfer = reply.transfer();
+        LongConsumer none = ignored -> {
+        };
+        return transfer.diskless()
+                ? RdbTransferReader.readUntilMarker(input, transfer.eofMarker(), none, RdbTransferReader.DISCARD)
+                : RdbTransferReader.readFixed(input, transfer.length(), none, RdbTransferReader.DISCARD);
+    }
+
     public ReplicationCommand readCommand() throws IOException {
         return readCommand(false);
     }

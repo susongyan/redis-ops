@@ -1076,12 +1076,18 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             source = new SourceReplicationSession(sourceProfile, sourceEndpoint, connectTimeout);
             try {
                 ReplicationReply reply = source.start(sourceProfile, replicationId, offset);
-                if (!(reply instanceof ReplicationReply.Continue continued))
-                    // The FULLRESYNC reply already consumed the RDB header: the session is closed
-                    // below so the master stops streaming an RDB nobody will read.
-                    throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC",
-                            "source channel backlog cannot continue at offset " + offset);
-                if (continued.replicationId() != null)
+                if (reply instanceof ReplicationReply.FullResync full) {
+                    // A FULLRESYNC reply already consumed the RDB header: unless it starts where the
+                    // channel stopped, the source session drains, the session is closed below so the
+                    // master stops streaming an RDB nobody will read.
+                    if (!SourceReplicationSession.startsAtOurOffset(full, replicationId, offset))
+                        throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC",
+                                "source channel backlog cannot continue at offset " + offset);
+                    log.info(
+                            "Cluster sync task {} channel {}: the source offers a full resync at offset {} where the channel stopped, discarded the RDB ({} bytes)",
+                            task.id(), spec.channel(), offset, source.drainRdb(full));
+                }
+                if (reply instanceof ReplicationReply.Continue continued && continued.replicationId() != null)
                     replicationId = continued.replicationId();
                 source.continueCommands(offset);
                 source.readTimeout(Duration.ofSeconds(1));

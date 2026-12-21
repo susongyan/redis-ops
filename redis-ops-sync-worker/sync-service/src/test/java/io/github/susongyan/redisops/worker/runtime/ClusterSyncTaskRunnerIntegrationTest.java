@@ -17,15 +17,7 @@ import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockito.invocation.Invocation;
 
-import java.io.BufferedInputStream;
-import java.io.ByteArrayOutputStream;
-import java.io.EOFException;
 import java.io.IOException;
-import java.io.InputStream;
-import java.io.OutputStream;
-import java.net.InetAddress;
-import java.net.Socket;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
@@ -459,7 +451,6 @@ class ClusterSyncTaskRunnerIntegrationTest {
      */
     @Test
     void fenceRefusedWithClusterDownIsWaitedOutOnRecovery() throws Exception {
-        createReplicationBacklogs(SOURCE_PORTS);
         flushMasters(SOURCE_PORTS);
         flushMasters(TARGET_PORTS);
         RedisClusterClient sourceClient = clusterClient(SOURCE_PORTS);
@@ -531,7 +522,6 @@ class ClusterSyncTaskRunnerIntegrationTest {
      */
     @Test
     void fenceRefusedThroughTheBudgetBlocksAndKeepsTheChannelKeys() throws Exception {
-        createReplicationBacklogs(SOURCE_PORTS);
         flushMasters(SOURCE_PORTS);
         flushMasters(TARGET_PORTS);
         RedisClusterClient sourceClient = clusterClient(SOURCE_PORTS);
@@ -610,6 +600,78 @@ class ClusterSyncTaskRunnerIntegrationTest {
             sourceClient.shutdown();
             targetClient.shutdown();
         }
+    }
+
+    /**
+     * A channel that consumed nothing after its full sync cannot PSYNC its way back: Redis refuses
+     * a partial resync before the first byte of the backlog, and a backlog is created one byte past
+     * the offset the full resync was requested at. Recovery of such a channel used to be
+     * BLOCKED_REQUIRES_FULL_RESYNC. A FULLRESYNC that names the channel's replication id and starts
+     * exactly at the offset the channel stopped at means nothing was written on the source since,
+     * so the RDB is what the target already holds: every channel drains it and continues, and the
+     * first write on a quiet shard replicates. The first runner has to be gone before its heartbeat
+     * writes to the source (once a second on an idle link), which would move the offset; the
+     * attempt is repeated when it was not.
+     */
+    @Test
+    void recoversChannelsThatConsumedNothingAfterTheFullSync() throws Exception {
+        RedisClusterClient sourceClient = clusterClient(SOURCE_PORTS);
+        RedisClusterClient targetClient = clusterClient(TARGET_PORTS);
+        WorkerRedisConnectionProfilePort profiles = clusterProfiles();
+        try (var source = sourceClient.connect(); var target = targetClient.connect()) {
+            var sourceCommands = source.sync();
+            var targetCommands = target.sync();
+            WorkerSyncTask task = task(200, 1, 2, "epoch-cluster-nothing-consumed");
+            boolean quiet = false;
+            for (int attempt = 1; attempt <= 3 && !quiet; attempt++)
+                quiet = primeChannelsAtRest(task, profiles, sourceCommands, targetCommands);
+            assertTrue(quiet, "the first runner's heartbeat already wrote to a source master");
+
+            ClusterSyncTaskRunner recovered = runner(task, true, profiles, keyRing());
+            try {
+                recovered.prepare();
+                recovered.leaseAcquired(runtime(task.id(), 2));
+                recovered.resume();
+                // Caught up means every channel PSYNCed again. A write before that lands after the
+                // channel's offset but before the backlog's first byte, where no PSYNC can resume.
+                await(() -> "CAUGHT_UP".equals(recovered.phase()), recovered);
+                sourceCommands.set("{quiet}:after-recovery", "copied");
+                await(() -> "copied".equals(targetCommands.get("{quiet}:after-recovery"))
+                        && "CAUGHT_UP".equals(recovered.phase()), recovered);
+            } finally {
+                recovered.close();
+            }
+        } finally {
+            sourceClient.shutdown();
+            targetClient.shutdown();
+        }
+    }
+
+    /**
+     * One full sync from masters without a backlog, so that the backlog every channel gets is
+     * created at its own full resync and holds nothing; the runner is closed as soon as the data is
+     * on the target and the task caught up. Returns whether no source moved its offset meanwhile.
+     */
+    private boolean primeChannelsAtRest(WorkerSyncTask task, WorkerRedisConnectionProfilePort profiles,
+            io.lettuce.core.cluster.api.sync.RedisAdvancedClusterCommands<String, String> sourceCommands,
+            io.lettuce.core.cluster.api.sync.RedisAdvancedClusterCommands<String, String> targetCommands)
+            throws Exception {
+        flushMasters(SOURCE_PORTS);
+        flushMasters(TARGET_PORTS);
+        releaseReplicationBacklogs(SOURCE_PORTS);
+        sourceCommands.set("{quiet}:full", "copied");
+        List<Long> before = masterOffsets(SOURCE_PORTS);
+        ClusterSyncTaskRunner first = runner(task, false, profiles, keyRing());
+        try {
+            first.prepare();
+            first.leaseAcquired(runtime(task.id(), 1));
+            first.start();
+            await(() -> "copied".equals(targetCommands.get("{quiet}:full"))
+                    && "CAUGHT_UP".equals(first.phase()), first);
+        } finally {
+            first.close();
+        }
+        return before.equals(masterOffsets(SOURCE_PORTS));
     }
 
     /**
@@ -860,39 +922,55 @@ class ClusterSyncTaskRunnerIntegrationTest {
     }
 
     /**
-     * A master that never had a replica counts no replication offset: its first full sync starts at
-     * 0, and the channels whose shards stay untouched (a Cluster test writes to one slot) are still
-     * at 0 when a recovery resumes them — yet Redis never continues a PSYNC at 0 (the backlog's
-     * first byte is offset 1), so such a channel is BLOCKED_REQUIRES_FULL_RESYNC before these tests
-     * reach the fence publication at all. One handshake per node, closed right after the FULLRESYNC
-     * header (the RDB is never read), makes the node create its backlog; the FLUSH every test
-     * starts with is then counted, and every channel recovers from a non-zero offset.
+     * Frees the replication backlog an earlier test's replica left on each node, so that the next
+     * full sync creates its own: a master keeps its backlog for {@code repl-backlog-ttl} seconds
+     * after the last replica leaves, and every write is counted into it meanwhile. The TTL is
+     * lowered for the wait and restored; freeing also changes the replication id, so a task's
+     * channel can never continue at an offset counted before its own full sync.
      */
-    private static void createReplicationBacklogs(List<Integer> ports) throws IOException {
+    private static void releaseReplicationBacklogs(List<Integer> ports) throws Exception {
         for (int port : ports) {
-            try (Socket socket = new Socket(InetAddress.getLoopbackAddress(), port)) {
-                OutputStream out = socket.getOutputStream();
-                InputStream in = new BufferedInputStream(socket.getInputStream());
-                // One command per round trip: PSYNC is refused while REPLCONF's reply is still pending.
-                out.write("*3\r\n$8\r\nREPLCONF\r\n$14\r\nlistening-port\r\n$1\r\n0\r\n"
-                        .getBytes(StandardCharsets.US_ASCII));
-                out.flush();
-                assertTrue(readLine(in).startsWith("+OK"), "REPLCONF on " + port);
-                out.write("*3\r\n$5\r\nPSYNC\r\n$1\r\n?\r\n$2\r\n-1\r\n".getBytes(StandardCharsets.US_ASCII));
-                out.flush();
-                assertTrue(readLine(in).startsWith("+FULLRESYNC"), "PSYNC on " + port);
+            RedisClient client = RedisClient.create("redis://127.0.0.1:" + port);
+            try (var connection = client.connect()) {
+                var commands = connection.sync();
+                String ttl = commands.configGet("repl-backlog-ttl").get("repl-backlog-ttl");
+                commands.configSet("repl-backlog-ttl", "1");
+                try {
+                    long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+                    while (!"0".equals(infoField(commands.info("replication"), "repl_backlog_active"))) {
+                        if (System.nanoTime() >= deadline)
+                            fail("node " + port + " still keeps a replication backlog: a replica is still attached");
+                        Thread.sleep(100);
+                    }
+                } finally {
+                    commands.configSet("repl-backlog-ttl", ttl);
+                }
+            } finally {
+                client.shutdown();
             }
         }
     }
 
-    private static String readLine(InputStream in) throws IOException {
-        ByteArrayOutputStream line = new ByteArrayOutputStream();
-        for (int b = in.read(); b != '\n'; b = in.read()) {
-            if (b < 0)
-                throw new EOFException("replication header ended");
-            line.write(b);
+    /** Every node's replication offset: what it propagated so far, the same number a FULLRESYNC starts at. */
+    private static List<Long> masterOffsets(List<Integer> ports) {
+        List<Long> offsets = new ArrayList<>();
+        for (int port : ports) {
+            RedisClient client = RedisClient.create("redis://127.0.0.1:" + port);
+            try (var connection = client.connect()) {
+                offsets.add(Long.parseLong(
+                        infoField(connection.sync().info("replication"), "master_repl_offset")));
+            } finally {
+                client.shutdown();
+            }
         }
-        return line.toString(StandardCharsets.US_ASCII).trim();
+        return offsets;
+    }
+
+    private static String infoField(String info, String field) {
+        var matcher = java.util.regex.Pattern.compile("^" + field + ":(.+)$", java.util.regex.Pattern.MULTILINE)
+                .matcher(info);
+        assertTrue(matcher.find(), field + " missing from INFO");
+        return matcher.group(1).trim();
     }
 
     private static void flushStandalone(int port) {

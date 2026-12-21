@@ -9,6 +9,7 @@ import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisURI;
 import io.lettuce.core.XReadArgs;
 import io.lettuce.core.api.StatefulRedisConnection;
+import io.lettuce.core.api.sync.RedisCommands;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.io.TempDir;
@@ -467,6 +468,185 @@ class StandaloneSyncTaskRunnerIntegrationTest {
             sourceClient.shutdown();
             targetClient.shutdown();
         }
+    }
+
+    /**
+     * A runner that consumed nothing after its full sync cannot PSYNC its way back: Redis refuses a
+     * partial resync before the first byte of the backlog, and a backlog is created one byte past the
+     * offset the full resync was requested at. Recovery at that offset used to be
+     * BLOCKED_REQUIRES_FULL_RESYNC. A FULLRESYNC that names the task's replication id and starts
+     * exactly at the offset the task stopped at means nothing was written on the source since, so the
+     * RDB is what the target already holds: the runner drains it and continues, and the first write
+     * after the recovery replicates. The first runner has to be gone before its heartbeat writes to
+     * the source (once a second on an idle link), which would move the offset; the attempt is
+     * repeated when it was not.
+     */
+    @Test
+    void recoversWhenNothingWasConsumedAfterTheFullSync() throws Exception {
+        RedisClient sourceClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6390"));
+        RedisClient targetClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6391"));
+        try (var source = sourceClient.connect(); var target = targetClient.connect()) {
+            var sourceCommands = source.sync();
+            var targetCommands = target.sync();
+            WorkerSyncTask task = task(181, "epoch-nothing-consumed");
+            WorkerRedisConnectionProfilePort profiles = clusterId -> new WorkerRedisConnectionProfile(clusterId,
+                    WorkerClusterMode.STANDALONE, List.of("127.0.0.1:" + (clusterId == 1 ? 6390 : 6391)),
+                    null, null, "NONE", null);
+            String keyRing = "v1:" + Base64.getEncoder().encodeToString(new byte[32]);
+            boolean quiet = false;
+            for (int attempt = 1; attempt <= 3 && !quiet; attempt++)
+                quiet = primeAtRest(task, profiles, keyRing, sourceCommands, targetCommands);
+            assertTrue(quiet, "the first runner's heartbeat already wrote to the source");
+
+            var recovered = runner(task, true, profiles, keyRing);
+            try {
+                recovered.prepare();
+                recovered.leaseAcquired(runtime(task.id(), 2));
+                recovered.resume();
+                // Caught up means the source was PSYNCed again. A write before that lands after the
+                // task's offset but before the backlog's first byte, where no PSYNC can resume.
+                await(() -> "CAUGHT_UP".equals(recovered.phase()), recovered);
+                sourceCommands.set("after-recovery", "copied");
+                await(() -> "copied".equals(targetCommands.get("after-recovery")), recovered);
+            } finally {
+                recovered.close();
+            }
+        } finally {
+            sourceClient.shutdown();
+            targetClient.shutdown();
+        }
+    }
+
+    /**
+     * One full sync from a master without a backlog, so that the backlog the task gets is created
+     * at its own full resync and holds nothing; the runner is closed as soon as the data is on the
+     * target. Returns whether the source did not move its offset meanwhile.
+     */
+    private boolean primeAtRest(WorkerSyncTask task, WorkerRedisConnectionProfilePort profiles, String keyRing,
+            RedisCommands<String, String> source, RedisCommands<String, String> target) throws Exception {
+        source.flushall();
+        target.flushall();
+        releaseReplicationBacklog(source);
+        source.set("full", "copied");
+        long before = masterOffset(source);
+        var first = runner(task, false, profiles, keyRing);
+        try {
+            first.prepare();
+            first.leaseAcquired(runtime(task.id(), 1));
+            first.start();
+            await(() -> "copied".equals(target.get("full"))
+                    && ("INCR_SYNCING".equals(first.phase()) || "CAUGHT_UP".equals(first.phase())), first);
+        } finally {
+            first.close();
+        }
+        return before == masterOffset(source);
+    }
+
+    /**
+     * A master answers a partial resync with "+CONTINUE <id>\r\n" and then replays its backlog from
+     * the requested offset itself, not from the byte after it: the one byte the reader already
+     * counted, the final newline of a frame. While nothing is written it is the only byte that
+     * follows, and it belongs to no frame. The reader used to count it as consumed when the next
+     * read timed out, took the link for half a frame and reconnected; every reconnect was answered
+     * the same way, so a resumed task on an idle source PSYNCed once a second for good. After the
+     * fix an idle resumed link sees no new connection and still carries the next write.
+     */
+    @Test
+    void anIdleResumedLinkIsNotReconnectedEverySecond() throws Exception {
+        RedisClient sourceClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6390"));
+        RedisClient targetClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6391"));
+        try (var source = sourceClient.connect(); var target = targetClient.connect()) {
+            var sourceCommands = source.sync();
+            var targetCommands = target.sync();
+            WorkerSyncTask task = task(182, "epoch-idle-continue");
+            WorkerRedisConnectionProfilePort profiles = clusterId -> new WorkerRedisConnectionProfile(clusterId,
+                    WorkerClusterMode.STANDALONE, List.of("127.0.0.1:" + (clusterId == 1 ? 6390 : 6391)),
+                    null, null, "NONE", null);
+            String keyRing = "v1:" + Base64.getEncoder().encodeToString(new byte[32]);
+            sourceCommands.flushall();
+            targetCommands.flushall();
+            sourceCommands.set("in-rdb", "copied");
+            var first = runner(task, false, profiles, keyRing);
+            try {
+                first.prepare();
+                first.leaseAcquired(runtime(task.id(), 1));
+                first.start();
+                await(() -> "CAUGHT_UP".equals(first.phase()), first);
+                // One propagated write behind the RDB: the resume continues from inside the backlog.
+                sourceCommands.set("streamed", "copied");
+                await(() -> "copied".equals(targetCommands.get("streamed")) && "CAUGHT_UP".equals(first.phase()),
+                        first);
+                // The resume has to land at the source's current offset, so that nothing follows the
+                // re-sent byte: the runner writes a heartbeat after every command it reads, and is
+                // closed only once it has read its own heartbeat back.
+                await(() -> {
+                    long offset = masterOffset(sourceCommands);
+                    return first.diagnostics().startsWith("received=" + offset + ", applied=" + offset + ",");
+                }, first);
+            } finally {
+                first.close();
+            }
+
+            var recovered = runner(task, true, profiles, keyRing);
+            try {
+                recovered.prepare();
+                recovered.leaseAcquired(runtime(task.id(), 2));
+                // Counted behind prepare(), whose heartbeat session is the last connection before the
+                // resume: the resume's own PSYNC is then the only connection an idle link needs.
+                long before = connectionsReceived(sourceCommands);
+                recovered.resume();
+                Thread.sleep(3500);
+                assertEquals(before + 1, connectionsReceived(sourceCommands),
+                        "the idle link reconnected: " + recovered.lastFailure());
+                await(() -> "CAUGHT_UP".equals(recovered.phase()), recovered);
+                sourceCommands.set("after", "copied");
+                await(() -> "copied".equals(targetCommands.get("after")), recovered);
+            } finally {
+                recovered.close();
+            }
+        } finally {
+            sourceClient.shutdown();
+            targetClient.shutdown();
+        }
+    }
+
+    /** INFO stats {@code total_connections_received}: every reconnect of the replication link is one. */
+    private static long connectionsReceived(RedisCommands<String, String> source) {
+        return Long.parseLong(infoField(source.info("stats"), "total_connections_received"));
+    }
+
+    /** What the source propagated so far: the number a FULLRESYNC starts at. */
+    private static long masterOffset(RedisCommands<String, String> source) {
+        return Long.parseLong(infoField(source.info("replication"), "master_repl_offset"));
+    }
+
+    /**
+     * Frees the replication backlog an earlier test's replica left on the source, so that the next
+     * full sync creates its own: a master keeps its backlog for {@code repl-backlog-ttl} seconds
+     * after the last replica leaves, and every write is counted into it meanwhile. The TTL is
+     * lowered for the wait and restored; freeing also changes the replication id, so a task can
+     * never continue at an offset counted before its own full sync.
+     */
+    private static void releaseReplicationBacklog(RedisCommands<String, String> source) throws Exception {
+        String ttl = source.configGet("repl-backlog-ttl").get("repl-backlog-ttl");
+        source.configSet("repl-backlog-ttl", "1");
+        try {
+            long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+            while (!"0".equals(infoField(source.info("replication"), "repl_backlog_active"))) {
+                if (System.nanoTime() >= deadline)
+                    fail("the source still keeps a replication backlog: a replica is still attached");
+                Thread.sleep(100);
+            }
+        } finally {
+            source.configSet("repl-backlog-ttl", ttl);
+        }
+    }
+
+    private static String infoField(String info, String field) {
+        var matcher = java.util.regex.Pattern.compile("^" + field + ":(.+)$", java.util.regex.Pattern.MULTILINE)
+                .matcher(info);
+        assertTrue(matcher.find(), field + " missing from INFO");
+        return matcher.group(1).trim();
     }
 
     private record Burst(long cursorWrites, long applied) {

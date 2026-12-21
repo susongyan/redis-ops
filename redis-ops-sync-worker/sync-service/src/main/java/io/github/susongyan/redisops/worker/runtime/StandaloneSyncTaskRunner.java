@@ -11,6 +11,8 @@ import io.github.susongyan.redisops.worker.domain.WorkerSyncChannelCheckpoint;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncMetricSnapshot;
 import io.github.susongyan.redisops.worker.persistence.WorkerSyncExecutionPort;
 import io.github.susongyan.redisops.worker.protocol.*;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -27,6 +29,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.LockSupport;
 
 public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
+    private static final Logger log = LoggerFactory.getLogger(StandaloneSyncTaskRunner.class);
     private static final String CHANNEL = "standalone";
     private static final TypeReference<List<String>> STRING_LIST = new TypeReference<>() {
     };
@@ -786,15 +789,8 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         leaseGuard.assertValid();
         closeSource();
         source = openSource();
-        long offset = appliedOffset.get();
-        ReplicationReply reply = source.start(sourceProfile, replicationId, offset);
-        if (!(reply instanceof ReplicationReply.Continue continued))
-            throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC",
-                    "source backlog no longer contains the requested offset");
-        if (continued.replicationId() != null)
-            replicationId = continued.replicationId();
-        source.continueCommands(offset);
-        source.readTimeout(Duration.ofSeconds(1));
+        continueFrom(source, appliedOffset.get(),
+                "source backlog no longer contains the requested offset");
         reader = workers.submit(this::readLoop);
     }
 
@@ -803,14 +799,27 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         long offset = receivedOffset.get();
         closeSource();
         source = openSource();
-        ReplicationReply reply = source.start(sourceProfile, replicationId, offset);
-        if (!(reply instanceof ReplicationReply.Continue continued))
-            throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC",
-                    "source backlog cannot continue after disconnect");
-        if (continued.replicationId() != null)
+        continueFrom(source, offset, "source backlog cannot continue after disconnect");
+    }
+
+    /**
+     * PSYNC at {@code offset} and switches the session to the command stream. A FULLRESYNC answer
+     * blocks with {@code refusal} unless it starts at {@code offset} under the replication id the
+     * channel stopped at, in which case the session drains the RDB and continues.
+     */
+    private void continueFrom(SourceReplicationSession session, long offset, String refusal) throws IOException {
+        ReplicationReply reply = session.start(sourceProfile, replicationId, offset);
+        if (reply instanceof ReplicationReply.FullResync full) {
+            if (!SourceReplicationSession.startsAtOurOffset(full, replicationId, offset))
+                throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC", refusal);
+            log.info(
+                    "Standalone sync task {}: the source offers a full resync at offset {} where the task stopped, discarded the RDB ({} bytes)",
+                    originalTask.id(), offset, session.drainRdb(full));
+        }
+        if (reply instanceof ReplicationReply.Continue continued && continued.replicationId() != null)
             replicationId = continued.replicationId();
-        source.continueCommands(offset);
-        source.readTimeout(Duration.ofSeconds(1));
+        session.continueCommands(offset);
+        session.readTimeout(Duration.ofSeconds(1));
     }
 
     private void markCaughtUpIfNeeded() {
@@ -1055,14 +1064,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         RedisEndpoint previous = sourceEndpoint;
         sourceEndpoint = current;
         source = new SourceReplicationSession(sourceProfile, sourceEndpoint, connectTimeout);
-        ReplicationReply reply = source.start(sourceProfile, replicationId, offset);
-        if (!(reply instanceof ReplicationReply.Continue continued))
-            throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC",
-                    "new Sentinel master cannot continue from the current replication offset");
-        if (continued.replicationId() != null)
-            replicationId = continued.replicationId();
-        source.continueCommands(offset);
-        source.readTimeout(Duration.ofSeconds(1));
+        continueFrom(source, offset, "new Sentinel master cannot continue from the current replication offset");
         // The heartbeat session still points at the old master: drop it, the next write reopens
         // against sourceEndpoint.
         heartbeat.reset();

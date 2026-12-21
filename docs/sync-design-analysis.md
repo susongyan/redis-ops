@@ -62,7 +62,7 @@ PSYNC ? -1 → FULLRESYNC ─▶ RDB 边收边写加密 spool ─▶ ACK ─▶ 
 
 读线程（readLoop）与写线程（applyLive）经 `applyQueue`（10,000 条有界队列）衔接：
 
-1. **读**：半帧防御——SocketTimeout 时已消费字节则转 EOF，绝不推进 offset（`ReplicationCommandReader.java:39-48`）；每条命令带 `[startOffset,endOffset)`。
+1. **读**：半帧防御——SocketTimeout 时帧内已消费字节则转 EOF，绝不推进 offset（`ReplicationCommandReader.java:39-48`）；帧首之前的 `\r`/`\n` 不算已消费——部分重同步成功后源端会把请求偏移处的最后一字节（上一帧结尾的 `\n`）再送一次，其后没有写入就是空闲，不是半帧（ADR-040 §5）。每条命令带 `[startOffset,endOffset)`。
 2. **持久化先行**：`spool.append` 成功后才入队、才 ACK 源端——崩溃后总有完整重放材料。
 3. **事务组装**（v3 策略）：Assembler 管边界（MULTI/EXEC 配对，pending 上限 10,000 条/16MB，流内出现 DISCARD/WATCH 即 fail）→ Batcher 管去重与合批（`endOffset <= max(consumed, committed)` 丢弃重叠）→ Planner 管语义裁决（整单元先判：跨库/跨作用域/跨 slot/保留前缀，再逐命令规划）（`SourceTransactionPlanner.java:25-98`）。
 4. **应用**：批 ≤ `incremental_apply_pipeline_size` 条（任务级配置，默认 1000；spool 回放另有 1MB 字节上限）→ `applyTarget` 一次在 `WATCH fence cursor` 之下的 `MULTI/EXEC`（业务命令与 cursor 同写，见 §6；ADR-040 之前是两段式提交）→ checkpoint 推进。全部命令被跳过的批次只在内存推进 offset，cursor 由下一个含目标命令的批次顺带写入，或空闲 5 秒、暂停、drain 前补写。
@@ -81,7 +81,7 @@ PSYNC ? -1 → FULLRESYNC ─▶ RDB 边收边写加密 spool ─▶ ACK ─▶ 
 
 epoch（fullSyncEpoch）隔离不同轮全量；generation 隔离同任务不同接管者。旧 worker 的迟到写会因 fence 属主不符在 EXEC 前被拦下（WATCH 失败 → FencingException → LEASE_LOST 路径）。
 
-**崩溃恢复三级递降**：目标 checkpoint 直接续传（PSYNC continue）→ spool 重放（`forEachCommandAfter(applied)`）→ spool 元数据全量重跑；spool 目录被锁则 takeover 目录降级重放（`StandaloneSyncTaskRunner.java:314-345`）。
+**崩溃恢复三级递降**：目标 checkpoint 直接续传（PSYNC continue）→ spool 重放（`forEachCommandAfter(applied)`）→ spool 元数据全量重跑；spool 目录被锁则 takeover 目录降级重放（`StandaloneSyncTaskRunner.java:314-345`）。续传时源端答 `FULLRESYNC <replId> <offset>` 且 replId、offset 都与通道停下时一致，说明全量之后源端没有传播过任何命令（Redis 拒绝位于 backlog 首字节之前的偏移，而 backlog 恰在本通道全量起点之后一字节创建，"全量后一条命令都没消费"的通道每次重连都是这个答复）：丢弃源端送来的 RDB、从原偏移继续（`SourceReplicationSession.startsAtOurOffset`），不再 `BLOCKED_REQUIRES_FULL_RESYNC`；replId 或 offset 不同照旧阻塞。
 
 ## 7. 安全设计
 

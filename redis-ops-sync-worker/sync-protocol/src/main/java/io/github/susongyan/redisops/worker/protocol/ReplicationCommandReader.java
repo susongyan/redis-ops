@@ -37,31 +37,28 @@ public final class ReplicationCommandReader {
     }
 
     private ReplicationCommand read(int maxFrameBytes, int maxArguments) throws IOException {
-        long before = input.count();
-        try {
-            return readFrame(maxFrameBytes, maxArguments);
-        } catch (java.net.SocketTimeoutException timeout) {
-            if (input.count() != before)
-                throw new java.io.EOFException("incomplete replication frame; reconnect from last complete offset");
-            throw timeout;
-        }
-    }
-
-    private ReplicationCommand readFrame(int maxFrameBytes, int maxArguments) throws IOException {
-        long before = input.count();
+        // A master answers a partial resync with "+CONTINUE <id>\r\n" and then the byte at the
+        // requested offset again: the final newline of the last frame, which belongs to no frame.
+        // With nothing written since, silence follows it until the next write. Separators are read
+        // before the frame's byte count starts, so a timeout behind one is an idle link, not half a
+        // frame.
         int marker;
-        long separators = 0;
         do {
             marker = input.read();
             if (marker < 0)
                 throw new java.io.EOFException("replication stream ended");
-            if (marker == '\r' || marker == '\n')
-                separators++;
         } while (marker == '\r' || marker == '\n');
-        RespValue value = maxFrameBytes == 0
-                ? codec.readWithMarker(marker)
-                : codec.readCommandWithMarker(marker, maxFrameBytes, maxArguments);
-        long bytes = input.count() - before - separators;
+        long before = input.count() - 1; // the marker is the frame's first byte
+        RespValue value;
+        try {
+            value = maxFrameBytes == 0
+                    ? codec.readWithMarker(marker)
+                    : codec.readCommandWithMarker(marker, maxFrameBytes, maxArguments);
+        } catch (java.net.SocketTimeoutException timeout) {
+            // Part of the frame is consumed: the offset must not move past it.
+            throw new java.io.EOFException("incomplete replication frame; reconnect from last complete offset");
+        }
+        long bytes = input.count() - before;
         long start = offset + 1;
         offset += bytes;
         if (!(value instanceof RespValue.Array array) || array.values().isEmpty())

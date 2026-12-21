@@ -2,7 +2,8 @@
 
 - 状态：Accepted（已实施，按五个提交落地：文档与错误分类表 → 会话原语与单机路径 → 集群路径 →
   空批次合并写 cursor 与接管终局 → 能力版本 3 与设计文档；2026-12-04 修订第 2 节：fence 发布被
-  目标以瞬时类错误拒绝时退避重试、重试用尽阻塞而非失败）
+  目标以瞬时类错误拒绝时退避重试、重试用尽阻塞而非失败；2026-12-04 修订第 5 节：续传遇源端同
+  replId、同偏移的 FULLRESYNC 时丢弃 RDB 继续而非阻塞，部分重同步之后的空闲链路不再每秒重连）
 - 日期：2026-12-03（修订 2026-12-04）
 - 决策者：susongyan
 - 关联契约：ADR-002（目标 fence 的排斥边界，本文修订）、ADR-004（失败关闭，保持）、
@@ -157,6 +158,23 @@ ADR-025 / ADR-026 中"未确认批次只能阻塞核实，不能自动重放非�
 今天一次重试仍失败会按 FAILED 收场并在 5 秒后清理保留键，本文改为阻塞并保留键。
 重试预算要小：期间源端照常读、照常 spool、照常 ACK，apply 队列（10 000 条 / 32 MiB）满后
 读循环阻塞，源端 backlog 一旦撑爆，重连就是 FULLRESYNC。
+
+续传遇源端答 FULLRESYNC（2026-12-04 修订）——接管或重连从 checkpoint 续传时，源端对 `PSYNC
+<replId> <offset>` 一律拒绝位于 backlog 首字节之前的偏移，而 backlog 恰在本通道全量起点之后
+一字节创建，所以"全量之后一条命令都没消费"的通道（源端分片无写入、worker 刚做完全量就停下）
+每次重连得到的都是 `+FULLRESYNC`，此前即 `BLOCKED_REQUIRES_FULL_RESYNC`（2026-12-04 端到端
+验证跑出）。现在答复里的 replId 与 offset 都与通道停下的一致时，丢弃源端送来的 RDB、从原偏移
+继续：同一个 replId 意味着 backlog 自本通道全量起一直存在、期间每个写命令都计入了 offset，
+offset 未动即源端没有传播过任何命令，RDB 就是目标已持有的数据。replId 或 offset 任一不同
+（源端已有新写入、backlog 被释放后重建、分片故障切换）照旧阻塞。
+
+续传成功之后的空闲链路（2026-12-04 修订）——源端接受部分重同步后回 `+CONTINUE <replId>\r\n`，
+随后从**请求的偏移本身**开始回放 backlog，也就是把读端已经计数的最后一字节（上一帧结尾的
+`\n`）再送一次；源端没有新写入时这就是唯一的后续字节，其后链路空闲。读循环此前把这种分隔符
+计入"已消费字节"，其后的一次读超时被当成半帧转成 EOF，runner 一秒后重连，而每次重连得到的答复
+一模一样：追平的任务在静止的源端上每秒 PSYNC 一次，直到源端有写入（同一次端到端验证跑出）。
+现在帧首之前的 `\r` / `\n` 不计入帧的字节数，其后的超时仍是空闲——照常 `REPLCONF ACK`、写心跳、
+等下一条命令；半帧防御（帧已开始消费则转 EOF、offset 不推进）不变。
 
 ### 6. 错误回复（毒丸命令）
 
@@ -359,6 +377,22 @@ cursor 住在目标上，清库即失去恢复事实，不能靠重放补救。
   （集群锚点 master 前的代理拒 `WATCH`：前者等待后通道从 cursor 续上，后者即 2026-12-04 端到端跑出的
   缺陷——BLOCKED 而非 FAILED、三份 fence 与 cursor 键保留、目标恢复后续上）。`TargetRejectingProxy`：
   按连接逐条转发 RESP 数组、对指定条数的 `WATCH` 直接回错误行的测试代理。
+- 续传遇同偏移 FULLRESYNC（2026-12-04 修订）：`SourceReplicationSessionTest
+  .aFullResyncStartingWhereTheChannelStoppedIsDrainedAndTheStreamContinues`（单元：同 replId 同
+  偏移判定成立、RDB 整体丢弃后命令流从原偏移继续；差一字节或换 replId 不成立）；
+  `StandaloneSyncTaskRunnerIntegrationTest.recoversWhenNothingWasConsumedAfterTheFullSync` 与
+  `ClusterSyncTaskRunnerIntegrationTest.recoversChannelsThatConsumedNothingAfterTheFullSync`
+  （真实 Redis：先释放 backlog 让本任务的全量新建它，首个 runner 全量后即关，接管时源端对每个
+  分片都答同偏移 FULLRESYNC，丢弃 RDB 后恢复过来的第一条写入复制到目标）。RDB 传输的定长 /
+  EOF marker 读取抽到 `sync-protocol` 的 `RdbTransferReader`（spool 落盘与丢弃共用，
+  `RdbTransferReaderTest`）。
+- 续传成功后的空闲链路（2026-12-04 修订）：`ReplicationCommandReaderTest
+  .aBareNewlineBehindContinueIsAnIdleLinkNotHalfAFrame`（单元：裸 `\n` 之后的超时原样抛出、offset
+  不动，紧随其后的命令从正确偏移起算）；`StandaloneSyncTaskRunnerIntegrationTest
+  .anIdleResumedLinkIsNotReconnectedEverySecond`（真实 Redis：首个 runner 读回自己的心跳后关闭，
+  接管恰好落在源端当前偏移，源端只回一个重发字节；修复前接管一秒后重连一次——源端日志
+  `Sending 1 bytes of backlog` 后 `Connection with replica lost`——修复后空闲期间只有接管自己的
+  那一次 PSYNC，链路照常承载下一条写入）。
 - 验证：`mvn clean verify`（含 spotless）。本机 Redis 5.0.7 上 `TargetBatchThroughputRedisTest`
   （`SYNC_BATCH_BENCHMARK_REDIS`）：v3 `apply` 与手写的"只有成功事务"路径持平（100 批
   17–31 ms，ratio 0.65–1.0），即每批约 3 次往返、不再有 pending 的额外往返。
