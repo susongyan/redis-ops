@@ -258,6 +258,7 @@ export default function SyncTasksPage() {
     BLOCKED_TRANSACTION_INCOMPLETE: '源输入结束时事务尚未闭合，未提交半事务',
     BLOCKED_TRANSACTION_STRUCTURE: '复制流事务结构异常',
     BLOCKED_TARGET_BATCH_UNCONFIRMED: '目标批次执行结果待核实，禁止自动重放',
+    BLOCKED_SPOOL_LIMIT_EXCEEDED: '单条记录或未闭合事务的余下部分放不进 Spool 上限的剩余空间，请调大 Spool 上限后再恢复',
   }[reason] || reason || '同步任务执行失败')
 
   const precheckChecks = (report) => {
