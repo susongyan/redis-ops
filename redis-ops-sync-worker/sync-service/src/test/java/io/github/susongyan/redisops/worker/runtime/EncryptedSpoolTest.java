@@ -978,6 +978,83 @@ class EncryptedSpoolTest {
         }
     }
 
+    // ADR-053: the sidecar a channel's receive-time index is kept in across a restart.
+
+    @Test
+    void aSidecarIsSealedWithTheSpoolsKeyAndForItsOwnNameOrKeptInTheClear(@TempDir Path path) throws Exception {
+        String name = IncrementalInbox.RECEIVE_TIMES_FILE;
+        for (SpoolEncryption mode : MODES) {
+            Path parent = forMode(path, mode);
+            byte[] plain = ReceiveTimeJournal.encode(new long[]{1, 1_700_000_000_000L, 2, 1_700_000_001_000L});
+            try (EncryptedSpool spool = spool(parent, 120, mode, 1024 * 1024)) {
+                spool.prepare();
+                assertNull(spool.readSidecar(name), mode + ": none yet");
+
+                spool.writeSidecar(name, plain, true);
+                assertArrayEquals(plain, spool.readSidecar(name), mode + ": round trip");
+                byte[] onDisk = Files.readAllBytes(spool.directory().resolve(name));
+                if (mode == SpoolEncryption.NONE) {
+                    assertArrayEquals(plain, onDisk, "in the clear");
+                } else {
+                    assertFalse(Arrays.equals(plain, onDisk), "sealed: no offset or time in the clear");
+                    assertEquals(plain.length + 28, onDisk.length, "the IV, the ciphertext and the tag");
+                }
+                try (var files = Files.list(spool.directory())) {
+                    assertTrue(files.noneMatch(file -> file.getFileName().toString().endsWith(".tmp")),
+                            mode + ": the temporary went with the move");
+                }
+
+                // Another sidecar of the same spool, and one that is not whole: its own AAD, and no trust.
+                spool.writeSidecar(EncryptedSpool.SIDECAR_PREFIX + "other", plain, false);
+                assertArrayEquals(plain, spool.readSidecar(EncryptedSpool.SIDECAR_PREFIX + "other"));
+                Files.write(spool.directory().resolve(EncryptedSpool.SIDECAR_PREFIX + "short"), new byte[10]);
+                if (mode == SpoolEncryption.NONE)
+                    assertArrayEquals(new byte[10], spool.readSidecar(EncryptedSpool.SIDECAR_PREFIX + "short"));
+                else
+                    assertThrows(IOException.class,
+                            () -> spool.readSidecar(EncryptedSpool.SIDECAR_PREFIX + "short"), "truncated");
+            }
+            // The next process, with the key: reads it. With another key: not trusted, which is a
+            // failure, not an empty index passed for one.
+            byte[] another = new byte[32];
+            another[0] = 1;
+            try (EncryptedSpool same = new EncryptedSpool(parent, 120, null, KEY, mode, 1024 * 1024, LIMIT_BYTES)) {
+                same.prepare();
+                assertArrayEquals(plain, same.readSidecar(name), mode + ": the key outlived the closing");
+            }
+            try (EncryptedSpool other = new EncryptedSpool(parent, 120, null, another, mode, 1024 * 1024,
+                    LIMIT_BYTES)) {
+                other.prepare();
+                if (mode == SpoolEncryption.NONE)
+                    assertArrayEquals(plain, other.readSidecar(name));
+                else
+                    assertThrows(IOException.class, () -> other.readSidecar(name), "sealed with another key");
+            }
+        }
+    }
+
+    @Test
+    void aSidecarIsOutsideTheSpoolsByteCountNowAndAtTheNextStart(@TempDir Path path) throws Exception {
+        for (SpoolEncryption mode : MODES) {
+            Path parent = forMode(path, mode);
+            long before;
+            try (EncryptedSpool spool = spool(parent, 121, mode, 1024 * 1024)) {
+                spool.prepare();
+                spool.append(sized(1, 10));
+                before = spool.bytes();
+                // A megabyte of index, and a temporary a crash left behind: neither is stream.
+                spool.writeSidecar(IncrementalInbox.RECEIVE_TIMES_FILE, new byte[1_000_000], false);
+                Files.write(spool.directory().resolve(IncrementalInbox.RECEIVE_TIMES_FILE + ".tmp"), new byte[8_000]);
+                assertEquals(before, spool.bytes(), mode + ": neither the sidecar nor a temporary counts");
+            }
+            // At the limit with room for the clean-close marker only: a sidecar counted would fail the start.
+            try (EncryptedSpool next = new EncryptedSpool(parent, 121, null, KEY, mode, 1024 * 1024, before + 64)) {
+                assertDoesNotThrow(next::prepare, mode.name());
+                assertTrue(next.bytes() <= before + 64, mode.name());
+            }
+        }
+    }
+
     /** Everything from behind {@code afterOffset} up to {@code throughOffset}, whatever calls it takes. */
     private static List<ReplicationCommand> drain(EncryptedSpool spool, EncryptedSpool.ReplayCursor cursor,
             long afterOffset, long throughOffset, int maxCommands, long maxBatchBytes) throws IOException {

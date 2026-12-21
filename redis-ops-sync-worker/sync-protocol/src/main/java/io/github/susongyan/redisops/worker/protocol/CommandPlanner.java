@@ -47,16 +47,17 @@ public final class CommandPlanner {
         if (args.isEmpty())
             return CommandPlan.block("empty replication command");
         String name = command.name();
+        long endOffset = command.endOffset();
         if (SyncCommandCapabilities.skipped(name))
             return CommandPlan.skip();
         if (name.equals("PUBLISH"))
-            return planPublish(args);
+            return planPublish(args, endOffset);
         if (name.equals("FUNCTION"))
-            return planFunction(args);
+            return planFunction(args, endOffset);
         if (policy.supportsMultiKey() && SyncCommandCapabilities.conditionalMultiKey(name)) {
             if (policy.additionallyBlocks(name))
                 return CommandPlan.block("BLOCKED_COMMAND_POLICY");
-            return multiKey(name, args);
+            return multiKey(name, args, endOffset);
         }
         if (SyncCommandCapabilities.hardBlocked(name))
             return CommandPlan.block("command cannot be safely transformed: " + name);
@@ -67,16 +68,16 @@ public final class CommandPlanner {
         if (name.equals("MSET")) {
             if (!policy.allowSafeSplit())
                 return CommandPlan.block("safe command splitting is disabled by task policy: MSET");
-            return splitMset(args);
+            return splitMset(args, endOffset);
         }
         if ((name.equals("DEL") || name.equals("UNLINK")) && args.size() > 2 && !policy.allowSafeSplit())
             return CommandPlan.block("safe command splitting is disabled by task policy: " + name);
         if (name.equals("DEL") || name.equals("UNLINK"))
-            return splitKeys(args);
+            return splitKeys(args, endOffset);
         if (SyncCommandCapabilities.singleKey(name)) {
             try {
                 var description = CommandKeySemantics.describe(name, args).orElseThrow();
-                return single(args, description.keys().get(0).index());
+                return single(args, description.keys().get(0).index(), endOffset);
             } catch (IllegalArgumentException invalid) {
                 return CommandPlan.block("invalid command key arguments: " + name);
             }
@@ -84,7 +85,7 @@ public final class CommandPlanner {
         return CommandPlan.block("unsupported replication command: " + name);
     }
 
-    private CommandPlan planPublish(List<byte[]> args) {
+    private CommandPlan planPublish(List<byte[]> args, long endOffset) {
         if (policy.additionallyBlocks("PUBLISH"))
             return CommandPlan.block("BLOCKED_COMMAND_POLICY");
         if (args.size() != 3)
@@ -92,10 +93,10 @@ public final class CommandPlanner {
         if (clusterTarget)
             return CommandPlan.skip();
         return new CommandPlan(CommandPlan.Disposition.APPLY,
-                List.of(new CommandPlan.PlannedCommand(-1, args)), null);
+                List.of(new CommandPlan.PlannedCommand(-1, args, endOffset)), null);
     }
 
-    private CommandPlan planFunction(List<byte[]> args) {
+    private CommandPlan planFunction(List<byte[]> args, long endOffset) {
         if (args.size() < 2)
             return CommandPlan.block("BLOCKED_COMMAND_ARGUMENTS");
         String sub = new String(args.get(1), StandardCharsets.US_ASCII).toUpperCase(Locale.ROOT);
@@ -117,7 +118,7 @@ public final class CommandPlanner {
                     "REPLACE".getBytes(StandardCharsets.US_ASCII), payload);
             int slot = clusterTarget ? CommandPlan.ALL_MASTERS_SLOT : -1;
             return new CommandPlan(CommandPlan.Disposition.APPLY,
-                    List.of(new CommandPlan.PlannedCommand(slot, rewritten)), null);
+                    List.of(new CommandPlan.PlannedCommand(slot, rewritten, endOffset)), null);
         }
         String full = "FUNCTION " + sub;
         if (SyncCommandCapabilities.hardBlocked(full))
@@ -125,7 +126,7 @@ public final class CommandPlanner {
         return CommandPlan.block("unsupported replication command: FUNCTION");
     }
 
-    private CommandPlan multiKey(String name, List<byte[]> args) {
+    private CommandPlan multiKey(String name, List<byte[]> args, long endOffset) {
         final CommandKeySemantics.Description description;
         try {
             description = CommandKeySemantics.describe(name, args).orElseThrow();
@@ -170,20 +171,20 @@ public final class CommandPlanner {
                 else
                     rewritten.add(args.get(i));
             }
-            return apply(rewritten, slot);
+            return apply(rewritten, slot, endOffset);
         }
-        return apply(args, slot);
+        return apply(args, slot, endOffset);
     }
 
-    private CommandPlan single(List<byte[]> args, int keyIndex) {
+    private CommandPlan single(List<byte[]> args, int keyIndex, long endOffset) {
         if (args.size() <= keyIndex)
             return CommandPlan.block("command has no key");
         byte[] key = args.get(keyIndex);
         if (internalKey(key) || !filter.accepts(key))
             return CommandPlan.skip();
-        return apply(args, RedisSlot.of(key));
+        return apply(args, RedisSlot.of(key), endOffset);
     }
-    private CommandPlan splitKeys(List<byte[]> args) {
+    private CommandPlan splitKeys(List<byte[]> args, long endOffset) {
         if (args.size() < 2)
             return CommandPlan.skip();
         List<CommandPlan.PlannedCommand> result = new ArrayList<>();
@@ -201,15 +202,15 @@ public final class CommandPlanner {
             });
             group.add(key);
             if (group.size() - 1 >= MAX_SPLIT_KEYS_PER_COMMAND) {
-                result.add(new CommandPlan.PlannedCommand(slot, group));
+                result.add(new CommandPlan.PlannedCommand(slot, group, endOffset));
                 groups.remove(slot);
             }
         }
         for (var entry : groups.entrySet())
-            result.add(new CommandPlan.PlannedCommand(entry.getKey(), entry.getValue()));
+            result.add(new CommandPlan.PlannedCommand(entry.getKey(), entry.getValue(), endOffset));
         return result.isEmpty() ? CommandPlan.skip() : new CommandPlan(CommandPlan.Disposition.APPLY, result, null);
     }
-    private CommandPlan splitMset(List<byte[]> args) {
+    private CommandPlan splitMset(List<byte[]> args, long endOffset) {
         if (args.size() < 3 || args.size() % 2 == 0)
             return CommandPlan.block("invalid MSET argument count");
         List<CommandPlan.PlannedCommand> result = new ArrayList<>();
@@ -228,7 +229,7 @@ public final class CommandPlanner {
             MsetChunk chunk = groups.get(slot);
             // A chunk always takes at least one pair, even a pair larger than the byte budget.
             if (chunk != null && chunk.bytes + pairBytes > MAX_SPLIT_MSET_BYTES) {
-                result.add(new CommandPlan.PlannedCommand(slot, chunk.args));
+                result.add(new CommandPlan.PlannedCommand(slot, chunk.args, endOffset));
                 groups.remove(slot);
                 chunk = null;
             }
@@ -238,12 +239,12 @@ public final class CommandPlanner {
             }
             chunk.add(key, value, pairBytes);
             if (chunk.pairs >= MAX_SPLIT_MSET_PAIRS) {
-                result.add(new CommandPlan.PlannedCommand(slot, chunk.args));
+                result.add(new CommandPlan.PlannedCommand(slot, chunk.args, endOffset));
                 groups.remove(slot);
             }
         }
         for (var entry : groups.entrySet())
-            result.add(new CommandPlan.PlannedCommand(entry.getKey(), entry.getValue().args));
+            result.add(new CommandPlan.PlannedCommand(entry.getKey(), entry.getValue().args, endOffset));
         return result.isEmpty() ? CommandPlan.skip() : new CommandPlan(CommandPlan.Disposition.APPLY, result, null);
     }
     private static final class MsetChunk {
@@ -263,9 +264,9 @@ public final class CommandPlanner {
             bytes += pairBytes;
         }
     }
-    private CommandPlan apply(List<byte[]> args, int slot) {
+    private CommandPlan apply(List<byte[]> args, int slot, long endOffset) {
         return new CommandPlan(CommandPlan.Disposition.APPLY,
-                List.of(new CommandPlan.PlannedCommand(clusterTarget ? slot : -1, args)), null);
+                List.of(new CommandPlan.PlannedCommand(clusterTarget ? slot : -1, args, endOffset)), null);
     }
     private static boolean internalKey(byte[] key) {
         return startsWith(key, INTERNAL_NAMESPACE);

@@ -11,11 +11,13 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
@@ -433,6 +435,419 @@ class IncrementalInboxTest {
             assertEquals(List.of(4L), ends(inbox.next(16, NO_WAIT)), "oversized command handed alone, never starving");
             assertEquals(List.of(5L), ends(inbox.next(16, NO_WAIT)), "subsequent command flows normally");
             assertTrue(inbox.next(16, NO_WAIT).isEmpty());
+        }
+    }
+
+    // ADR-053: when the stream stood at an offset, which is what turns relative TTLs into absolute ones.
+
+    @Test
+    void aCommandWithARelativeTtlIsNotedExactlyAndAnyOtherOnceAQuarterSecond(@TempDir Path directory)
+            throws Exception {
+        try (Clocked clocked = new Clocked(directory)) {
+            IncrementalInbox inbox = clocked.inbox;
+            clocked.reading.set(0);
+            assertEquals(-1, inbox.sourceTimeMillis(1), "nothing was received yet");
+
+            // The first command of all is noted, whatever it is.
+            clocked.publish(0, 1);
+            assertEquals(Clocked.T0, inbox.sourceTimeMillis(1), "the first command is noted");
+            // Close by, in time and in bytes: a plain command is not noted, one with a relative TTL is,
+            // always.
+            clocked.epoch.set(Clocked.T0 + 1);
+            clocked.publish(1, 2);
+            clocked.epoch.set(Clocked.T0 + 2);
+            clocked.publishExpiring(2, 3);
+            assertEquals(Clocked.T0 + 2, inbox.sourceTimeMillis(3), "exactly its own time, not the applier's");
+            // A command between two notes is dated by the one after it: never before it stood in the
+            // stream, so never made to expire early.
+            assertEquals(Clocked.T0 + 2, inbox.sourceTimeMillis(2), "the sample after it: a late bound");
+
+            // A quarter of a second on: a plain command is noted, however few the bytes.
+            clocked.nanos.set(QUARTER_SECOND);
+            clocked.epoch.set(Clocked.T0 + 250);
+            clocked.publish(3, 4);
+            assertEquals(Clocked.T0 + 250, inbox.sourceTimeMillis(4));
+            clocked.epoch.set(Clocked.T0 + 251);
+            clocked.publish(4, 5);
+            // Two TTL commands in the same instant: each its own note.
+            clocked.epoch.set(Clocked.T0 + 252);
+            clocked.publishExpiring(5, 6);
+            clocked.epoch.set(Clocked.T0 + 253);
+            clocked.publishExpiring(6, 7);
+            assertEquals(Clocked.T0 + 252, inbox.sourceTimeMillis(6));
+            assertEquals(Clocked.T0 + 253, inbox.sourceTimeMillis(7));
+            // The tick had not come round for command 5: it has no note of its own, and is dated by
+            // the one after it, not by the instant it arrived.
+            assertEquals(Clocked.T0 + 252, inbox.sourceTimeMillis(5), "the tick has not come round");
+
+            // Newer than every note: the source's clock now.
+            clocked.epoch.set(Clocked.T0 + 900);
+            assertEquals(Clocked.T0 + 900, inbox.sourceTimeMillis(8));
+        }
+    }
+
+    @Test
+    void aCommandFromBeforeTheOldestNoteHasNoTimeHoweverFarTheStreamIsOn(@TempDir Path directory)
+            throws Exception {
+        try (Clocked clocked = new Clocked(directory)) {
+            clocked.reading.set(0);
+            clocked.publishExpiring(0, MIB);
+            clocked.epoch.set(Clocked.T0 + 5);
+            clocked.publishExpiring(MIB, 2 * MIB);
+
+            // The replay of a restart: received by a process that is gone, before anything was noted.
+            assertEquals(-1, clocked.inbox.sourceTimeMillis(0));
+            assertEquals(-1, clocked.inbox.sourceTimeMillis(MIB - 1));
+            assertEquals(Clocked.T0, clocked.inbox.sourceTimeMillis(MIB));
+            // Inside the second command's span: the note at its end.
+            assertEquals(Clocked.T0 + 5, clocked.inbox.sourceTimeMillis(2 * MIB - 1));
+            assertEquals(Clocked.T0 + 5, clocked.inbox.sourceTimeMillis(2 * MIB));
+            clocked.epoch.set(Clocked.T0 + 9);
+            assertEquals(Clocked.T0 + 9, clocked.inbox.sourceTimeMillis(2 * MIB + 1));
+        }
+    }
+
+    @Test
+    void aFullRingIsDecimatedToTheNewerOfEveryPairAndStaysALateBound(@TempDir Path directory)
+            throws Exception {
+        try (Clocked clocked = new Clocked(directory)) {
+            clocked.reading.set(0);
+            // Every command carries a relative TTL: each takes a note of its own.
+            long span = 10;
+            int count = IncrementalInbox.CLOCK_SAMPLES + 10;
+            for (int index = 1; index <= count; index++) {
+                clocked.epoch.set(Clocked.T0 + index);
+                clocked.publishExpiring((index - 1) * span, index * span);
+            }
+
+            // One decimation: the notes of every other command are gone, the first among them.
+            assertEquals(-1, clocked.inbox.sourceTimeMillis(2 * span - 1));
+            assertEquals(Clocked.T0 + 2, clocked.inbox.sourceTimeMillis(2 * span));
+            // The note of the third is gone: the fourth stands for it, a late bound one pair coarser.
+            assertEquals(Clocked.T0 + 4, clocked.inbox.sourceTimeMillis(3 * span - 1));
+            assertEquals(Clocked.T0 + 4, clocked.inbox.sourceTimeMillis(3 * span));
+            assertEquals(Clocked.T0 + 4, clocked.inbox.sourceTimeMillis(4 * span));
+            assertEquals(Clocked.T0 + IncrementalInbox.CLOCK_SAMPLES,
+                    clocked.inbox.sourceTimeMillis((long) IncrementalInbox.CLOCK_SAMPLES * span));
+            // Behind the full ring every command is noted again, exactly.
+            assertEquals(Clocked.T0 + IncrementalInbox.CLOCK_SAMPLES + 1,
+                    clocked.inbox.sourceTimeMillis((IncrementalInbox.CLOCK_SAMPLES + 1L) * span));
+            assertEquals(Clocked.T0 + count, clocked.inbox.sourceTimeMillis((long) count * span));
+            clocked.epoch.set(Clocked.T0 + 99_999);
+            assertEquals(Clocked.T0 + 99_999, clocked.inbox.sourceTimeMillis((long) count * span + 1));
+        }
+    }
+
+    @Test
+    void aStreamThatStartsOverKeepsNoTimeOfTheOldOne(@TempDir Path directory) throws Exception {
+        try (Clocked clocked = new Clocked(directory)) {
+            clocked.reading.set(0);
+            clocked.publishExpiring(0, 1);
+            clocked.publishExpiring(1, 100);
+            assertEquals(Clocked.T0, clocked.inbox.sourceTimeMillis(1));
+            assertEquals(Clocked.T0, clocked.inbox.sourceTimeMillis(100));
+
+            // The source came back from an earlier offset, behind another node: nothing of the old
+            // stream is looked up, least of all its times.
+            clocked.epoch.set(Clocked.T0 + 400);
+            clocked.publishExpiring(40, 50);
+            assertEquals(-1, clocked.inbox.sourceTimeMillis(1));
+            assertEquals(-1, clocked.inbox.sourceTimeMillis(45));
+            assertEquals(Clocked.T0 + 400, clocked.inbox.sourceTimeMillis(50));
+            clocked.epoch.set(Clocked.T0 + 410);
+            assertEquals(Clocked.T0 + 410, clocked.inbox.sourceTimeMillis(60));
+        }
+    }
+
+    @Test
+    void aNoteTakenWithoutAReadingIsDatedByTheReadingAtHandAndOneTakenWithItStays(@TempDir Path directory)
+            throws Exception {
+        try (Clocked clocked = new Clocked(directory)) {
+            // The first commands of a process arrive before the reader has read the source's clock:
+            // the note keeps the local time, and is dated by whichever reading is at hand.
+            clocked.publishExpiring(0, 1);
+            assertEquals(-1, clocked.inbox.sourceTimeMillis(1), "no reading: nothing to date it with");
+            clocked.reading.set(5_000);
+            clocked.epoch.set(Clocked.T0 + 100);
+            assertEquals(Clocked.T0 + 5_000, clocked.inbox.sourceTimeMillis(1), "the local time then, plus it");
+            clocked.reading.set(7_000);
+            assertEquals(Clocked.T0 + 7_000, clocked.inbox.sourceTimeMillis(1), "the reading at hand");
+            assertEquals(Clocked.T0 + 7_100, clocked.inbox.sourceTimeMillis(2), "newer than every note: now");
+
+            // A note taken with a reading at hand is the source's time then: it does not move.
+            clocked.publishExpiring(1, 2);
+            clocked.reading.set(9_000);
+            assertEquals(Clocked.T0 + 7_100, clocked.inbox.sourceTimeMillis(2));
+            assertEquals(Clocked.T0 + 9_000, clocked.inbox.sourceTimeMillis(1));
+            assertEquals(-1, clocked.inbox.sourceTimeMillis(0), "before the oldest note, whatever the reading");
+        }
+    }
+
+    @Test
+    void notesBehindTheApplierAreDroppedSoTheRingHoldsTheUnappliedStretch(@TempDir Path directory)
+            throws Exception {
+        try (Clocked clocked = new Clocked(directory)) {
+            clocked.reading.set(0);
+            clocked.publishExpiring(0, 1);
+            clocked.publishExpiring(1, 2);
+            clocked.publishExpiring(2, 3);
+            assertEquals(Clocked.T0, clocked.inbox.sourceTimeMillis(1));
+
+            // Applied up to 2: the next note drops those behind it; nothing there is looked up again.
+            clocked.applied.set(2);
+            clocked.publishExpiring(3, 4);
+            assertEquals(-1, clocked.inbox.sourceTimeMillis(1));
+            assertEquals(-1, clocked.inbox.sourceTimeMillis(2));
+            assertEquals(Clocked.T0, clocked.inbox.sourceTimeMillis(3));
+            assertEquals(Clocked.T0, clocked.inbox.sourceTimeMillis(4));
+        }
+    }
+
+    @Test
+    void theIndexGoesToTheSpoolsSidecarEveryFiveSecondsAndBackIntoTheNextInbox(@TempDir Path directory)
+            throws Exception {
+        for (SpoolEncryption mode : MODES) {
+            try (Clocked clocked = new Clocked(forMode(directory, mode), mode)) {
+                clocked.reading.set(0);
+                Path sidecar = clocked.sidecar();
+                clocked.publishExpiring(0, 1);
+                clocked.publishExpiring(1, 2);
+                assertFalse(Files.exists(sidecar), mode + ": not due for five seconds");
+
+                clocked.nanos.set(TimeUnit.SECONDS.toNanos(5));
+                clocked.publishExpiring(2, 3);
+                assertTrue(Files.exists(sidecar), mode + ": five seconds on, with notes unwritten");
+                // Written once, not again until the interval has passed with something new noted.
+                Files.delete(sidecar);
+                clocked.nanos.set(TimeUnit.SECONDS.toNanos(6));
+                clocked.publishExpiring(3, 4);
+                assertFalse(Files.exists(sidecar), mode + ": the interval has not passed");
+                clocked.nanos.set(TimeUnit.SECONDS.toNanos(11));
+                clocked.publishExpiring(4, 5);
+                assertTrue(Files.exists(sidecar), mode + ": eleven seconds on");
+
+                // Sealed with the spool's key where there is one, in the clear where there is none.
+                byte[] plain = ReceiveTimeJournal.encode(
+                        new long[]{1, Clocked.T0, 2, Clocked.T0, 3, Clocked.T0, 4, Clocked.T0, 5, Clocked.T0});
+                byte[] onDisk = Files.readAllBytes(sidecar);
+                if (mode == SpoolEncryption.NONE)
+                    assertArrayEquals(plain, onDisk, mode + ": plaintext");
+                else
+                    assertFalse(Arrays.equals(plain, onDisk), mode + ": the offsets and times are sealed");
+
+                // The process after: the same directory reopened, the index read back as far as it holds.
+                clocked.reopen();
+                assertEquals(5, clocked.spool.durableEndOffset(), mode.name());
+                assertEquals(Clocked.T0, clocked.inbox.sourceTimeMillis(1), mode.name());
+                assertEquals(Clocked.T0, clocked.inbox.sourceTimeMillis(5), mode.name());
+                clocked.epoch.set(Clocked.T0 + 100);
+                assertEquals(Clocked.T0 + 100, clocked.inbox.sourceTimeMillis(6),
+                        mode + ": newer than every note: now");
+                assertTrue(clocked.journalFailures.isEmpty(), mode.name());
+            }
+        }
+    }
+
+    @Test
+    void aNoteBeyondWhatTheSpoolHoldsDurablyIsNotReadBack(@TempDir Path directory) throws Exception {
+        try (Clocked clocked = new Clocked(directory)) {
+            clocked.reading.set(0);
+            clocked.publishExpiring(0, 1);
+            clocked.publishExpiring(1, 2);
+            clocked.publishExpiring(2, 3);
+            // The index as a crash leaves it: a command noted whose record was not on disk when the
+            // process died, and is cut from the spool on the restart.
+            clocked.spool.writeSidecar(IncrementalInbox.RECEIVE_TIMES_FILE,
+                    ReceiveTimeJournal.encode(new long[]{1, Clocked.T0, 2, Clocked.T0 + 1, 3, Clocked.T0 + 2, 4,
+                            Clocked.T0 + 3}),
+                    true);
+
+            clocked.reopen();
+
+            assertEquals(3, clocked.spool.durableEndOffset());
+            assertEquals(Clocked.T0, clocked.inbox.sourceTimeMillis(1));
+            assertEquals(Clocked.T0 + 2, clocked.inbox.sourceTimeMillis(3));
+            // Dropped: the source sends that stretch again, and a note ahead of it would clear the ring.
+            assertEquals(Clocked.T0, clocked.inbox.sourceTimeMillis(4), "dated as now, not by the note beyond");
+            clocked.epoch.set(Clocked.T0 + 100);
+            clocked.publishExpiring(3, 4);
+            assertEquals(Clocked.T0, clocked.inbox.sourceTimeMillis(1), "the ring was not cleared by the resend");
+            assertEquals(Clocked.T0 + 100, clocked.inbox.sourceTimeMillis(4));
+        }
+    }
+
+    @Test
+    void closeWritesTheIndexOnceDurablyAndNotesNothingAfterwards(@TempDir Path directory) throws Exception {
+        for (SpoolEncryption mode : MODES) {
+            try (Clocked clocked = new Clocked(forMode(directory, mode), mode)) {
+                Path sidecar = clocked.sidecar();
+                // Noted before any reading: what the sidecar keeps is dated by the reading at hand, here
+                // or in the process after.
+                clocked.publishExpiring(0, 1);
+                clocked.publishExpiring(1, 2);
+                assertFalse(Files.exists(sidecar), mode + ": not due");
+
+                clocked.inbox.close();
+
+                assertTrue(Files.exists(sidecar), mode + ": pinned at the closing");
+                byte[] written = Files.readAllBytes(sidecar);
+                // Idempotent; a publish behind the closing notes nothing and writes nothing, however
+                // due the clock says it is.
+                clocked.epoch.set(Clocked.T0 + 50);
+                clocked.nanos.set(TimeUnit.SECONDS.toNanos(10));
+                clocked.publishExpiring(2, 3);
+                clocked.inbox.close();
+                assertArrayEquals(written, Files.readAllBytes(sidecar), mode + ": written once");
+
+                // The process after reads it back — sealed with a key that outlived the spool's closing.
+                clocked.reopen();
+                assertEquals(-1, clocked.inbox.sourceTimeMillis(1), mode + ": no reading yet");
+                clocked.reading.set(1_500);
+                assertEquals(Clocked.T0 + 1_500, clocked.inbox.sourceTimeMillis(1), mode.name());
+                // No note of the command behind the closing: the source's clock now, the local time
+                // being fifty milliseconds on.
+                assertEquals(Clocked.T0 + 50 + 1_500, clocked.inbox.sourceTimeMillis(3), mode.name());
+                assertTrue(clocked.journalFailures.isEmpty(), mode.name());
+            }
+        }
+    }
+
+    @Test
+    void anIndexThatCannotBeTrustedIsHadAsNothingAndCounted(@TempDir Path directory) throws Exception {
+        byte[] whole = ReceiveTimeJournal.encode(new long[]{1, Clocked.T0, 2, Clocked.T0 + 1});
+        for (SpoolEncryption mode : MODES) {
+            try (Clocked clocked = new Clocked(forMode(directory, mode), mode)) {
+                clocked.reading.set(0);
+                Path sidecar = clocked.sidecar();
+                // Whatever is there: not this format, or sealed with another key.
+                Files.write(sidecar, "not an index".getBytes(StandardCharsets.US_ASCII));
+                clocked.inbox.load();
+                assertEquals(-1, clocked.inbox.sourceTimeMillis(1), mode.name());
+                // Whole and sealed as this spool does it: trusted, the failure not held against it.
+                clocked.spool.writeSidecar(IncrementalInbox.RECEIVE_TIMES_FILE, whole, false);
+                clocked.inbox.load();
+                assertEquals(Clocked.T0, clocked.inbox.sourceTimeMillis(1), mode.name());
+                assertEquals(List.of(1L), clocked.journalFailures, mode.name());
+            }
+        }
+        // In the clear, where the format itself can be judged: torn, out of order, no noted time.
+        try (Clocked clocked = new Clocked(directory)) {
+            clocked.reading.set(0);
+            for (byte[] bad : List.of(Arrays.copyOf(whole, whole.length - 1),
+                    ReceiveTimeJournal.encode(new long[]{2, Clocked.T0, 1, Clocked.T0}),
+                    ReceiveTimeJournal.encode(new long[]{1, -1}))) {
+                clocked.spool.writeSidecar(IncrementalInbox.RECEIVE_TIMES_FILE, bad, false);
+                clocked.inbox.load();
+                assertEquals(-1, clocked.inbox.sourceTimeMillis(1));
+            }
+            assertEquals(List.of(1L, 1L, 1L), clocked.journalFailures);
+        }
+    }
+
+    @Test
+    void aSidecarThatCannotBeWrittenIsCountedNeverThrown(@TempDir Path directory) throws Exception {
+        // The spool closed first, its key zeroed: the closing of the inbox goes on regardless.
+        try (Clocked clocked = new Clocked(forMode(directory, SpoolEncryption.AES_GCM), SpoolEncryption.AES_GCM)) {
+            clocked.publishExpiring(0, 1);
+            clocked.spool.close();
+
+            assertDoesNotThrow(clocked.inbox::close);
+
+            assertEquals(List.of(1L), clocked.journalFailures);
+            assertFalse(Files.exists(clocked.sidecar()));
+        }
+    }
+
+    @Test
+    void theSwitchOffNotesNothing(@TempDir Path directory) throws Exception {
+        try (Clocked clocked = new Clocked(directory)) {
+            clocked.reading.set(0);
+            clocked.on.set(false);
+            clocked.nanos.set(TimeUnit.SECONDS.toNanos(10));
+            clocked.publishExpiring(0, 1);
+            assertEquals(-1, clocked.inbox.sourceTimeMillis(1));
+            assertFalse(Files.exists(clocked.sidecar()), "nothing noted, nothing to write");
+
+            // Turned on while the task runs: the next command is noted.
+            clocked.on.set(true);
+            clocked.epoch.set(Clocked.T0 + 7);
+            clocked.publishExpiring(1, 2);
+            assertEquals(Clocked.T0 + 7, clocked.inbox.sourceTimeMillis(2));
+            assertEquals(-1, clocked.inbox.sourceTimeMillis(1), "the command behind the switch was never noted");
+        }
+    }
+
+    /**
+     * An inbox over a spool of either mode, with both of its clocks and the source's difference in the test's hands.
+     */
+    private static final class Clocked implements AutoCloseable {
+        static final long T0 = 1_700_000_000_000L;
+        final AtomicLong nanos = new AtomicLong();
+        final AtomicLong epoch = new AtomicLong(T0);
+        /** The source's clock minus the local one (ADR-053); no reading until a test gives one. */
+        final AtomicLong reading = new AtomicLong(SourceOffsetWatermark.NO_READING);
+        final AtomicLong applied = new AtomicLong();
+        final AtomicBoolean on = new AtomicBoolean(true);
+        final List<Long> journalFailures = new ArrayList<>();
+        final Path dataDirectory;
+        final SpoolEncryption mode;
+        EncryptedSpool spool;
+        IncrementalInbox inbox;
+
+        Clocked(Path dataDirectory) throws IOException {
+            this(dataDirectory, SpoolEncryption.NONE);
+        }
+
+        Clocked(Path dataDirectory, SpoolEncryption mode) throws IOException {
+            this.dataDirectory = dataDirectory;
+            this.mode = mode;
+            spool = openSpool();
+            spool.prepare();
+            inbox = newInbox();
+        }
+
+        private EncryptedSpool openSpool() {
+            return new EncryptedSpool(dataDirectory, 7, null, new byte[32], mode, 1024L * MIB, 64L * MIB);
+        }
+
+        /** What the process after finds: the spool closed and reopened over the same directory, the index read. */
+        void reopen() throws IOException {
+            spool.close();
+            spool = openSpool();
+            spool.prepare();
+            inbox = newInbox();
+            inbox.load();
+        }
+
+        IncrementalInbox newInbox() {
+            return new IncrementalInbox(spool, new AtomicLong(), applied::get, 10_000, 32L * MIB, 1024L * MIB,
+                    nanos::get, epoch::get, count -> {
+                    }, count -> {
+                    }, line -> {
+                    }, on::get, reading::get, count -> journalFailures.add(count));
+        }
+
+        Path sidecar() {
+            return spool.directory().resolve(IncrementalInbox.RECEIVE_TIMES_FILE);
+        }
+
+        /** A plain command, carrying no relative TTL: noted on the tick only. */
+        void publish(long startOffset, long endOffset) throws IOException {
+            publish("SET", List.of(ascii("SET"), ascii("k"), ascii("v")), startOffset, endOffset);
+        }
+
+        /** {@code EXPIRE key 30}, a relative TTL (ADR-053): noted exactly, wherever it comes. */
+        void publishExpiring(long startOffset, long endOffset) throws IOException {
+            publish("EXPIRE", List.of(ascii("EXPIRE"), ascii("k" + endOffset), ascii("30")), startOffset, endOffset);
+        }
+
+        void publish(String name, List<byte[]> arguments, long startOffset, long endOffset) throws IOException {
+            inbox.publish(new ReplicationCommand(name, arguments, startOffset, endOffset));
+        }
+
+        @Override
+        public void close() {
+            spool.close();
         }
     }
 

@@ -17,9 +17,23 @@ public record CommandPlan(Disposition disposition, List<PlannedCommand> commands
     public enum Disposition {
         APPLY, SKIP, BLOCK
     }
-    public record PlannedCommand(int slot, List<byte[]> arguments) {
+
+    /**
+     * {@code sourceEndOffset} is the replication offset at which the source command this one was
+     * planned from ends (ADR-053): the key into the receive-time index, so a relative TTL can be
+     * dated at the moment the worker received that very command. The pieces of a split command
+     * share it; a command not derived from a replication command carries {@code -1}.
+     */
+    public record PlannedCommand(int slot, List<byte[]> arguments, long sourceEndOffset) {
         public PlannedCommand {
             arguments = arguments.stream().map(byte[]::clone).toList();
+        }
+        public PlannedCommand(int slot, List<byte[]> arguments) {
+            this(slot, arguments, -1);
+        }
+        /** The same source command, planned differently: rewriters emit their results this way. */
+        public PlannedCommand withArguments(int slot, List<byte[]> arguments) {
+            return new PlannedCommand(slot, arguments, sourceEndOffset);
         }
         @Override
         public List<byte[]> arguments() {

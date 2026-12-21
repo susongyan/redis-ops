@@ -110,15 +110,16 @@ public final class TargetDialectRewriter {
         if (name == null)
             return null;
         return switch (name) {
-            case "SET" -> syntaxBelow62 ? rewriteSet(command.slot(), args) : null;
-            case "XADD" -> syntaxBelow62 ? rewriteXadd(command.slot(), args) : null;
-            case "LMOVE" -> syntaxBelow62 ? rewriteLmove(command.slot(), args) : null;
-            case "RESTORE" -> restorePayload ? rewriteRestore(command.slot(), args) : null;
+            case "SET" -> syntaxBelow62 ? rewriteSet(command) : null;
+            case "XADD" -> syntaxBelow62 ? rewriteXadd(command) : null;
+            case "LMOVE" -> syntaxBelow62 ? rewriteLmove(command) : null;
+            case "RESTORE" -> restorePayload ? rewriteRestore(command) : null;
             default -> null;
         };
     }
 
-    private static List<CommandPlan.PlannedCommand> rewriteSet(int slot, List<byte[]> args) {
+    private static List<CommandPlan.PlannedCommand> rewriteSet(CommandPlan.PlannedCommand command) {
+        List<byte[]> args = command.rawArguments();
         if (args.size() != 5)
             return null;
         String option = asciiUpper(args.get(3));
@@ -128,13 +129,15 @@ public final class TargetDialectRewriter {
             return null;
         if (!isSignedLong(args.get(4)))
             return null;
+        int slot = command.slot();
         return List.of(
-                new CommandPlan.PlannedCommand(slot, List.of(CMD_SET, args.get(1), args.get(2))),
-                new CommandPlan.PlannedCommand(slot, List.of(pxat ? CMD_PEXPIREAT : CMD_EXPIREAT,
+                command.withArguments(slot, List.of(CMD_SET, args.get(1), args.get(2))),
+                command.withArguments(slot, List.of(pxat ? CMD_PEXPIREAT : CMD_EXPIREAT,
                         args.get(1), args.get(4))));
     }
 
-    private static List<CommandPlan.PlannedCommand> rewriteXadd(int slot, List<byte[]> args) {
+    private static List<CommandPlan.PlannedCommand> rewriteXadd(CommandPlan.PlannedCommand command) {
+        List<byte[]> args = command.rawArguments();
         if (args.size() < 6)
             return null;
         List<Integer> drop = null;
@@ -183,18 +186,21 @@ public final class TargetDialectRewriter {
             }
             rebuilt.add(args.get(idx));
         }
-        return List.of(new CommandPlan.PlannedCommand(slot, rebuilt));
+        return List.of(command.withArguments(command.slot(), rebuilt));
     }
 
-    private static List<CommandPlan.PlannedCommand> rewriteLmove(int slot, List<byte[]> args) {
+    private static List<CommandPlan.PlannedCommand> rewriteLmove(CommandPlan.PlannedCommand command) {
+        List<byte[]> args = command.rawArguments();
         if (args.size() != 5)
             return null;
         if (!"RIGHT".equals(asciiUpper(args.get(3))) || !"LEFT".equals(asciiUpper(args.get(4))))
             return null;
-        return List.of(new CommandPlan.PlannedCommand(slot, List.of(CMD_RPOPLPUSH, args.get(1), args.get(2))));
+        return List.of(command.withArguments(command.slot(),
+                List.of(CMD_RPOPLPUSH, args.get(1), args.get(2))));
     }
 
-    private List<CommandPlan.PlannedCommand> rewriteRestore(int slot, List<byte[]> args) {
+    private List<CommandPlan.PlannedCommand> rewriteRestore(CommandPlan.PlannedCommand command) {
+        List<byte[]> args = command.rawArguments();
         if (args.size() < 4)
             return null;
         byte[] payload = args.get(3);
@@ -204,7 +210,7 @@ public final class TargetDialectRewriter {
         List<byte[]> rebuilt = new ArrayList<>(args.size());
         for (int i = 0; i < args.size(); i++)
             rebuilt.add(i == 3 ? rewritten : args.get(i));
-        return List.of(new CommandPlan.PlannedCommand(slot, rebuilt));
+        return List.of(command.withArguments(command.slot(), rebuilt));
     }
 
     private static byte[] ascii(String value) {
@@ -216,7 +222,7 @@ public final class TargetDialectRewriter {
     }
 
     /** Upper-case ASCII token, or {@code null} if empty, too long for a keyword, or non-ASCII. */
-    private static String asciiUpper(byte[] token) {
+    static String asciiUpper(byte[] token) {
         if (token.length == 0 || token.length > 32)
             return null;
         char[] chars = new char[token.length];
@@ -229,7 +235,7 @@ public final class TargetDialectRewriter {
         return new String(chars);
     }
 
-    private static boolean isSignedLong(byte[] token) {
+    static boolean isSignedLong(byte[] token) {
         if (token.length == 0 || token.length > 20)
             return false;
         int start = token[0] == '-' ? 1 : 0;

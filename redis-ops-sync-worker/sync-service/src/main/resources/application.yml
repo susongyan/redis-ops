@@ -68,6 +68,13 @@ sync:
     # The redo does not flush the target; with PRESERVE, keys the first attempt restored and the
     # source deleted since may remain - the same as restart-full with PRESERVE.
     resume-fresh-full-on-backlog-gap: ${SYNC_ENGINE_RESUME_FRESH_FULL_ON_BACKLOG_GAP:true}
+    # Relative TTLs of a source below 7.0 (EXPIRE, SET ... EX, SETEX, RESTORE key ttl) are rewritten
+    # into absolute ones on the source's clock before they reach the target, so a key expires when
+    # it does on the source, not one backlog later (ADR-053). The arrival time of each such command
+    # is noted in the inbox and kept in a sealed sidecar of the spool directory, so a restart or a
+    # resume replays it with the same time; the source's clock is read at start and after every
+    # reconnect, then at most once a minute. false keeps the commands as they came.
+    absolute-expiry: ${SYNC_ENGINE_ABSOLUTE_EXPIRY:true}
     # Graceful shutdown budget for in-flight target batches: applies are paused and every runner
     # waits (one budget shared by all tasks) for its batches to confirm their checkpoints before
     # the lease is parked and the connections close. A batch cut in between leaves a pending

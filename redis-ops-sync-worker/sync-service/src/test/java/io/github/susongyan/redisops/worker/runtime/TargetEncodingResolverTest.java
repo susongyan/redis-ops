@@ -112,6 +112,9 @@ class TargetEncodingResolverTest {
                 source, List.of(srcOld), target, null, endpoints, 7L);
         assertFalse(mixedTarget.targetSupportsFunctions(),
                 "a 6.2 master in the target cluster means Functions are not supported across the target");
+        // ADR-053: SET … PXAT is there from 6.2, and only when every target master has it.
+        assertTrue(mixedTarget.targetSupportsSetAbsoluteTtl(),
+                "a target whose oldest master is 6.2 takes SET … PXAT");
 
         // Upgrade (6.0 -> 7.0) stays NOOP and supports Functions.
         when(endpoints.readServerVersion(source, srcOld)).thenReturn("6.0.20");
@@ -120,6 +123,17 @@ class TargetEncodingResolverTest {
                 source, List.of(srcOld), target, List.of(primary), endpoints, 7L);
         assertSame(TargetDialectRewriter.NOOP, upgrade.rewriter());
         assertTrue(upgrade.targetSupportsFunctions());
+        assertTrue(upgrade.targetSupportsSetAbsoluteTtl());
+
+        when(endpoints.readServerVersion(target, replicaOfThePast)).thenReturn("6.0.20");
+        assertFalse(TargetEncodingResolver
+                .resolveTargetDialect(source, List.of(srcOld), target, null, endpoints, 7L)
+                .targetSupportsSetAbsoluteTtl(), "a 6.0 master in the target cluster has no PXAT");
+        when(endpoints.readServerVersion(target, primary)).thenReturn("5.0.7");
+        when(endpoints.readServerVersion(target, replicaOfThePast)).thenReturn("5.0.7");
+        assertFalse(TargetEncodingResolver
+                .resolveTargetDialect(source, List.of(srcOld), target, null, endpoints, 7L)
+                .targetSupportsSetAbsoluteTtl());
     }
 
     @Test

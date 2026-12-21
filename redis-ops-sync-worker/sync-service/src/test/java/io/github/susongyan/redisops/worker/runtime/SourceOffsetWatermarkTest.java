@@ -2,6 +2,7 @@ package io.github.susongyan.redisops.worker.runtime;
 
 import io.github.susongyan.redisops.worker.protocol.RedisErrorException;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
@@ -13,6 +14,7 @@ import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -52,13 +54,20 @@ class SourceOffsetWatermarkTest {
     private final List<Throwable> reported = new ArrayList<>();
     private IOException openerFailure;
 
+    /** {@code TIME} goes unanswered unless a test says how (ADR-053). */
+    @BeforeEach
+    void theClockGoesUnanswered() throws IOException {
+        when(session.sourceTimeMillis()).thenReturn(OptionalLong.empty());
+        when(reopened.sourceTimeMillis()).thenReturn(OptionalLong.empty());
+    }
+
     /** The first connection comes from the opener, the one after a failure or a reset gets the other. */
     private SourceOffsetWatermark newWatermark() {
         return new SourceOffsetWatermark(() -> {
             if (openerFailure != null)
                 throw openerFailure;
             return opens.getAndIncrement() == 0 ? session : reopened;
-        }, meters.counter("failed"), reported::add, nanos::get, wall);
+        }, meters.counter("failed"), reported::add, meters.counter("clockFailed"), nanos::get, wall);
     }
 
     private static RedisErrorException reply(String text) {
@@ -258,7 +267,168 @@ class SourceOffsetWatermarkTest {
         assertEquals("SocketException", SourceOffsetWatermark.describe(new SocketException("Connection reset")));
     }
 
+    // ADR-053: the source's clock, read right after its offset on the same connection — once, again
+    // after a reconnect, and then once a minute.
+
+    @Test
+    void theClockIsAskedAfterTheOffsetOnceAndServeForAMinute() throws Exception {
+        // In step with the local clock, 40 ms of round trip: the source had got 20 ms further on when
+        // its answer arrived here.
+        when(session.replicationOffset()).thenReturn(Optional.of(READING));
+        when(session.sourceTimeMillis()).thenAnswer(invocation -> {
+            nanos.addAndGet(40_000_000L);
+            return OptionalLong.of(START.toEpochMilli() + nanos.get() / 1_000_000);
+        });
+        SourceOffsetWatermark watermark = newWatermark();
+        assertEquals(SourceOffsetWatermark.NO_READING, watermark.clockOffsetMillis());
+
+        watermark.read();
+
+        var order = inOrder(session);
+        order.verify(session).replicationOffset();
+        order.verify(session).sourceTimeMillis();
+        assertEquals(20, watermark.clockOffsetMillis());
+        assertEquals(0.0, clockFailed());
+        assertEquals(0.0, failed());
+
+        // The reading serves: the offsets go on being read every second, the clock is not asked for
+        // again until the reading is a minute old.
+        for (long second : new long[]{1, 30, 59}) {
+            nanos.set(second * SECOND);
+            watermark.read();
+        }
+        verify(session, times(1)).sourceTimeMillis();
+        assertEquals(20, watermark.clockOffsetMillis());
+
+        // A source five seconds ahead of the local clock, read a second past the minute.
+        when(session.sourceTimeMillis()).thenAnswer(invocation -> {
+            nanos.addAndGet(40_000_000L);
+            return OptionalLong.of(START.toEpochMilli() + nanos.get() / 1_000_000 + 5_000);
+        });
+        nanos.set(61 * SECOND);
+        watermark.read();
+
+        assertEquals(5_020, watermark.clockOffsetMillis());
+        assertEquals(500, watermark.watermark().offset().offset());
+    }
+
+    @Test
+    void aRefusedClockKeepsThePreviousReadingIsOnlyCountedAndIsAskedAgainASecondLater() throws Exception {
+        when(session.replicationOffset()).thenReturn(Optional.of(READING),
+                Optional.of(new SourceOffsetWatermark.MasterOffset(REPLICATION_ID, 700)),
+                Optional.of(new SourceOffsetWatermark.MasterOffset(REPLICATION_ID, 900)));
+        when(session.sourceTimeMillis())
+                .thenAnswer(invocation -> OptionalLong.of(START.toEpochMilli() + 20))
+                .thenThrow(new RedisErrorException("TIME", "NOPERM TIME is not allowed"))
+                .thenReturn(OptionalLong.empty());
+        SourceOffsetWatermark watermark = newWatermark();
+        watermark.read();
+
+        // The reading is a minute old: asked again, and refused.
+        nanos.set(61 * SECOND);
+        watermark.read();
+
+        assertEquals(20, watermark.clockOffsetMillis());
+        assertEquals(1.0, clockFailed());
+        // The offset reading is untouched by it: not counted, not reported, no backoff, connection kept.
+        assertEquals(0.0, failed());
+        assertTrue(reported.isEmpty());
+        assertEquals(700, watermark.watermark().offset().offset());
+        verify(session, never()).close();
+
+        // A refusal does not make the next ask wait another minute: the next read asks again, and a
+        // reply that is no time at all counts the same.
+        nanos.set(62 * SECOND);
+        watermark.read();
+
+        assertEquals(2.0, clockFailed());
+        assertEquals(20, watermark.clockOffsetMillis());
+        assertEquals(900, watermark.watermark().offset().offset());
+        verify(session, times(3)).sourceTimeMillis();
+    }
+
+    @Test
+    void aConnectionDroppedWhileReadingTheClockIsDroppedSoTheNextReadOpensAnother() throws Exception {
+        when(session.replicationOffset()).thenReturn(Optional.of(READING));
+        when(session.sourceTimeMillis())
+                .thenAnswer(invocation -> OptionalLong.of(START.toEpochMilli() + 20))
+                .thenThrow(new IOException("Connection reset"));
+        when(reopened.replicationOffset()).thenReturn(Optional.of(READING));
+        when(reopened.sourceTimeMillis())
+                .thenAnswer(invocation -> OptionalLong.of(START.toEpochMilli() + nanos.get() / 1_000_000 + 30));
+        SourceOffsetWatermark watermark = newWatermark();
+        watermark.read();
+
+        nanos.set(61 * SECOND);
+        watermark.read();
+
+        assertEquals(20, watermark.clockOffsetMillis());
+        assertEquals(1.0, clockFailed());
+        assertEquals(0.0, failed());
+        assertTrue(reported.isEmpty());
+        verify(session).close();
+
+        // No backoff for the clock: a second later the reading comes from a fresh connection.
+        nanos.set(62 * SECOND);
+        watermark.read();
+
+        assertEquals(2, opens.get());
+        assertEquals(30, watermark.clockOffsetMillis());
+    }
+
+    @Test
+    void aResetAsksForTheClockAgainOnTheNextConnectionThoughTheReadingIsFresh() throws Exception {
+        // The new node has a clock of its own: a failover moved the source to one three seconds behind.
+        when(session.replicationOffset()).thenReturn(Optional.of(READING));
+        when(reopened.replicationOffset()).thenReturn(Optional.of(READING));
+        when(session.sourceTimeMillis()).thenReturn(OptionalLong.of(START.toEpochMilli() + 20));
+        when(reopened.sourceTimeMillis())
+                .thenAnswer(invocation -> OptionalLong.of(START.toEpochMilli() + nanos.get() / 1_000_000 - 3_000));
+        SourceOffsetWatermark watermark = newWatermark();
+        watermark.read();
+        assertEquals(20, watermark.clockOffsetMillis());
+
+        watermark.reset();
+        nanos.set(SECOND);
+        watermark.read();
+
+        assertEquals(2, opens.get());
+        assertEquals(-3_000, watermark.clockOffsetMillis());
+        assertEquals(0.0, clockFailed());
+    }
+
+    @Test
+    void anOffsetThatCannotBeReadIsNotFollowedByAClockReading() throws Exception {
+        when(session.replicationOffset()).thenThrow(reply("CLUSTERDOWN The cluster is down"));
+        SourceOffsetWatermark watermark = newWatermark();
+
+        assertDoesNotThrow(watermark::read);
+
+        verify(session, never()).sourceTimeMillis();
+        assertEquals(SourceOffsetWatermark.NO_READING, watermark.clockOffsetMillis());
+    }
+
+    @Test
+    void aClockAnswerThatArrivesAfterTheClosingIsPublishedToNoOne() throws Exception {
+        SourceOffsetWatermark[] holder = new SourceOffsetWatermark[1];
+        when(session.replicationOffset()).thenReturn(Optional.of(READING));
+        doAnswer(invocation -> {
+            holder[0].close();
+            return OptionalLong.of(START.toEpochMilli() + 20);
+        }).when(session).sourceTimeMillis();
+        holder[0] = newWatermark();
+
+        holder[0].read();
+
+        assertEquals(SourceOffsetWatermark.NO_READING, holder[0].clockOffsetMillis());
+        assertEquals(0.0, clockFailed());
+    }
+
     private double failed() {
         return meters.counter("failed").count();
+    }
+
+    private double clockFailed() {
+        return meters.counter("clockFailed").count();
     }
 }

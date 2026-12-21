@@ -21,6 +21,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 
 public final class TargetCommandSession implements AutoCloseable, SourceOffsetWatermark.Session {
@@ -142,6 +143,60 @@ public final class TargetCommandSession implements AutoCloseable, SourceOffsetWa
             return parseReplicationOffset(new String(bulk.value(), StandardCharsets.US_ASCII));
         } finally {
             socket.setSoTimeout(previousTimeout);
+        }
+    }
+
+    /**
+     * Wall-clock time of the connected node in milliseconds since the epoch, as {@code TIME} reports
+     * it (ADR-053); empty when the reply is not a {@code TIME} reply. Read with a short timeout, for
+     * the same reason as {@link #replicationOffset()}. An error reply — a renamed command, an ACL —
+     * surfaces as {@link RedisErrorException}, which the watermark counts and drops.
+     */
+    @Override
+    public OptionalLong sourceTimeMillis() throws IOException {
+        int previousTimeout = socket.getSoTimeout();
+        socket.setSoTimeout(Math.min(previousTimeout, REPLICATION_OFFSET_TIMEOUT_MILLIS));
+        try {
+            RespValue response = command("TIME");
+            failOnError(response, "TIME");
+            return parseSourceTime(response);
+        } finally {
+            socket.setSoTimeout(previousTimeout);
+        }
+    }
+
+    /**
+     * {@code [seconds, microseconds]} of a {@code TIME} reply, in milliseconds since the epoch; empty
+     * unless the reply is an array of two integers.
+     */
+    static OptionalLong parseSourceTime(RespValue response) {
+        if (!(response instanceof RespValue.Array array) || array.values().size() != 2)
+            return OptionalLong.empty();
+        Long seconds = bulkLong(array.values().get(0));
+        Long micros = bulkLong(array.values().get(1));
+        if (seconds == null || seconds < 0 || micros == null || micros < 0 || micros > 999_999)
+            return OptionalLong.empty();
+        try {
+            return OptionalLong.of(Math.addExact(Math.multiplyExact(seconds, 1000L), micros / 1000));
+        } catch (ArithmeticException overflow) {
+            return OptionalLong.empty();
+        }
+    }
+
+    /** The integer a bulk string spells in ASCII, or {@code null} if it spells none. */
+    private static Long bulkLong(RespValue value) {
+        if (!(value instanceof RespValue.Bulk bulk))
+            return null;
+        String text = new String(bulk.value(), StandardCharsets.US_ASCII);
+        if (text.isEmpty() || text.length() > 19)
+            return null;
+        for (int i = 0; i < text.length(); i++)
+            if (text.charAt(i) < '0' || text.charAt(i) > '9')
+                return null;
+        try {
+            return Long.parseLong(text);
+        } catch (NumberFormatException notALong) {
+            return null;
         }
     }
 

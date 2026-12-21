@@ -133,6 +133,15 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     private volatile long persistedOffset = -1;
     /** ADR-045 Class A downgrade incremental rewriter; stays NOOP on same-version and upgrade runs. */
     private TargetDialectRewriter dialectRewriter = TargetDialectRewriter.NOOP;
+    /**
+     * Relative TTLs rewritten into absolute ones on the source's clock (ADR-053); DISABLED until
+     * {@link #prepare()} knows what the target takes.
+     */
+    private volatile RelativeExpiryRewriter absoluteExpiry = RelativeExpiryRewriter.DISABLED;
+    /** Whether relative TTLs are rewritten as absolute ones (ADR-053); set before prepare(), on by default. */
+    private volatile boolean absoluteExpiryEnabled = true;
+    private final io.micrometer.core.instrument.Counter expiryRewritten;
+    private final io.micrometer.core.instrument.Counter expiryUnavailable;
 
     StandaloneSyncTaskRunner(WorkerSyncTask task, boolean recovery, WorkerRedisConnectionProfilePort profiles,
             WorkerSyncExecutionPort sync, SyncRunnerStateReporter reporter, SpoolKeyProvider spoolKeys,
@@ -165,6 +174,8 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         this.splitSettings = splitSettings;
         this.meters = meters;
         this.splitFallback = meters.counter("sync_split_fallback_total", "channel", CHANNEL);
+        this.expiryRewritten = meters.counter("sync_absolute_expiry_rewritten_total", "channel", CHANNEL);
+        this.expiryUnavailable = meters.counter("sync_absolute_expiry_unavailable_total", "channel", CHANNEL);
         if (metricInterval.isZero() || metricInterval.isNegative())
             throw new IllegalArgumentException("metric interval must be positive");
         this.metricIntervalNanos = metricInterval.toNanos();
@@ -196,6 +207,8 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                     targetProfile, List.of(targetEndpoint),
                     endpoints, originalTask.id());
             dialectRewriter = dialect.rewriter();
+            absoluteExpiry = new RelativeExpiryRewriter(absoluteExpiryEnabled,
+                    dialect.targetSupportsSetAbsoluteTtl());
             filter = new KeyFilter(patterns(originalTask.includePatternsJson()),
                     patterns(originalTask.excludePatternsJson()));
             planner = new CommandPlanner(filter, false, commandPolicy(), originalTask.sourceDb(),
@@ -213,7 +226,8 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                     meters.counter("sync_source_watermark_failed_total", "channel", CHANNEL),
                     failure -> sync.appendTaskEvent(originalTask.id(), "sync:" + targetFence.workerId(),
                             "SOURCE_OFFSET_WATERMARK_UNREADABLE error="
-                                    + SourceOffsetWatermark.describe(failure)));
+                                    + SourceOffsetWatermark.describe(failure)),
+                    meters.counter("sync_source_clock_unavailable_total", "channel", CHANNEL));
             target.assertReservedNamespaceAvailable();
             if (!recovery)
                 // A fresh start carries a new full sync epoch and supersedes the finished attempt.
@@ -414,6 +428,15 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     }
 
     /**
+     * Whether relative TTLs ({@code EXPIRE}, {@code SET … EX}, …) are rewritten into absolute ones on
+     * the source's clock before they reach the target (ADR-053). To be called before
+     * {@link #prepare()}; the default is on.
+     */
+    public void configureAbsoluteExpiry(boolean enabled) {
+        this.absoluteExpiryEnabled = enabled;
+    }
+
+    /**
      * When the spool makes an appended record durable (ADR-048 §2): fdatasync every
      * {@code intervalMillis}, or once {@code batchBytes} are appended without one; an interval of 0
      * makes every record durable before its append returns. To be called before {@link #prepare()};
@@ -448,6 +471,10 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             closeQuietly(target);
             if (watermark != null)
                 watermark.close();
+            // Before the spool, whose closing zeroes the key the index is sealed with (ADR-053).
+            IncrementalInbox current = inbox;
+            if (current != null)
+                current.close();
             closeQuietly(spool);
             closeQuietly(sourceProfile);
             closeQuietly(targetProfile);
@@ -858,7 +885,9 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             var result = transactionPlanner.plan(unit, sourceDatabase);
             if (result.plan().disposition() == CommandPlan.Disposition.BLOCK)
                 throw new SyncBlockedException(result.plan().reason(), "source transaction cannot be applied");
-            CommandPlan plan = TargetEncodingResolver.rewriteForTarget(dialectRewriter, result.plan());
+            // The unit's end is the late bound of every command in it.
+            CommandPlan plan = withAbsoluteExpiry(result.plan(), unit.endOffset());
+            plan = TargetEncodingResolver.rewriteForTarget(dialectRewriter, plan);
             var observations = new SyncCommandObservations.Batch();
             observations.transaction(unit, plan);
             paceAndCommit(plan.commands(), unit.endOffset(), result.sourceDatabase(), unit.commands().size(),
@@ -906,6 +935,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                         : "BLOCKED_UNSUPPORTED_COMMAND",
                         "command " + command.name() + " at offset " + command.endOffset()
                                 + command.argumentCountLabel() + " cannot be applied");
+            plan = withAbsoluteExpiry(plan, command.endOffset());
             plan = TargetEncodingResolver.rewriteForTarget(dialectRewriter, plan);
             List<CommandPlan.PlannedCommand> cmdPlanned = plan.commands();
             long cmdPlannedBytes = 0;
@@ -1531,6 +1561,9 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             spool.prepare();
         }
         inbox = newInbox();
+        // What the process before left of the receive-time index, as far as the spool holds durably
+        // (ADR-053): the commands it replays first keep their absolute TTLs. A wiped directory has none.
+        inbox.load();
     }
 
     private EncryptedSpool newSpool(Path directory, boolean continuing) {
@@ -1545,10 +1578,47 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     private IncrementalInbox newInbox() {
         var overflowTotal = meters.counter("sync_inbox_overflow_total", "channel", CHANNEL);
         var resumedTotal = meters.counter("sync_inbox_resumed_total", "channel", CHANNEL);
+        var journalFailed = meters.counter("sync_receive_time_journal_failed_total", "channel", CHANNEL);
+        // The switch may be turned while the task runs, and the watermark is made after the spool is
+        // opened: both are read as they stand at every publish (ADR-053).
         return new IncrementalInbox(spool, receivedOffset, appliedOffset::get,
                 replicationLimits.incrementalBatchMaxBytes(),
+                () -> absoluteExpiryEnabled, () -> {
+                    SourceOffsetWatermark current = watermark;
+                    return current == null ? SourceOffsetWatermark.NO_READING : current.clockOffsetMillis();
+                },
                 count -> overflowTotal.increment(count), count -> resumedTotal.increment(count),
-                this::targetEvent);
+                this::targetEvent,
+                count -> journalFailed.increment(count));
+    }
+
+    /**
+     * Relative TTLs first, the target dialect after (ADR-053): the dialect may split what the first
+     * left. Counts what was rewritten, and the candidates left relative for want of a source time.
+     * Each command is dated at its own offset — a transaction's commands each at their own — and
+     * at the unit's end where the plan kept no offset.
+     */
+    private CommandPlan withAbsoluteExpiry(CommandPlan plan, long endOffset) {
+        RelativeExpiryRewriter rewriter = absoluteExpiry;
+        if (!rewriter.enabled())
+            return plan;
+        RelativeExpiryRewriter.Outcome outcome = rewriter.rewrite(plan,
+                offset -> sourceTimeFor(offset >= 0 ? offset : endOffset));
+        if (outcome.rewritten() > 0)
+            expiryRewritten.increment(outcome.rewritten());
+        if (outcome.candidates() > outcome.rewritten())
+            expiryUnavailable.increment(outcome.candidates() - outcome.rewritten());
+        return outcome.plan();
+    }
+
+    /**
+     * The source's wall clock when the command ending at {@code endOffset} was received, in
+     * milliseconds (ADR-053), or {@code -1} when nothing is known of it: a replay from before the
+     * oldest note kept — this process's own, or the one the process before left in the spool's
+     * directory — or a source whose clock the reader has not read yet.
+     */
+    private long sourceTimeFor(long endOffset) {
+        return inbox.sourceTimeMillis(endOffset);
     }
 
     private void reportRecovery(String runtimePhase, String event) {

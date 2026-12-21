@@ -85,6 +85,13 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
     private TargetDialectRewriter dialectRewriter = TargetDialectRewriter.NOOP;
     /** ADR-044 §3: whether every target master is Redis 7.0+ and can load Redis Functions. */
     private boolean targetSupportsFunctions = true;
+    /**
+     * Relative TTLs rewritten into absolute ones on the source's clock (ADR-053); DISABLED until
+     * {@link #prepare()} knows what the target takes.
+     */
+    private volatile RelativeExpiryRewriter absoluteExpiry = RelativeExpiryRewriter.DISABLED;
+    /** Whether relative TTLs are rewritten as absolute ones (ADR-053); set before prepare(), on by default. */
+    private volatile boolean absoluteExpiryEnabled = true;
     /** Incremental frame, argument, transaction, and batch size ceilings (ADR-051); set before prepare(). */
     private ReplicationLimits replicationLimits = ReplicationLimits.defaults();
     /** A resume starts a cursor-less channel's full sync over when the source cannot continue it (ADR-052). */
@@ -148,6 +155,8 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                     endpoints, task.id());
             dialectRewriter = dialect.rewriter();
             targetSupportsFunctions = dialect.targetSupportsFunctions();
+            absoluteExpiry = new RelativeExpiryRewriter(absoluteExpiryEnabled,
+                    dialect.targetSupportsSetAbsoluteTtl());
             long perChannelLimit = Math.max(segmentBytes, task.spoolLimitBytes() / Math.max(1, sources.size()));
             int taskConcurrency = task.fullApplyConcurrency() > 0 ? task.fullApplyConcurrency() : fullConcurrency;
             // Lanes are borrowed dynamically: each channel may run the full task budget. Skewed channels
@@ -315,6 +324,15 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
      */
     public void configureResumePolicy(boolean freshFullOnResume) {
         this.freshFullOnResume = freshFullOnResume;
+    }
+
+    /**
+     * Whether relative TTLs ({@code EXPIRE}, {@code SET … EX}, …) are rewritten into absolute ones on
+     * the source's clock before they reach the target (ADR-053). To be called before
+     * {@link #prepare()}; the default is on.
+     */
+    public void configureAbsoluteExpiry(boolean enabled) {
+        this.absoluteExpiryEnabled = enabled;
     }
 
     /**
@@ -603,6 +621,8 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         /** Replaced together with the spool it reads from (ADR-052); volatile for the same reason. */
         private volatile FullSyncProgressTracker fullProgress;
         private final io.micrometer.core.instrument.Counter splitFallback;
+        private final io.micrometer.core.instrument.Counter expiryRewritten;
+        private final io.micrometer.core.instrument.Counter expiryUnavailable;
         private final ExecutorService executor;
         private final AtomicLong received = new AtomicLong(-1);
         private final AtomicLong applied = new AtomicLong(-1);
@@ -660,6 +680,10 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             this.inbox = newInbox();
             this.fullProgress = newTracker();
             this.splitFallback = meters.counter("sync_split_fallback_total", "channel", spec.channel());
+            this.expiryRewritten = meters.counter("sync_absolute_expiry_rewritten_total", "channel",
+                    spec.channel());
+            this.expiryUnavailable = meters.counter("sync_absolute_expiry_unavailable_total", "channel",
+                    spec.channel());
             this.executor = Executors.newFixedThreadPool(2, runnable -> {
                 Thread thread = new Thread(runnable, "redis-cluster-sync-" + task.id() + "-" + spec.channel());
                 thread.setDaemon(true);
@@ -669,6 +693,9 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
 
         private void initialize() throws IOException {
             spool.prepare();
+            // What the process before left of the receive-time index, as far as the spool holds
+            // durably (ADR-053): the commands it replays first keep their absolute TTLs.
+            inbox.load();
             if (targetProfile.mode() == WorkerClusterMode.CLUSTER)
                 routedTarget = new ClusterTargetRouter(targetProfile, endpoints, task.id(), spec.channel(),
                         connectTimeout, fullApplySocketTimeout, this::targetEvent);
@@ -685,7 +712,8 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                         log.warn("Cluster sync task {} channel {}: {}", task.id(), spec.channel(), line);
                         if (channelFence != null)
                             targetEvent(line);
-                    });
+                    },
+                    meters.counter("sync_source_clock_unavailable_total", "channel", spec.channel()));
         }
 
         private void setFence(TargetFence fence) {
@@ -875,13 +903,51 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             // before that has no actor to tell of.
             var overflowTotal = meters.counter("sync_inbox_overflow_total", "channel", spec.channel());
             var resumedTotal = meters.counter("sync_inbox_resumed_total", "channel", spec.channel());
+            var journalFailed = meters.counter("sync_receive_time_journal_failed_total", "channel",
+                    spec.channel());
+            // The switch may be turned while the task runs, and the watermark is made by initialize(),
+            // after the constructor: both are read as they stand at every publish (ADR-053).
             return new IncrementalInbox(spool, received, applied::get,
                     replicationLimits.incrementalBatchMaxBytes(),
+                    () -> absoluteExpiryEnabled, () -> {
+                        SourceOffsetWatermark current = watermark;
+                        return current == null ? SourceOffsetWatermark.NO_READING : current.clockOffsetMillis();
+                    },
                     count -> overflowTotal.increment(count), count -> resumedTotal.increment(count),
                     line -> {
                         if (channelFence != null)
                             targetEvent(line);
-                    });
+                    },
+                    count -> journalFailed.increment(count));
+        }
+
+        /**
+         * Relative TTLs first, the target dialect after (ADR-053): the dialect may split what the first
+         * left. Counts what was rewritten, and the candidates left relative for want of a source time.
+         * Each command is dated at its own offset — a transaction's commands each at their own — and
+         * at the unit's end where the plan kept no offset.
+         */
+        private CommandPlan withAbsoluteExpiry(CommandPlan plan, long endOffset) {
+            RelativeExpiryRewriter rewriter = absoluteExpiry;
+            if (!rewriter.enabled())
+                return plan;
+            RelativeExpiryRewriter.Outcome outcome = rewriter.rewrite(plan,
+                    offset -> sourceTimeFor(offset >= 0 ? offset : endOffset));
+            if (outcome.rewritten() > 0)
+                expiryRewritten.increment(outcome.rewritten());
+            if (outcome.candidates() > outcome.rewritten())
+                expiryUnavailable.increment(outcome.candidates() - outcome.rewritten());
+            return outcome.plan();
+        }
+
+        /**
+         * The source's wall clock when the command ending at {@code endOffset} was received, in
+         * milliseconds (ADR-053), or {@code -1} when nothing is known of it: a replay from before the
+         * oldest note kept — this process's own, or the one the process before left in the spool's
+         * directory — or a source whose clock the reader has not read yet.
+         */
+        private long sourceTimeFor(long endOffset) {
+            return inbox.sourceTimeMillis(endOffset);
         }
 
         private FullSyncProgressTracker newTracker() {
@@ -1246,7 +1312,9 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                 var result = transactionPlanner.plan(unit, sourceDatabase);
                 if (result.plan().disposition() == CommandPlan.Disposition.BLOCK)
                     throw new SyncBlockedException(result.plan().reason(), "source transaction cannot be applied");
-                CommandPlan plan = TargetEncodingResolver.rewriteForTarget(dialectRewriter, result.plan());
+                // The unit's end is the late bound of every command in it.
+                CommandPlan plan = withAbsoluteExpiry(result.plan(), unit.endOffset());
+                plan = TargetEncodingResolver.rewriteForTarget(dialectRewriter, plan);
                 var observations = new SyncCommandObservations.Batch();
                 observations.transaction(unit, plan);
                 paceAndCommit(plan.commands(), unit.endOffset(), result.sourceDatabase(), unit.commands().size(),
@@ -1281,6 +1349,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                             : "BLOCKED_UNSUPPORTED_COMMAND",
                             command.name() + " at offset " + command.endOffset()
                                     + command.argumentCountLabel() + ": " + plan.reason());
+                plan = withAbsoluteExpiry(plan, command.endOffset());
                 plan = TargetEncodingResolver.rewriteForTarget(dialectRewriter, plan);
                 List<CommandPlan.PlannedCommand> cmdPlanned = plan.commands();
                 long cmdPlannedBytes = 0;
@@ -1634,6 +1703,8 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             if (watermark != null)
                 watermark.close();
             closeQuietly(routedTarget);
+            // Before the spool, whose closing zeroes the key the index is sealed with (ADR-053).
+            inbox.close();
             closeQuietly(spool);
         }
     }

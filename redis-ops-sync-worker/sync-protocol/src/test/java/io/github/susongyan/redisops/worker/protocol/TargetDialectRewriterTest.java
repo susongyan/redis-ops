@@ -261,6 +261,26 @@ class TargetDialectRewriterTest {
         assertSame(block, rewriter.rewrite(block));
     }
 
+    @Test
+    void adr053RewrittenCommandsKeepTheSourceCommandsOffset() {
+        TargetDialectRewriter rewriter = TargetDialectRewriter.forVersions(V70, V50);
+        CommandPlan plan = new CommandPlan(CommandPlan.Disposition.APPLY, List.of(
+                at(500, "SET", "{t}:a", "1", "PXAT", "1796627543135"),
+                at(600, "INCR", "{t}:b"),
+                at(700, "LMOVE", "{t}:l1", "{t}:l2", "RIGHT", "LEFT"),
+                at(800, "XADD", "{t}:s", "NOMKSTREAM", "1-0", "f", "v")), null);
+        CommandPlan rewritten = rewriter.rewrite(plan);
+        assertEquals(List.of(500L, 500L, 600L, 700L, 800L),
+                rewritten.commands().stream().map(CommandPlan.PlannedCommand::sourceEndOffset).toList());
+    }
+
+    private static CommandPlan.PlannedCommand at(long endOffset, String... args) {
+        List<byte[]> raw = new ArrayList<>(args.length);
+        for (String arg : args)
+            raw.add(bytes(arg));
+        return new CommandPlan.PlannedCommand(10, raw, endOffset);
+    }
+
     private static CommandPlan apply(int slot, CommandPlan.PlannedCommand command) {
         return new CommandPlan(CommandPlan.Disposition.APPLY, List.of(
                 new CommandPlan.PlannedCommand(slot, command.arguments())), null);

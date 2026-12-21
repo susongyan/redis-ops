@@ -36,6 +36,7 @@ public class StandaloneSyncTaskRunnerFactory implements SyncTaskRunnerFactory {
     private final SplitKeySettings splitSettings;
     private final ReplicationLimits replicationLimits;
     private final boolean freshFullOnResume;
+    private final boolean absoluteExpiry;
     private final io.micrometer.core.instrument.MeterRegistry meters;
 
     @Autowired
@@ -58,13 +59,14 @@ public class StandaloneSyncTaskRunnerFactory implements SyncTaskRunnerFactory {
             ReplicationLimitsConfig replicationLimitsConfig,
             @Value("${sync.engine.lease-safety-margin-ms:2000}") long leaseSafetyMarginMillis,
             @Value("${sync.engine.metric-interval-ms:1000}") long metricIntervalMillis,
-            @Value("${sync.engine.resume-fresh-full-on-backlog-gap:true}") boolean freshFullOnResume) {
+            @Value("${sync.engine.resume-fresh-full-on-backlog-gap:true}") boolean freshFullOnResume,
+            @Value("${sync.engine.absolute-expiry:true}") boolean absoluteExpiry) {
         this(profiles, sync, reporter, spoolKeys, endpoints, json, meters, dataDirectory, segmentBytes,
                 fsyncIntervalMillis, fsyncBatchBytes, connectTimeoutMillis, fullApplySocketTimeoutMillis,
                 fullApplyConcurrency, fullApplyQueueCapacity, fullApplyPipelineSize, incrementalApplyPipelineSize,
                 fullApplyTransactionMaxBytes, fullApplyQueueMaxBytes, splitConfig,
                 Objects.requireNonNull(replicationLimitsConfig, "replication limits config is required").limits(),
-                leaseSafetyMarginMillis, metricIntervalMillis, freshFullOnResume);
+                leaseSafetyMarginMillis, metricIntervalMillis, freshFullOnResume, absoluteExpiry);
     }
 
     public StandaloneSyncTaskRunnerFactory(WorkerRedisConnectionProfilePort profiles, WorkerSyncExecutionPort sync,
@@ -79,7 +81,7 @@ public class StandaloneSyncTaskRunnerFactory implements SyncTaskRunnerFactory {
                 fsyncIntervalMillis, fsyncBatchBytes, connectTimeoutMillis, fullApplySocketTimeoutMillis,
                 fullApplyConcurrency, fullApplyQueueCapacity, fullApplyPipelineSize, incrementalApplyPipelineSize,
                 fullApplyTransactionMaxBytes, fullApplyQueueMaxBytes, splitConfig, ReplicationLimits.defaults(),
-                leaseSafetyMarginMillis, metricIntervalMillis, true);
+                leaseSafetyMarginMillis, metricIntervalMillis, true, true);
     }
 
     StandaloneSyncTaskRunnerFactory(WorkerRedisConnectionProfilePort profiles, WorkerSyncExecutionPort sync,
@@ -90,7 +92,8 @@ public class StandaloneSyncTaskRunnerFactory implements SyncTaskRunnerFactory {
             int fullApplyQueueCapacity, int fullApplyPipelineSize, int incrementalApplyPipelineSize,
             long fullApplyTransactionMaxBytes, long fullApplyQueueMaxBytes,
             SplitKeySettingsConfig splitConfig, ReplicationLimits replicationLimits,
-            long leaseSafetyMarginMillis, long metricIntervalMillis, boolean freshFullOnResume) {
+            long leaseSafetyMarginMillis, long metricIntervalMillis, boolean freshFullOnResume,
+            boolean absoluteExpiry) {
         if (fullApplyConcurrency < 1 || fullApplyConcurrency > 64)
             throw new IllegalArgumentException("full apply concurrency must be between 1 and 64");
         if (fullApplyQueueCapacity < fullApplyConcurrency)
@@ -136,6 +139,7 @@ public class StandaloneSyncTaskRunnerFactory implements SyncTaskRunnerFactory {
         this.splitSettings = splitConfig.settings();
         this.replicationLimits = Objects.requireNonNull(replicationLimits, "replication limits are required");
         this.freshFullOnResume = freshFullOnResume;
+        this.absoluteExpiry = absoluteExpiry;
         this.meters = meters;
     }
 
@@ -171,6 +175,7 @@ public class StandaloneSyncTaskRunnerFactory implements SyncTaskRunnerFactory {
                 runner.configureSpoolFsync(fsyncIntervalMillis, fsyncBatchBytes);
                 runner.configureReplicationLimits(replicationLimits);
                 runner.configureResumePolicy(freshFullOnResume);
+                runner.configureAbsoluteExpiry(absoluteExpiry);
                 return runner;
             }
         }
@@ -182,6 +187,7 @@ public class StandaloneSyncTaskRunnerFactory implements SyncTaskRunnerFactory {
         runner.configureSpoolFsync(fsyncIntervalMillis, fsyncBatchBytes);
         runner.configureReplicationLimits(replicationLimits);
         runner.configureResumePolicy(freshFullOnResume);
+        runner.configureAbsoluteExpiry(absoluteExpiry);
         return runner;
     }
     private void requireMultiKeyVersion(WorkerRedisConnectionProfile profile, int database, long taskId,

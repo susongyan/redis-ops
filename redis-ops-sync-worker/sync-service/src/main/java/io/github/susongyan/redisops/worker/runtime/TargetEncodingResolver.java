@@ -54,14 +54,16 @@ final class TargetEncodingResolver implements RdbStreamParser.TargetLookup {
 
     /**
      * Live target-side incremental capabilities resolved during runner {@code prepare()}: the
-     * ADR-045 Class A rewriter and whether every target master is Redis 7.0+ (ADR-044 §3
-     * {@code FUNCTION LOAD} gate).
+     * ADR-045 Class A rewriter, whether every target master is Redis 7.0+ (ADR-044 §3
+     * {@code FUNCTION LOAD} gate), and whether every target master understands
+     * {@code SET key value PXAT <ms>} (Redis 6.2+, ADR-053).
      */
-    record TargetDialect(TargetDialectRewriter rewriter, boolean targetSupportsFunctions) {
+    record TargetDialect(TargetDialectRewriter rewriter, boolean targetSupportsFunctions,
+            boolean targetSupportsSetAbsoluteTtl) {
     }
 
     /**
-     * Resolves the ADR-045 Class A incremental command rewriter and ADR-044 target capability
+     * Resolves the ADR-045 Class A incremental command rewriter and the target capability
      * flags from the live Redis versions of source and target masters: the newest source master
      * against the oldest target master.
      */
@@ -77,7 +79,7 @@ final class TargetEncodingResolver implements RdbStreamParser.TargetLookup {
         if (rewriter.active())
             log.info("Sync task {}: downgrade Class A incremental rewriting enabled ({} -> {})",
                     taskId, highestSource, lowestTarget);
-        return new TargetDialect(rewriter, lowestTarget.atLeast(7, 0));
+        return new TargetDialect(rewriter, lowestTarget.atLeast(7, 0), lowestTarget.atLeast(6, 2));
     }
 
     /**

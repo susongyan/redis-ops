@@ -52,6 +52,12 @@ public final class EncryptedSpool implements AutoCloseable {
     static final String EPOCH_DIRECTORY_PREFIX = "epoch-";
     /** Left behind by a close behind a complete flush: the next start then needs no tail check (ADR-048 §3). */
     private static final String CLEAN_CLOSE_MARKER = ".clean";
+    /**
+     * Files of this prefix in the epoch directory are sidecars of the stream, written with
+     * {@link #writeSidecar}: the receive-time index of ADR-053. Outside the spool's limit, and
+     * invisible to a worker of an earlier release.
+     */
+    static final String SIDECAR_PREFIX = "receive-times.";
     /** [startOffset][endOffset][crc32][respLen] ahead of the RESP bytes of a plain record. */
     private static final int PLAIN_HEADER_BYTES = 28;
     private static final int TAG_BYTES = 16;
@@ -98,6 +104,8 @@ public final class EncryptedSpool implements AutoCloseable {
     private FileChannel lockChannel;
     private FileLock directoryLock;
     private boolean prepared;
+    /** Set by close(): the key is zeroed from then on, so a sidecar sealed later opens for no one. */
+    private volatile boolean closed;
     /** When an appended record is made durable (ADR-048 §2): 0 = with every record. */
     private long fsyncIntervalMillis = DEFAULT_FSYNC_INTERVAL_MILLIS;
     private long fsyncBatchBytes = DEFAULT_FSYNC_BATCH_BYTES;
@@ -940,6 +948,61 @@ public final class EncryptedSpool implements AutoCloseable {
         return directory;
     }
 
+    /**
+     * The sidecar {@code name} of the epoch directory, unsealed; null when there is none. Sealed
+     * like the segments under AES_GCM, with an AAD of its own so that no other file of this spool
+     * passes for it.
+     */
+    byte[] readSidecar(String name) throws IOException {
+        Path path = directory.resolve(name);
+        if (!Files.isRegularFile(path))
+            return null;
+        byte[] file = Files.readAllBytes(path);
+        if (encryption == SpoolEncryption.NONE)
+            return file;
+        if (file.length < IV_BYTES + TAG_BYTES)
+            throw new IOException("truncated sync spool sidecar " + name);
+        byte[] iv = Arrays.copyOf(file, IV_BYTES);
+        try {
+            return cipher(Cipher.DECRYPT_MODE, iv, aad("sidecar:" + name))
+                    .doFinal(file, IV_BYTES, file.length - IV_BYTES);
+        } catch (GeneralSecurityException error) {
+            throw new IOException("sync spool sidecar authentication failed: " + name, error);
+        }
+    }
+
+    /**
+     * Replaces the sidecar {@code name} with {@code plain} in one move, so that a start finds either
+     * the whole of the old file or the whole of the new; {@code durable} pins its bytes and its
+     * directory entry first. The sidecar is outside the spool's limit: it is not stream. Written
+     * before {@link #close()}, which zeroes the key it is sealed with.
+     */
+    void writeSidecar(String name, byte[] plain, boolean durable) throws IOException {
+        if (closed)
+            throw new IOException("sync spool task " + taskId + ": sidecar " + name
+                    + " is written after the spool was closed");
+        Path temporary = directory.resolve(name + ".tmp");
+        byte[] file = plain;
+        if (encryption != SpoolEncryption.NONE) {
+            byte[] iv = randomIv();
+            byte[] sealed = seal(iv, aad("sidecar:" + name), plain);
+            file = new byte[IV_BYTES + sealed.length];
+            System.arraycopy(iv, 0, file, 0, IV_BYTES);
+            System.arraycopy(sealed, 0, file, IV_BYTES, sealed.length);
+        }
+        Files.write(temporary, file, StandardOpenOption.CREATE, StandardOpenOption.WRITE,
+                StandardOpenOption.TRUNCATE_EXISTING);
+        if (durable) {
+            try (FileChannel channel = FileChannel.open(temporary, StandardOpenOption.WRITE)) {
+                channel.force(true);
+            }
+        }
+        Files.move(temporary, directory.resolve(name), StandardCopyOption.REPLACE_EXISTING,
+                StandardCopyOption.ATOMIC_MOVE);
+        if (durable)
+            fsyncDirectory();
+    }
+
     @Override
     public void close() {
         ScheduledFuture<?> timer;
@@ -950,6 +1013,7 @@ public final class EncryptedSpool implements AutoCloseable {
         if (timer != null)
             timer.cancel(false);
         synchronized (this) {
+            closed = true;
             boolean durable = true;
             if (commandOutput != null) {
                 // The last flush is best effort: nothing acknowledged is at stake, and a start that
@@ -1584,7 +1648,7 @@ public final class EncryptedSpool implements AutoCloseable {
             return 0;
         try (var paths = Files.list(directory)) {
             return paths.filter(Files::isRegularFile)
-                    .filter(path -> !".owner.lock".equals(path.getFileName().toString()))
+                    .filter(path -> isStreamFile(path.getFileName().toString()))
                     .mapToLong(path -> {
                         try {
                             return Files.size(path);
@@ -1600,6 +1664,11 @@ public final class EncryptedSpool implements AutoCloseable {
     private void ensureLimit() {
         if (bytes > limitBytes)
             throw new IllegalStateException("sync spool limit exceeded");
+    }
+
+    /** Whether a file of the epoch directory is stream, and so on the books: neither the lock nor a sidecar. */
+    private static boolean isStreamFile(String name) {
+        return !".owner.lock".equals(name) && !name.startsWith(SIDECAR_PREFIX);
     }
 
     private Cipher cipher(int mode, byte[] iv, byte[] aad) {

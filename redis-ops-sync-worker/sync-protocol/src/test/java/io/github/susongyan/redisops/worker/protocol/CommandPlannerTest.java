@@ -80,6 +80,30 @@ class CommandPlannerTest {
         List<byte[]> encoded = java.util.Arrays.stream(arguments).map(CommandPlannerTest::b).toList();
         return new ReplicationCommand(arguments[0], encoded, 0, 1);
     }
+
+    @Test
+    void adr053EveryPlannedCommandCarriesTheSourceCommandsEndOffset() {
+        CommandPlanner cluster = new CommandPlanner(new KeyFilter(List.of("*"), List.of()), true);
+        CommandPlan single = cluster.plan(new ReplicationCommand("SET",
+                List.of(b("SET"), b("k"), b("v"), b("EX"), b("30")), 10, 40));
+        assertEquals(CommandPlan.Disposition.APPLY, single.disposition());
+        assertEquals(40, single.commands().get(0).sourceEndOffset());
+        // Every piece of a split shares the offset of the source command they all came from.
+        CommandPlan del = cluster.plan(new ReplicationCommand("DEL",
+                List.of(b("DEL"), b("a"), b("b"), b("c")), 100, 160));
+        assertTrue(del.commands().size() >= 2);
+        CommandPlan mset = cluster.plan(new ReplicationCommand("MSET",
+                List.of(b("MSET"), b("a"), b("1"), b("b"), b("2")), 100, 160));
+        assertTrue(mset.commands().size() >= 2);
+        for (var plan : List.of(del, mset))
+            for (var command : plan.commands())
+                assertEquals(160, command.sourceEndOffset());
+        CommandPlanner standalone = new CommandPlanner(new KeyFilter(List.of("*"), List.of()), false);
+        assertEquals(77, standalone.plan(new ReplicationCommand("PUBLISH",
+                List.of(b("PUBLISH"), b("ch"), b("m")), 50, 77)).commands().get(0).sourceEndOffset());
+        // A command not planned from a replication command carries none.
+        assertEquals(-1, new CommandPlan.PlannedCommand(-1, List.of()).sourceEndOffset());
+    }
     @Test
     void splitsMsetByTargetSlotAndFilter() {
         var planner = new CommandPlanner(new KeyFilter(List.of("order:*"), List.of("order:debug:*")), true);
