@@ -536,14 +536,17 @@ cursor 住在目标上，清库即失去恢复事实，不能靠重放补救。
   - 7.0 的默认配置是 `repl-diskless-sync yes`、`repl-diskless-sync-delay 5`：`PSYNC` 到
     `+FULLRESYNC` 实测 4.5–5.9 s（master 等 5 s 看有没有别的副本可以共用一次 fork），每次 diskless
     全量因此多等 5 s；握手读没有超时，不影响正确性。
-  - 顺带发现（未处理，待定）：7.0.10 → 5.0.7 时 `StandaloneSyncTaskRunnerIntegrationTest` 执行的
-    9 个用例全部 `FAILED`，原因只有一句 `target master remained unavailable during full restore`——
-    目标端其实可用，只是在拒绝负载，worker 日志里没有它的回复。全量应用走 `RESTORE`，worker 把源端
-    RDB 的版本号写进负载尾部（`RdbStreamParser.toDumpPayload`），7.0 的负载是版本 10，5.0.7 对每种
-    类型都回 `ERR DUMP payload version or checksum are wrong`；探针把尾部改写成 9 并重算 CRC 之后，
-    字符串与集合（intset / hashtable）能落地，列表（quicklist2）、哈希与有序集合（listpack）、流
-    （listpacks2）回 `ERR Bad data format`——这些编码是 7.0 才有的。即源端不低于 7.0 而目标端低于
-    7.0 时全量无法完成，而预检查不比对版本；目标端 6.x 按源码同样不认识这些编码（未实测）。
+  - 顺带发现（由 ADR-041 处理）：7.0.10 → 5.0.7 时 `StandaloneSyncTaskRunnerIntegrationTest`
+    执行的 9 个用例全部 `FAILED`，原因只有一句 `target master remained unavailable during full
+    restore`——目标端其实可用，只是在拒绝负载，worker 日志里没有它的回复。全量应用走 `RESTORE`，
+    worker 把源端 RDB 的版本号写进负载尾部（`RdbStreamParser.toDumpPayload`），7.0 的负载是版本
+    10，5.0.7 对每种类型都回 `ERR DUMP payload version or checksum are wrong`；探针把尾部改写成 9
+    并重算 CRC 之后，字符串与集合（intset / hashtable）能落地，列表（quicklist2）、哈希与有序
+    集合（listpack）、流（listpacks2）回 `ERR Bad data format`——这些编码是 7.0 才有的。即源端
+    不低于 7.0 而目标端低于 7.0 时全量无法完成；目标端 6.x 按源码同样不认识这些编码（未实测）。
+    这里当时写的"预检查不比对版本"是错的：预检查的 `VERSION_COMPATIBILITY` 一项本来就拦新到旧
+    的迁移，平台启动任务还要求十分钟内通过的预检查报告，上面的失败是 IT 直接驱动 runner 才出现
+    的。处理与更正见 ADR-041。
 - 验证：`mvn clean verify`（含 spotless）。本机 Redis 5.0.7 上 `TargetBatchThroughputRedisTest`
   （`SYNC_BATCH_BENCHMARK_REDIS`）：v3 `apply` 与手写的"只有成功事务"路径持平（100 批
   17–31 ms，ratio 0.65–1.0），即每批约 3 次往返、不再有 pending 的额外往返。

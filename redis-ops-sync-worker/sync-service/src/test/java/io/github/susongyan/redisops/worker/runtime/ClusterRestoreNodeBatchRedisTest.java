@@ -3,8 +3,8 @@ package io.github.susongyan.redisops.worker.runtime;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.github.susongyan.redisops.worker.protocol.RespCodec;
-import io.github.susongyan.redisops.worker.protocol.RespProtocolException;
 import io.github.susongyan.redisops.worker.protocol.RespValue;
+import io.github.susongyan.redisops.worker.protocol.TargetErrorClass;
 import io.github.susongyan.redisops.worker.runtime.TargetCommandSession.RestoreRequest;
 import java.io.IOException;
 import java.net.Socket;
@@ -124,11 +124,15 @@ class ClusterRestoreNodeBatchRedisTest {
     void refusedRestoreReportsTheErrorAndKeepsTheConnectionUsable() throws Exception {
         byte[] garbage = "not-an-rdb-payload".getBytes(StandardCharsets.US_ASCII);
         try (var target = session()) {
-            var refused = assertThrows(RespProtocolException.class, () -> target.restoreNodeBatch(
+            var refused = assertThrows(FullRestoreRejectedException.class, () -> target.restoreNodeBatch(
                     List.of(request(firstSlot, "good"), new RestoreRequest(key(firstSlot, "bad").getBytes(
                             StandardCharsets.US_ASCII), -1, garbage)),
                     guard));
-            assertTrue(refused.getMessage().startsWith("RESTORE failed: ERR"), refused.getMessage());
+            // The refusal names the value and the target's reply (ADR-041 §2), never the value.
+            assertTrue(refused.getMessage().startsWith("target rejected RESTORE with \"ERR"), refused.getMessage());
+            assertTrue(refused.getMessage().contains(": RDB type 110 (unknown), 17 payload bytes, footer RDB "
+                    + "version -1, batch item 2 of 2; key=" + key(firstSlot, "bad")), refused.getMessage());
+            assertEquals(TargetErrorClass.PERMANENT, refused.errorClass());
             // Every reply of the flush was consumed: the same connection serves the next batch.
             target.restoreNodeBatch(List.of(request(firstSlot, "next")), guard);
         }

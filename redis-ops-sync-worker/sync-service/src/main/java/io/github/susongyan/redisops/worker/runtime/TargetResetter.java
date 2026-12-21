@@ -81,11 +81,9 @@ public class TargetResetter {
                 + Math.max(0L, keys) * flushPerMillionKeysSeconds / 1_000_000L;
         return Duration.ofSeconds(Math.min(Math.max(scaled, flushBaseTimeoutSeconds), flushMaxTimeoutSeconds));
     }
+    /** The flush failure's cause chain for the {@code TARGET_FLUSH} event (ADR-041 §2). */
     private static String safe(Throwable error) {
-        String message = error.getMessage();
-        if (message == null)
-            message = error.getClass().getSimpleName();
-        return message.substring(0, Math.min(message.length(), 512));
+        return FailureDetail.cut(FailureDetail.describe(error), 512);
     }
     public record ResetResult(String endpoint, int database, boolean success, String error, Instant completedAt) {
     }

@@ -81,7 +81,7 @@ final class FencePublicationRetry {
                     throw refused;
                 if (refusedRetries >= MAX_REFUSED_RETRIES)
                     throw new SyncBlockedException("BLOCKED_TARGET_UNREACHABLE",
-                            "target Redis kept refusing the fence publication: " + refused.getMessage());
+                            "the target kept refusing the fence publication", refused);
                 refusedRetries++;
                 events.accept("TARGET_FENCE_REFUSED attempt=" + refusedRetries + " error=" + errorWord(refused));
                 pause.pause(Duration.ofMillis(1000L << (refusedRetries - 1)), leaseGuard);

@@ -345,15 +345,33 @@ public final class TargetCommandSession implements AutoCloseable, SourceHeartbea
             codec.writeCommandBuffered(bytes("SET"), progressKey, progress);
             codec.flush();
             for (int i = 0; i < requests.size() + 1; i++)
-                expectQueued(codec.read());
+                expectQueued(codec.read(), i < requests.size() ? requests.get(i) : null, i, requests.size());
             leaseGuard.assertValid();
             RespValue result = command("EXEC");
             if (result == RespValue.NullValue.INSTANCE)
                 throw new FencingException("full restore batch lost the target fence");
-            assertTransaction(result, "full restore transaction");
+            assertRestores(result, requests);
         } catch (RuntimeException | IOException error) {
             unwatchQuietly();
             throw error;
+        }
+    }
+
+    /**
+     * The EXEC replies of a full restore batch, one per RESTORE and one for the progress key: the
+     * error on a RESTORE names that value ({@link FullRestoreRejectedException}), anything else
+     * stays the transaction's error.
+     */
+    private static void assertRestores(RespValue result, List<RestoreRequest> requests) {
+        if (!(result instanceof RespValue.Array array))
+            throw new RespProtocolException("EXEC returned an unexpected response");
+        List<RespValue> replies = array.values();
+        for (int i = 0; i < replies.size(); i++) {
+            RespValue item = replies.get(i);
+            if (item instanceof RespValue.Error error && i < requests.size())
+                throw FullRestoreRejectedException.restoring(requests.get(i), i, requests.size(),
+                        error.value());
+            failOnError(item, "full restore transaction");
         }
     }
 
@@ -376,14 +394,18 @@ public final class TargetCommandSession implements AutoCloseable, SourceHeartbea
         }
         codec.flush();
         RespValue.Error failed = null;
+        int failedIndex = -1;
         for (int i = 0; i < requests.size(); i++) {
             RespValue reply = codec.read();
-            if (failed == null && reply instanceof RespValue.Error error)
+            if (failed == null && reply instanceof RespValue.Error error) {
                 failed = error;
+                failedIndex = i;
+            }
         }
         leaseGuard.assertValid();
         if (failed != null)
-            throw new RespProtocolException("RESTORE failed: " + failed.value());
+            throw FullRestoreRejectedException.restoring(requests.get(failedIndex), failedIndex, requests.size(),
+                    failed.value());
     }
 
     /**
@@ -883,9 +905,19 @@ public final class TargetCommandSession implements AutoCloseable, SourceHeartbea
         throw new RespProtocolException(command + " did not return OK");
     }
 
+    /**
+     * One queued command. {@code request} names the RESTORE the reply answers inside a full restore
+     * batch (null for the progress key that follows them): its refusal here is that value's.
+     */
     private static void expectQueued(RespValue value) {
+        expectQueued(value, null, 0, 1);
+    }
+
+    private static void expectQueued(RespValue value, RestoreRequest request, int index, int batchSize) {
         if (value instanceof RespValue.Simple simple && "QUEUED".equalsIgnoreCase(simple.value()))
             return;
+        if (request != null && value instanceof RespValue.Error error)
+            throw FullRestoreRejectedException.restoring(request, index, batchSize, error.value());
         failOnError(value, "queued command");
         throw new RespProtocolException("target command was not queued");
     }

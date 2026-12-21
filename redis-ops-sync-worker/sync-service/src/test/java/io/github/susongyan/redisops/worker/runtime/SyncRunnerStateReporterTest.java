@@ -56,7 +56,7 @@ class SyncRunnerStateReporterTest {
     }
 
     @Test
-    void aRejectedTransitionIsNotARemovalRequest() {
+    void aRejectedFailureTransitionIsKeptAsAnEventAlone() {
         WorkerSyncStatePort service = mock(WorkerSyncStatePort.class);
         SyncReservedKeyJanitor janitor = mock(SyncReservedKeyJanitor.class);
         when(service.get(1)).thenReturn(task(SyncContractStatus.FINISHED, 1));
@@ -65,6 +65,23 @@ class SyncRunnerStateReporterTest {
 
         reporter.transition(1, SyncContractStatus.FAILED, null, null, "boom", "late report");
 
+        // The status is not the runner's to change; the reason still reaches the task's history
+        // (ADR-041 §2). Nothing here is a purge either.
+        verify(service).appendEngineEvent(1L, "late report", "sync:runner");
+        verify(service, never()).engineTransition(anyLong(), anyLong(), any(), any(), any(), any(), any(), any());
+        verifyNoInteractions(janitor);
+    }
+
+    @Test
+    void aRejectedProgressTransitionRecordsNothing() {
+        WorkerSyncStatePort service = mock(WorkerSyncStatePort.class);
+        SyncReservedKeyJanitor janitor = mock(SyncReservedKeyJanitor.class);
+        when(service.get(1)).thenReturn(task(SyncContractStatus.CAUGHT_UP, 1));
+        SyncRunnerStateReporter reporter = new SyncRunnerStateReporter(service, janitor);
+
+        reporter.transition(1, SyncContractStatus.CAUGHT_UP, 0L, null, null, "all channels caught up");
+
+        verify(service, never()).appendEngineEvent(anyLong(), any(), any());
         verify(service, never()).engineTransition(anyLong(), anyLong(), any(), any(), any(), any(), any(), any());
         verifyNoInteractions(janitor);
     }

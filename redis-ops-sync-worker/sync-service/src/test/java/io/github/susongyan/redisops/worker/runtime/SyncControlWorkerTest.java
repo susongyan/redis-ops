@@ -21,9 +21,12 @@ class SyncControlWorkerTest {
         WorkerControlJob job = new WorkerControlJob(7L, "SYNC_RESUME", 1L, "lease");
         when(jobs.claimForRuntime(eq("SYNC_RESUME"), anyString(), anyString(), any(), eq(true)))
                 .thenReturn(Optional.of(job));
-        doThrow(new IllegalStateException("resume failed")).when(coordinator).resume(1L);
+        doThrow(new IllegalStateException("resume failed", new java.net.ConnectException("Connection refused")))
+                .when(coordinator).resume(1L);
         new SyncControlWorker(jobs, coordinator, identity("worker-1"), 60).poll();
-        verify(jobs).retryOrFail(7L, "lease", "resume failed");
+        // The job row carries the whole cause chain, not the outer message alone (ADR-041 §2).
+        verify(jobs).retryOrFail(7L, "lease",
+                "IllegalStateException: resume failed <- ConnectException: Connection refused");
         verify(jobs, never()).complete(anyLong(), anyString());
     }
 

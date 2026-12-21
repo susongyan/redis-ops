@@ -1,6 +1,7 @@
 package io.github.susongyan.redisops.worker.runtime;
 
 import io.github.susongyan.redisops.worker.protocol.RdbEvent;
+import io.github.susongyan.redisops.worker.protocol.RdbTypes;
 import io.github.susongyan.redisops.worker.protocol.RespProtocolException;
 import io.github.susongyan.redisops.worker.persistence.WorkerSyncExecutionPort;
 import io.micrometer.core.instrument.Counter;
@@ -26,10 +27,13 @@ import java.util.List;
  * Failure semantics (§7.3): connection-class batch failures reconnect and retry three times,
  * with LLEN reconciliation for RPUSH batches (the only non-idempotent append). A target OOM is
  * never retried — the temporary key is unlinked and the raw error surfaces. A single element over
- * the target bulk limit aborts the split and turns the key into a skip with an alert.
+ * the target bulk limit aborts the split and turns the key into a skip with an alert. A failure
+ * names the key and carries its cause chain (ADR-041 §2).
  */
 final class SplitKeyRestoreWriter implements AutoCloseable {
     private static final Logger log = LoggerFactory.getLogger(SplitKeyRestoreWriter.class);
+    /** Sends of one batch, on a reopened connection each, before the key fails. */
+    private static final int ATTEMPTS = 3;
     /** RPUSH/SADD/ZADD/HSET only; the parser never emits other types on the split path. */
     private static final int T_LIST = 1, T_SET = 2, T_ZSET = 3, T_HASH = 4, T_ZSET_2 = 5,
             T_HASH_ZIPMAP = 9, T_LIST_ZIPLIST = 10, T_SET_INTSET = 11, T_HASH_ZIPLIST = 13,
@@ -192,7 +196,7 @@ final class SplitKeyRestoreWriter implements AutoCloseable {
                 target.unlink(tempKey);
             } catch (Exception failure) {
                 log.warn("cannot unlink temporary split key on close taskId={} keyFingerprint={} error={}",
-                        taskId, fingerprint(currentKey), String.valueOf(failure.getMessage()));
+                        taskId, fingerprint(currentKey), FailureDetail.describe(failure));
             }
         }
         target.close();
@@ -226,7 +230,7 @@ final class SplitKeyRestoreWriter implements AutoCloseable {
      */
     private void applyWithReconciliation(List<byte[][]> pending) throws IOException {
         Exception last = null;
-        for (int attempt = 0; attempt < 3; attempt++) {
+        for (int attempt = 1; attempt <= ATTEMPTS; attempt++) {
             leaseGuard.assertValid();
             try {
                 target.apply(tempKey, pending, fence, leaseGuard);
@@ -238,27 +242,29 @@ final class SplitKeyRestoreWriter implements AutoCloseable {
                     throw error; // every retry of the same batch would be rejected again
                 }
                 last = error;
+                logAttempt("append", attempt, pending.size(), error);
                 target.reopen(tempKey);
                 if (listKind) {
                     long length;
                     try {
                         length = target.llen(tempKey);
                     } catch (IOException | RespProtocolException probeFailure) {
-                        throw new IOException("cannot reconcile split list length for "
-                                + fingerprint(currentKey), probeFailure);
+                        throw splitFailure("the list length of the split key cannot be read back after "
+                                + "a failed batch", probeFailure);
                     }
                     if (length == elementsWritten + pending.size()) { // EXEC landed, reply lost
                         elementsWritten += pending.size();
                         return;
                     }
                     if (length != elementsWritten)
-                        throw new IOException("split list length " + length + " matches neither the "
-                                + "confirmed prefix " + elementsWritten + " nor the pending batch of "
-                                + pending.size() + " for " + fingerprint(currentKey), last);
+                        throw splitFailure("the split list reads " + length + " elements, neither the "
+                                + "confirmed prefix of " + elementsWritten + " nor that prefix plus the "
+                                + "pending batch of " + pending.size(), last);
                 }
             }
         }
-        throw new IOException("split key batch remained unavailable for " + fingerprint(currentKey), last);
+        throw splitFailure("the target did not accept a batch of " + pending.size()
+                + " commands of the split key in " + ATTEMPTS + " attempts", last);
     }
 
     private void finalizeKey() throws IOException {
@@ -270,7 +276,7 @@ final class SplitKeyRestoreWriter implements AutoCloseable {
         beforeApply.run();
         try {
             Exception last = null;
-            for (int attempt = 0; attempt < 3; attempt++) {
+            for (int attempt = 1; attempt <= ATTEMPTS; attempt++) {
                 leaseGuard.assertValid();
                 try {
                     target.apply(tempKey, finalize, fence, leaseGuard);
@@ -281,13 +287,14 @@ final class SplitKeyRestoreWriter implements AutoCloseable {
                         throw error;
                     }
                     last = error;
+                    logAttempt("finalize", attempt, finalize.size(), error);
                     target.reopen(tempKey);
                     if (settledWithoutReply()) // the rename landed but the reply was lost
                         return;
                 }
             }
-            throw new IOException("split key finalize remained unavailable for "
-                    + fingerprint(currentKey), last);
+            throw splitFailure("the target did not accept the finalize batch (RENAME, PEXPIREAT) of "
+                    + "the split key in " + ATTEMPTS + " attempts", last);
         } finally {
             afterApply.run();
         }
@@ -312,13 +319,27 @@ final class SplitKeyRestoreWriter implements AutoCloseable {
                 byte[][] expire = {bytes("PEXPIREAT"), currentKey, bytes(Long.toString(expireAt))};
                 target.apply(tempKey, java.util.Collections.singletonList(expire), fence, leaseGuard);
             } catch (IOException | RespProtocolException expireFailure) {
-                log.warn("cannot re-apply PEXPIREAT after split finalize taskId={} keyFingerprint={} error={}",
-                        taskId, fingerprint(currentKey), String.valueOf(expireFailure.getMessage()));
+                log.warn("Split key task {} channel {}: cannot re-apply PEXPIREAT after a finalize "
+                        + "that settled without its reply: {}{}", taskId, channel,
+                        FailureDetail.describe(expireFailure), FailureDetail.keyLabel(currentKey));
             }
         }
         log.warn("split key finalize reconciled after lost reply taskId={} keyFingerprint={}",
                 taskId, fingerprint(currentKey));
         return true;
+    }
+
+    /** One failed send of the split key: which batch, which attempt, why — the key last (ADR-041 §2). */
+    private void logAttempt(String batch, int attempt, int commands, Exception error) {
+        log.warn("Split key task {} channel {}: attempt {} of {} to apply the {} batch of {} commands "
+                + "failed: {}{}", taskId, channel, attempt, ATTEMPTS, batch, commands,
+                FailureDetail.describe(error), FailureDetail.keyLabel(currentKey));
+    }
+
+    /** The failure of the split key: what was not accepted, its RDB type, its progress; the key last. */
+    private IOException splitFailure(String what, Exception cause) {
+        return new IOException(what + " (RDB type " + rdbType + ", " + RdbTypes.typeName(rdbType) + ", "
+                + elementsWritten + " elements written)" + FailureDetail.keyLabel(currentKey), cause);
     }
 
     /**

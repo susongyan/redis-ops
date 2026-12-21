@@ -9,6 +9,8 @@ import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.Supplier;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Applies one incremental batch with the bounded recovery of ADR-040 §5 and §6. The three stages
@@ -19,9 +21,13 @@ import java.util.function.Supplier;
  *
  * Budgets per batch: the target session is rebuilt at most {@value #MAX_REBUILDS} times, and the
  * business commands are resent at most {@value #MAX_RESENDS} times, because every resend repeats
- * whatever landed the first time. Anything beyond that blocks the task and keeps its keys.
+ * whatever landed the first time. Anything beyond that blocks the task and keeps its keys. Every
+ * failed attempt is logged with its cause chain, and the block that ends the budget carries the
+ * last failure as its cause (ADR-041 §2).
  */
 final class TargetBatchApplier {
+    private static final Logger log = LoggerFactory.getLogger(TargetBatchApplier.class);
+
     interface Reconnect {
         void reopen() throws IOException;
     }
@@ -29,6 +35,11 @@ final class TargetBatchApplier {
     /** Receives task event lines; the caller adds the actor. */
     interface Events {
         void event(String line);
+    }
+
+    /** How the applier waits; the production one parks, bounded by the lease. */
+    interface Pause {
+        void pause(Duration duration, LeaseGuard leaseGuard);
     }
 
     /**
@@ -96,10 +107,16 @@ final class TargetBatchApplier {
 
     private final Reconnect reconnect;
     private final Events events;
+    private final Pause pause;
 
     TargetBatchApplier(Reconnect reconnect, Events events) {
+        this(reconnect, events, TargetBatchApplier::pause);
+    }
+
+    TargetBatchApplier(Reconnect reconnect, Events events, Pause pause) {
         this.reconnect = reconnect;
         this.events = events;
+        this.pause = pause;
     }
 
     TargetCheckpoint apply(Batch batch, TargetCheckpoint next, TargetFence fence, LeaseGuard leaseGuard)
@@ -136,16 +153,25 @@ final class TargetBatchApplier {
             } catch (TargetCommandRejectedException rejected) {
                 events.event(rejected.eventLine());
                 lastFailure = rejected;
+                log.warn("The target refused a command of an incremental batch ({}): {}", rejected.errorClass(),
+                        FailureDetail.describe(rejected));
                 if (rejected.errorClass() == TargetErrorClass.PERMANENT || resends >= MAX_RESENDS)
                     throw blocked(rejected);
                 // The refused command did not execute; wait for the cause to clear, then resend.
-                pause(TRANSIENT_PAUSE, leaseGuard);
+                pause.pause(TRANSIENT_PAUSE, leaseGuard);
                 businessRead = false;
             } catch (IOException | RespProtocolException error) {
                 lastFailure = error;
-                if (rebuilds >= MAX_REBUILDS)
+                if (rebuilds >= MAX_REBUILDS) {
+                    log.error("The target session failed {} times while one incremental batch was in flight; "
+                            + "the task blocks and keeps its keys: {}", rebuilds + 1, FailureDetail.describe(error),
+                            error);
                     throw blocked(error);
+                }
                 rebuilds++;
+                log.warn("The target session failed while an incremental batch was in flight; it is rebuilt ({} "
+                        + "of {}) and the batch outcome is read back before anything is repeated: {}", rebuilds,
+                        MAX_REBUILDS, FailureDetail.describe(error), error);
                 rebuild(leaseGuard);
             }
         }
@@ -159,24 +185,28 @@ final class TargetBatchApplier {
         IOException last = null;
         for (int attempt = 1; attempt <= MAX_REBUILDS; attempt++) {
             if (attempt > 1)
-                pause(REBUILD_PAUSE, leaseGuard);
+                pause.pause(REBUILD_PAUSE, leaseGuard);
             try {
                 reconnect.reopen();
                 return;
             } catch (IOException error) {
                 last = error;
+                log.warn("The target session cannot be reopened after a lost incremental batch ({} of {}): {}",
+                        attempt, MAX_REBUILDS, FailureDetail.describe(error), error);
             }
         }
         throw new SyncBlockedException("BLOCKED_TARGET_UNREACHABLE",
-                "cannot reconnect to the target Redis after a lost batch"
-                        + (last == null ? "" : ": " + last.getClass().getSimpleName()));
+                "the target session could not be reopened after a lost batch", last);
     }
 
+    /** The failure that spent the batch's budget; the last error is its cause (ADR-041 §2). */
     private static SyncBlockedException blocked(Throwable cause) {
         if (cause instanceof TargetCommandRejectedException rejected)
-            return new SyncBlockedException("BLOCKED_TARGET_COMMAND_REJECTED", rejected.getMessage());
+            // The key and the server's text stay in the poison event alone (ADR-040 §6).
+            return new SyncBlockedException("BLOCKED_TARGET_COMMAND_REJECTED",
+                    "the target kept refusing a command of the batch: " + rejected.getMessage());
         return new SyncBlockedException("BLOCKED_TARGET_UNREACHABLE",
-                "target Redis could not be reached and the batch outcome stays unconfirmed");
+                "the target could not be reached and the outcome of the batch stays unconfirmed", cause);
     }
 
     /**

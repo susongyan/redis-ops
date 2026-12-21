@@ -224,6 +224,14 @@ record BigKeyValueEnd(byte[] key, long payloadBytes, long elementCount) implemen
 blob 的元素解码。解码失败（含恶意/损坏数据）→ 该 key 回退 RESTORE；payload 仍超 hard-cap → 跳过+告警，
 跳过前 `UNLINK` 已写入的临时 key。
 
+> **实现勘误（2026-12-07）**：上表的紧凑编码 hash（9/13/16）与 zset（12/17）超阈值后，解析器此前按
+> **单个条目**平铺下发（成对判定只认普通 hash 4），写入侧的 `HSET` / `ZADD` 因此拿到缺一半的元素，
+> 任务失败（空指针，临时 key 不残留），拆分并不成立。默认阈值 64 MiB 下紧凑编码（默认 512 条目 ×
+> 64 字节的量级）到不了拆分路径，既有用例也只覆盖了 set listpack，所以一直没暴露；阈值调低或源端
+> 把 `hash-max-listpack-entries` / `-value` 调得很大时才会触发。现按本表成对下发
+> （`RdbPrefixReader.arityOf`），`RdbStreamParserSplitTest.compactHashesAndZsetsSplitByPairsLikeTheirPlainForms`
+> 覆盖五种编码。
+
 ### 5.3 跳过策略（2026-11-09 定稿扩展）
 
 跳过的适用面（两类）：

@@ -11,6 +11,13 @@ import java.util.function.Consumer;
  * avoiding materializing large collections. Unsupported/module encodings fail closed.
  *
  * <p>
+ * The payload is encoded for the target (ADR-041 §1). Without a {@link TargetLookup} the payload is
+ * the source's value with the source's RDB version in its footer, as before. With one, the lookup
+ * names the target once the header has been read; a target of an older RDB version gets that
+ * version in the footer and every value type it cannot load re-encoded by {@link RdbLegacyEncoder},
+ * or — streams, hashes with field expiration, a function library — a failure naming the key.
+ *
+ * <p>
  * Split mode ({@link #parse(Consumer, SplitOptions)}) additionally routes values by size: at or
  * below the RESTORE threshold nothing changes; splittable values between threshold and hard cap are
  * re-emitted as element streams ({@code BigKeyValueBegin}/{@code KeyElement}/{@code BigKeyValueEnd});
@@ -33,9 +40,20 @@ public final class RdbStreamParser {
             OPCODE_SELECTDB = 254, OPCODE_EOF = 255;
     private static final int MODULE_OPCODE_EOF = 0, MODULE_OPCODE_SINT = 1, MODULE_OPCODE_UINT = 2,
             MODULE_OPCODE_FLOAT = 3, MODULE_OPCODE_DOUBLE = 4, MODULE_OPCODE_STRING = 5;
-    private static final byte[] SCORE_NEG_INF = "-inf".getBytes(StandardCharsets.US_ASCII);
-    private static final byte[] SCORE_POS_INF = "+inf".getBytes(StandardCharsets.US_ASCII);
-    private static final byte[] SCORE_NAN = "nan".getBytes(StandardCharsets.US_ASCII);
+    static final byte[] SCORE_NEG_INF = "-inf".getBytes(StandardCharsets.US_ASCII);
+    static final byte[] SCORE_POS_INF = "+inf".getBytes(StandardCharsets.US_ASCII);
+    static final byte[] SCORE_NAN = "nan".getBytes(StandardCharsets.US_ASCII);
+
+    /**
+     * Names the target a full sync is encoded for, from the version of the RDB being parsed. Asked
+     * once per parse, right behind the header, and only when the source's RDB version is above
+     * {@link RdbTarget#LOWEST_RDB_VERSION}: an RDB 9 source is never asked, every certified target
+     * reads it unchanged. A lookup that fails throws, and nothing of the RDB is handed on.
+     */
+    @FunctionalInterface
+    public interface TargetLookup {
+        RdbTarget targetFor(int sourceRdbVersion) throws IOException;
+    }
 
     private final InputStream input;
     private long decodeFallbacks;
@@ -51,6 +69,10 @@ public final class RdbStreamParser {
 
     private final byte[] transferBuffer = new byte[8 * 1024];
     private int rdbVersion, database;
+    /** The target the payloads are encoded for, or {@code null} for the source's own encoding. */
+    private RdbTarget target;
+    /** The RDB version written into payload footers: the source's, or the target's when lower. */
+    private int payloadVersion;
     private long expireAt = -1;
     private long crc;
     private long position;
@@ -64,10 +86,15 @@ public final class RdbStreamParser {
     }
 
     public void parse(Consumer<RdbEvent> consumer) throws IOException {
-        parse(consumer, null);
+        parse(consumer, null, null);
     }
 
     public void parse(Consumer<RdbEvent> consumer, SplitOptions options) throws IOException {
+        parse(consumer, options, null);
+    }
+
+    public void parse(Consumer<RdbEvent> consumer, SplitOptions options, TargetLookup lookup)
+            throws IOException {
         byte[] header = readExact(9, null);
         String signature = new String(header, StandardCharsets.US_ASCII);
         if (!signature.startsWith("REDIS"))
@@ -80,6 +107,8 @@ public final class RdbStreamParser {
         if (rdbVersion < 9 || rdbVersion > 13)
             throw new UnsupportedRdbTypeException(-1,
                     "RDB version " + rdbVersion + " is outside Redis 5.0-8.4 support");
+        target = lookup == null || !RdbTarget.mayNeedTarget(rdbVersion) ? null : lookup.targetFor(rdbVersion);
+        payloadVersion = target != null && target.rdbVersion() < rdbVersion ? target.rdbVersion() : rdbVersion;
         while (true) {
             int type = readUnsigned(null);
             switch (type) {
@@ -112,7 +141,11 @@ public final class RdbStreamParser {
                     readLength(null); // key count
                     readLength(null); // expiring key count
                 }
-                case OPCODE_FUNCTION2 -> consumer.accept(new RdbEvent.FunctionLibrary(readString(null)));
+                case OPCODE_FUNCTION2 -> {
+                    if (target != null && target.rdbVersion() < RdbTarget.FUNCTIONS_RDB_VERSION)
+                        throw UnsupportedTargetEncodingException.functionLibrary(target);
+                    consumer.accept(new RdbEvent.FunctionLibrary(readString(null)));
+                }
                 case OPCODE_FUNCTION_PRE_GA ->
                     throw new UnsupportedRdbTypeException(type, "pre-GA Redis Functions encoding is not supported");
                 case OPCODE_MODULE_AUX, TYPE_MODULE ->
@@ -130,9 +163,27 @@ public final class RdbStreamParser {
                 legacyValue(type, consumer, key);
             else
                 splitValue(type, consumer, options, key, valueStart);
+        } catch (RespProtocolException error) {
+            throw namesAKey(error)
+                    ? error
+                    : new RespProtocolException(
+                            "while reading RDB type " + type + " (" + RdbLegacyEncoder.typeName(type)
+                                    + ") at RDB offset "
+                                    + valueStart + ": " + error.getMessage()
+                                    + UnsupportedTargetEncodingException.keyLabel(key),
+                            error);
         } finally {
             expireAt = -1;
         }
+    }
+
+    /**
+     * Whether a failure inside a key's value already says which key it is about, or is a decision
+     * the runner acts on by type ({@link UnsupportedRdbTypeException}): those pass as they are.
+     */
+    private static boolean namesAKey(RespProtocolException error) {
+        return error instanceof UnsupportedTargetEncodingException || error instanceof UnsupportedRdbTypeException
+                || error.getMessage().contains("; key=");
     }
 
     private void legacyValue(int type, Consumer<RdbEvent> consumer, byte[] key) throws IOException {
@@ -141,8 +192,7 @@ public final class RdbStreamParser {
         ByteArrayOutputStream encoded = new ByteArrayOutputStream();
         encoded.write(type);
         skipObject(type, encoded);
-        byte[] payload = toDumpPayload(encoded.toByteArray());
-        consumer.accept(new RdbEvent.KeyValue(database, key, expireAt, payload));
+        emit(consumer, key, encoded.toByteArray());
     }
 
     private void splitValue(int type, Consumer<RdbEvent> consumer, SplitOptions options, byte[] key,
@@ -193,8 +243,8 @@ public final class RdbStreamParser {
             long valueStart) throws IOException {
         ByteArrayOutputStream record = new ByteArrayOutputStream();
         record.write(type);
-        Length length = readLengthValue(record);
-        if (length.encoded && length.value == 3) { // LZF blob; the wire size is the compressed size
+        RdbPrefixReader.Length length = readLengthValue(record);
+        if (length.encoded() && length.value() == 3) { // LZF blob; the wire size is the compressed size
             long compressed = readLength(record);
             long uncompressed = readLength(record);
             if (compressed > options.hardCapBytes()) {
@@ -218,8 +268,8 @@ public final class RdbStreamParser {
             emitDecodedBlob(type, key, plain, record, consumer, position - valueStart);
             return;
         }
-        if (!length.encoded) {
-            long len = length.value;
+        if (!length.encoded()) {
+            long len = length.value();
             if (len > options.hardCapBytes()) {
                 transferBytes(len, null);
                 consumer.accept(skipped(key, type, valueStart, RdbEvent.SkipReason.OVER_HARD_CAP, 0));
@@ -234,18 +284,18 @@ public final class RdbStreamParser {
             emitDecodedBlob(type, key, blob, record, consumer, len);
             return;
         }
-        switch ((int) length.value) { // int-encoded string: tiny by construction
+        switch ((int) length.value()) { // int-encoded string: tiny by construction
             case 0 -> transferBytes(1, record);
             case 1 -> transferBytes(2, record);
             case 2 -> transferBytes(4, record);
-            default -> throw new RespProtocolException("unknown encoded RDB string: " + length.value);
+            default -> throw new RespProtocolException("unknown encoded RDB string: " + length.value());
         }
         acceptKeyValue(consumer, key, record.toByteArray());
     }
 
     private void emitDecodedBlob(int type, byte[] key, byte[] plain, ByteArrayOutputStream record,
             Consumer<RdbEvent> consumer, long payloadBytes) {
-        int arity = arityOf(type);
+        int arity = RdbPrefixReader.arityOf(type);
         List<byte[]> entries;
         try {
             entries = RdbValueDecoder.decode(type, plain);
@@ -277,7 +327,7 @@ public final class RdbStreamParser {
         ByteArrayOutputStream record = new ByteArrayOutputStream();
         record.write(type);
         long count = readLength(record);
-        int arity = arityOf(type);
+        int arity = RdbPrefixReader.arityOf(type);
         boolean scored = type == TYPE_ZSET || type == TYPE_ZSET_2;
         long i = 0;
         boolean oversize = false;
@@ -302,7 +352,7 @@ public final class RdbStreamParser {
         long recordedElements = i + 1;
         List<RdbEvent.KeyElement> prefix = null;
         try { // phase 2a: recover the recorded elements from the buffer copy
-            prefix = PrefixReader.readElements(record.toByteArray(), type, recordedElements);
+            prefix = RdbPrefixReader.readElements(record.toByteArray(), type, recordedElements);
         } catch (RuntimeException e) { // prefix decode failure before any event — fall back to RESTORE
             decodeFallbacks++;
         }
@@ -375,9 +425,10 @@ public final class RdbStreamParser {
         long recordedNodes = i + 1;
         List<byte[]> prefixElements = null;
         try { // phase 2a: recover node blobs and decode them from the buffer copy
-            List<QuicklistNode> nodes = PrefixReader.readQuicklistNodes(record.toByteArray(), type, recordedNodes);
+            List<RdbPrefixReader.QuicklistNode> nodes = RdbPrefixReader.readQuicklistNodes(record.toByteArray(), type,
+                    recordedNodes);
             prefixElements = new ArrayList<>();
-            for (QuicklistNode node : nodes)
+            for (RdbPrefixReader.QuicklistNode node : nodes)
                 prefixElements.addAll(decodeQuicklistNode(type, node));
         } catch (RuntimeException e) { // prefix decode failure before any event — fall back to RESTORE
             decodeFallbacks++;
@@ -405,9 +456,9 @@ public final class RdbStreamParser {
             emitted++;
         }
         for (long j = recordedNodes; j < nodeCount; j++) { // phase 2b: stream the remaining nodes
-            int container = v2 ? (int) readContainer(null) : 1;
+            int container = v2 ? (int) readContainer(null) : RdbPrefixReader.QuicklistNode.PACKED;
             byte[] blob = readString(null);
-            List<byte[]> elements = decodeQuicklistNode(type, new QuicklistNode(container, blob));
+            List<byte[]> elements = decodeQuicklistNode(type, new RdbPrefixReader.QuicklistNode(container, blob));
             if (options.streamOverCap(position - valueStart)) {
                 long remaining = discardQuicklistNodes(v2, listpack, nodeCount - j - 1);
                 consumer.accept(skipped(key, type, valueStart, RdbEvent.SkipReason.OVER_HARD_CAP,
@@ -429,8 +480,8 @@ public final class RdbStreamParser {
         return container;
     }
 
-    private List<byte[]> decodeQuicklistNode(int type, QuicklistNode node) {
-        if (node.container() == 2) // plain node: the blob is one element
+    private static List<byte[]> decodeQuicklistNode(int type, RdbPrefixReader.QuicklistNode node) {
+        if (node.container() == RdbPrefixReader.QuicklistNode.PLAIN) // the blob is the one element
             return List.of(node.blob());
         return type == TYPE_LIST_QUICKLIST_2
                 ? RdbValueDecoder.listpackEntries(node.blob())
@@ -475,16 +526,24 @@ public final class RdbStreamParser {
     // ---------------------------------------------------------------------------------------------
 
     private void acceptKeyValue(Consumer<RdbEvent> consumer, byte[] key, byte[] encoded) {
+        emit(consumer, key, encoded);
+    }
+
+    /**
+     * Hands a value on as a {@code KeyValue} for RESTORE: {@code [type][body]} as the source wrote
+     * it, unless the target cannot load that type — then re-encoded for it (ADR-041 §1) or, where
+     * there is no re-encoding, refused with the key named.
+     */
+    private void emit(Consumer<RdbEvent> consumer, byte[] key, byte[] encoded) {
+        int type = encoded[0] & 0xff;
+        if (target != null && !target.loads(type))
+            encoded = RdbLegacyEncoder.convert(key, encoded, target);
         consumer.accept(new RdbEvent.KeyValue(database, key, expireAt, toDumpPayload(encoded)));
     }
 
     private RdbEvent.SkippedKey skipped(byte[] key, int type, long valueStart, RdbEvent.SkipReason reason,
             long estimatedElements) {
         return new RdbEvent.SkippedKey(key, type, position - valueStart, reason, estimatedElements);
-    }
-
-    private static int arityOf(int type) {
-        return type == TYPE_HASH ? 2 : 1;
     }
 
     private void transferElement(int type, int arity, boolean scored, OutputStream record) throws IOException {
@@ -514,29 +573,29 @@ public final class RdbStreamParser {
         boolean knowable = true;
         int offset = listpack ? 4 : 8;
         for (long i = 0; i < count; i++) {
-            if (v2 && readContainer(null) == 2) {
+            if (v2 && readContainer(null) == RdbPrefixReader.QuicklistNode.PLAIN) {
                 transferString(null);
                 elements++;
                 continue;
             }
-            Length length = readLengthValue(null);
+            RdbPrefixReader.Length length = readLengthValue(null);
             long declared;
-            if (!length.encoded) {
-                int peek = (int) Math.min(length.value, offset + 2);
+            if (!length.encoded()) {
+                int peek = (int) Math.min(length.value(), offset + 2);
                 declared = declaredEntries(readExact(peek, null), offset);
-                transferBytes(length.value - peek, null);
+                transferBytes(length.value() - peek, null);
             } else {
-                declared = switch ((int) length.value) {
+                declared = switch ((int) length.value()) {
                     case 3 -> { // LZF blob: consume it whole, inflate only the header prefix
                         long compressed = readLength(null);
                         readLength(null); // uncompressed size — only the header prefix is inflated
                         yield lzfDeclaredEntries(readExact(Math.toIntExact(compressed), null), offset);
                     }
                     case 0, 1, 2 -> { // integer-encoded blob: 1-4 payload bytes, no node header
-                        transferBytes(1L << (int) length.value, null);
+                        transferBytes(1L << (int) length.value(), null);
                         yield -1;
                     }
-                    default -> throw new RespProtocolException("unknown encoded RDB string: " + length.value);
+                    default -> throw new RespProtocolException("unknown encoded RDB string: " + length.value());
                 };
             }
             if (declared < 0)
@@ -552,8 +611,9 @@ public final class RdbStreamParser {
         try {
             boolean listpack = type == TYPE_LIST_QUICKLIST_2;
             long sum = 0;
-            for (QuicklistNode node : PrefixReader.readQuicklistNodes(record.toByteArray(), type, nodes)) {
-                if (node.container() == 2) {
+            for (RdbPrefixReader.QuicklistNode node : RdbPrefixReader.readQuicklistNodes(record.toByteArray(), type,
+                    nodes)) {
+                if (node.container() == RdbPrefixReader.QuicklistNode.PLAIN) {
                     sum++;
                     continue;
                 }
@@ -593,12 +653,12 @@ public final class RdbStreamParser {
 
     /** Reads one string into {@code record} without keeping a materialized copy of the payload. */
     private void transferString(OutputStream record) throws IOException {
-        Length length = readLengthValue(record);
-        if (!length.encoded) {
-            transferBytes(length.value, record);
+        RdbPrefixReader.Length length = readLengthValue(record);
+        if (!length.encoded()) {
+            transferBytes(length.value(), record);
             return;
         }
-        switch ((int) length.value) {
+        switch ((int) length.value()) {
             case 0 -> transferBytes(1, record);
             case 1 -> transferBytes(2, record);
             case 2 -> transferBytes(4, record);
@@ -607,7 +667,7 @@ public final class RdbStreamParser {
                 readLength(record); // uncompressed size — irrelevant without decompression
                 transferBytes(compressed, record);
             }
-            default -> throw new RespProtocolException("unknown encoded RDB string: " + length.value);
+            default -> throw new RespProtocolException("unknown encoded RDB string: " + length.value());
         }
     }
 
@@ -658,7 +718,7 @@ public final class RdbStreamParser {
         };
     }
 
-    private static byte[] scoreText(long bits) {
+    static byte[] scoreText(long bits) {
         double d = Double.longBitsToDouble(bits);
         if (Double.isNaN(d))
             return SCORE_NAN.clone();
@@ -779,15 +839,15 @@ public final class RdbStreamParser {
     }
 
     private byte[] readString(OutputStream record) throws IOException {
-        Length length = readLengthValue(record);
-        if (!length.encoded)
-            return readExact(Math.toIntExact(length.value), record);
-        return switch ((int) length.value) {
+        RdbPrefixReader.Length length = readLengthValue(record);
+        if (!length.encoded())
+            return readExact(Math.toIntExact(length.value()), record);
+        return switch ((int) length.value()) {
             case 0 -> integerBytes((byte) readUnsigned(record));
             case 1 -> integerBytes((short) readLittleEndianShort(record));
             case 2 -> integerBytes(readLittleEndianInt(record));
             case 3 -> readLzf(record);
-            default -> throw new RespProtocolException("unknown encoded RDB string: " + length.value);
+            default -> throw new RespProtocolException("unknown encoded RDB string: " + length.value());
         };
     }
     private byte[] readLzf(OutputStream record) throws IOException {
@@ -800,25 +860,25 @@ public final class RdbStreamParser {
     }
 
     private long readLength(OutputStream record) throws IOException {
-        Length length = readLengthValue(record);
-        if (length.encoded)
+        RdbPrefixReader.Length length = readLengthValue(record);
+        if (length.encoded())
             throw new RespProtocolException("encoded value used where plain RDB length was expected");
-        return length.value;
+        return length.value();
     }
-    private Length readLengthValue(OutputStream record) throws IOException {
+    private RdbPrefixReader.Length readLengthValue(OutputStream record) throws IOException {
         int first = readUnsigned(record), kind = (first & 0xc0) >>> 6;
         return switch (kind) {
-            case 0 -> new Length(first & 0x3f, false);
-            case 1 -> new Length(((first & 0x3f) << 8) | readUnsigned(record), false);
+            case 0 -> new RdbPrefixReader.Length(first & 0x3f, false);
+            case 1 -> new RdbPrefixReader.Length(((first & 0x3f) << 8) | readUnsigned(record), false);
             case 2 -> {
                 int selector = first & 0x3f;
                 if (selector == 0)
-                    yield new Length(readBigEndianInt(record) & 0xffffffffL, false);
+                    yield new RdbPrefixReader.Length(readBigEndianInt(record) & 0xffffffffL, false);
                 if (selector == 1)
-                    yield new Length(readBigEndianLong(record), false);
+                    yield new RdbPrefixReader.Length(readBigEndianLong(record), false);
                 throw new RespProtocolException("invalid RDB length selector: " + selector);
             }
-            case 3 -> new Length(first & 0x3f, true);
+            case 3 -> new RdbPrefixReader.Length(first & 0x3f, true);
             default -> throw new IllegalStateException();
         };
     }
@@ -829,11 +889,13 @@ public final class RdbStreamParser {
             return;
         readExact(length, record);
     }
+
+    /** {@code [value][RDB version, 2 bytes little-endian][CRC64 of both, 8 bytes little-endian]}. */
     private byte[] toDumpPayload(byte[] object) {
         ByteArrayOutputStream out = new ByteArrayOutputStream(object.length + 10);
         out.writeBytes(object);
-        out.write(rdbVersion & 0xff);
-        out.write((rdbVersion >>> 8) & 0xff);
+        out.write(payloadVersion & 0xff);
+        out.write((payloadVersion >>> 8) & 0xff);
         byte[] withoutCrc = out.toByteArray();
         long crc = RedisCrc64.calculate(withoutCrc);
         for (int i = 0; i < 8; i++)
@@ -908,19 +970,17 @@ public final class RdbStreamParser {
             value = (value << 8) | (x & 255L);
         return value;
     }
+    @FunctionalInterface
+    private interface IoAction {
+        void run() throws IOException;
+    }
+
     private void repeat(long count, IoAction action) throws IOException {
         if (count < 0 || count > Integer.MAX_VALUE)
             throw new RespProtocolException("unsafe RDB element count: " + count);
         for (long i = 0; i < count; i++)
             action.run();
     }
-    private record Length(long value, boolean encoded) {
-    }
-    @FunctionalInterface
-    private interface IoAction {
-        void run() throws IOException;
-    }
-
     /**
      * ByteArrayOutputStream that stops retaining bytes once the hard cap is exceeded, letting the
      * structural traversal continue (CRC and position still advance) so the remainder of an
@@ -959,166 +1019,6 @@ public final class RdbStreamParser {
             buf.write(b, off, len);
             if (buf.size() > cap)
                 overflow = true;
-        }
-    }
-
-    private record QuicklistNode(int container, byte[] blob) {
-    }
-
-    /**
-     * Re-parses the bytes recorded before a threshold crossing to recover the elements/nodes they
-     * contain. Working from the recorded copy (instead of buffering parsed elements from the start)
-     * keeps the not-crossed common path allocation-free; failures here mean either a corrupt stream
-     * or a decoder bug and fall back to RESTORE.
-     */
-    private static final class PrefixReader {
-        private final byte[] buf;
-        private int pos;
-
-        private PrefixReader(byte[] buf) {
-            this.buf = buf;
-        }
-
-        static List<RdbEvent.KeyElement> readElements(byte[] prefix, int type, long expectedElements) {
-            PrefixReader r = new PrefixReader(prefix);
-            if (r.readUnsignedByte() != type)
-                throw corrupt("prefix type mismatch");
-            long count = r.readLength();
-            if (count < expectedElements)
-                throw corrupt("prefix element count smaller than recorded");
-            int arity = arityOf(type);
-            List<RdbEvent.KeyElement> out = new ArrayList<>(Math.toIntExact(expectedElements));
-            for (long i = 0; i < expectedElements; i++) {
-                byte[] member = r.readString();
-                byte[] value = arity == 2 ? r.readString() : null;
-                byte[] score = null;
-                if (type == TYPE_ZSET)
-                    score = r.readLegacyDoubleText();
-                else if (type == TYPE_ZSET_2)
-                    score = scoreText(r.readLittleEndianLong());
-                out.add(new RdbEvent.KeyElement(member, value, score));
-            }
-            return out;
-        }
-
-        static List<QuicklistNode> readQuicklistNodes(byte[] prefix, int type, long expectedNodes) {
-            PrefixReader r = new PrefixReader(prefix);
-            if (r.readUnsignedByte() != type)
-                throw corrupt("prefix type mismatch");
-            long count = r.readLength();
-            if (count < expectedNodes)
-                throw corrupt("prefix node count smaller than recorded");
-            List<QuicklistNode> out = new ArrayList<>(Math.toIntExact(expectedNodes));
-            for (long i = 0; i < expectedNodes; i++) {
-                int container = type == TYPE_LIST_QUICKLIST_2 ? (int) r.readLength() : 1;
-                if (container != 1 && container != 2)
-                    throw corrupt("invalid quicklist node container: " + container);
-                out.add(new QuicklistNode(container, r.readString()));
-            }
-            return out;
-        }
-
-        private int readUnsignedByte() {
-            if (pos >= buf.length)
-                throw corrupt("prefix underrun");
-            return buf[pos++] & 255;
-        }
-
-        private long readLength() {
-            Length length = readLengthValue();
-            if (length.encoded)
-                throw corrupt("encoded length where plain length expected");
-            return length.value;
-        }
-
-        private Length readLengthValue() {
-            int first = readUnsignedByte(), kind = (first & 0xc0) >>> 6;
-            return switch (kind) {
-                case 0 -> new Length(first & 0x3f, false);
-                case 1 -> new Length(((first & 0x3f) << 8) | readUnsignedByte(), false);
-                case 2 -> {
-                    int selector = first & 0x3f;
-                    if (selector == 0)
-                        yield new Length(readBigEndianInt() & 0xffffffffL, false);
-                    if (selector == 1)
-                        yield new Length(readBigEndianLong(), false);
-                    throw corrupt("invalid RDB length selector: " + selector);
-                }
-                case 3 -> new Length(first & 0x3f, true);
-                default -> throw new IllegalStateException();
-            };
-        }
-
-        private byte[] readString() {
-            Length length = readLengthValue();
-            if (!length.encoded)
-                return slice(Math.toIntExact(length.value));
-            return switch ((int) length.value) {
-                case 0 -> integerBytes((byte) readUnsignedByte());
-                case 1 -> integerBytes((short) readLittleEndian(2));
-                case 2 -> integerBytes((int) readLittleEndian(4));
-                case 3 -> {
-                    long compressed = readLength(), uncompressed = readLength();
-                    yield Lzf.decompress(slice(Math.toIntExact(compressed)), Math.toIntExact(uncompressed));
-                }
-                default -> throw corrupt("unknown encoded RDB string: " + length.value);
-            };
-        }
-
-        private byte[] readLegacyDoubleText() {
-            int len = readUnsignedByte();
-            return switch (len) {
-                case 253 -> SCORE_NEG_INF.clone();
-                case 254 -> SCORE_POS_INF.clone();
-                case 255 -> SCORE_NAN.clone();
-                default -> slice(len);
-            };
-        }
-
-        private byte[] slice(int len) {
-            if (len < 0 || pos + len > buf.length)
-                throw corrupt("string reaches past prefix end");
-            byte[] value = new byte[len];
-            System.arraycopy(buf, pos, value, 0, len);
-            pos += len;
-            return value;
-        }
-
-        private long readLittleEndian(int bytes) {
-            if (pos + bytes > buf.length)
-                throw corrupt("read reaches past prefix end");
-            long value = 0;
-            for (int i = bytes - 1; i >= 0; i--)
-                value = (value << 8) | (buf[pos + i] & 255L);
-            pos += bytes;
-            return value;
-        }
-
-        private long readLittleEndianLong() {
-            return readLittleEndian(8);
-        }
-
-        private int readBigEndianInt() {
-            if (pos + 4 > buf.length)
-                throw corrupt("read reaches past prefix end");
-            int value = ((buf[pos] & 255) << 24) | ((buf[pos + 1] & 255) << 16) | ((buf[pos + 2] & 255) << 8)
-                    | (buf[pos + 3] & 255);
-            pos += 4;
-            return value;
-        }
-
-        private long readBigEndianLong() {
-            if (pos + 8 > buf.length)
-                throw corrupt("read reaches past prefix end");
-            long value = 0;
-            for (int i = 0; i < 8; i++)
-                value = (value << 8) | (buf[pos + i] & 255L);
-            pos += 8;
-            return value;
-        }
-
-        private static RespProtocolException corrupt(String detail) {
-            return new RespProtocolException("corrupt recorded prefix: " + detail);
         }
     }
 

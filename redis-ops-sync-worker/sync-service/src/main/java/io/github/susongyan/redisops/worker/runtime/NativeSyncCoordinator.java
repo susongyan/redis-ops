@@ -4,6 +4,8 @@ import io.github.susongyan.redisops.sync.contract.SyncContractStatus;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncTask;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncPrecheckReport;
 import io.github.susongyan.redisops.worker.persistence.WorkerSyncStatePort;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
@@ -12,6 +14,7 @@ import java.util.List;
 
 @Component
 public class NativeSyncCoordinator {
+    private static final Logger log = LoggerFactory.getLogger(NativeSyncCoordinator.class);
     private final WorkerSyncStatePort service;
     private final SyncPrecheckExecutor prechecks;
     private final TargetResetter resetter;
@@ -150,7 +153,14 @@ public class NativeSyncCoordinator {
                         "TAKEOVER_STARTED; target fence published", "sync:" + instanceId);
             runners.resumePrepared(task.id());
         } catch (RuntimeException error) {
+            // The task stays as it is so the next scan can take it over again (ADR-040); the
+            // failed takeover is still logged and recorded as an event (ADR-041 §2).
             runners.abort(task.id(), error);
+            log.error("Sync task {} recovery failed in {}: {}", task.id(), task.status(),
+                    FailureDetail.describe(error), error);
+            service.appendEngineEvent(task.id(),
+                    FailureDetail.event("sync recovery failed (" + task.status() + "): ", error),
+                    "sync:" + instanceId);
             throw error;
         }
     }
@@ -199,8 +209,13 @@ public class NativeSyncCoordinator {
                                 + " result=" + (result.success() ? "SUCCESS" : "FAILED")
                                 + (result.error() == null ? "" : " error=" + result.error()),
                         "sync:" + instanceId);
-            if (resetResults.stream().anyMatch(result -> !result.success()))
-                throw new IllegalStateException("one or more target Redis nodes failed to flush");
+            List<TargetResetter.ResetResult> failed = resetResults.stream().filter(result -> !result.success())
+                    .toList();
+            if (!failed.isEmpty())
+                // Every endpoint with its reason, for the task's last_error (ADR-041 §2).
+                throw new IllegalStateException("one or more target Redis nodes failed to flush: "
+                        + failed.stream().map(result -> result.endpoint() + " db=" + result.database() + ": "
+                                + result.error()).collect(java.util.stream.Collectors.joining("; ")));
         } else {
             service.appendEngineEvent(taskId,
                     "TARGET_RESET_SKIPPED mode=PRESERVE; pre-existing target keys are kept and keys deleted on "
@@ -213,19 +228,34 @@ public class NativeSyncCoordinator {
         service.engineTransition(taskId, task.version(), status, task.lastRpoSeconds(), null, null, message,
                 "sync:" + instanceId);
     }
+    /** Fails the task with the cause chain in both records (ADR-041 §2): event and {@code last_error}. */
     private void failIfPossible(long taskId, RuntimeException error, String message) {
         WorkerSyncTask current = service.get(taskId);
-        if (current.status() != SyncContractStatus.FAILED
-                && service.canTransitionTo(taskId, SyncContractStatus.FAILED))
-            service.engineTransition(taskId, current.version(), SyncContractStatus.FAILED, null, null, safe(error),
-                    message, "sync:" + instanceId);
+        if (current.status() != SyncContractStatus.FAILED && current.status() != SyncContractStatus.BLOCKED)
+            // FAILED and BLOCKED mean the runner already recorded how it ended, with its phase.
+            if (service.canTransitionTo(taskId, SyncContractStatus.FAILED)) {
+                log.error("Sync task {} failed in {}: {}", taskId, current.status(),
+                        FailureDetail.describe(error), error);
+                service.engineTransition(taskId, current.version(), SyncContractStatus.FAILED, null, null,
+                        FailureDetail.lastError(current.status().name(), error),
+                        FailureDetail.event(message + " (" + current.status() + "): ", error),
+                        "sync:" + instanceId);
+            } else {
+                // Paused, cancelled or finished meanwhile: the failure cannot become the task's
+                // state, but it is logged and kept as an event (ADR-041 §2).
+                log.error("Sync task {} failed in {} and stays there: {}", taskId, current.status(),
+                        FailureDetail.describe(error), error);
+                service.appendEngineEvent(taskId,
+                        FailureDetail.event(message + " (" + current.status() + "): ", error),
+                        "sync:" + instanceId);
+            }
         // Purges only when the task did become FAILED; a task left recoverable keeps the keys its
         // takeover resumes from.
         janitor.purgeIfTerminal(taskId);
     }
+    /** The failure's cause chain, outer message first (ADR-041 §2). */
     private static String safe(Throwable error) {
-        String value = error.getMessage();
-        return value == null ? error.getClass().getSimpleName() : value.substring(0, Math.min(value.length(), 1000));
+        return FailureDetail.describe(error);
     }
 
     String instanceId() {

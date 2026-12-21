@@ -374,11 +374,9 @@ public class NativeSyncRunnerManager {
         }
     }
 
+    /** The failure's cause chain, outer message first (ADR-041 §2). */
     private static String safe(Throwable error) {
-        String value = error.getMessage();
-        if (value == null)
-            value = error.getClass().getSimpleName();
-        return value.substring(0, Math.min(value.length(), 1000));
+        return FailureDetail.describe(error);
     }
 
     private record ManagedRunner(long taskId, String owner, long leaseSeconds, SyncTaskRunner runner) {

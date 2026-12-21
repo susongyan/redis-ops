@@ -1,6 +1,11 @@
 package io.github.susongyan.redisops.worker.runtime;
 
 record RedisEndpoint(String host, int port) {
+    /** {@code host:port} for records; an endpoint carries no credential. */
+    String address() {
+        return host + ":" + port;
+    }
+
     static RedisEndpoint parse(String value) {
         if (value == null || value.isBlank())
             throw new IllegalArgumentException("Redis endpoint is empty");

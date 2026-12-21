@@ -426,22 +426,25 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             return;
         if (error instanceof TransientReplicationException transientSource)
             error = new SyncBlockedException("BLOCKED_SOURCE_TRANSIENT", transientSource.getMessage());
-        String safe = safe(error);
+        // The phase the failure happened in: every record of it names it (ADR-041 §2).
+        String failedIn = phase;
+        boolean blocked = error instanceof SyncBlockedException;
+        String detail = FailureDetail.lastError(failedIn, error);
         if (error instanceof TargetCommandSession.FencingException || error instanceof LeaseGuard.LeaseLostException) {
             // Another runtime owns the target now. This runner steps aside without touching the
             // task: the task's status belongs to the new owner, and a FAILED here would purge the
             // very fence and cursor it runs on.
             phase = "LEASE_LOST";
             leaseGuard.revoke();
-            lastFailure = channel.spec.channel() + " (" + channel.sourceEndpoint + "): " + safe;
-            log.warn("Cluster sync task {} channel {} lost the target fence or lease: {}", task.id(),
-                    channel.spec.channel(), safe);
+            lastFailure = channel.spec.channel() + " (" + channel.sourceEndpoint + "): " + detail;
+            log.warn("Cluster sync task {} channel {} lost the target fence or lease in {}: {}", task.id(),
+                    channel.spec.channel(), failedIn, detail);
             sync.updateRuntimeObservation(new WorkerRuntimeObservation(task.id(),
                     fence == null ? "" : fence.workerId(), "LEASE_LOST",
                     fence == null ? null : fence.generation(), fence == null ? null : fence.publishedAt(), null,
-                    safe));
+                    detail));
             sync.appendTaskEvent(task.id(), "sync:runner",
-                    "OLD_WORKER_REJECTED generation=" + generation + " reason=" + safe);
+                    "OLD_WORKER_REJECTED generation=" + generation + " reason=" + detail);
             cancelled.set(true);
             channel.abandon();
             for (Channel value : channels)
@@ -451,19 +454,21 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         }
         channel.fullProgress.failed();
         lastFailure = channel.spec.channel() + " (" + channel.sourceEndpoint + ", RDB "
-                + channel.fullRdbBytes + " bytes): " + safe;
-        log.error("Cluster sync task {} channel {} {} ({}); received offset {}, applied offset {}", task.id(),
-                channel.spec.channel(), error instanceof SyncBlockedException ? "blocked" : "failed", lastFailure,
+                + channel.fullRdbBytes + " bytes): " + detail;
+        log.error("Cluster sync task {} channel {} {} in {} ({}); received offset {}, applied offset {}",
+                task.id(), channel.spec.channel(), blocked ? "blocked" : "failed", failedIn, lastFailure,
                 channel.received.get(), channel.applied.get(), error);
-        if (error instanceof SyncBlockedException blocked) {
+        String outcome = "Cluster channel " + (blocked ? "blocked: " : "failed: ") + channel.spec.channel()
+                + " (" + failedIn + "): ";
+        if (blocked) {
             SyncCommandObservations.blocked();
             phase = "BLOCKED";
-            reporter.transition(task.id(), SyncContractStatus.BLOCKED, null, blocked.reason(), safe,
-                    "Cluster channel blocked: " + channel.spec.channel());
+            reporter.transition(task.id(), SyncContractStatus.BLOCKED, null,
+                    ((SyncBlockedException) error).reason(), detail, FailureDetail.event(outcome, error));
         } else {
             phase = "FAILED";
-            reporter.transition(task.id(), SyncContractStatus.FAILED, null, null, safe,
-                    "Cluster channel failed: " + channel.spec.channel());
+            reporter.transition(task.id(), SyncContractStatus.FAILED, null, null, detail,
+                    FailureDetail.event(outcome, error));
         }
         cancelled.set(true);
         // The runner stays managed until the task leaves BLOCKED/FAILED, so nothing of the failed
@@ -474,15 +479,13 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                 value.close();
         // Only a failed task is over: BLOCKED keeps its keys for resume/restart-full. After the
         // channels are closed no apply can write a cursor behind the purge.
-        if (!(error instanceof SyncBlockedException))
+        if (!blocked)
             reporter.purgeTargetIfTerminal(task.id());
     }
 
+    /** The failure's cause chain, outer message first (ADR-041 §2). */
     private static String safe(Throwable error) {
-        String value = error.getMessage();
-        if (value == null)
-            value = error.getClass().getSimpleName();
-        return value.substring(0, Math.min(1000, value.length()));
+        return FailureDetail.describe(error);
     }
 
     private static void closeQuietly(AutoCloseable closeable) {
@@ -667,7 +670,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                 // Unreachable after the retry: block and keep the keys (ADR-040 §2), so a resume
                 // continues from the cursor instead of a failed task's fresh full sync.
                 throw new SyncBlockedException("BLOCKED_TARGET_UNREACHABLE",
-                        "target Redis cannot be reached to publish the fence: " + safe(error));
+                        "the target cannot be reached to publish the fence", error);
             }
         }
 
@@ -774,6 +777,8 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                 SplitKeyRestoreWriter splitWriter, SplitOptions options) throws IOException {
             try {
                 RdbStreamParser parser = new RdbStreamParser(input);
+                // Asked for the target's version behind the RDB header, when the source is above
+                // RDB 9; payloads are then encoded for it (ADR-041 §1).
                 parser.parse(event -> {
                     try {
                         boolean accepted = applyRdbEvent(event, restores, functions, splitWriter);
@@ -781,7 +786,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                     } catch (IOException error) {
                         throw new UncheckedIOException(error);
                     }
-                }, options);
+                }, options, new TargetEncodingResolver(targetProfile, endpoints, task.id(), spec.channel()));
                 fullProgress.parsingComplete(parser.position());
                 if (options != null)
                     splitFallback.increment(parser.decodeFallbacks());

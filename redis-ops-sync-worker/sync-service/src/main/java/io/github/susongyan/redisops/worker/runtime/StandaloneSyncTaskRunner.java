@@ -476,8 +476,11 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                                 sync, meters)) {
                     try {
                         RdbStreamParser parser = new RdbStreamParser(input);
+                        // Asked for the target's version behind the RDB header, when the source is
+                        // above RDB 9; payloads are then encoded for it (ADR-041 §1).
                         parser.parse(event -> fullProgress.parsed(parser.position(),
-                                applyRdbEvent(event, restores, splitWriter)), options);
+                                applyRdbEvent(event, restores, splitWriter)), options,
+                                new TargetEncodingResolver(targetProfile, endpoints, originalTask.id(), CHANNEL));
                         fullProgress.parsingComplete(parser.position());
                         splitFallback.increment(parser.decodeFallbacks());
                         restores.awaitCompletion();
@@ -1154,10 +1157,16 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             return;
         if (error instanceof TransientReplicationException transientSource)
             error = new SyncBlockedException("BLOCKED_SOURCE_TRANSIENT", transientSource.getMessage());
+        // The phase the failure happened in: every record of it names it (ADR-041 §2).
+        String failedIn = phase;
+        boolean blocked = error instanceof SyncBlockedException;
         stoppedByFailure.set(true);
         if (fullProgress != null)
             fullProgress.failed();
-        lastFailure = safe(error);
+        lastFailure = FailureDetail.lastError(failedIn, error);
+        log.error("Sync task {} channel {} {} in {}: received offset {}, applied offset {}; {}",
+                originalTask.id(), CHANNEL, blocked ? "blocked" : "failed", failedIn, receivedOffset.get(),
+                appliedOffset.get(), lastFailure, error);
         if (error instanceof TargetCommandSession.FencingException
                 || error instanceof LeaseGuard.LeaseLostException) {
             phase = "LEASE_LOST";
@@ -1171,23 +1180,24 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             closeSource();
             return;
         }
-        if (error instanceof SyncBlockedException blocked) {
+        if (blocked) {
+            SyncBlockedException reason = (SyncBlockedException) error;
             SyncCommandObservations.blocked();
             phase = "BLOCKED";
             sync.updateRuntimeObservation(new WorkerRuntimeObservation(originalTask.id(), targetFence.workerId(),
-                    "BLOCKED", targetFence.generation(), targetFence.publishedAt(), blocked.reason(), safe(error)));
+                    "BLOCKED", targetFence.generation(), targetFence.publishedAt(), reason.reason(), safe(error)));
             sync.appendTaskEvent(originalTask.id(), "sync:" + targetFence.workerId(),
-                    ("BLOCKED_REQUIRES_FULL_RESYNC".equals(blocked.reason()) ? "FULL_RESYNC_REQUIRED" : "BLOCKED")
-                            + " generation=" + generation + " reason=" + blocked.reason());
-            reporter.transition(originalTask.id(), SyncContractStatus.BLOCKED, null, blocked.reason(),
-                    safe(error), "sync runner blocked");
+                    ("BLOCKED_REQUIRES_FULL_RESYNC".equals(reason.reason()) ? "FULL_RESYNC_REQUIRED" : "BLOCKED")
+                            + " generation=" + generation + " reason=" + reason.reason());
+            reporter.transition(originalTask.id(), SyncContractStatus.BLOCKED, null, reason.reason(),
+                    lastFailure, FailureDetail.event("sync runner blocked (" + failedIn + "): ", error));
             // BLOCKED keeps its keys for resume/restart-full.
             closeSource();
             return;
         }
         phase = "FAILED";
-        reporter.transition(originalTask.id(), SyncContractStatus.FAILED, null, null, safe(error),
-                "sync runner failed");
+        reporter.transition(originalTask.id(), SyncContractStatus.FAILED, null, null, lastFailure,
+                FailureDetail.event("sync runner failed (" + failedIn + "): ", error));
         closeSource();
         // The source is closed so no new batch starts; give an apply still in flight a moment to
         // land its checkpoint before the purge, so it cannot write one behind the purge.
@@ -1237,7 +1247,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             phase = recovery ? "TAKEOVER_CLAIMED" : "PREPARED";
         } catch (IOException error) {
             throw fencePublicationFailed(new SyncBlockedException("BLOCKED_TARGET_UNREACHABLE",
-                    "target Redis cannot be reached to publish the fence: " + safe(error)));
+                    "the target cannot be reached to publish the fence", error));
         } catch (RedisErrorException refused) {
             // Permanent class (ADR-040 §6 table): nothing to wait for, the task fails as before.
             throw fencePublicationFailed(refused);
@@ -1284,11 +1294,9 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                 event + " generation=" + targetFence.generation() + " runtime=" + targetFence.runtimeId());
     }
 
+    /** The failure's cause chain, outer message first (ADR-041 §2). */
     private static String safe(Throwable error) {
-        String value = error.getMessage();
-        if (value == null)
-            value = error.getClass().getSimpleName();
-        return value.substring(0, Math.min(1000, value.length()));
+        return FailureDetail.describe(error);
     }
 
     private static void closeQuietly(AutoCloseable resource) {

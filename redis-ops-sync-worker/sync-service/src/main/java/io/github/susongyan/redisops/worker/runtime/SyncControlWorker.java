@@ -73,10 +73,8 @@ public class SyncControlWorker {
             jobs.retryOrFail(job.id(), lease, safe(error));
         }
     }
+    /** The failure's cause chain, outer message first, for the job row (ADR-041 §2). */
     private static String safe(Throwable error) {
-        String x = error.getMessage();
-        if (x == null)
-            x = error.getClass().getSimpleName();
-        return x.substring(0, Math.min(x.length(), 1000));
+        return FailureDetail.describe(error);
     }
 }

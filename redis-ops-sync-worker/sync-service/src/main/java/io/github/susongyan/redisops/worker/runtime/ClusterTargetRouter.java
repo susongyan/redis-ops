@@ -10,6 +10,8 @@ import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.LockSupport;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Target-side protocol of one Cluster channel under the two-key layout (ADR-040). The fence and
@@ -22,6 +24,8 @@ import java.util.concurrent.locks.LockSupport;
 // Non-final so unit tests can substitute the restore path with a Mockito subclass mock
 // (the project pins mock-maker-subclass).
 class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect {
+    private static final Logger log = LoggerFactory.getLogger(ClusterTargetRouter.class);
+
     private final WorkerRedisConnectionProfile profile;
     private final RedisDataEndpointResolver endpoints;
     private final long taskId;
@@ -94,7 +98,8 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
      * transient cluster-wide state (a CLUSTERDOWN failover window, LOADING after a restart) is
      * retried with backoff instead of failing the full sync — RESTORE is idempotent under
      * REPLACE and the lease guard still bounds this writer. Other errors keep a single
-     * topology-refresh retry.
+     * topology-refresh retry; a refusal of the permanent class — a payload the target cannot load —
+     * keeps none (ADR-041 §2). Every failed send is logged by the node that answered it.
      */
     void restore(List<TargetCommandSession.RestoreRequest> requests, LeaseGuard leaseGuard) throws IOException {
         if (requests.isEmpty())
@@ -104,8 +109,18 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
                 restoreGrouped(requests, leaseGuard);
                 return;
             } catch (IOException | RespProtocolException error) {
+                // A payload the target cannot load is refused by whichever node owns the slot
+                // (ADR-041 §2): no refresh and no second send of the same bytes.
+                if (error instanceof FullRestoreRejectedException rejected
+                        && rejected.errorClass() == TargetErrorClass.PERMANENT)
+                    throw rejected;
                 // Topology may have moved slots between nodes: re-group against the fresh mapping.
-                refreshTopology();
+                try {
+                    refreshTopology();
+                } catch (IOException refreshFailure) {
+                    refreshFailure.addSuppressed(error);
+                    throw refreshFailure;
+                }
                 boolean transientClusterState = error instanceof RespProtocolException protocol
                         && isTransientClusterState(protocol.getMessage());
                 int maxAttempts = transientClusterState ? 5 : 2;
@@ -363,6 +378,9 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
             try {
                 node().restoreNodeBatch(requests, leaseGuard);
             } catch (IOException | RespProtocolException error) {
+                log.warn("Cluster full restore task {} channel {}: node batch of {} on {} failed: {}{}",
+                        taskId, channel, requests.size(), address(), FailureDetail.describe(error),
+                        FailureDetail.keyLabel(requests.get(0).key()));
                 reconnect();
                 throw error;
             }

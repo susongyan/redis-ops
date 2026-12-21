@@ -1,6 +1,9 @@
 package io.github.susongyan.redisops.worker.runtime;
 
 import io.github.susongyan.redisops.worker.protocol.RespProtocolException;
+import io.github.susongyan.redisops.worker.protocol.TargetErrorClass;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.time.Duration;
@@ -11,7 +14,12 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 final class FullRestorePool implements AutoCloseable {
+    private static final Logger log = LoggerFactory.getLogger(FullRestorePool.class);
     private static final RestoreItem STOP = new RestoreItem(null, 0);
+    /** Sends of one batch before it fails; each on a session of its own. */
+    private static final int ATTEMPTS = 3;
+    /** Room for one attempt's reason inside the failure of a batch. */
+    private static final int ATTEMPT_LENGTH = 280;
 
     private final WorkerRedisConnectionProfile profile;
     private final RedisDataEndpointResolver endpoints;
@@ -186,9 +194,17 @@ final class FullRestorePool implements AutoCloseable {
         }
     }
 
+    /**
+     * Sends one batch inside a fenced transaction, up to {@link #ATTEMPTS} times on a fresh session
+     * each (ADR-041 §2). Every failed attempt is logged with its endpoint and reason. A refusal of
+     * the permanent class — a payload the target cannot load — is answered the same way by every
+     * retry and fails at once; a transient one and an unreachable target are retried, and a batch
+     * that never lands fails naming every attempt.
+     */
     private void restoreBatch(List<TargetCommandSession.RestoreRequest> batch, int lane) throws IOException {
+        List<String> attempts = new ArrayList<>(ATTEMPTS);
         Exception last = null;
-        for (int attempt = 0; attempt < 3; attempt++) {
+        for (int attempt = 1; attempt <= ATTEMPTS; attempt++) {
             leaseGuard.assertValid();
             RedisEndpoint endpoint = endpoints.resolvePrimary(profile);
             try (TargetCommandSession session = new TargetCommandSession(profile, endpoint, database,
@@ -200,10 +216,22 @@ final class FullRestorePool implements AutoCloseable {
                 // it verbatim instead of masking it as "master unavailable" after three attempts.
                 if (isTargetOOM(error))
                     throw error;
+                log.warn("Full restore task {} channel {} lane {}: attempt {} of {} on {} to apply a "
+                        + "batch of {} values failed: {}{}", taskId, channel, lane, attempt, ATTEMPTS,
+                        endpoint.address(), batch.size(), FailureDetail.describe(error),
+                        FailureDetail.keyLabel(batch.get(0).key()));
+                if (error instanceof FullRestoreRejectedException rejected
+                        && rejected.errorClass() == TargetErrorClass.PERMANENT)
+                    throw rejected;
+                attempts.add("attempt " + attempt + " on " + endpoint.address() + ": "
+                        + FailureDetail.describe(error, ATTEMPT_LENGTH));
                 last = error;
             }
         }
-        throw new IOException("target master remained unavailable during full restore", last);
+        // Every attempt with its endpoint and reason; the last error rides along as the cause.
+        throw new IOException("the target did not accept a batch of " + batch.size() + " values in "
+                + ATTEMPTS + " attempts (" + String.join("; ", attempts) + ")"
+                + FailureDetail.keyLabel(batch.get(0).key()), last);
     }
 
     /** Redis replies {@code OOM command not allowed...} when the maxmemory policy rejects a write. */

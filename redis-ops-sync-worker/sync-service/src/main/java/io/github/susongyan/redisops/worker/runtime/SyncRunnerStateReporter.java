@@ -3,10 +3,13 @@ package io.github.susongyan.redisops.worker.runtime;
 import io.github.susongyan.redisops.sync.contract.SyncContractStatus;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncTask;
 import io.github.susongyan.redisops.worker.persistence.WorkerSyncStatePort;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 @Component
 public class SyncRunnerStateReporter {
+    private static final Logger log = LoggerFactory.getLogger(SyncRunnerStateReporter.class);
     private final WorkerSyncStatePort service;
     private final SyncReservedKeyJanitor janitor;
 
@@ -18,8 +21,17 @@ public class SyncRunnerStateReporter {
     public void transition(long taskId, SyncContractStatus target, Long rpo, String blockedReason, String error,
             String message) {
         WorkerSyncTask task = service.get(taskId);
-        if (task.status() == target || !service.canTransitionTo(taskId, target))
+        if (task.status() == target || !service.canTransitionTo(taskId, target)) {
+            // A failure that cannot become the task's state — it was paused, cancelled, finished
+            // or failed meanwhile — is still recorded, as an event alone (ADR-041 §2): the
+            // status belongs to whoever set it, the reason belongs to the task's history.
+            if (error != null) {
+                log.warn("Sync task {} stays {}: a move to {} is not allowed, the failure is kept as an event "
+                        + "alone: {}", taskId, task.status(), target, message);
+                service.appendEngineEvent(taskId, message, "sync:runner");
+            }
             return;
+        }
         service.engineTransition(taskId, task.version(), target, rpo, blockedReason, safe(error), message,
                 "sync:runner");
     }

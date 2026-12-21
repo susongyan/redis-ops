@@ -32,8 +32,11 @@ class NativeSyncCoordinatorTest {
         // The purge follows the FAILED transition, never the runner's own failure: the keys go
         // only once the control tables agree the task is over.
         InOrder order = inOrder(service, janitor);
+        // Both records carry the phase the failure happened in, then the cause chain (ADR-041 §2).
         order.verify(service).engineTransition(eq(1L), eq(1L), eq(SyncContractStatus.FAILED), isNull(), isNull(),
-                eq("prepare failed"), anyString(), anyString());
+                eq("INCR_SYNCING: IllegalStateException: prepare failed"),
+                eq("sync runner failed (INCR_SYNCING): IllegalStateException: prepare failed"),
+                anyString());
         order.verify(janitor).purgeIfTerminal(1);
     }
 
@@ -125,6 +128,37 @@ class NativeSyncCoordinatorTest {
         verify(janitor, never()).purgeIfTerminal(anyLong());
         verify(service, never()).engineTransition(anyLong(), anyLong(), any(), any(), any(), any(),
                 anyString(), anyString());
+        // The failed takeover is still in the task's history, with the status it happened in
+        // (ADR-041 §2).
+        verify(service).appendEngineEvent(eq(1L),
+                eq("sync recovery failed (INCR_SYNCING): IllegalStateException: resume rejected"),
+                eq("sync:" + coordinator.instanceId()));
+    }
+
+    @Test
+    void aFailureOfATaskThatWasPausedMeanwhileIsKeptAsAnEventAlone() {
+        WorkerSyncStatePort service = mock(WorkerSyncStatePort.class);
+        NativeSyncRunnerManager runners = mock(NativeSyncRunnerManager.class);
+        SyncReservedKeyJanitor janitor = mock(SyncReservedKeyJanitor.class);
+        // The platform paused the task while its last offset was draining; PAUSED cannot fail.
+        when(service.get(1)).thenReturn(task(SyncContractStatus.PAUSED, 6), task(SyncContractStatus.PAUSED, 6));
+        when(service.canTransitionTo(1, SyncContractStatus.FAILED)).thenReturn(false);
+        doThrow(new IllegalStateException("cannot finish Cluster channel master-1-6379",
+                new java.net.ConnectException("Connection refused"))).when(runners).finish(1);
+        var coordinator = new NativeSyncCoordinator(service, mock(SyncPrecheckExecutor.class),
+                mock(TargetResetter.class), runners, janitor, "test", 30);
+
+        assertThrows(IllegalStateException.class, () -> coordinator.finish(1));
+
+        verify(runners).abort(eq(1L), any());
+        verify(service, never()).engineTransition(anyLong(), anyLong(), any(), any(), any(), any(),
+                anyString(), anyString());
+        verify(service).appendEngineEvent(eq(1L), eq("final offset drain failed (PAUSED): "
+                + "IllegalStateException: cannot finish Cluster channel master-1-6379"
+                + " <- ConnectException: Connection refused"),
+                eq("sync:" + coordinator.instanceId()));
+        // A paused task keeps its keys; the purge is asked, and refuses on its own.
+        verify(janitor).purgeIfTerminal(1);
     }
 
     @Test
@@ -200,7 +234,8 @@ class NativeSyncCoordinatorTest {
         verifyNoInteractions(resetter);
         verify(runners).abort(eq(1L), any());
         verify(service).engineTransition(eq(1L), eq(0L), eq(SyncContractStatus.FAILED), isNull(), isNull(),
-                eq("not ready"), anyString(), anyString());
+                eq("STARTING: IllegalStateException: not ready"),
+                eq("sync runner failed (STARTING): IllegalStateException: not ready"), anyString());
     }
 
     @Test
@@ -480,8 +515,13 @@ class NativeSyncCoordinatorTest {
         verify(service).appendEngineEvent(eq(1L), contains("TARGET_FLUSH"), anyString());
         verify(runners, never()).start(anyLong());
         verify(runners).abort(eq(1L), any());
+        // last_error names the endpoint that failed to flush and why (ADR-041 §2).
         verify(service).engineTransition(eq(1L), eq(0L), eq(SyncContractStatus.FAILED), isNull(), isNull(),
-                contains("failed to flush"), anyString(), anyString());
+                eq("RESUMING: IllegalStateException: one or more target Redis nodes failed to flush: target-a:6379 "
+                        + "db=0: timeout"),
+                eq("sync runner failed (RESUMING): IllegalStateException: one or more target Redis nodes failed to "
+                        + "flush: target-a:6379 db=0: timeout"),
+                anyString());
     }
 
     @Test
@@ -502,7 +542,8 @@ class NativeSyncCoordinatorTest {
         verifyNoInteractions(resetter);
         verify(runners, never()).start(anyLong());
         verify(service).engineTransition(eq(1L), eq(0L), eq(SyncContractStatus.FAILED), isNull(), isNull(),
-                eq("not ready"), anyString(), anyString());
+                eq("RESUMING: IllegalStateException: not ready"),
+                eq("sync runner failed (RESUMING): IllegalStateException: not ready"), anyString());
     }
 
     private static WorkerSyncRuntime previousRuntime(String phase) {
