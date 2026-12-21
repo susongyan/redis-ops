@@ -62,6 +62,28 @@ public class AlertService {
         return Optional.empty();
     }
     /**
+     * Multi-instance-safe variant of {@link #trigger}: evaluates enabled rules matching both type and
+     * threshold, then atomically opens a new alert or re-opens a RESOLVED one via
+     * {@code uk_alert_event_dedup}. Notifications are enqueued only by the instance that won the
+     * transition, so concurrent pollers across platform instances never spam duplicate deliveries.
+     */
+    @Transactional
+    public Optional<AlertEvent> triggerIfUnresolved(String type, String resourceType, String resourceId, Double value,
+            String evidence) {
+        for (AlertRule r : alerts.rules())
+            if (r.enabled() && r.ruleType().equals(type) && matches(r.thresholdValue(), value)) {
+                Optional<AlertEvent> opened = alerts.openIfUnresolved(r.id(), resourceType, resourceId,
+                        r.severity(), r.name(), json(value, evidence));
+                opened.ifPresent(event -> {
+                    if (r.channelId() != null
+                            && (event.silenceUntil() == null || !event.silenceUntil().isAfter(Instant.now())))
+                        deliveries.enqueue(r.channelId(), event.id());
+                });
+                return opened;
+            }
+        return Optional.empty();
+    }
+    /**
      * True when an OPEN or ACKNOWLEDGED event already exists for the first enabled rule of this type
      * — callers that re-detect the same condition every poll use it to avoid duplicate notifications.
      * Resolved events deliberately do not count: a fresh trigger after resolution re-opens the event.
@@ -101,6 +123,20 @@ public class AlertService {
         return "{\"value\":" + (v == null ? "null" : v) + ",\"evidence\":\"" + escape(e) + "\"}";
     }
     private static String escape(String v) {
-        return v == null ? "" : v.replace("\\", "\\\\").replace("\"", "\\\"");
+        if (v == null)
+            return "";
+        StringBuilder out = new StringBuilder(v.length());
+        for (int i = 0; i < v.length(); i++) {
+            char c = v.charAt(i);
+            switch (c) {
+                case '\\' -> out.append("\\\\");
+                case '"' -> out.append("\\\"");
+                case '\n' -> out.append("\\n");
+                case '\r' -> out.append("\\r");
+                case '\t' -> out.append("\\t");
+                default -> out.append(c < 0x20 ? ' ' : c);
+            }
+        }
+        return out.toString();
     }
 }

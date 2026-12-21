@@ -2,6 +2,9 @@ package io.github.susongyan.redisops.platform.infrastructure.persistence;
 
 import io.github.susongyan.redisops.platform.domain.sync.*;
 import org.springframework.stereotype.Repository;
+import org.springframework.transaction.annotation.Propagation;
+import org.springframework.transaction.annotation.Transactional;
+import java.time.Instant;
 import java.util.*;
 
 @Repository
@@ -57,6 +60,26 @@ public class MyBatisSyncRepository implements SyncRepository {
     }
     public List<SyncTaskEvent> findSplitSkips(long taskId, int limit) {
         return mapper.findSplitSkips(taskId, limit);
+    }
+    @Override
+    public List<SyncIntermediateTask> findIntermediateTasksWithEntryTime() {
+        return mapper.findIntermediateTasksWithEntryTime();
+    }
+    @Override
+    public boolean existsStuckEventSince(long taskId, Instant enteredAt, long cooldownSeconds) {
+        return mapper.existsStuckEventSince(taskId, enteredAt, cooldownSeconds);
+    }
+    @Override
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public StuckEventAppendResult appendStuckEventIfStillInStatus(long taskId, SyncTaskStatus expectedStatus,
+            Instant enteredAt, long cooldownSeconds, String operator, String message) {
+        SyncTaskStatus current = mapper.lockTaskStatus(taskId);
+        if (current != expectedStatus)
+            return StuckEventAppendResult.STATUS_CHANGED;
+        if (mapper.existsStuckEventSince(taskId, enteredAt, cooldownSeconds))
+            return StuckEventAppendResult.COOLDOWN_ACTIVE;
+        event(taskId, expectedStatus, expectedStatus, operator, message);
+        return StuckEventAppendResult.APPENDED;
     }
     public long countActiveTasks(long id) {
         return mapper.countActiveTasks(id);

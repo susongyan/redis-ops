@@ -16,6 +16,10 @@ public interface AlertMapper {
     @Insert("INSERT INTO alert_event(rule_id,resource_type,resource_id,status,severity,title,evidence_json) VALUES(#{ruleId},#{resourceType},#{resourceId},'OPEN',#{severity},#{title},CAST(#{evidenceJson} AS JSON)) ON DUPLICATE KEY UPDATE status='OPEN',severity=VALUES(severity),title=VALUES(title),evidence_json=VALUES(evidence_json),last_seen_at=CURRENT_TIMESTAMP(3),resolved_at=NULL,version=version+1")
     @Options(useGeneratedKeys = true, keyProperty = "id")
     void upsert(EventRow r);
+    @Insert("INSERT IGNORE INTO alert_event(rule_id,resource_type,resource_id,status,severity,title,evidence_json) VALUES(#{ruleId},#{resourceType},#{resourceId},'OPEN',#{severity},#{title},CAST(#{evidenceJson} AS JSON))")
+    int insertIgnoreOpen(EventRow r);
+    @Update("UPDATE alert_event SET status='OPEN',severity=#{severity},title=#{title},evidence_json=CAST(#{evidenceJson} AS JSON),last_seen_at=CURRENT_TIMESTAMP(3),resolved_at=NULL,version=version+1 WHERE rule_id=#{ruleId} AND resource_type=#{resourceType} AND resource_id=#{resourceId} AND status='RESOLVED'")
+    int reopenIfResolved(EventRow r);
     @Select("SELECT id,rule_id ruleId,resource_type resourceType,resource_id resourceId,status,severity,title,CAST(evidence_json AS CHAR) evidenceJson,first_seen_at firstSeenAt,last_seen_at lastSeenAt,acknowledged_at acknowledgedAt,acknowledged_by acknowledgedBy,resolved_at resolvedAt,silence_until silenceUntil,version,CAST(acknowledged_by_snapshot AS CHAR) acknowledgedBySnapshot FROM alert_event WHERE rule_id=#{ruleId} AND resource_type=#{resourceType} AND resource_id=#{resourceId}")
     AlertEvent eventByKey(EventRow r);
     @Select("SELECT id,rule_id ruleId,resource_type resourceType,resource_id resourceId,status,severity,title,CAST(evidence_json AS CHAR) evidenceJson,first_seen_at firstSeenAt,last_seen_at lastSeenAt,acknowledged_at acknowledgedAt,acknowledged_by acknowledgedBy,resolved_at resolvedAt,silence_until silenceUntil,version,CAST(acknowledged_by_snapshot AS CHAR) acknowledgedBySnapshot FROM alert_event WHERE id=#{id}")

@@ -223,14 +223,22 @@ public class SyncService {
     }
 
     private void requireOnlineWorker(String instanceName) {
+        requireOnlineWorker(instanceName, false);
+    }
+
+    private void requireOnlineWorker(String instanceName, boolean inheritedFromPrecheck) {
         if (instanceName.length() > 128)
             throw new BusinessException("WORKER_UNAVAILABLE", "worker instance name is too long: " + instanceName);
         var worker = sync.findWorker(instanceName, workerHeartbeatStaleSeconds)
-                .orElseThrow(() -> new BusinessException("WORKER_UNAVAILABLE",
-                        "worker instance is not registered: " + instanceName));
+                .orElseThrow(() -> new BusinessException("WORKER_UNAVAILABLE", inheritedFromPrecheck
+                        ? "precheck assigned worker is not registered: " + instanceName
+                                + "; choose another online worker or set clearWorkerAssignment=true"
+                        : "worker instance is not registered: " + instanceName));
         if (!worker.online())
-            throw new BusinessException("WORKER_UNAVAILABLE",
-                    "worker instance heartbeat is stale: " + instanceName);
+            throw new BusinessException("WORKER_UNAVAILABLE", inheritedFromPrecheck
+                    ? "precheck assigned worker is offline (heartbeat stale): " + instanceName
+                            + "; choose another online worker or set clearWorkerAssignment=true"
+                    : "worker instance heartbeat is stale: " + instanceName);
     }
 
     public void appendEngineEvent(long id, String message, String engine) {
@@ -277,6 +285,14 @@ public class SyncService {
     @Transactional
     public SyncTask requestStart(long id, long version, boolean writeFenced, String writeFenceNote,
             String resetMode, boolean allowTargetFlush, String workerInstance, String operator, String requestKey) {
+        return requestStart(id, version, writeFenced, writeFenceNote, resetMode, allowTargetFlush, workerInstance,
+                false, operator, requestKey);
+    }
+
+    @Transactional
+    public SyncTask requestStart(long id, long version, boolean writeFenced, String writeFenceNote,
+            String resetMode, boolean allowTargetFlush, String workerInstance, boolean clearWorkerAssignment,
+            String operator, String requestKey) {
         var old = get(id);
         if (old.status() != SyncTaskStatus.READY)
             throw invalid("task must be READY");
@@ -289,17 +305,33 @@ public class SyncService {
         boolean flush = SyncTask.RESET_MODE_FLUSH.equals(mode);
         if (flush && !allowTargetFlush)
             throw invalid("FLUSH reset mode requires allowTargetFlush=true");
-        // null keeps the assignment chosen at precheck time; an explicit value re-assigns (validated).
+        // 契约 3: workerInstance=null keeps the assignment chosen at precheck time; clearing requires
+        // explicit clearWorkerAssignment=true. Whenever an assignment remains effective (explicit or
+        // inherited), verify that worker is currently online so start fails fast instead of waiting 60s.
         String worker = normalizeWorker(workerInstance);
-        if (worker != null)
-            requireOnlineWorker(worker);
-        String assigned = worker != null ? worker : old.assignedWorker();
+        if (clearWorkerAssignment && worker != null)
+            throw invalid("cannot specify both workerInstance and clearWorkerAssignment");
+        String previousAssigned = normalizeWorker(old.assignedWorker());
+        String assigned = clearWorkerAssignment ? null : (worker != null ? worker : previousAssigned);
+        if (assigned != null)
+            requireOnlineWorker(assigned, !clearWorkerAssignment && worker == null);
         String epoch = UUID.randomUUID().toString();
         var updated = replace(old, SyncTaskStatus.STARTING, SyncAction.START.name(), writeFenced, writeFenceNote,
                 null, epoch, null).withResetMode(mode).withAssignedWorker(assigned);
-        update(updated, version, operator, flush
+        String baseMessage = flush
                 ? "full sync start confirmed; target reset authorized"
-                : "full sync start confirmed; target data preserved");
+                : "full sync start confirmed; target data preserved";
+        String eventMessage;
+        if (clearWorkerAssignment && previousAssigned != null) {
+            eventMessage = baseMessage + "; cleared previous assigned worker " + previousAssigned
+                    + " (precheck ran on " + previousAssigned + ")";
+        } else if (previousAssigned != null && assigned != null && !previousAssigned.equals(assigned)) {
+            eventMessage = baseMessage + "; reassigned worker from " + previousAssigned + " to " + assigned
+                    + " (precheck ran on " + previousAssigned + ")";
+        } else {
+            eventMessage = baseMessage;
+        }
+        update(updated, version, operator, eventMessage);
         enqueue(SyncAction.START, id, requestKey,
                 Map.of("taskId", id, "resetMode", mode, "allowTargetFlush", flush, "fullSyncEpoch", epoch));
         audit(operator, "SYNC_START_REQUEST", "SYNC_TASK", id);

@@ -33,6 +33,20 @@ public class MyBatisAlertRepository implements AlertRepository {
         return m.updateRule(r) == 1;
     }
     public AlertEvent upsertOpen(long rid, String rt, String id, AlertSeverity s, String title, String json) {
+        AlertMapper.EventRow x = eventRow(rid, rt, id, s, title, json);
+        m.upsert(x);
+        return m.eventByKey(x);
+    }
+    @Override
+    public Optional<AlertEvent> openIfUnresolved(long rid, String rt, String id, AlertSeverity s, String title,
+            String json) {
+        AlertMapper.EventRow x = eventRow(rid, rt, id, s, title, json);
+        if (m.insertIgnoreOpen(x) == 1 || m.reopenIfResolved(x) == 1)
+            return Optional.ofNullable(m.eventByKey(x));
+        return Optional.empty();
+    }
+    private static AlertMapper.EventRow eventRow(long rid, String rt, String id, AlertSeverity s, String title,
+            String json) {
         AlertMapper.EventRow x = new AlertMapper.EventRow();
         x.ruleId = rid;
         x.resourceType = rt;
@@ -40,8 +54,7 @@ public class MyBatisAlertRepository implements AlertRepository {
         x.severity = s.name();
         x.title = title;
         x.evidenceJson = json;
-        m.upsert(x);
-        return m.eventByKey(x);
+        return x;
     }
     public Optional<AlertEvent> findEventByKey(long rid, String rt, String id) {
         AlertMapper.EventRow x = new AlertMapper.EventRow();

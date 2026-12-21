@@ -200,6 +200,7 @@ class SyncServiceTest {
                 Optional.of(fixture.task(SyncTaskStatus.READY).withAssignedWorker("worker-1")));
         when(fixture.sync.findLatestPrecheck(8)).thenReturn(Optional.of(new SyncPrecheckReport(1L, 8, "PASSED",
                 "{}", Instant.now(), Instant.now().plusSeconds(600))));
+        when(fixture.sync.findWorker(eq("worker-1"), anyLong())).thenReturn(Optional.of(online("worker-1")));
         when(fixture.sync.updateTask(any(), eq(2L), anyString(), anyString())).thenReturn(true);
 
         fixture.service.requestStart(8, 2, true, "fence-note", "PRESERVE", false, null, "operator", "request-1");
@@ -207,7 +208,80 @@ class SyncServiceTest {
         ArgumentCaptor<SyncTask> saved = ArgumentCaptor.forClass(SyncTask.class);
         verify(fixture.sync).updateTask(saved.capture(), eq(2L), anyString(), anyString());
         assertEquals("worker-1", saved.getValue().assignedWorker());
+        verify(fixture.sync).findWorker(eq("worker-1"), anyLong());
+    }
+
+    @Test
+    void startRejectsOfflinePrecheckAssignedWorker() {
+        Fixture fixture = new Fixture();
+        when(fixture.sync.findTask(8)).thenReturn(
+                Optional.of(fixture.task(SyncTaskStatus.READY).withAssignedWorker("worker-1")));
+        when(fixture.sync.findLatestPrecheck(8)).thenReturn(Optional.of(new SyncPrecheckReport(1L, 8, "PASSED",
+                "{}", Instant.now(), Instant.now().plusSeconds(600))));
+        when(fixture.sync.findWorker(eq("worker-1"), anyLong())).thenReturn(Optional.of(
+                new SyncWorkerInstance("worker-1", "10.0.0.1", 15295, "0.1.0", Instant.now(),
+                        Instant.now().minusSeconds(600), false)));
+
+        BusinessException error = assertThrows(BusinessException.class,
+                () -> fixture.service.requestStart(8, 2, true, "fence-note", "PRESERVE", false, null, false,
+                        "operator", "request-1"));
+
+        assertEquals("WORKER_UNAVAILABLE", error.code());
+        assertTrue(error.getMessage().contains("clearWorkerAssignment=true"));
+        verify(fixture.sync, never()).updateTask(any(), anyLong(), anyString(), anyString());
+    }
+
+    @Test
+    void startRejectsUnregisteredPrecheckAssignedWorker() {
+        Fixture fixture = new Fixture();
+        when(fixture.sync.findTask(8)).thenReturn(
+                Optional.of(fixture.task(SyncTaskStatus.READY).withAssignedWorker("worker-gone")));
+        when(fixture.sync.findLatestPrecheck(8)).thenReturn(Optional.of(new SyncPrecheckReport(1L, 8, "PASSED",
+                "{}", Instant.now(), Instant.now().plusSeconds(600))));
+        when(fixture.sync.findWorker(eq("worker-gone"), anyLong())).thenReturn(Optional.empty());
+
+        BusinessException error = assertThrows(BusinessException.class,
+                () -> fixture.service.requestStart(8, 2, true, "fence-note", "PRESERVE", false, null, false,
+                        "operator", "request-1"));
+
+        assertEquals("WORKER_UNAVAILABLE", error.code());
+        verify(fixture.sync, never()).updateTask(any(), anyLong(), anyString(), anyString());
+    }
+
+    @Test
+    void startClearsPrecheckAssignmentWhenExplicitlyRequested() {
+        Fixture fixture = new Fixture();
+        when(fixture.sync.findTask(8)).thenReturn(
+                Optional.of(fixture.task(SyncTaskStatus.READY).withAssignedWorker("worker-1")));
+        when(fixture.sync.findLatestPrecheck(8)).thenReturn(Optional.of(new SyncPrecheckReport(1L, 8, "PASSED",
+                "{}", Instant.now(), Instant.now().plusSeconds(600))));
+        when(fixture.sync.updateTask(any(), eq(2L), anyString(), anyString())).thenReturn(true);
+
+        fixture.service.requestStart(8, 2, true, "fence-note", "PRESERVE", false, null, true, "operator",
+                "request-1");
+
+        ArgumentCaptor<SyncTask> saved = ArgumentCaptor.forClass(SyncTask.class);
+        ArgumentCaptor<String> message = ArgumentCaptor.forClass(String.class);
+        verify(fixture.sync).updateTask(saved.capture(), eq(2L), anyString(), message.capture());
+        assertNull(saved.getValue().assignedWorker());
+        assertTrue(message.getValue().contains("cleared previous assigned worker worker-1"));
         verify(fixture.sync, never()).findWorker(anyString(), anyLong());
+    }
+
+    @Test
+    void startRejectsBothWorkerInstanceAndClearFlag() {
+        Fixture fixture = new Fixture();
+        when(fixture.sync.findTask(8)).thenReturn(
+                Optional.of(fixture.task(SyncTaskStatus.READY).withAssignedWorker("worker-1")));
+        when(fixture.sync.findLatestPrecheck(8)).thenReturn(Optional.of(new SyncPrecheckReport(1L, 8, "PASSED",
+                "{}", Instant.now(), Instant.now().plusSeconds(600))));
+
+        BusinessException error = assertThrows(BusinessException.class,
+                () -> fixture.service.requestStart(8, 2, true, "fence-note", "PRESERVE", false, "worker-2", true,
+                        "operator", "request-1"));
+
+        assertEquals("INVALID_ARGUMENT", error.code());
+        verify(fixture.sync, never()).updateTask(any(), anyLong(), anyString(), anyString());
     }
 
     @Test
@@ -224,8 +298,10 @@ class SyncServiceTest {
                 "request-1");
 
         ArgumentCaptor<SyncTask> saved = ArgumentCaptor.forClass(SyncTask.class);
-        verify(fixture.sync).updateTask(saved.capture(), eq(2L), anyString(), anyString());
+        ArgumentCaptor<String> message = ArgumentCaptor.forClass(String.class);
+        verify(fixture.sync).updateTask(saved.capture(), eq(2L), anyString(), message.capture());
         assertEquals("worker-2", saved.getValue().assignedWorker());
+        assertTrue(message.getValue().contains("reassigned worker from worker-1 to worker-2"));
     }
 
     @Test

@@ -121,7 +121,7 @@ public class SyncController {
             HttpServletRequest request) {
         return action(request, key, "SYNC_START", body, () -> service.requestStart(id, version, body.writeFenced,
                 body.writeFenceNote, body.resetMode, body.allowTargetFlush, body.workerInstance(),
-                operator(request), key));
+                body.clearWorkerAssignment(), operator(request), key));
     }
 
     @PostMapping("/api/v1/sync-tasks/{id}/pause")
@@ -263,9 +263,11 @@ public class SyncController {
     }
     public record PrecheckRequest(@Size(max = 128) String workerInstance) {
     }
+    // clearWorkerAssignment defaults to false when the field is omitted (CONTRACT.md 契约 3):
+    // workerInstance = null keeps the assignment chosen at precheck time, it never clears it.
     public record StartRequest(boolean writeFenced, String writeFenceNote,
             @Pattern(regexp = "PRESERVE|FLUSH") String resetMode, boolean allowTargetFlush,
-            @Size(max = 128) String workerInstance) {
+            @Size(max = 128) String workerInstance, boolean clearWorkerAssignment) {
     }
     public record RestartFullRequest(Boolean writeFenced, String writeFenceNote,
             @Pattern(regexp = "PRESERVE|FLUSH") String resetMode, boolean allowTargetFlush) {

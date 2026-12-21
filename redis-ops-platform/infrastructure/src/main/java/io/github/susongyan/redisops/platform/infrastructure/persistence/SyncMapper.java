@@ -89,6 +89,43 @@ public interface SyncMapper {
             ORDER BY id LIMIT #{limit}
             """)
     List<SyncTaskEvent> findSplitSkips(@Param("taskId") long taskId, @Param("limit") int limit);
+    // Column order matches SyncIntermediateTask constructor (positional MyBatis record mapping).
+    // State entry time comes from the latest transition event into the current status (excluding
+    // same-status diagnostic/heartbeat events) rather than sync_task.updated_at, which updateTaskRpo
+    // refreshes independently; all time math uses DB CURRENT_TIMESTAMP(3) to avoid host-clock skew.
+    @Select("""
+            SELECT t.id,t.task_no,t.status,t.desired_action,t.assigned_worker,t.reset_mode,
+              COALESCE(
+                (SELECT MAX(e.created_at) FROM sync_task_event e
+                 WHERE e.task_id=t.id AND e.to_status=t.status
+                   AND (e.from_status IS NULL OR e.from_status<>e.to_status)),
+                t.updated_at
+              ) AS entered_at,
+              GREATEST(0, TIMESTAMPDIFF(SECOND,
+                COALESCE(
+                  (SELECT MAX(e.created_at) FROM sync_task_event e
+                   WHERE e.task_id=t.id AND e.to_status=t.status
+                     AND (e.from_status IS NULL OR e.from_status<>e.to_status)),
+                  t.updated_at),
+                CURRENT_TIMESTAMP(3))) AS stuck_seconds
+            FROM sync_task t
+            WHERE t.status IN ('STARTING','RESUMING','PAUSING','STOPPING')
+            ORDER BY t.id
+            """)
+    List<SyncIntermediateTask> findIntermediateTasksWithEntryTime();
+    @Select("""
+            SELECT EXISTS(
+              SELECT 1 FROM sync_task_event
+              WHERE task_id=#{taskId}
+                AND message LIKE 'SYNC_TASK_STUCK %'
+                AND created_at>=#{enteredAt}
+                AND created_at>=DATE_SUB(CURRENT_TIMESTAMP(3), INTERVAL #{cooldownSeconds} SECOND)
+            )
+            """)
+    boolean existsStuckEventSince(@Param("taskId") long taskId, @Param("enteredAt") java.time.Instant enteredAt,
+            @Param("cooldownSeconds") long cooldownSeconds);
+    @Select("SELECT status FROM sync_task WHERE id=#{taskId} FOR UPDATE")
+    SyncTaskStatus lockTaskStatus(@Param("taskId") long taskId);
     @Select("SELECT COUNT(*) FROM sync_task WHERE relation_id=#{relationId} AND status NOT IN ('FINISHED','CANCELLED','FAILED')")
     long countActiveTasks(long relationId);
     // 单向守卫:反向活态任务(terminal()=FINISHED/CANCELLED;FAILED 可复活故计入)。
@@ -209,8 +246,9 @@ public interface SyncMapper {
             + "r.updated_at,"
             + "t.assigned_worker FROM sync_runtime r JOIN sync_task t ON t.id=r.task_id"
             // Terminal tasks never release their runtime owner, so lease_owner alone would list
-            // long-dead runs. Only statuses that still occupy a worker slot count: active states
-            // plus PAUSED/BLOCKED (their runners stay alive and hold concurrency quota).
+            // long-dead runs. Include active states plus PAUSED/BLOCKED (which keep leases for
+            // in-place resume / local spool affinity; BLOCKED zombies release their concurrency
+            // slot once torn down, per ADR-050).
             + " WHERE r.lease_owner IS NOT NULL"
             + " AND t.status IN ('STARTING','FULL_SYNCING','INCR_SYNCING','CAUGHT_UP','RESUMING','PAUSED','BLOCKED')"
             + " ORDER BY r.lease_owner,r.task_id")

@@ -13,6 +13,19 @@ public interface SyncRepository {
     /** Tasks with a big-key split skip event written within the window (seconds, DB clock). */
     List<Long> findSplitSkipTaskIds(long windowSeconds);
     long countSplitSkips(long taskId);
+    enum StuckEventAppendResult {
+        APPENDED, COOLDOWN_ACTIVE, STATUS_CHANGED
+    }
+    /** Tasks in intermediate states (STARTING/RESUMING/PAUSING/STOPPING) with DB-clock dwell time. */
+    List<SyncIntermediateTask> findIntermediateTasksWithEntryTime();
+    /** Whether a SYNC_TASK_STUCK diagnostic event already exists for this episode within cooldown. */
+    boolean existsStuckEventSince(long taskId, java.time.Instant enteredAt, long cooldownSeconds);
+    /**
+     * Locks the task row, re-verifies it is still in {@code expectedStatus} and outside cooldown,
+     * and appends a {@code SYNC_TASK_STUCK} timeline event. Safe under multi-instance concurrency.
+     */
+    StuckEventAppendResult appendStuckEventIfStillInStatus(long taskId, SyncTaskStatus expectedStatus,
+            java.time.Instant enteredAt, long cooldownSeconds, String operator, String message);
     List<SyncTaskEvent> findSplitSkips(long taskId, int limit);
     long countActiveTasks(long relationId);
     /**

@@ -65,6 +65,15 @@ platform:
       poll-interval-ms: 1000
     validation:
       poll-interval-ms: 1000
+sync:
+  stuck-watchdog:
+    initial-delay-ms: ${SYNC_STUCK_WATCHDOG_INITIAL_DELAY_MS:90000}
+    interval-ms: ${SYNC_STUCK_WATCHDOG_INTERVAL_MS:60000}
+    starting-threshold-seconds: ${SYNC_STUCK_WATCHDOG_STARTING_THRESHOLD_SECONDS:300}
+    resuming-threshold-seconds: ${SYNC_STUCK_WATCHDOG_RESUMING_THRESHOLD_SECONDS:300}
+    pausing-threshold-seconds: ${SYNC_STUCK_WATCHDOG_PAUSING_THRESHOLD_SECONDS:180}
+    stopping-threshold-seconds: ${SYNC_STUCK_WATCHDOG_STOPPING_THRESHOLD_SECONDS:180}
+    event-cooldown-seconds: ${SYNC_STUCK_WATCHDOG_EVENT_COOLDOWN_SECONDS:1800}
 redis-ops:
   analysis:
     http:

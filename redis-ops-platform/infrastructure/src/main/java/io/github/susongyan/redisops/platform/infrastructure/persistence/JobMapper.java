@@ -1,6 +1,7 @@
 package io.github.susongyan.redisops.platform.infrastructure.persistence;
 
 import io.github.susongyan.redisops.platform.domain.job.AsyncJob;
+import io.github.susongyan.redisops.platform.domain.job.AsyncJobSummary;
 import org.apache.ibatis.annotations.*;
 
 @Mapper
@@ -19,6 +20,14 @@ public interface JobMapper {
     AsyncJob findById(long id);
     @Select("SELECT id,job_type,biz_id,CAST(payload_json AS CHAR) payload,status,idempotency_key,lease_owner,lease_until,attempts,max_attempts,last_error FROM async_job WHERE idempotency_key=#{key}")
     AsyncJob findByKey(String key);
+    // Column order must match AsyncJobSummary constructor (positional MyBatis record mapping).
+    @Select("""
+            SELECT id,job_type,status,attempts,max_attempts,lease_owner,next_run_at,last_error
+            FROM async_job
+            WHERE biz_id=#{bizId} AND job_type LIKE CONCAT(#{jobTypePrefix}, '%')
+            ORDER BY id DESC LIMIT 1
+            """)
+    AsyncJobSummary findLatestByBizId(@Param("bizId") long bizId, @Param("jobTypePrefix") String jobTypePrefix);
     @Update("""
             UPDATE async_job SET status='RUNNING',lease_owner=#{owner},lease_until=DATE_ADD(CURRENT_TIMESTAMP(3), INTERVAL #{leaseSeconds} SECOND),attempts=attempts+1
             WHERE job_type=#{jobType} AND status IN ('PENDING','RETRY','RUNNING') AND next_run_at <= CURRENT_TIMESTAMP(3)

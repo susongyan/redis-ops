@@ -38,6 +38,10 @@ public class MyBatisJobRepository implements JobRepository {
         return Optional.ofNullable(mapper.findById(id));
     }
     @Override
+    public Optional<AsyncJobSummary> findLatestByBizId(long bizId, String jobTypePrefix) {
+        return Optional.ofNullable(mapper.findLatestByBizId(bizId, jobTypePrefix));
+    }
+    @Override
     @Transactional
     public Optional<AsyncJob> claimNext(String type, String owner, Duration duration) {
         return mapper.claim(type, owner, duration.toSeconds()) == 1
