@@ -44,7 +44,7 @@ class StandaloneSyncTaskRunnerFactoryTest {
         var precheck = new SyncPrecheckExecutor(assets, profiles, null, null, null,
                 new com.fasterxml.jackson.databind.ObjectMapper(), endpoints,
                 new SplitKeySettingsConfig(0, 0, 128, 4 * 1024 * 1024L, 0, 0, "FAIL", 5000),
-                Path.of("data"), 1024, 300000, false,
+                Path.of("data"), 1024, 30000, false,
                 new MemoryInboxConfig(0, MemoryInboxSettings.DEFAULT_SWITCH_BYTES,
                         MemoryInboxSettings.DEFAULT_PARK_MILLIS));
         org.junit.jupiter.api.Assertions.assertEquals("INFO server: source=[5.0.14] -> target=[5.0.14]",

@@ -141,8 +141,9 @@ sync:
     # queued encoded bytes reach this limit, so one huge key cannot pile up behind more of them.
     # A single item larger than the whole budget reserves all of it and passes once the queue drains.
     full-apply-queue-max-bytes: ${SYNC_ENGINE_FULL_APPLY_QUEUE_MAX_BYTES:67108864}
-    # Read timeout applied to every target command connection (restore pools, runners, precheck).
-    # Must comfortably exceed the slowest single command (a near-capacity RESTORE on a busy master).
+    # Read timeout applied to every target command connection of the restore pools and runners
+    # (the precheck has its own, precheck-socket-timeout-ms). Must comfortably exceed the slowest
+    # single command (a near-capacity RESTORE on a busy master).
     full-apply-socket-timeout-ms: ${SYNC_ENGINE_FULL_APPLY_SOCKET_TIMEOUT_MS:300000}
     # Element-level split of oversized keys in the full RDB phase. Keys whose wire size stays at or
     # below full-apply-max-restore-bytes keep using the RESTORE path; larger splittable collections
@@ -164,10 +165,16 @@ sync:
     full-apply-split-stream-cap-bytes: ${SYNC_ENGINE_FULL_APPLY_SPLIT_STREAM_CAP_BYTES:0}
     # Parse-level unsupported types (MODULE_2): FAIL (default) fails the task, SKIP skips the key.
     full-apply-unsupported-type-policy: ${SYNC_ENGINE_FULL_APPLY_UNSUPPORTED_TYPE_POLICY:FAIL}
-    # Precheck source sampling budget (keys scanned per source node via SCAN + TYPE/MEMORY USAGE);
-    # findings only WARN and never flip the precheck verdict. 0 disables sampling; the
-    # proto-max-bulk-len validation runs whenever splitting is enabled, regardless of this switch.
-    full-apply-precheck-sample-keys: ${SYNC_ENGINE_FULL_APPLY_PRECHECK_SAMPLE_KEYS:5000}
+    # Precheck source sampling budget (keys scanned per source node via SCAN + TYPE/MEMORY USAGE
+    # SAMPLES 5, an estimate); findings only WARN and never flip the precheck verdict. 500 is one
+    # SCAN page per node: a sample only ever finds dense properties, and the former 5,000 exact
+    # probes ran the precheck to minutes on production data while holding a control thread.
+    # 0 disables sampling; the proto-max-bulk-len validation runs whenever splitting is enabled,
+    # regardless of this switch.
+    full-apply-precheck-sample-keys: ${SYNC_ENGINE_FULL_APPLY_PRECHECK_SAMPLE_KEYS:500}
+    # Read timeout of every precheck command connection. Its own: a node that accepts but never
+    # answers costs this much per check, not the full-apply five minutes.
+    precheck-socket-timeout-ms: ${SYNC_ENGINE_PRECHECK_SOCKET_TIMEOUT_MS:30000}
     # ADR-042: let a migration task whose source Redis is newer than its target pass the precheck
     # VERSION_COMPATIBILITY check (the full sync is re-encoded for the target version, ADR-041;
     # DOWNGRADE_RISK lists the writes the target would refuse). Off by default: disaster recovery

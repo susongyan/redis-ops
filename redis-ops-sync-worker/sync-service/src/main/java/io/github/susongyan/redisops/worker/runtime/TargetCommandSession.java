@@ -37,6 +37,14 @@ public final class TargetCommandSession implements AutoCloseable, SourceOffsetWa
             "full_progress");
     /** DEL commands in flight per pipelined chunk of deleteKeys. */
     private static final int DELETE_PIPELINE = 1000;
+    /** SCAN COUNT of the reserved-namespace walk: the reply stays small (MATCH), the round trips do not. */
+    private static final String RESERVED_SCAN_COUNT = "10000";
+    /**
+     * {@code MEMORY USAGE key SAMPLES n} of the precheck probe: an estimate over {@code n} sampled
+     * elements per nesting level instead of the exact walk of the whole collection, which is O(N)
+     * for a large hash/set/zset and ran to minutes over a 5,000-key sample on production data.
+     */
+    static final int PROBE_MEMORY_SAMPLES = 5;
     /**
      * Wire chunk bounds for pipelined/MULTI writes so large batches/transactions never deadlock TCP buffers (ADR-051).
      */
@@ -392,13 +400,18 @@ public final class TargetCommandSession implements AutoCloseable, SourceOffsetWa
                     "target contains a Redis Ops reserved key owned by another task");
     }
 
-    /** All keys in the Redis Ops reserved namespace on the connected node. */
+    /**
+     * All keys in the Redis Ops reserved namespace on the connected node. A full cursor walk of
+     * the keyspace whatever the COUNT; a large COUNT only shortens the walk by round trips (Redis
+     * visits up to ten times the COUNT buckets per call), which is what a target holding tens of
+     * millions of keys pays for on every precheck, start and fence publication.
+     */
     private List<byte[]> scanReservedKeys() throws IOException {
         List<byte[]> found = new java.util.ArrayList<>();
         String cursor = "0";
         do {
             RespValue response = command(bytes("SCAN"), bytes(cursor), bytes("MATCH"),
-                    bytes("__redis_ops_sync_*"), bytes("COUNT"), bytes("1000"));
+                    bytes("__redis_ops_sync_*"), bytes("COUNT"), bytes(RESERVED_SCAN_COUNT));
             if (!(response instanceof RespValue.Array outer) || outer.values().size() != 2
                     || !(outer.values().get(0) instanceof RespValue.Bulk next)
                     || !(outer.values().get(1) instanceof RespValue.Array keys))
@@ -724,17 +737,21 @@ public final class TargetCommandSession implements AutoCloseable, SourceOffsetWa
     }
 
     /**
-     * Pipelined TYPE + MEMORY USAGE over one page of sampled keys (chunks of 200 keys per flush so
-     * the reply stream stays bounded). A key that vanishes between SCAN and probe surfaces as
-     * {@code type="none"} or a {@code null} memory value; the caller skips those.
+     * Pipelined TYPE + MEMORY USAGE SAMPLES over one page of sampled keys (chunks of 200 keys per
+     * flush so the reply stream stays bounded). The size is an estimate ({@link #PROBE_MEMORY_SAMPLES}),
+     * which the 64 MiB / hard-cap classes of the sample are coarse enough for. A key that vanishes
+     * between SCAN and probe surfaces as {@code type="none"} or a {@code null} memory value; the
+     * caller skips those.
      */
     List<KeyProbe> probeKeys(List<byte[]> keys) throws IOException {
         List<KeyProbe> probes = new ArrayList<>(keys.size());
+        String samples = Integer.toString(PROBE_MEMORY_SAMPLES);
         for (int from = 0; from < keys.size(); from += 200) {
             List<byte[]> chunk = keys.subList(from, Math.min(keys.size(), from + 200));
             for (byte[] key : chunk) {
                 codec.writeCommandBuffered(bytes("TYPE"), key);
-                codec.writeCommandBuffered(bytes("MEMORY"), bytes("USAGE"), key);
+                codec.writeCommandBuffered(bytes("MEMORY"), bytes("USAGE"), key, bytes("SAMPLES"),
+                        bytes(samples));
             }
             codec.flush();
             for (byte[] ignored : chunk) {

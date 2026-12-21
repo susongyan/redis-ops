@@ -48,7 +48,7 @@ class LiveVersionPrecheckTest {
         functionQueries.clear();
         return new SyncPrecheckExecutor(assets, profiles, null, null, null, new ObjectMapper(), endpoints,
                 new SplitKeySettingsConfig(67108864, 0, 512, 4194304, 503316480, 0, "FAIL", 5000),
-                Path.of("data"), 1024, 300000, downgradeMigration,
+                Path.of("data"), 1024, 30000, downgradeMigration,
                 new MemoryInboxConfig(0, MemoryInboxSettings.DEFAULT_SWITCH_BYTES,
                         MemoryInboxSettings.DEFAULT_PARK_MILLIS)) {
             @Override

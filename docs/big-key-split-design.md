@@ -73,8 +73,9 @@ RDB 解析
 | `full-apply-split-batch-commands` | `SYNC_ENGINE_FULL_APPLY_SPLIT_BATCH_COMMANDS` | `512` | 拆分路径单批命令数上限 |
 | `full-apply-split-hard-cap-bytes` | `SYNC_ENGINE_FULL_APPLY_SPLIT_HARD_CAP_BYTES` | `503316480`（480MB） | 拆分/RESTORE 的总兜底上限：超过即跳过+告警（§5.3）。**必须小于目标端 `proto-max-bulk-len`**（默认 512MB），precheck 校验（§5.2 不变式） |
 | `full-apply-unsupported-type-policy` | `SYNC_ENGINE_FULL_APPLY_UNSUPPORTED_TYPE_POLICY` | `FAIL` | 解析级不支持类型（module 等）的处理：`FAIL` / `SKIP`（见 §5.3） |
-| `full-apply-socket-timeout-ms` | `SYNC_ENGINE_FULL_APPLY_SOCKET_TIMEOUT_MS` | `300000`（5 分钟） | 目标连接 SoTimeout（P0-3，覆盖所有恢复连接） |
-| `full-apply-precheck-sample-keys` | `SYNC_ENGINE_FULL_APPLY_PRECHECK_SAMPLE_KEYS` | `5000` | P3：precheck 源库 SCAN 采样预算（每节点 key 数）；**0 = 关闭采样**。`proto-max-bulk-len` 校验不受此开关控制（§5.4） |
+| `full-apply-socket-timeout-ms` | `SYNC_ENGINE_FULL_APPLY_SOCKET_TIMEOUT_MS` | `300000`（5 分钟） | 目标连接 SoTimeout（P0-3，覆盖所有恢复连接）；**2026-12-21 起 precheck 会话不再用它**，改用 `precheck-socket-timeout-ms`（30 秒） |
+| `precheck-socket-timeout-ms` | `SYNC_ENGINE_PRECHECK_SOCKET_TIMEOUT_MS` | `30000` | precheck 每条命令连接的读超时（2026-12-21 新增）：预检跑在 worker 控制线程上，半开连接按检查次数计 30 秒，而不是每次 5 分钟 |
+| `full-apply-precheck-sample-keys` | `SYNC_ENGINE_FULL_APPLY_PRECHECK_SAMPLE_KEYS` | `500`（2026-12-21 前 5000） | P3：precheck 源库 SCAN 采样预算（每节点 key 数，一页 SCAN）；探测用 `MEMORY USAGE … SAMPLES 5` 估算；**0 = 关闭采样**。`proto-max-bulk-len` 校验不受此开关控制（§5.4） |
 
 同时补录存量缺口：`full-apply-queue-max-bytes`（已实现但缺文档）写入 yml 注释与 env example。
 
@@ -109,7 +110,7 @@ RDB 解析线程 ──submit──▶ apply 队列 ──▶ N 个 lane 线程 
 | 参数 | 默认 | 说明 |
 |---|---|---|
 | `full-apply-transaction-max-bytes` | 4MB | 事务/批量单批字节上限；只切批、不切单条（单条超限独立成批，§1 问题 3）。拆分路径的 `full-apply-split-batch-bytes` 非正值时继承此值 |
-| `full-apply-socket-timeout-ms` | 5 分钟 | 所有目标命令连接（两 Runner、双恢复池、ClusterTargetRouter、precheck 会话）的读超时（§7.4）。必须明显大于最慢单命令的耗时——一条接近容量上限的大 key RESTORE 在繁忙 master 上可能很慢，调小会误判超时 |
+| `full-apply-socket-timeout-ms` | 5 分钟 | 所有目标命令连接（两 Runner、双恢复池、ClusterTargetRouter）的读超时（§7.4）；precheck 会话自 2026-12-21 起用 `precheck-socket-timeout-ms`（30 秒）。必须明显大于最慢单命令的耗时——一条接近容量上限的大 key RESTORE 在繁忙 master 上可能很慢，调小会误判超时 |
 
 **④ 大 key 拆分**（本方案新增，路由详见 §3 / §5.2）
 
@@ -125,7 +126,7 @@ RDB 解析线程 ──submit──▶ apply 队列 ──▶ N 个 lane 线程 
 | 参数 | 默认 | 说明 |
 |---|---|---|
 | `full-apply-unsupported-type-policy` | FAIL | 解析级不支持类型（MODULE_2）的处理：`FAIL` 任务失败（默认 fail-closed）/ `SKIP` 跳过该 key 继续。老 MODULE（type 6）无长度前缀、技术上不可跳过，不受此开关控制（§5.3） |
-| `full-apply-precheck-sample-keys` | 5000 | precheck 每源节点 SCAN 采样预算（SCAN + TYPE/MEMORY USAGE 逐 key 探测）。发现的大 key/不支持类型**只 WARN**、不翻转预检结论；0 关闭采样。`proto-max-bulk-len` 校验不受此开关控制——split 启用即校验（§5.3 可选性设计） |
+| `full-apply-precheck-sample-keys` | 500（2026-12-21 前 5000） | precheck 每源节点 SCAN 采样预算（SCAN + TYPE/MEMORY USAGE SAMPLES 5 逐 key 估算）。发现的大 key/不支持类型**只 WARN**、不翻转预检结论；0 关闭采样。`proto-max-bulk-len` 校验不受此开关控制——split 启用即校验（§5.3 可选性设计） |
 
 **并发的三层解析（任务值 > yml 兜底；2026-11-18 补）**
 
@@ -286,13 +287,23 @@ blob 的元素解码。解码失败（含恶意/损坏数据）→ 该 key 回�
 
 **可选性设计（2026-11-09 决议）**：采样是信息性前置提示，运行期"跳过+告警+清单"（§5.3）才是
 正确性兜底，因此采样可整体关闭而不损失正确性。分层：
-- **SCAN 采样可选**：`full-apply-precheck-sample-keys`（每节点 key 数预算，默认 5000，**0 = 关闭**，
+- **SCAN 采样可选**：`full-apply-precheck-sample-keys`（每节点 key 数预算，默认 500，**0 = 关闭**，
   §4）。发现项只进预检报告 WARN 提示（与 `commandHistoryRisk`/`targetDataRisk` 同级），
   **不翻转 passed**；采样失败降级为"样本不可用"提示，绝不让预检因采样失败而失败。
 - **`proto-max-bulk-len` 校验不做开关**：每目标节点一次 `CONFIG GET`，成本≈0，且是 §5.2 硬不变式
   （误配现状只能靠 §7.2 元素级防御在同步深处兜底）——split 启用即校验，误配直接 fail precheck。
 - **整体门控跟随 split**：`full-apply-max-restore-bytes = 0`（拆分禁用）时整个采样检查跳过，
   与运行期 `splitOptions()` 双重门控对齐。
+- **2026-12-21 修订（采样做便宜）**：线上（任务 8/9/10，2026-12-21）每次预检 3.5–22 分钟，其中
+  `SOURCE_KEY_SAMPLE` 是主因——5000 个键/节点的 `MEMORY USAGE` 不带 `SAMPLES` 是精确计算，对大
+  hash/set/zset 是 O(N)，而预检会话的读超时又借的是全量的 5 分钟；预检跑在 worker 控制线程上，
+  它每多跑一分钟，同 worker 的 START/CANCEL/RATE_LIMIT 就多等一分钟。改为：预算 5000 → **500**
+  （一页 SCAN）、`MEMORY USAGE key SAMPLES 5` **估算**（64 MiB / 480 MiB 的分档对估算足够粗）、
+  预检专用读超时 `precheck-socket-timeout-ms` = **30 秒**。依据：几千万键里采 500 或 5000 个都只能
+  发现**密集**属性，"未发现"本就不代表没有，更大的样本换不来检测率。顺带把 `RESERVED_NAMESPACE`
+  / 启动清理 / 发布 fence 共用的保留键 `SCAN` COUNT 从 1000 提到 10000——它是对目标端整库的一次游标
+  全走，大目标上每个节点上千次往返；每次预检、每次 START 都走一遍。没做：预检各检查复用会话
+  （每轮约 21 次建连、每次 3 个 RTT，总共 0.2 秒量级，不是瓶颈，不值得为此改八个检查的失败隔离）。
 
 ## 6. 临时 key 设计
 
@@ -408,7 +419,7 @@ checkpoint 粒度维持"整个 RDB"不变，拆分 key 可安全重写。
 ### 7.4 超时
 
 `TargetCommandSession` 构造时统一 `socket.setSoTimeout(...)`（`full-apply-socket-timeout-ms`，
-默认 300000 = 5 分钟）。`requireMultiKeyVersion` 中临时改超时的逻辑不变（`:100-125` 现状）。
+默认 300000 = 5 分钟；precheck 会话自 2026-12-21 起传 `precheck-socket-timeout-ms`，默认 30000）。`requireMultiKeyVersion` 中临时改超时的逻辑不变（`:100-125` 现状）。
 同时将单批内的命令字节总和写入执行日志，便于定位目标端慢命令。
 
 ## 8. 编码漂移（需在平台侧明示用户）

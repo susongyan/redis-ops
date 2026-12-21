@@ -35,6 +35,11 @@ public class SyncPrecheckExecutor {
     private final SplitKeySettingsConfig split;
     private final Path dataDirectory;
     private final long segmentBytes;
+    /**
+     * Read timeout of every command of the precheck, its own and not the full-apply 5 minutes: a
+     * precheck runs on a worker control thread, and a node that accepts the connection but never
+     * answers costs this much per check instead of five minutes per check.
+     */
     private final java.time.Duration socketTimeout;
     private final boolean downgradeMigration;
     /** What a MEMORY task may hold in memory (ADR-055): the source's backlog is held against its budget. */
@@ -45,7 +50,7 @@ public class SyncPrecheckExecutor {
             ObjectMapper json, RedisDataEndpointResolver endpoints, SplitKeySettingsConfig split,
             @Value("${sync.engine.data-dir:./data/sync}") Path dataDirectory,
             @Value("${sync.engine.segment-bytes:268435456}") long segmentBytes,
-            @Value("${sync.engine.full-apply-socket-timeout-ms:300000}") long socketTimeoutMillis,
+            @Value("${sync.engine.precheck-socket-timeout-ms:30000}") long socketTimeoutMillis,
             @Value("${sync.engine.precheck-downgrade-migration:false}") boolean downgradeMigration,
             MemoryInboxConfig memoryInboxConfig) {
         this.clusters = clusters;
@@ -644,7 +649,9 @@ public class SyncPrecheckExecutor {
     /**
      * The sampled entry. A sample only reaches the keys within its budget, so when
      * {@link #streamUnsupported(VersionVerdict)} holds the message says so whether or not a
-     * stream was found.
+     * stream was found. The budget is small and the probe estimates on purpose: a sample of a
+     * keyspace in the millions only ever finds dense properties, so a bigger, exact sample bought
+     * no detection, while on production data it ran the precheck to minutes on a control thread.
      */
     private Map<String, Object> sampleSourceKeys(WorkerSyncTask task, VersionVerdict version)
             throws Exception {
@@ -731,7 +738,8 @@ public class SyncPrecheckExecutor {
                 + "；可拆集合不受总尺寸限制（流式上限 "
                 + (split.settings().streamHardCapBytes() > 0 ? split.settings().streamHardCapBytes() : "未设限")
                 + "），预计约 " + splitPath + " 个 key 走拆分路径、" + fallback + " 个走回退 RESTORE"
-                + "（MEMORY USAGE 为内存估算，wire 尺寸以 LZF 压缩后为准）");
+                + "（MEMORY USAGE SAMPLES " + TargetCommandSession.PROBE_MEMORY_SAMPLES
+                + " 为内存估算，wire 尺寸以 LZF 压缩后为准）");
         entry.put("sample", Map.of("nodes", nodes, "scannedKeys", scannedKeys, "inScopeKeys", inScopeKeys,
                 "budgetPerNode", budget));
         if (!findings.isEmpty())

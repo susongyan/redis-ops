@@ -36,7 +36,7 @@ class SyncPrecheckSamplingRedisTest {
 
     private SyncPrecheckExecutor executor(long maxRestoreBytes, long hardCapBytes) throws Exception {
         var split = new SplitKeySettingsConfig(maxRestoreBytes, 4096, 8, 4 * 1024 * 1024L, hardCapBytes, 0,
-                "FAIL", 5000);
+                "FAIL", 500);
         WorkerRedisConnectionProfilePort profiles = id -> new WorkerRedisConnectionProfile(id,
                 WorkerClusterMode.STANDALONE, List.of("127.0.0.1:1"), null, null, "NONE", null);
         var endpoints = Mockito.mock(RedisDataEndpointResolver.class);
@@ -45,7 +45,7 @@ class SyncPrecheckSamplingRedisTest {
             return new RedisEndpoint("127.0.0.1", (int) (profile.clusterId() == 1 ? 6390 : 6391));
         });
         return new SyncPrecheckExecutor(assets, profiles, null, null, null, new ObjectMapper(), endpoints,
-                split, Path.of("data"), 1024, 300000, false,
+                split, Path.of("data"), 1024, 30000, false,
                 new MemoryInboxConfig(0, MemoryInboxSettings.DEFAULT_SWITCH_BYTES,
                         MemoryInboxSettings.DEFAULT_PARK_MILLIS));
     }

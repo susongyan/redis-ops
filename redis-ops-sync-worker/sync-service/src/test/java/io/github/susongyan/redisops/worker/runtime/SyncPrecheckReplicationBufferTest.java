@@ -148,7 +148,7 @@ class SyncPrecheckReplicationBufferTest {
             RedisDataEndpointResolver resolver) {
         return new SyncPrecheckExecutor(clusters, profiles, null, null, null, new ObjectMapper(), resolver,
                 new SplitKeySettingsConfig(0, 0, 128, 4 * 1024 * 1024L, 0, 0, "FAIL", 5000), data, 1024,
-                300000, false, memoryInbox);
+                30000, false, memoryInbox);
     }
 
     private static WorkerSyncTask task(String bufferMode) {
