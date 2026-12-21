@@ -174,7 +174,7 @@ public final class SourceReplicationSession implements AutoCloseable {
             // An idle link still has to be acknowledged: the master drops replicas whose last
             // REPLCONF ACK is older than repl-timeout, and without replication traffic this
             // timeout is the only place that runs. The timeout is rethrown unchanged so the
-            // runner keeps its idle handling (heartbeat, master refresh); a failed write escapes
+            // runner keeps its idle handling (offset watermark, master refresh); a failed write escapes
             // as an IOException so the runner reconnects as on any read failure.
             handshake.acknowledge(commands.offset());
             throw idle;

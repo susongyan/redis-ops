@@ -150,14 +150,16 @@ ADR-040 第 6 节转 `BLOCKED_TARGET_COMMAND_REJECTED`，事件带键名、命�
 command: SETRANGE`），没有键名。（2026-12-08，[ADR-042](ADR-042-downgrade-migration-precheck.md)
 第 4 节：后一种记录在偏移之后带参数个数，`SETRANGE at offset 49391419 (3 arguments)`；前一种
 的错误类是 `ERR` 时在末尾带一句参数自哪个版本起。同日核对该清单去掉了 `PEXPIREAT`：7.0 的
-`EXPIRE … NX` 传播成不带条件的 `PEXPIREAT`，旧目标端认，见 ADR-042 第 2 节。）两者都阻塞并保留键，不丢数据，也不跳过：阻塞后 cursor 不前进，
-恢复时从同一条重放、再次阻塞，只能重新全量。所以 7.x 源端到更低版本的目标端，只在业务写入本身
-不涉及这些命令与参数时走得通；目标端不低于 6.2 时认 `PXAT`、`KEEPTTL`、`ZADD GT/LT`、`LPOP k n`、
-`LMOVE`、`COPY`，只有 7.0 起的命令与参数会阻塞。在 worker 里改写业务命令（如把 `SET … PXAT` 拆成
+`EXPIRE … NX` 传播成不带条件的 `PEXPIREAT`，旧目标端认，见 ADR-042 第 2 节。）两者都阻塞并
+保留键，不丢数据，也不跳过：阻塞后 cursor 不前进，恢复时从同一条重放、再次阻塞，只能重新全量。
+所以 7.x 源端到更低版本的目标端，只在业务写入本身不涉及这些命令与参数时走得通；目标端不低于
+6.2 时认 `PXAT`、`KEEPTTL`、`ZADD GT/LT`、`LPOP k n`、`LMOVE`、`COPY`，只有 7.0 起的命令与参数会
+阻塞。在 worker 里改写业务命令（如把 `SET … PXAT` 拆成
 `SET` 加 `PEXPIREAT`；`EXPIRE … NX`、`COPY` 各有自己的改写）是另一个决定，涉及命令策略与语义，
 本文不做。worker 自己的心跳原本是一条 `SET hb … PX`，已按 ADR-040 第 6 节改成 `SET` 加
 `PEXPIRE`——它每秒一次、每个任务都有，不改的话 7.x 源端到 6.2 以下的目标端在全量之后的第一批
-增量上必然阻塞，与业务写入无关。
+增量上必然阻塞，与业务写入无关。（2026-12-08 起心跳整个去掉，见
+[ADR-043](ADR-043-source-offset-watermark.md)。）
 
 **与源端版本无关的命令表缺口。** 另一些写入与降级无关：worker 的命令表
 （`SyncCommandCapabilities`）里没有它传播的动词，同版本同步一样阻塞。2026-12-07 逐个实测，都是
@@ -329,4 +331,5 @@ zset 是 ziplist，大的是 hashtable 与 skiplist，整数 set 是 intset。
 - 增量阶段的业务命令不改写（第 1 节末）。放宽预检查之前，经平台的任务到不了这里。
 - worker 不认识的命令阻塞时，事件不带键名；命令表的缺口（第 1 节末）没有补。
 - stream 与带字段 TTL 的 hash 不转码。
-- 单机 runner 的心跳键常量与会话写的不一致（ADR-040 落地记录的遗留），本次没改。
+- 单机 runner 的心跳键常量与会话写的不一致（ADR-040 落地记录的遗留），本次没改。2026-12-08
+  起心跳按 [ADR-043](ADR-043-source-offset-watermark.md) 去掉，这一项不再存在。

@@ -121,7 +121,7 @@ class StandaloneTransactionExecutionTest {
                     new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
             var filter = new KeyFilter(List.of("biz:*"), List.of());
             var policy = new SyncCommandPolicy(false, true, Set.of(), "v3");
-            ReflectionTestUtils.setField(runner, "planner", new CommandPlanner(filter, false, null, policy));
+            ReflectionTestUtils.setField(runner, "planner", new CommandPlanner(filter, false, policy));
             ReflectionTestUtils.setField(runner, "transactionBatcher", new SourceExecutionBatcher());
             ReflectionTestUtils.setField(runner, "transactionPlanner",
                     new SourceTransactionPlanner(filter, false, policy, 0));

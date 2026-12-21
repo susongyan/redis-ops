@@ -335,8 +335,8 @@ class ClusterSyncTaskRunnerIntegrationTest {
 
                 sourceCommands.setex("{a}:ttl", 600, "with a ttl");
                 awaitPhase(runner, "BLOCKED");
-                // The channel's own heartbeat may share the batch with the refused command, so the
-                // index and what took effect ahead of it vary; the node is always named.
+                // What shares the batch with the refused command is not fixed, so neither the
+                // index nor what took effect ahead of it is asserted; the node is always named.
                 // An ERR of SET names the releases of KEEPTTL and PXAT (ADR-042 §4).
                 String versions = TargetCommandRejectedException.parameterVersions("SET", "ERR");
                 ArgumentCaptor<String> events = ArgumentCaptor.forClass(String.class);
@@ -482,10 +482,10 @@ class ClusterSyncTaskRunnerIntegrationTest {
     /**
      * ADR-040 §3 on a Cluster target: a channel whose batch is entirely skipped (keys outside the
      * include patterns) advances in memory only, and a drain writes the deferred anchor cursor —
-     * once — before it returns. The channel's own heartbeat key sits on its anchor slot and is a
-     * carrying batch once a second (one or two: the heartbeat is a SET and its PEXPIREAT), so the
-     * test works in the second right after one of them; the five-second idle flush is covered by
-     * the standalone runner, whose heartbeat is skipped.
+     * once — before it returns. The test makes the carrying batch itself, with a second write, and
+     * works in the second right after it (before ADR-043 the channel's own heartbeat key, written
+     * once a second, was that batch); the five-second idle flush is covered by the standalone
+     * runner.
      */
     @Test
     @EnabledIfEnvironmentVariable(named = "SYNC_IT_POLICY_VERSION", matches = "v3")
@@ -527,13 +527,11 @@ class ClusterSyncTaskRunnerIntegrationTest {
                     long before = channelCursor(anchor, task.id(), channel, anchorSlot).appliedOffset();
                     assertTrue(before > 0, "the carrying batch must have written the cursor");
 
-                    // The next heartbeat writes the cursor again. It is two commands (SET and its
-                    // PEXPIREAT) that may land in two batches a few milliseconds apart, each
-                    // writing the cursor; the window opens once the channel has consumed
-                    // everything the master has propagated - right after one of them the channel
-                    // sees nothing but this test's traffic for a second.
-                    long heartbeat = before;
-                    await(() -> channelCursor(anchor, task.id(), channel, anchorSlot).appliedOffset() > heartbeat,
+                    // The window opens once the channel has consumed everything the master has
+                    // propagated: one more carrying write, and right after it the channel sees
+                    // nothing but this test's traffic for a second.
+                    sourceCommands.set("kept:{defer}:again", "copied");
+                    await(() -> channelCursor(anchor, task.id(), channel, anchorSlot).appliedOffset() > before,
                             runner);
                     await(() -> channelCursor(anchor, task.id(), channel, anchorSlot)
                             .appliedOffset() >= masterOffset(sourceNode), runner);
@@ -574,8 +572,8 @@ class ClusterSyncTaskRunnerIntegrationTest {
      * channel to the worker default (100) from the next batch on. Forty INCRs on one hash tag - one source
      * master, one channel - queued while the channels are paused are at least eight batches of five and
      * then one batch of forty. Every batch with target commands starts with the anchor read-check, so
-     * WATCH calls on the anchor node count batches; the channel's own heartbeat is a carrying batch once
-     * a second, so each count allows for a heartbeat or two.
+     * WATCH calls on the anchor node count batches; the upper bound of each count leaves room for a
+     * cursor write that is not the burst's (the idle flush of a deferred cursor).
      */
     @Test
     void channelBatchesFollowTheTaskRowIncrementalBatchSize() throws Exception {
@@ -802,9 +800,9 @@ class ClusterSyncTaskRunnerIntegrationTest {
      * BLOCKED_REQUIRES_FULL_RESYNC. A FULLRESYNC that names the channel's replication id and starts
      * exactly at the offset the channel stopped at means nothing was written on the source since,
      * so the RDB is what the target already holds: every channel drains it and continues, and the
-     * first write on a quiet shard replicates. The first runner has to be gone before its heartbeat
-     * writes to the source (once a second on an idle link), which would move the offset; the
-     * attempt is repeated when it was not.
+     * first write on a quiet shard replicates. The attempt is repeated when a source moved its offset
+     * while the first runner was attached (before ADR-043 that was the runner's own heartbeat,
+     * written once a second on an idle link).
      */
     @Test
     void recoversChannelsThatConsumedNothingAfterTheFullSync() throws Exception {
@@ -818,7 +816,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
             boolean quiet = false;
             for (int attempt = 1; attempt <= 3 && !quiet; attempt++)
                 quiet = primeChannelsAtRest(task, profiles, sourceCommands, targetCommands);
-            assertTrue(quiet, "the first runner's heartbeat already wrote to a source master");
+            assertTrue(quiet, "a source master's offset moved while the first runner was attached");
 
             ClusterSyncTaskRunner recovered = runner(task, true, profiles, keyRing());
             try {
@@ -861,7 +859,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
             boolean quiet = false;
             for (int attempt = 1; attempt <= 3 && !quiet; attempt++)
                 quiet = primeChannelsAtRest(task, profiles, sourceCommands, targetCommands);
-            assertTrue(quiet, "the first runner's heartbeat already wrote to a source master");
+            assertTrue(quiet, "a source master's offset moved while the first runner was attached");
 
             // The write every channel missed, on the hash tag whose source master the first runner
             // synced from, so that channel's backlog holds it.

@@ -3,6 +3,7 @@ package io.github.susongyan.redisops.worker.runtime;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.susongyan.redisops.sync.contract.SyncContractStatus;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncRuntime;
+import io.github.susongyan.redisops.worker.domain.WorkerSyncMetricSnapshot;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncTask;
 import io.github.susongyan.redisops.worker.persistence.WorkerSyncExecutionPort;
 import io.lettuce.core.LettuceFutures;
@@ -31,15 +32,19 @@ import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.ArgumentMatchers.startsWith;
 import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
@@ -818,12 +823,10 @@ class StandaloneSyncTaskRunnerIntegrationTest {
     }
 
     /**
-     * ADR-040 §3: a batch whose every command is skipped (keys outside the include patterns; also
-     * the worker's own heartbeat on the source, which this runner skips) advances the in-memory
-     * offset but writes no cursor; five idle seconds produce exactly one write carrying everything
-     * deferred, and a drain writes whatever is still deferred before it returns. The heartbeat
-     * arrives every second, so a deferred cursor is never more than a second away: the test works
-     * in the five seconds right after a flush.
+     * ADR-040 §3: a batch whose every command is skipped (keys outside the include patterns)
+     * advances the in-memory offset but writes no cursor; five idle seconds produce exactly one
+     * write carrying everything deferred, and a drain writes whatever is still deferred before it
+     * returns. The test works in the five seconds right after a flush.
      */
     @Test
     @EnabledIfEnvironmentVariable(named = "SYNC_IT_POLICY_VERSION", matches = "v3")
@@ -865,8 +868,9 @@ class StandaloneSyncTaskRunnerIntegrationTest {
                     assertTrue(flushed >= inMemory, "flushed=" + flushed + ", applied=" + inMemory);
                     assertEquals(writes + 1, targetSets(target), "one deferred write for the skipped commands");
                     assertNull(target.sync().get("skipped:9"));
-                    assertNull(target.sync().get("__redis_ops_sync_hb__:{93}:standalone"),
-                            "the skipped heartbeat must not reach the target");
+                    // ADR-043: nothing writes a heartbeat any more, on the source or the target.
+                    assertTrue(source.sync().keys("__redis_ops_sync_hb__*").isEmpty());
+                    assertTrue(target.sync().keys("__redis_ops_sync_hb__*").isEmpty());
 
                     // Right after a flush nothing is deferred and the next flush is five seconds
                     // away: fifty more skipped commands leave the cursor exactly where it is.
@@ -899,10 +903,9 @@ class StandaloneSyncTaskRunnerIntegrationTest {
      * row pushed through updateLimits (8) applies to the very next batch and a row without a size falls
      * back to the worker default (100 here) without a restart. The cursor is written once per batch and
      * nothing else in the window is a SET, so cursor writes count batches: forty INCRs queued while the
-     * applier is paused are eight batches of five, five of eight, then one of forty. The worker's own
-     * heartbeat on the source rides the same stream and is skipped, but it takes a slot in a batch, and a
-     * heartbeat that lands alone after the burst leaves a deferred cursor that the idle flush writes on
-     * its own, so every count allows for a heartbeat or two.
+     * applier are eight batches of five, five of eight, then one of forty. The upper bound of every
+     * count leaves room for a cursor write that is not the burst's (the idle flush of a deferred
+     * cursor).
      */
     @Test
     void incrementalBatchSizeComesFromTheTaskRowAndChangesApplyLive() throws Exception {
@@ -952,9 +955,9 @@ class StandaloneSyncTaskRunnerIntegrationTest {
      * BLOCKED_REQUIRES_FULL_RESYNC. A FULLRESYNC that names the task's replication id and starts
      * exactly at the offset the task stopped at means nothing was written on the source since, so the
      * RDB is what the target already holds: the runner drains it and continues, and the first write
-     * after the recovery replicates. The first runner has to be gone before its heartbeat writes to
-     * the source (once a second on an idle link), which would move the offset; the attempt is
-     * repeated when it was not.
+     * after the recovery replicates. The attempt is repeated when the source moved its offset while
+     * the first runner was attached (before ADR-043 that was the runner's own heartbeat, written once
+     * a second on an idle link).
      */
     @Test
     void recoversWhenNothingWasConsumedAfterTheFullSync() throws Exception {
@@ -971,7 +974,7 @@ class StandaloneSyncTaskRunnerIntegrationTest {
             boolean quiet = false;
             for (int attempt = 1; attempt <= 3 && !quiet; attempt++)
                 quiet = primeAtRest(task, profiles, keyRing, sourceCommands, targetCommands);
-            assertTrue(quiet, "the first runner's heartbeat already wrote to the source");
+            assertTrue(quiet, "the source moved its offset while the first runner was attached");
 
             var recovered = runner(task, true, profiles, keyRing);
             try {
@@ -1016,7 +1019,7 @@ class StandaloneSyncTaskRunnerIntegrationTest {
             boolean quiet = false;
             for (int attempt = 1; attempt <= 3 && !quiet; attempt++)
                 quiet = primeAtRest(task, profiles, keyRing, sourceCommands, targetCommands);
-            assertTrue(quiet, "the first runner's heartbeat already wrote to the source");
+            assertTrue(quiet, "the source moved its offset while the first runner was attached");
 
             // The write the task missed: in the backlog, past the task's offset.
             sourceCommands.set("while-down", "copied");
@@ -1098,8 +1101,8 @@ class StandaloneSyncTaskRunnerIntegrationTest {
                 await(() -> "copied".equals(targetCommands.get("streamed")) && "CAUGHT_UP".equals(first.phase()),
                         first);
                 // The resume has to land at the source's current offset, so that nothing follows the
-                // re-sent byte: the runner writes a heartbeat after every command it reads, and is
-                // closed only once it has read its own heartbeat back.
+                // re-sent byte: the runner writes nothing to the source (ADR-043), so its offsets
+                // are the source's as soon as it has read the last write back.
                 await(() -> {
                     long offset = masterOffset(sourceCommands);
                     return first.diagnostics().startsWith("received=" + offset + ", applied=" + offset + ",");
@@ -1112,18 +1115,82 @@ class StandaloneSyncTaskRunnerIntegrationTest {
             try {
                 recovered.prepare();
                 recovered.leaseAcquired(runtime(task.id(), 2));
-                // Counted behind prepare(), whose heartbeat session is the last connection before the
-                // resume: the resume's own PSYNC is then the only connection an idle link needs.
+                // Counted behind prepare(), which opens no connection to the source: an idle resumed
+                // link needs exactly two, the resume's PSYNC and the offset watermark's one connection
+                // (ADR-043), opened on the first read timeout and kept.
                 long before = connectionsReceived(sourceCommands);
                 recovered.resume();
                 Thread.sleep(3500);
-                assertEquals(before + 1, connectionsReceived(sourceCommands),
-                        "the idle link reconnected: " + recovered.lastFailure());
+                assertEquals(before + 2, connectionsReceived(sourceCommands),
+                        "the idle link reconnected or reopened the watermark: " + recovered.lastFailure());
                 await(() -> "CAUGHT_UP".equals(recovered.phase()), recovered);
                 sourceCommands.set("after", "copied");
                 await(() -> "copied".equals(targetCommands.get("after")), recovered);
             } finally {
                 recovered.close();
+            }
+        } finally {
+            sourceClient.shutdown();
+            targetClient.shutdown();
+        }
+    }
+
+    /**
+     * ADR-043: the worker writes nothing to the source. A caught-up task reports an RPO of zero only
+     * from the offset watermark - a fresh {@code INFO replication} reading that the applied offset
+     * covers - and keeps reporting it on an idle link, where the reader takes its readings from the
+     * read-timeout branch; a reading more than three seconds old proves nothing.
+     */
+    @Test
+    void aCaughtUpTaskReportsRpoZeroFromTheOffsetWatermarkAndWritesNothingToTheSource() throws Exception {
+        RedisClient sourceClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6390"));
+        RedisClient targetClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6391"));
+        WorkerRedisConnectionProfilePort profiles = clusterId -> new WorkerRedisConnectionProfile(clusterId,
+                WorkerClusterMode.STANDALONE, List.of("127.0.0.1:" + (clusterId == 1 ? 6390 : 6391)),
+                null, null, "NONE", null);
+        WorkerSyncExecutionPort sync = mock(WorkerSyncExecutionPort.class);
+        List<WorkerSyncMetricSnapshot> metrics = new CopyOnWriteArrayList<>();
+        doAnswer(invocation -> {
+            metrics.add(invocation.getArgument(0));
+            return null;
+        }).when(sync).saveMetric(any());
+        try (var source = sourceClient.connect(); var target = targetClient.connect()) {
+            source.sync().flushall();
+            target.sync().flushall();
+            source.sync().set("base", "copied");
+            var runner = runner(task(185, "epoch-offset-watermark"), sync, profiles,
+                    "v1:" + Base64.getEncoder().encodeToString(new byte[32]), splitSettings());
+            try {
+                runner.prepare();
+                runner.leaseAcquired(runtime(185, 1));
+                runner.start();
+                await(() -> "copied".equals(target.sync().get("base")) && "CAUGHT_UP".equals(runner.phase()),
+                        runner);
+                WorkerSyncMetricSnapshot caughtUp = awaitMetric(metrics, 0, metric -> metric.rpoSeconds() != null);
+                assertEquals(0L, caughtUp.rpoSeconds());
+                assertEquals("OFFSET_WATERMARK", caughtUp.rpoMethod());
+                assertEquals("HIGH", caughtUp.confidence());
+                assertEquals(0L, caughtUp.replicationOffsetGap());
+
+                // The idle link keeps proving it: samples keep coming and none falls back. (Well
+                // inside the source's repl-ping-slave-period, so that no propagated PING can
+                // move the offset in the window.)
+                int samples = metrics.size();
+                Thread.sleep(4000);
+                assertTrue(metrics.size() >= samples + 3, metrics.toString());
+                assertTrue(metrics.subList(samples, metrics.size()).stream()
+                        .allMatch(metric -> Long.valueOf(0L).equals(metric.rpoSeconds())
+                                && "OFFSET_WATERMARK".equals(metric.rpoMethod())),
+                        metrics.toString());
+
+                // Nothing was written to the source, and neither side holds a heartbeat key.
+                assertTrue(source.sync().keys("__redis_ops_sync_hb__*").isEmpty());
+                assertTrue(target.sync().keys("__redis_ops_sync_hb__*").isEmpty());
+                long master = masterOffset(source.sync());
+                assertTrue(runner.diagnostics().startsWith("received=" + master + ", applied=" + master + ","),
+                        runner.diagnostics());
+            } finally {
+                runner.close();
             }
         } finally {
             sourceClient.shutdown();
@@ -1294,6 +1361,21 @@ class StandaloneSyncTaskRunnerIntegrationTest {
         } finally {
             sourceClient.shutdown();
             targetClient.shutdown();
+        }
+    }
+
+    /** The first sample from {@code from} on that satisfies the condition; fails when none comes. */
+    private static WorkerSyncMetricSnapshot awaitMetric(List<WorkerSyncMetricSnapshot> metrics, int from,
+            Predicate<WorkerSyncMetricSnapshot> condition) throws Exception {
+        long deadline = System.nanoTime() + Duration.ofSeconds(15).toNanos();
+        while (true) {
+            for (int i = from; i < metrics.size(); i++)
+                if (condition.test(metrics.get(i)))
+                    return metrics.get(i);
+            if (System.nanoTime() >= deadline)
+                fail("timed out waiting for a metric sample; the last one is "
+                        + (metrics.isEmpty() ? "none" : metrics.get(metrics.size() - 1)));
+            Thread.sleep(50);
         }
     }
 

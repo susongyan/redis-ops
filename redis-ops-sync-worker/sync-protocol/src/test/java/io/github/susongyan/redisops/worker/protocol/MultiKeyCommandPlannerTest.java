@@ -87,18 +87,18 @@ class MultiKeyCommandPlannerTest {
                 .plan(command("RENAME", "{biz}:a", "other:out")).reason());
         assertEquals(CommandPlan.Disposition.SKIP, planner(false)
                 .plan(command("COPY", "{biz}:a", "other:out")).disposition());
-        var all = new CommandPlanner(new KeyFilter(List.of("*"), List.of()), true, null, v2);
+        var all = new CommandPlanner(new KeyFilter(List.of("*"), List.of()), true, v2);
         assertEquals("BLOCKED_CROSS_SLOT", all.plan(command("RENAME", "{a}:a", "{b}:b")).reason());
         assertEquals("BLOCKED_RESERVED_NAMESPACE", all
                 .plan(command("COPY", "__redis_ops_sync_ckpt__:x", "{a}:dest")).reason());
-        var excluded = new CommandPlanner(new KeyFilter(List.of("*"), List.of("*:excluded")), false, null, v2);
+        var excluded = new CommandPlanner(new KeyFilter(List.of("*"), List.of("*:excluded")), false, v2);
         assertEquals("BLOCKED_OUTSIDE_INPUT_DEPENDENCY", excluded
                 .plan(command("SUNIONSTORE", "out", "a:excluded")).reason());
     }
 
     @Test
     void sameDatabaseCopyDropsSourceDbOptionForTargetDatabaseMapping() {
-        var planner = new CommandPlanner(filter(), false, null, v2, 5);
+        var planner = new CommandPlanner(filter(), false, v2, 5);
         var result = planner.plan(command("COPY", "{biz}:a", "{biz}:b", "DB", "5", "REPLACE"));
         assertEquals(CommandPlan.Disposition.APPLY, result.disposition());
         assertEquals(List.of("COPY", "{biz}:a", "{biz}:b", "REPLACE"), result.commands().get(0).arguments().stream()
@@ -112,12 +112,11 @@ class MultiKeyCommandPlannerTest {
         var bytes = new ArrayList<>(command("RENAME", "a", "b").arguments());
         bytes.set(1, new byte[]{(byte) 0xff, 0, 1});
         bytes.set(2, new byte[]{(byte) 0xfe, 0, 2});
-        var all = new CommandPlanner(new KeyFilter(List.of(), List.of()), false, null, v2);
+        var all = new CommandPlanner(new KeyFilter(List.of(), List.of()), false, v2);
         var plan = all.plan(new ReplicationCommand("RENAME", bytes, 0, 1));
         assertEquals(CommandPlan.Disposition.APPLY, plan.disposition());
         assertArrayEquals(bytes.get(1), plan.commands().get(0).arguments().get(1));
-        var restricted = new CommandPlanner(filter(), false, null,
-                new SyncCommandPolicy(false, true, Set.of("COPY"), "v2"));
+        var restricted = new CommandPlanner(filter(), false, new SyncCommandPolicy(false, true, Set.of("COPY"), "v2"));
         assertEquals("BLOCKED_COMMAND_POLICY", restricted.plan(command("COPY", "{biz}:a", "{biz}:b")).reason());
         for (String name : List.of("EVAL", "EVALSHA", "MULTI", "EXEC", "CUSTOM", "SORT"))
             assertEquals(CommandPlan.Disposition.BLOCK, all.plan(command(name, "a")).disposition());
@@ -126,7 +125,7 @@ class MultiKeyCommandPlannerTest {
         return new KeyFilter(List.of("{biz}:*"), List.of());
     }
     private CommandPlanner planner(boolean cluster) {
-        return new CommandPlanner(filter(), cluster, null, v2);
+        return new CommandPlanner(filter(), cluster, v2);
     }
     private ReplicationCommand command(String... args) {
         return new ReplicationCommand(args[0],

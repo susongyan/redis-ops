@@ -82,7 +82,7 @@ public final class SourceTransactionPlanner {
             return blocked("BLOCKED_TRANSACTION_MIXED_SCOPE", initialDatabase);
         if (cluster && crossSlot)
             return blocked("BLOCKED_TRANSACTION_CROSS_SLOT", initialDatabase);
-        var planner = new CommandPlanner(filter, cluster, null, policy, taskDatabase);
+        var planner = new CommandPlanner(filter, cluster, policy, taskDatabase);
         var planned = new ArrayList<CommandPlan.PlannedCommand>();
         for (var command : unit.commands()) {
             if (command.name().equals("SELECT"))

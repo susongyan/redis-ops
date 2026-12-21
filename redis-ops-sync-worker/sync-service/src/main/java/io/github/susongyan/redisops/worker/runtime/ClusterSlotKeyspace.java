@@ -5,8 +5,8 @@ import io.github.susongyan.redisops.worker.protocol.RedisSlot;
 import java.nio.charset.StandardCharsets;
 
 /**
- * Produces the platform-internal keys of one sync channel per slot: the heartbeat and full-progress
- * keys of every slot the channel owns, and the fence/cursor pair of its anchor slot (ADR-040 §1).
+ * Produces the platform-internal keys of one sync channel per slot: the full-progress keys of every
+ * slot the channel owns, and the fence/cursor pair of its anchor slot (ADR-040 §1).
  * Keys are guaranteed to share a Redis Cluster slot with the business commands of that slot. Tags
  * are generated once and are stable for the lifetime of the process.
  */
@@ -25,6 +25,10 @@ final class ClusterSlotKeyspace {
         return key("__redis_ops_sync_fence__", taskId, channel, slot);
     }
 
+    /**
+     * The source heartbeat key of a worker before ADR-043. Nothing writes it any more; it is kept
+     * so that tests and ownership checks can still name a leftover one.
+     */
     static byte[] heartbeat(long taskId, String channel, int slot) {
         return key("__redis_ops_sync_hb__", taskId, channel, slot);
     }

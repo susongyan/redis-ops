@@ -36,7 +36,7 @@ class CommandPlannerTest {
 
     @Test
     void legacyAllowFlagCannotEraseBatchConfirmationState() {
-        CommandPlanner planner = new CommandPlanner(new KeyFilter(List.of("*"), List.of()), false, null,
+        CommandPlanner planner = new CommandPlanner(new KeyFilter(List.of("*"), List.of()), false,
                 new SyncCommandPolicy(true, true, Set.of(), "v1"));
 
         for (String name : List.of("FLUSHALL", "FLUSHDB")) {
@@ -57,7 +57,7 @@ class CommandPlannerTest {
 
     @Test
     void taskPolicyCanDisableSafeSplittingAndAddBlocks() {
-        CommandPlanner planner = new CommandPlanner(new KeyFilter(List.of("*"), List.of()), false, null,
+        CommandPlanner planner = new CommandPlanner(new KeyFilter(List.of("*"), List.of()), false,
                 new SyncCommandPolicy(false, false, Set.of("SET"), "v1"));
 
         assertEquals(CommandPlan.Disposition.BLOCK, planner.plan(command("SET", "a", "1")).disposition());
@@ -96,39 +96,20 @@ class CommandPlannerTest {
     }
 
     @Test
-    void onlyAllowsCurrentTaskHeartbeatThroughReservedNamespace() {
-        byte[] taskHeartbeat = b("__redis_ops_sync_hb__:{task-1}:standalone");
-        var planner = new CommandPlanner(
-                new KeyFilter(List.of("order:*"), List.of()),
-                false,
-                taskHeartbeat);
-
-        assertEquals(
-                CommandPlan.Disposition.APPLY,
-                planner.plan(new ReplicationCommand(
-                        "SET", List.of(b("SET"), taskHeartbeat, b("1")), 0, 1))
-                        .disposition());
-        assertEquals(
-                CommandPlan.Disposition.SKIP,
-                planner.plan(new ReplicationCommand(
-                        "SET",
-                        List.of(
-                                b("SET"),
-                                b("__redis_ops_sync_hb__:{task-2}:standalone"),
-                                b("1")),
-                        1,
-                        2))
-                        .disposition());
-        assertEquals(
-                CommandPlan.Disposition.SKIP,
-                planner.plan(new ReplicationCommand(
-                        "SET",
-                        List.of(
-                                b("SET"),
-                                b("__redis_ops_sync_ckpt__:{task-1}:standalone"),
-                                b("1")),
-                        2,
-                        3))
-                        .disposition());
+    void skipsEveryHeartbeatAWorkerWroteBeforeAdr043() {
+        // A rolling upgrade: the stream still carries the heartbeats of the previous worker, in the
+        // form either runner used to write. None of them reaches the target, whatever carries it.
+        var planner = new CommandPlanner(new KeyFilter(List.of("*"), List.of()), false);
+        for (String key : List.of("__redis_ops_sync_hb__:{task-1}:standalone", "__redis_ops_sync_hb__:1:standalone",
+                "__redis_ops_sync_hb__:{rs1}:task-1:channel-a")) {
+            for (List<String> arguments : List.of(List.of("SET", key, "1700000000000"),
+                    List.of("PEXPIRE", key, "60000"), List.of("PEXPIREAT", key, "1700000060000"),
+                    List.of("DEL", key))) {
+                CommandPlan plan = planner.plan(command(arguments.toArray(String[]::new)));
+                assertEquals(CommandPlan.Disposition.SKIP, plan.disposition(), arguments.toString());
+            }
+        }
+        assertEquals(CommandPlan.Disposition.APPLY,
+                planner.plan(command("SET", "order:1", "1")).disposition());
     }
 }

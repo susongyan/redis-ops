@@ -6,30 +6,29 @@ import io.github.susongyan.redisops.sync.contract.SyncCommandPolicy;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 
+/**
+ * Plans one replicated command for the target. A key in the platform's internal namespace
+ * ({@code __redis_ops_sync_}) is always skipped, whatever command carries it: the reserved keys of
+ * the target-side model, and the source heartbeats a worker before ADR-043 may still have in the
+ * replication stream during a rolling upgrade.
+ */
 public final class CommandPlanner {
     private static final byte[] INTERNAL_NAMESPACE = "__redis_ops_sync_".getBytes(StandardCharsets.US_ASCII);
-    private static final byte[] INTERNAL_HEARTBEAT = "__redis_ops_sync_hb__:".getBytes(StandardCharsets.US_ASCII);
     private final KeyFilter filter;
     private final boolean clusterTarget;
-    private final byte[] allowedHeartbeat;
     private final SyncCommandPolicy policy;
     private final int sourceDatabase;
 
     public CommandPlanner(KeyFilter filter, boolean clusterTarget) {
-        this(filter, clusterTarget, null, SyncCommandPolicy.strict());
+        this(filter, clusterTarget, SyncCommandPolicy.strict());
     }
-    public CommandPlanner(KeyFilter filter, boolean clusterTarget, byte[] allowedHeartbeat) {
-        this(filter, clusterTarget, allowedHeartbeat, SyncCommandPolicy.strict());
+    public CommandPlanner(KeyFilter filter, boolean clusterTarget, SyncCommandPolicy policy) {
+        this(filter, clusterTarget, policy, 0);
     }
-    public CommandPlanner(
-            KeyFilter filter, boolean clusterTarget, byte[] allowedHeartbeat, SyncCommandPolicy policy) {
-        this(filter, clusterTarget, allowedHeartbeat, policy, 0);
-    }
-    public CommandPlanner(KeyFilter filter, boolean clusterTarget, byte[] allowedHeartbeat,
-            SyncCommandPolicy policy, int sourceDatabase) {
+    public CommandPlanner(KeyFilter filter, boolean clusterTarget, SyncCommandPolicy policy,
+            int sourceDatabase) {
         this.filter = filter;
         this.clusterTarget = clusterTarget;
-        this.allowedHeartbeat = allowedHeartbeat == null ? null : allowedHeartbeat.clone();
         this.policy = Objects.requireNonNull(policy, "policy");
         this.sourceDatabase = sourceDatabase;
     }
@@ -126,9 +125,7 @@ public final class CommandPlanner {
         if (args.size() <= keyIndex)
             return CommandPlan.block("command has no key");
         byte[] key = args.get(keyIndex);
-        if (internalKey(key) && (!internalHeartbeat(key) || !java.util.Arrays.equals(key, allowedHeartbeat)))
-            return CommandPlan.skip();
-        if (!internalHeartbeat(key) && !filter.accepts(key))
+        if (internalKey(key) || !filter.accepts(key))
             return CommandPlan.skip();
         return apply(args, RedisSlot.of(key));
     }
@@ -172,9 +169,6 @@ public final class CommandPlanner {
     }
     private static boolean internalKey(byte[] key) {
         return startsWith(key, INTERNAL_NAMESPACE);
-    }
-    private static boolean internalHeartbeat(byte[] key) {
-        return startsWith(key, INTERNAL_HEARTBEAT);
     }
     private static boolean startsWith(byte[] key, byte[] prefix) {
         if (key.length < prefix.length)

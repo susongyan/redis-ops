@@ -508,7 +508,6 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         private final int restoreConcurrency;
         private final int restoreQueueCapacity;
         private final long restoreQueueMaxBytes;
-        private final byte[] heartbeatKey;
         private final EncryptedSpool spool;
         private final FullSyncProgressTracker fullProgress;
         private final io.micrometer.core.instrument.Counter splitFallback;
@@ -522,6 +521,11 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         private volatile long persisted = -1;
         private final AtomicBoolean stopped = new AtomicBoolean();
         private volatile boolean incremental;
+        /**
+         * The full data is on the target and the applier works on the stream: only now does {@code applied}
+         * mean what the offset watermark compares it with.
+         */
+        private volatile boolean live;
         private volatile boolean caughtUp;
         private volatile int sourceDatabase;
         private volatile String replicationId;
@@ -529,14 +533,14 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         private volatile RedisEndpoint sourceEndpoint;
         private volatile SourceReplicationSession source;
         private volatile TargetCommandSession singleTarget;
-        private volatile SourceHeartbeat heartbeat;
+        /** The source's replication offset as the reader last read it (ADR-043 §2); it decides an RPO of zero. */
+        private volatile SourceOffsetWatermark watermark;
         private volatile ClusterTargetRouter routedTarget;
         private volatile Future<?> pipeline;
         private volatile Future<?> reader;
         private volatile TargetFence channelFence;
         private long lastMetricNanos;
         private long lastSummaryNanos;
-        private long lastHeartbeatMillis;
         private long lastReceivedMetric;
         private long lastAppliedMetric;
         private Instant lastMetricAt = Instant.now();
@@ -549,12 +553,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             this.restoreQueueCapacity = restoreQueueCapacity;
             this.restoreQueueMaxBytes = restoreQueueMaxBytes;
             this.sourceEndpoint = spec.endpoint();
-            int heartbeatSlot = spec.slots().nextSetBit(0);
-            this.heartbeatKey = sourceProfile.mode() == WorkerClusterMode.CLUSTER
-                    ? ClusterSlotKeyspace.heartbeat(task.id(), spec.channel(), heartbeatSlot)
-                    : ("__redis_ops_sync_hb__:{" + task.id() + "}:" + spec.channel())
-                            .getBytes(StandardCharsets.US_ASCII);
-            this.planner = new CommandPlanner(filter, targetProfile.mode() == WorkerClusterMode.CLUSTER, heartbeatKey,
+            this.planner = new CommandPlanner(filter, targetProfile.mode() == WorkerClusterMode.CLUSTER,
                     commandPolicy(), task.sourceDb());
             this.transactionBatcher = commandPolicy().supportsTransactions() ? new SourceExecutionBatcher() : null;
             this.transactionPlanner = new SourceTransactionPlanner(filter,
@@ -582,12 +581,13 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             else
                 singleTarget = new TargetCommandSession(targetProfile, endpoints.resolvePrimary(targetProfile),
                         task.targetDb(), task.id(), connectTimeout, fullApplySocketTimeout, spec.channel());
-            heartbeat = new SourceHeartbeat(this::heartbeatSession, this::reconnectEndpoint,
-                    meters.counter("sync_source_heartbeat_deferred_total", "channel", spec.channel()),
+            watermark = new SourceOffsetWatermark(this::watermarkSession,
+                    meters.counter("sync_source_watermark_failed_total", "channel", spec.channel()),
                     failure -> {
-                        // At most once a minute per channel: it explains a growing lag without a
+                        // At most once a minute per channel: it explains a missing RPO without a
                         // task event of any other kind.
-                        String line = "SOURCE_HEARTBEAT_DEFERRED error=" + SourceHeartbeat.describe(failure);
+                        String line = "SOURCE_OFFSET_WATERMARK_UNREADABLE error="
+                                + SourceOffsetWatermark.describe(failure);
                         log.warn("Cluster sync task {} channel {}: {}", task.id(), spec.channel(), line);
                         if (channelFence != null)
                             targetEvent(line);
@@ -853,7 +853,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                         throw failure;
                     }
                     source.acknowledge(command.endOffset());
-                    heartbeat.write();
+                    watermark.read();
                     updateChannelThrottled();
                     while (!cancelled.get() && spool.bytes() >= limits.spoolLimitBytes() * 9 / 10)
                         Thread.sleep(100);
@@ -861,16 +861,9 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                     // The session already acknowledged the idle link before rethrowing the timeout.
                     if (finishing)
                         return;
-                    // The heartbeat writes to the source through its own session. Anything escaping
-                    // here would vanish into the reader Future and leave the applier polling an
-                    // empty queue.
-                    try {
-                        heartbeat.write();
-                    } catch (Exception heartbeatFailure) {
-                        stopped.set(true);
-                        channelFailed(this, heartbeatFailure);
-                        return;
-                    }
+                    // Read-only, and it keeps its failures to itself: nothing of it may end up in
+                    // the reader Future and leave the applier polling an empty queue.
+                    watermark.read();
                 } catch (RespProtocolException | SyncBlockedException unsafe) {
                     stopped.set(true);
                     channelFailed(this, unsafe);
@@ -973,6 +966,8 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         }
 
         private void replaySpool() throws IOException {
+            // Every path here has the full data and its checkpoint on the target.
+            live = true;
             int batchSize = incrementalBatchSize();
             var batch = new ArrayList<ReplicationCommand>(batchSize);
             long[] batchBytes = {0};
@@ -1039,7 +1034,6 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             try {
                 List<CommandPlan.PlannedCommand> planned = new ArrayList<>();
                 ReplicationCommand last = null;
-                long heartbeat = 0;
                 for (ReplicationCommand command : commands) {
                     if (command.endOffset() <= applied.get())
                         continue;
@@ -1061,14 +1055,12 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                     throttle(command, plan.commands().size());
                     planned.addAll(plan.commands());
                     observations.ordinary(command, plan);
-                    heartbeat = Math.max(heartbeat, heartbeatTimestamp(command));
                     last = command;
                 }
                 if (last == null)
                     return;
                 boolean deferred = commit(planned, last.endOffset());
                 observations.confirmed();
-                lastHeartbeatMillis = Math.max(lastHeartbeatMillis, heartbeat);
                 caughtUp &= deferred;
                 updateChannelThrottled();
                 spool.pruneCommandsThrough(persisted);
@@ -1079,6 +1071,10 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
 
         private void connectPartial(long offset, boolean startReader) throws IOException {
             reconnectEndpoint();
+            // The link may have moved to another node: the watermark's connection follows on its
+            // next reading.
+            if (watermark != null)
+                watermark.reset();
             source = new SourceReplicationSession(sourceProfile, sourceEndpoint, connectTimeout);
             try {
                 ReplicationReply reply = source.startContinuation(replicationId, offset);
@@ -1129,7 +1125,11 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             sourceEndpoint = owner;
         }
 
-        private TargetCommandSession heartbeatSession() throws IOException {
+        /**
+         * The watermark's own connection to the source node the channel replicates from. It only
+         * reads {@code INFO replication} (ADR-043 §2), so the session's reserved keys are never touched.
+         */
+        private TargetCommandSession watermarkSession() throws IOException {
             if (sourceProfile.mode() == WorkerClusterMode.CLUSTER)
                 return TargetCommandSession.clusterSlot(sourceProfile, sourceEndpoint, task.id(), connectTimeout,
                         fullApplySocketTimeout, spec.channel(), spec.slots().nextSetBit(0));
@@ -1142,17 +1142,6 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                 return Integer.parseInt(new String(command.arguments().get(1), StandardCharsets.US_ASCII));
             } catch (RuntimeException error) {
                 throw new SyncBlockedException("BLOCKED_INVALID_SELECT", "invalid SELECT command");
-            }
-        }
-
-        private long heartbeatTimestamp(ReplicationCommand command) {
-            if (!"SET".equals(command.name()) || command.arguments().size() < 3
-                    || !Arrays.equals(command.arguments().get(1), heartbeatKey))
-                return 0;
-            try {
-                return Long.parseLong(new String(command.arguments().get(2), StandardCharsets.US_ASCII));
-            } catch (NumberFormatException error) {
-                throw new SyncBlockedException("BLOCKED_INVALID_HEARTBEAT", "invalid heartbeat value");
             }
         }
 
@@ -1237,13 +1226,22 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             long elapsed = Math.max(1, Duration.between(lastMetricAt, now).toMillis());
             long sourceRate = Math.max(0, received.get() - lastReceivedMetric) * 1000 / elapsed;
             long targetRate = Math.max(0, applied.get() - lastAppliedMetric) * 1000 / elapsed;
+            // RPO (ADR-043 §2): zero only when the reader's last reading of the source's offset is
+            // fresh, is of this replication id and is covered by what the target has applied; the
+            // estimate then counts the bytes the source had propagated but the target has not
+            // applied, which are more than the reader has taken in so far.
             long gap = Math.max(0, received.get() - applied.get());
-            Long lag = lastHeartbeatMillis == 0 ? null : (now.toEpochMilli() - lastHeartbeatMillis) / 1000;
-            Long eta = targetRate > sourceRate ? gap / Math.max(1, targetRate - sourceRate) : null;
-            sync.saveMetric(new WorkerSyncMetricSnapshot(task.id(), spec.channel(), lag,
-                    targetRate == 0 ? null : gap / targetRate, gap, 0, sourceRate, targetRate, eta,
-                    lag == null ? "OFFSET_THROUGHPUT" : "TIMESTAMP_WATERMARK",
-                    lag == null ? "MEDIUM" : "HIGH", now));
+            long appliedNow = applied.get();
+            SourceOffsetWatermark.Watermark reading = watermark == null ? null : watermark.watermark();
+            long outstanding = Math.max(gap,
+                    SourceOffsetWatermark.outstanding(reading, replicationId, appliedNow));
+            boolean provenZero = live
+                    && SourceOffsetWatermark.provesZero(reading, replicationId, appliedNow, now);
+            Long eta = targetRate > sourceRate ? outstanding / Math.max(1, targetRate - sourceRate) : null;
+            sync.saveMetric(new WorkerSyncMetricSnapshot(task.id(), spec.channel(), provenZero ? 0L : null,
+                    targetRate == 0 ? null : outstanding / targetRate, gap, 0, sourceRate, targetRate, eta,
+                    provenZero ? "OFFSET_WATERMARK" : "OFFSET_THROUGHPUT", provenZero ? "HIGH" : "MEDIUM",
+                    now));
             lastMetricAt = now;
             lastReceivedMetric = received.get();
             lastAppliedMetric = applied.get();
@@ -1308,8 +1306,8 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         private void release() {
             closeQuietly(source);
             closeQuietly(singleTarget);
-            if (heartbeat != null)
-                heartbeat.close();
+            if (watermark != null)
+                watermark.close();
             closeQuietly(routedTarget);
             closeQuietly(spool);
         }

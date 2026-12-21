@@ -2,6 +2,7 @@ package io.github.susongyan.redisops.worker.runtime;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.susongyan.redisops.sync.contract.SyncContractStatus;
+import io.github.susongyan.redisops.worker.domain.WorkerSyncMetricSnapshot;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncRuntime;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncTask;
 import io.github.susongyan.redisops.worker.persistence.WorkerSyncExecutionPort;
@@ -36,11 +37,15 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Predicate;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -50,15 +55,21 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.mockito.Mockito.verify;
 
 /**
  * A Cluster runner channel whose source session fails must end as BLOCKED or FAILED. Before the fix
- * an unchecked failure raised while reconnecting or heartbeating escaped readLoop into the reader
- * Future: the applier kept polling an empty queue and the task sat in INCR_SYNCING while the lease
- * renewed (production task 2, 2026-12-02).
+ * an unchecked failure raised while reconnecting escaped readLoop into the reader Future: the
+ * applier kept polling an empty queue and the task sat in INCR_SYNCING while the lease renewed
+ * (production task 2, 2026-12-02). The offset watermark of ADR-043 is the opposite case: a source
+ * that refuses or drops its {@code INFO replication} costs the RPO reading and nothing else, and the
+ * worker writes nothing to the source at all - the proxy counts every command that is neither part
+ * of the replication handshake nor a read.
  *
  * Disposable instances only: the fixture FLUSHes the standalone source and the target masters,
  * taken from {@code SYNC_IT_CLUSTER_STANDALONE_SOURCE} and {@code SYNC_IT_CLUSTER_TARGET_PORTS}
@@ -103,70 +114,125 @@ class ClusterSourceFailureIntegrationTest {
             assertFalse(fixture.runner.resumableInPlace());
             // A blocked task resumes from its reserved keys: they stay.
             verify(reporter, never()).purgeTargetIfTerminal(anyLong());
+            fixture.assertNothingWrittenToTheSource();
         }
     }
 
     @Test
-    void rejectedHeartbeatFailsTheTask() throws Exception {
+    void aSourceThatRefusesInfoCostsTheRpoNotTheTask() throws Exception {
         try (var fixture = new Fixture(212)) {
             fixture.startAndCatchUp();
-            fixture.proxy.rejectEveryHeartbeat();
+            // An ACL or a renamed command refuses every reading, for as long as the task runs.
+            fixture.proxy.rejectEveryInfoWith("NOPERM INFO is not allowed");
 
-            awaitPhase(fixture.runner, "FAILED");
-            assertTrue(fixture.runner.lastFailure().contains("SET heartbeat failed"), fixture.runner.lastFailure());
-            verify(reporter).transition(eq(fixture.taskId), eq(SyncContractStatus.FAILED), any(), any(), any(),
-                    any());
-            await(() -> fixture.proxy.openConnections() == 0, "the failed channel's sessions to be closed");
-            awaitWorkersReleased(fixture.taskId);
-            signalCaughtUp(fixture.runner);
-            assertEquals("FAILED", fixture.runner.phase());
-            // Once its channels are closed, a runner that failed the task asks for its target keys
-            // to be removed (the reporter purges only if the control tables agree it ended).
-            verify(reporter).purgeTargetIfTerminal(fixture.taskId);
+            await(() -> fixture.failedReadings() >= 1, "the refused reading to be counted");
+            fixture.source().set("after-refused-info", "copied");
+            awaitHealthy(() -> "copied".equals(fixture.target().get("after-refused-info")), fixture.runner,
+                    "replication while the source refuses INFO");
+            assertEquals("CAUGHT_UP", fixture.runner.phase(), fixture.runner.lastFailure());
+            verify(reporter, never()).transition(eq(fixture.taskId), eq(SyncContractStatus.FAILED), any(), any(),
+                    any(), any());
+            verify(reporter, never()).transition(eq(fixture.taskId), eq(SyncContractStatus.BLOCKED), any(), any(),
+                    any(), any());
+            // Operators learn why the RPO is empty.
+            verify(fixture.port).appendTaskEvent(eq(fixture.taskId), any(),
+                    contains("SOURCE_OFFSET_WATERMARK_UNREADABLE error=NOPERM"));
+            // The last good reading proves nothing once it is older than three seconds; from then on
+            // no sample claims an RPO, and the estimate counts what is left to apply: nothing.
+            int mark = fixture.metrics.size();
+            int empty = fixture.awaitMetricIndex(mark, metric -> metric.rpoSeconds() == null);
+            assertTrue(fixture.metrics.subList(empty, fixture.metrics.size()).stream().allMatch(
+                    metric -> metric.rpoSeconds() == null && "OFFSET_THROUGHPUT".equals(metric.rpoMethod())),
+                    fixture.metrics.subList(empty, fixture.metrics.size()).toString());
+            WorkerSyncMetricSnapshot degraded = fixture.metrics.get(empty);
+            assertNull(degraded.estimatedLagSeconds(), "nothing is left to apply on an idle channel");
+            assertEquals(0L, degraded.replicationOffsetGap());
+            assertEquals("MEDIUM", degraded.confidence());
+            assertHealthy(fixture.runner);
+            fixture.assertNothingWrittenToTheSource();
         }
     }
 
     @Test
-    void onceRejectedHeartbeatIsRetriedAndReplicationContinues() throws Exception {
+    void aOnceRefusedReadingIsRetriedAfterFiveSecondsAndProvesZeroAgain() throws Exception {
         try (var fixture = new Fixture(213)) {
             fixture.startAndCatchUp();
-            fixture.proxy.rejectNextHeartbeat();
-            await(() -> fixture.proxy.rejectedHeartbeats() == 1, "the heartbeat to be rejected");
+            fixture.proxy.rejectNextInfo();
+            await(() -> fixture.proxy.rejectedInfos() == 1, "the reading to be refused");
+            // From the refusal on, every reading that reaches the source is a retry.
+            int forwarded = fixture.proxy.forwardedInfos();
+            int mark = fixture.metrics.size();
+            fixture.awaitMetricIndex(mark, metric -> metric.rpoSeconds() == null);
+            Thread.sleep(1000);
+            // The sample went empty once the last good reading was three seconds old, so this is
+            // three to four seconds after the refusal: the retry is due at five.
+            assertEquals(forwarded, fixture.proxy.forwardedInfos(), "no retry before the backoff is over");
 
-            fixture.source().set("after-heartbeat", "copied");
-            awaitHealthy(() -> "copied".equals(fixture.target().get("after-heartbeat")), fixture.runner,
-                    "replication after a rejected heartbeat");
-            // Later heartbeats go through the refreshed session untouched.
-            await(() -> fixture.proxy.forwardedHeartbeats() >= 1, "a heartbeat on the refreshed session");
-            assertEquals(1, fixture.proxy.rejectedHeartbeats());
+            await(() -> fixture.proxy.forwardedInfos() > forwarded, "a reading on the reopened session");
+            WorkerSyncMetricSnapshot recovered = fixture
+                    .awaitMetric(mark, metric -> metric.rpoSeconds() != null);
+            assertEquals(0L, recovered.rpoSeconds());
+            assertEquals("OFFSET_WATERMARK", recovered.rpoMethod());
+            assertEquals("HIGH", recovered.confidence());
+            assertNull(recovered.estimatedLagSeconds(), "nothing is left to apply on an idle channel");
+            assertEquals(1, fixture.proxy.rejectedInfos());
             assertHealthy(fixture.runner);
         }
     }
 
     @Test
-    void transientlyRejectedHeartbeatIsDeferredAndReplicationContinues() throws Exception {
+    void aTransientlyRefusedReadingIsCountedReportedAndRetriedWhileReplicationContinues() throws Exception {
         try (var fixture = new Fixture(215)) {
             fixture.startAndCatchUp();
-            // A Cluster answers CLUSTERDOWN to every write for about one node timeout while a
+            // A Cluster answers CLUSTERDOWN to every command for about one node timeout while a
             // master is FAIL-flagged; the replication link itself keeps delivering.
-            fixture.proxy.rejectEveryHeartbeatWith("-CLUSTERDOWN The cluster is down\r\n");
-            await(() -> fixture.deferredHeartbeats() >= 3, "the refused heartbeats to be deferred");
+            fixture.proxy.rejectEveryInfoWith("CLUSTERDOWN The cluster is down");
+            await(() -> fixture.failedReadings() >= 1, "the first refused reading to be counted");
+            // From the first refusal on, every reading that reaches the source is a retry.
+            int forwarded = fixture.proxy.forwardedInfos();
+            await(() -> fixture.failedReadings() >= 2, "every retry to be counted");
+            assertHealthy(fixture.runner);
+            fixture.source().set("during-clusterdown", "copied");
+            awaitHealthy(() -> "copied".equals(fixture.target().get("during-clusterdown")), fixture.runner,
+                    "replication while the source refuses INFO");
+            // Operators learn why the RPO is empty, at most once a minute per channel, however many
+            // readings fail; nothing but the retry reaches the source.
+            verify(fixture.port, times(1)).appendTaskEvent(eq(fixture.taskId), any(),
+                    contains("SOURCE_OFFSET_WATERMARK_UNREADABLE error=CLUSTERDOWN"));
+            assertEquals(forwarded, fixture.proxy.forwardedInfos());
+            WorkerSyncMetricSnapshot degraded = fixture.metrics.get(fixture.metrics.size() - 1);
+            assertNull(degraded.rpoSeconds(), degraded.toString());
+
+            fixture.proxy.stopRejectingInfo();
+            int mark = fixture.metrics.size();
+            await(() -> fixture.proxy.forwardedInfos() > forwarded, "a reading once the source answers again");
+            WorkerSyncMetricSnapshot recovered = fixture.awaitMetric(mark, metric -> metric.rpoSeconds() != null);
+            assertEquals(0L, recovered.rpoSeconds());
+            assertEquals("OFFSET_WATERMARK", recovered.rpoMethod());
+            assertHealthy(fixture.runner);
+            fixture.assertNothingWrittenToTheSource();
+        }
+    }
+
+    @Test
+    void aDroppedWatermarkConnectionIsReopenedWithoutFailingTheTask() throws Exception {
+        try (var fixture = new Fixture(216)) {
+            fixture.startAndCatchUp();
+            fixture.proxy.dropNextInfoConnection();
+            await(() -> fixture.failedReadings() >= 1, "the dropped reading to be counted");
             assertHealthy(fixture.runner);
             verify(reporter, never()).transition(eq(fixture.taskId), eq(SyncContractStatus.FAILED), any(), any(),
                     any(), any());
+            int mark = fixture.metrics.size();
+            fixture.awaitMetricIndex(mark, metric -> metric.rpoSeconds() == null);
 
-            fixture.source().set("during-clusterdown", "copied");
-            awaitHealthy(() -> "copied".equals(fixture.target().get("during-clusterdown")), fixture.runner,
-                    "replication while the source refuses the heartbeat");
-            // Operators learn why the lag grows, at most once a minute per channel.
-            verify(fixture.port).appendTaskEvent(eq(fixture.taskId), any(),
-                    contains("SOURCE_HEARTBEAT_DEFERRED error=CLUSTERDOWN"));
-
-            fixture.proxy.stopRejectingHeartbeats();
-            int rejected = fixture.proxy.rejectedHeartbeats();
-            await(() -> fixture.proxy.forwardedHeartbeats() >= 1, "a heartbeat once the source accepts them again");
-            assertEquals(rejected, fixture.proxy.rejectedHeartbeats());
+            // Backed off like a refusal: the reader's next attempt, five seconds later, opens
+            // another connection.
+            await(() -> fixture.proxy.forwardedInfos() >= 1, "a reading on the reopened connection");
+            WorkerSyncMetricSnapshot recovered = fixture.awaitMetric(mark, metric -> metric.rpoSeconds() != null);
+            assertEquals(0L, recovered.rpoSeconds());
             assertHealthy(fixture.runner);
+            fixture.assertNothingWrittenToTheSource();
         }
     }
 
@@ -191,6 +257,7 @@ class ClusterSourceFailureIntegrationTest {
             assertEquals("3", fixture.target().get("reconnect:counter"), "INCR must not be replayed");
             assertTrue(fixture.proxy.psyncs() >= 2, "the channel must have re-run the PSYNC handshake");
             assertHealthy(fixture.runner);
+            fixture.assertNothingWrittenToTheSource();
         }
     }
 
@@ -260,6 +327,8 @@ class ClusterSourceFailureIntegrationTest {
         private final ClusterSyncTaskRunner runner;
         private final WorkerSyncExecutionPort port = mock(WorkerSyncExecutionPort.class);
         private final SimpleMeterRegistry meters = new SimpleMeterRegistry();
+        /** Every metric sample of the task, in order. */
+        private final List<WorkerSyncMetricSnapshot> metrics = new CopyOnWriteArrayList<>();
 
         Fixture(long taskId) throws IOException {
             this.taskId = taskId;
@@ -278,11 +347,15 @@ class ClusterSourceFailureIntegrationTest {
                     Duration.ofSeconds(5), Duration.ofSeconds(10), 4, 32, 8, 100, 4 * 1024 * 1024L,
                     64 * 1024 * 1024L, Duration.ofSeconds(2), Duration.ofMillis(200),
                     new SplitKeySettings(0, 64 * 1024, 128, 0, false), meters);
+            doAnswer(invocation -> {
+                metrics.add(invocation.getArgument(0));
+                return null;
+            }).when(port).saveMetric(any());
         }
 
-        /** Heartbeats the runner gave up on for this tick (transient refusal or IO failure), all channels. */
-        double deferredHeartbeats() {
-            return meters.find("sync_source_heartbeat_deferred_total").counters().stream()
+        /** Readings of the offset watermark the reader gave up on (refused or dropped), all channels. */
+        double failedReadings() {
+            return meters.find("sync_source_watermark_failed_total").counters().stream()
                     .mapToDouble(Counter::count).sum();
         }
 
@@ -293,8 +366,50 @@ class ClusterSourceFailureIntegrationTest {
             source().set("seed:" + taskId, "value");
             awaitHealthy(() -> "value".equals(target().get("seed:" + taskId))
                     && "CAUGHT_UP".equals(runner.phase()), runner, "the full sync to catch up");
-            // Let the stream go idle: the next heartbeat is then written from the read-timeout branch.
-            Thread.sleep(1500);
+            // Everything the source had propagated is on the target: the reading proves an RPO of zero.
+            WorkerSyncMetricSnapshot caughtUp = awaitMetric(0, metric -> metric.rpoSeconds() != null);
+            assertEquals(0L, caughtUp.rpoSeconds());
+            assertEquals("OFFSET_WATERMARK", caughtUp.rpoMethod());
+            assertEquals("HIGH", caughtUp.confidence());
+            assertNull(caughtUp.estimatedLagSeconds(), "nothing is left to apply on an idle channel");
+            assertNothingWrittenToTheSource();
+            // Let the stream go idle: the readings are then taken from the read-timeout branch,
+            // and a proof that is three seconds old is no proof.
+            int readings = proxy.forwardedInfos();
+            Thread.sleep(2500);
+            assertTrue(proxy.forwardedInfos() > readings, "the idle link must keep reading the offset");
+            WorkerSyncMetricSnapshot idle = awaitMetric(0,
+                    metric -> metric.rpoSeconds() != null && metric.capturedAt().isAfter(caughtUp.capturedAt()));
+            assertEquals(0L, idle.rpoSeconds(), "an idle task keeps its RPO of zero");
+        }
+
+        /** The first sample from {@code from} on that satisfies the condition; fails when none comes. */
+        int awaitMetricIndex(int from, Predicate<WorkerSyncMetricSnapshot> condition) throws Exception {
+            long deadline = System.nanoTime() + Duration.ofSeconds(15).toNanos();
+            while (true) {
+                for (int i = from; i < metrics.size(); i++)
+                    if (condition.test(metrics.get(i)))
+                        return i;
+                if (System.nanoTime() >= deadline)
+                    fail("timed out waiting for a metric sample; the last one is "
+                            + (metrics.isEmpty() ? "none" : metrics.get(metrics.size() - 1)));
+                Thread.sleep(50);
+            }
+        }
+
+        WorkerSyncMetricSnapshot awaitMetric(int from, Predicate<WorkerSyncMetricSnapshot> condition)
+                throws Exception {
+            return metrics.get(awaitMetricIndex(from, condition));
+        }
+
+        /**
+         * ADR-043: the worker sends the source nothing but the replication handshake, AUTH, SELECT and
+         * INFO, and neither side holds a heartbeat key.
+         */
+        void assertNothingWrittenToTheSource() {
+            assertEquals(Set.of(), proxy.unexpectedCommands(), "what the worker sent the source besides reads");
+            assertTrue(source().keys("__redis_ops_sync_hb__*").isEmpty(), "a heartbeat key on the source");
+            assertTrue(target().keys("__redis_ops_sync_hb__*").isEmpty(), "a heartbeat key on the target");
         }
 
         RedisCommands<String, String> source() {
@@ -319,26 +434,32 @@ class ClusterSourceFailureIntegrationTest {
     /**
      * TCP proxy between the runner and the source. Everything is forwarded byte for byte except
      * what a test sabotages: one PSYNC answered with a canned FULLRESYNC, replication connections
-     * dropped, or heartbeat writes rejected with an error reply (the default -ERR, or a
-     * transient one such as -CLUSTERDOWN).
+     * dropped, or an {@code INFO replication} of the offset watermark refused with an error reply
+     * or answered by dropping the connection. Every other command that is neither part of the
+     * replication handshake nor a read is counted: ADR-043 has the worker write nothing to the
+     * source.
      */
     private static final class SourceProxy implements AutoCloseable {
-        private static final byte[] HEARTBEAT_PREFIX = "__redis_ops_sync_hb__:".getBytes(StandardCharsets.US_ASCII);
-        private static final byte[] HEARTBEAT_ERROR = "-ERR heartbeat rejected by the test proxy\r\n"
+        private static final byte[] INFO_ERROR = "-ERR INFO rejected by the test proxy\r\n"
                 .getBytes(StandardCharsets.US_ASCII);
+        /** What the worker may send the source besides INFO: the replication handshake and the session setup. */
+        private static final Set<String> READ_ONLY = Set.of("AUTH", "SELECT", "REPLCONF", "PSYNC", "PING",
+                "HELLO", "RESET", "CLIENT", "ECHO");
         private static final String REPLICA_ID = "0123456789abcdef0123456789abcdef01234567";
 
         private final ServerSocket server = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
         private final int upstreamPort;
         private final Set<Socket> sockets = ConcurrentHashMap.newKeySet();
         private final Set<Socket> replication = ConcurrentHashMap.newKeySet();
-        private final AtomicInteger heartbeatsToReject = new AtomicInteger();
-        private final AtomicInteger rejectedHeartbeats = new AtomicInteger();
-        private final AtomicInteger forwardedHeartbeats = new AtomicInteger();
+        private final AtomicInteger infosToReject = new AtomicInteger();
+        private final AtomicInteger rejectedInfos = new AtomicInteger();
+        private final AtomicInteger forwardedInfos = new AtomicInteger();
+        private final Set<String> unexpectedCommands = ConcurrentHashMap.newKeySet();
+        private final AtomicBoolean dropNextInfo = new AtomicBoolean();
         private final AtomicInteger psyncs = new AtomicInteger();
         private volatile boolean answerFullResync;
         private volatile CountDownLatch psyncGate;
-        private volatile byte[] heartbeatError = HEARTBEAT_ERROR;
+        private volatile byte[] infoError = INFO_ERROR;
 
         SourceProxy(int upstreamPort) throws IOException {
             this.upstreamPort = upstreamPort;
@@ -351,12 +472,17 @@ class ClusterSourceFailureIntegrationTest {
             return server.getLocalPort();
         }
 
-        int rejectedHeartbeats() {
-            return rejectedHeartbeats.get();
+        int rejectedInfos() {
+            return rejectedInfos.get();
         }
 
-        int forwardedHeartbeats() {
-            return forwardedHeartbeats.get();
+        int forwardedInfos() {
+            return forwardedInfos.get();
+        }
+
+        /** The commands the worker sent that are no read and no part of the replication handshake. */
+        Set<String> unexpectedCommands() {
+            return unexpectedCommands;
         }
 
         int psyncs() {
@@ -372,22 +498,26 @@ class ClusterSourceFailureIntegrationTest {
             return sockets.size();
         }
 
-        void rejectEveryHeartbeat() {
-            heartbeatsToReject.set(Integer.MAX_VALUE);
+        /**
+         * Answers every {@code INFO replication} with an error line naming the error text, e.g. what a
+         * FAIL-flagged Cluster returns.
+         */
+        void rejectEveryInfoWith(String errorText) {
+            infoError = ("-" + errorText + "\r\n").getBytes(StandardCharsets.US_ASCII);
+            infosToReject.set(Integer.MAX_VALUE);
         }
 
-        /** Answers every heartbeat with the given RESP error, e.g. what a FAIL-flagged Cluster returns. */
-        void rejectEveryHeartbeatWith(String error) {
-            heartbeatError = error.getBytes(StandardCharsets.US_ASCII);
-            heartbeatsToReject.set(Integer.MAX_VALUE);
+        void stopRejectingInfo() {
+            infosToReject.set(0);
         }
 
-        void stopRejectingHeartbeats() {
-            heartbeatsToReject.set(0);
+        void rejectNextInfo() {
+            infosToReject.set(1);
         }
 
-        void rejectNextHeartbeat() {
-            heartbeatsToReject.set(1);
+        /** Closes the connection of the next {@code INFO replication} without forwarding it. */
+        void dropNextInfoConnection() {
+            dropNextInfo.set(true);
         }
 
         /** Drops the replication connection; the reconnect's PSYNC never reaches the source. */
@@ -473,14 +603,21 @@ class ClusterSourceFailureIntegrationTest {
                             }
                             return;
                         }
-                    } else if ("SET".equalsIgnoreCase(name) && startsWith(command.get(1), HEARTBEAT_PREFIX)) {
-                        if (heartbeatsToReject.getAndUpdate(remaining -> Math.max(0, remaining - 1)) > 0) {
-                            rejectedHeartbeats.incrementAndGet();
-                            toClient.write(heartbeatError);
+                    } else if ("INFO".equalsIgnoreCase(name)) {
+                        if (dropNextInfo.getAndSet(false)) {
+                            closeQuietly(client);
+                            closeQuietly(upstream);
+                            return;
+                        }
+                        if (infosToReject.getAndUpdate(remaining -> Math.max(0, remaining - 1)) > 0) {
+                            rejectedInfos.incrementAndGet();
+                            toClient.write(infoError);
                             toClient.flush();
                             continue;
                         }
-                        forwardedHeartbeats.incrementAndGet();
+                        forwardedInfos.incrementAndGet();
+                    } else if (!READ_ONLY.contains(name.toUpperCase(Locale.ROOT))) {
+                        unexpectedCommands.add(name);
                     }
                     toServer.write(raw.toByteArray());
                     toServer.flush();
@@ -531,11 +668,6 @@ class ClusterSourceFailureIntegrationTest {
 
         private static String word(byte[] value) {
             return new String(value, StandardCharsets.US_ASCII);
-        }
-
-        private static boolean startsWith(byte[] value, byte[] prefix) {
-            return value.length >= prefix.length
-                    && Arrays.equals(Arrays.copyOf(value, prefix.length), prefix);
         }
 
         private static void closeQuietly(Socket socket) {

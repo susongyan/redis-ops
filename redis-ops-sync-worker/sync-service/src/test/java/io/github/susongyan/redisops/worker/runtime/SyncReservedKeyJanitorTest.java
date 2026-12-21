@@ -137,8 +137,9 @@ class SyncReservedKeyJanitorTest {
         long own = randomTaskId();
         long other = own + 1;
         String channel = "master-abc";
-        // Cluster layout, a few slots: the keys a real attempt leaves behind — heartbeat and full
-        // progress on every slot, fence and cursor on the anchor only (ADR-040 §1).
+        // Cluster layout, a few slots: the keys an attempt leaves behind — full progress on every
+        // slot, fence and cursor on the anchor only (ADR-040 §1) — and, on every slot, the heartbeat
+        // key of a worker before ADR-043, which is still the task's own.
         List<byte[]> ownKeys = new ArrayList<>();
         for (int slot : new int[]{0, 1, 5461, 10923, 16382}) {
             ownKeys.add(ClusterSlotKeyspace.heartbeat(own, channel, slot));

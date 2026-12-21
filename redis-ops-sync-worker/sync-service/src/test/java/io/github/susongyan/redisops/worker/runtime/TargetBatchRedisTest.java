@@ -7,7 +7,6 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.time.*;
 import java.util.*;
-import java.util.stream.Collectors;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.IntFunction;
 import org.junit.jupiter.api.*;
@@ -51,7 +50,7 @@ class TargetBatchRedisTest {
                         List.of(new String[]{"PFADD", "@a", "1", "2"}, new String[]{"PFADD", "@b", "2", "3"})));
         var policy = new io.github.susongyan.redisops.sync.contract.SyncCommandPolicy(false, true, Set.of(), "v2");
         boolean cluster = endpointVariable().equals("SYNC_BATCH_TEST_CLUSTER_SLOT0");
-        var planner = new CommandPlanner(new KeyFilter(List.of(), List.of()), cluster, null, policy);
+        var planner = new CommandPlanner(new KeyFilter(List.of(), List.of()), cluster, policy);
         try (var target = session()) {
             target.requireMultiKeyVersion(policy);
             target.publishFence(fence, guard);
@@ -332,34 +331,6 @@ class TargetBatchRedisTest {
     }
 
     @Test
-    void heartbeatIsAPlainSetAndARelativeExpireThatNoSourceHasToRewriteForAnOlderTarget() throws Exception {
-        // ADR-040 §6: the heartbeat reaches the source's replication stream and is applied to the
-        // target as it is. SET … PX is rewritten by a 7.x source into SET … PXAT, which a target
-        // before 6.2 refuses (every task blocked right after its full sync); PEXPIRE becomes a
-        // PEXPIREAT of the source's own clock instead, and the relative TTL survives clock skew.
-        String heartbeat = heartbeatKey();
-        List<String> writes = Collections.synchronizedList(new ArrayList<>());
-        long timestamp = System.currentTimeMillis();
-        try (var proxy = new TargetFaultProxy(port(), (ordinal, args) -> {
-            writes.add(Arrays.stream(args).map(arg -> new String(arg, StandardCharsets.UTF_8))
-                    .collect(Collectors.joining(" ")));
-            return TargetFaultProxy.Action.FORWARD;
-        })) {
-            try (var session = session(proxy.endpoint())) {
-                session.writeHeartbeat(timestamp);
-            }
-        }
-        assertTrue(writes.contains("SET " + heartbeat + " " + timestamp), writes.toString());
-        assertTrue(writes.contains("PEXPIRE " + heartbeat + " 60000"), writes.toString());
-        assertTrue(writes.stream().noneMatch(write -> write.contains(" PX")), writes.toString());
-        assertEquals(String.valueOf(timestamp),
-                new String(((RespValue.Bulk) call("GET", heartbeat)).value(), StandardCharsets.UTF_8));
-        long ttl = ((RespValue.IntegerValue) call("PTTL", heartbeat)).value();
-        assertTrue(ttl > 0 && ttl <= 60_000, "ttl=" + ttl);
-        call("DEL", heartbeat);
-    }
-
-    @Test
     void permanentRejectionBlocksTheTaskAndTheEventNamesTheKey() throws Exception {
         call("SADD", key("wrongtype"), "member");
         publishDirectFence();
@@ -479,10 +450,6 @@ class TargetBatchRedisTest {
         return new TargetCommandSession(new WorkerRedisConnectionProfile(1, WorkerClusterMode.STANDALONE,
                 List.of(address), null, null, "NONE", null), 0, taskId, Duration.ofSeconds(2),
                 Duration.ofSeconds(10));
-    }
-    /** The session's heartbeat key; a Cluster slot session tags its slot in it. */
-    String heartbeatKey() {
-        return "__redis_ops_sync_hb__:{" + taskId + "}:standalone";
     }
     String key(String suffix) {
         return "batch-fixture:" + taskId + ":" + suffix;

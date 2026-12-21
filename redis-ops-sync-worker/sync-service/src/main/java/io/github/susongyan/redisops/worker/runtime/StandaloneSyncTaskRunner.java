@@ -90,7 +90,8 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     private WorkerRedisConnectionProfile sourceProfile;
     private WorkerRedisConnectionProfile targetProfile;
     private TargetCommandSession target;
-    private volatile SourceHeartbeat heartbeat;
+    /** The source's replication offset as the reader last read it (ADR-043 §2); it decides an RPO of zero. */
+    private volatile SourceOffsetWatermark watermark;
     private EncryptedSpool spool;
     private CommandPlanner planner;
     private SourceExecutionBatcher transactionBatcher;
@@ -106,9 +107,12 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     private Instant lastMetricAt = Instant.now();
     private long lastSourceMasterCheckNanos;
     private boolean caughtUp;
-    private volatile long lastAppliedHeartbeatMillis;
+    /**
+     * The full data is on the target and the applier works on the stream: only now does {@code appliedOffset}
+     * mean what the offset watermark compares it with.
+     */
+    private volatile boolean live;
     private volatile FullSyncProgressTracker fullProgress;
-    private final byte[] heartbeatKey;
     private final TargetBatchApplier targetBatches;
     /** Cursor write deferred by fully skipped batches (ADR-040 §3); apply thread only. */
     private final DeferredCursor deferredCursor = new DeferredCursor();
@@ -150,8 +154,6 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             throw new IllegalArgumentException("metric interval must be positive");
         this.metricIntervalNanos = metricInterval.toNanos();
         this.limits = task;
-        this.heartbeatKey = ("__redis_ops_sync_hb__:" + task.id() + ":standalone")
-                .getBytes(java.nio.charset.StandardCharsets.US_ASCII);
         this.targetBatches = new TargetBatchApplier(this::reopenTargetSession, this::targetEvent);
         this.workers = Executors.newFixedThreadPool(2, runnable -> {
             Thread thread = new Thread(runnable, "redis-sync-" + task.id());
@@ -176,7 +178,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             targetEndpoint = endpoints.resolvePrimary(targetProfile);
             filter = new KeyFilter(patterns(originalTask.includePatternsJson()),
                     patterns(originalTask.excludePatternsJson()));
-            planner = new CommandPlanner(filter, false, heartbeatKey, commandPolicy(), originalTask.sourceDb());
+            planner = new CommandPlanner(filter, false, commandPolicy(), originalTask.sourceDb());
             if (commandPolicy().supportsTransactions()) {
                 transactionBatcher = new SourceExecutionBatcher();
                 transactionPlanner = new SourceTransactionPlanner(filter, false, commandPolicy(),
@@ -185,10 +187,11 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             prepareSpool();
             target = new TargetCommandSession(targetProfile, targetEndpoint, originalTask.targetDb(), originalTask.id(),
                     connectTimeout, fullApplySocketTimeout);
-            heartbeat = new SourceHeartbeat(this::openHeartbeatSession, this::refreshSourceEndpoint,
-                    meters.counter("sync_source_heartbeat_deferred_total", "channel", CHANNEL),
+            watermark = new SourceOffsetWatermark(this::openWatermarkSession,
+                    meters.counter("sync_source_watermark_failed_total", "channel", CHANNEL),
                     failure -> sync.appendTaskEvent(originalTask.id(), "sync:" + targetFence.workerId(),
-                            "SOURCE_HEARTBEAT_DEFERRED error=" + SourceHeartbeat.describe(failure)));
+                            "SOURCE_OFFSET_WATERMARK_UNREADABLE error="
+                                    + SourceOffsetWatermark.describe(failure)));
             target.assertReservedNamespaceAvailable();
             if (!recovery)
                 // A fresh start carries a new full sync epoch and supersedes the finished attempt.
@@ -377,8 +380,8 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         closeSource();
         workers.shutdownNow();
         closeQuietly(target);
-        if (heartbeat != null)
-            heartbeat.close();
+        if (watermark != null)
+            watermark.close();
         closeQuietly(spool);
         closeQuietly(sourceProfile);
         closeQuietly(targetProfile);
@@ -577,7 +580,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                     throw failure;
                 }
                 currentSource.acknowledge(command.endOffset());
-                maybeWriteHeartbeat();
+                watermark.read();
                 refreshSourceMasterIfNeeded();
                 while (!cancelled.get() && spool.bytes() >= limits.spoolLimitBytes() * 9 / 10)
                     Thread.sleep(100);
@@ -586,11 +589,13 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                 // The session already acknowledged the idle link before rethrowing the timeout.
                 if (finishing)
                     return;
+                // Read-only, and it keeps its failures to itself: only the master refresh may
+                // fail the task from here.
+                watermark.read();
                 try {
-                    maybeWriteHeartbeat();
                     refreshSourceMasterIfNeeded();
-                } catch (IOException heartbeatFailure) {
-                    fail(heartbeatFailure);
+                } catch (IOException refreshFailure) {
+                    fail(refreshFailure);
                     return;
                 }
             } catch (RespProtocolException | SyncBlockedException unsafe) {
@@ -616,6 +621,8 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     }
 
     private void replaySpool() throws IOException {
+        // Every path here has the full data and its checkpoint on the target.
+        live = true;
         leaseGuard.assertValid();
         int batchSize = incrementalBatchSize();
         var batch = new java.util.ArrayList<ReplicationCommand>(batchSize);
@@ -709,7 +716,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             sourceDatabase = result.sourceDatabase();
             var observations = new SyncCommandObservations.Batch();
             observations.transaction(unit, result.plan());
-            commitPlanned(result.plan().commands(), unit.endOffset(), 0, observations);
+            commitPlanned(result.plan().commands(), unit.endOffset(), observations);
         }
     }
 
@@ -727,7 +734,6 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         var observations = new SyncCommandObservations.Batch();
         var planned = new java.util.ArrayList<CommandPlan.PlannedCommand>();
         ReplicationCommand last = null;
-        long appliedHeartbeat = 0;
         for (ReplicationCommand command : commands) {
             if (command.endOffset() <= appliedOffset.get())
                 continue;
@@ -748,16 +754,15 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                                 + command.argumentCountLabel() + " cannot be applied");
             planned.addAll(plan.commands());
             observations.ordinary(command, plan);
-            appliedHeartbeat = Math.max(appliedHeartbeat, heartbeatTimestamp(command));
             throttle(command);
             last = command;
         }
         if (last == null)
             return;
-        commitPlanned(planned, last.endOffset(), appliedHeartbeat, observations);
+        commitPlanned(planned, last.endOffset(), observations);
     }
 
-    private void commitPlanned(List<CommandPlan.PlannedCommand> planned, long endOffset, long appliedHeartbeat,
+    private void commitPlanned(List<CommandPlan.PlannedCommand> planned, long endOffset,
             SyncCommandObservations.Batch observations)
             throws IOException {
         TargetCheckpoint committed;
@@ -776,8 +781,6 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         }
         appliedOffset.set(committed.appliedOffset());
         observations.confirmed();
-        if (appliedHeartbeat > 0)
-            lastAppliedHeartbeatMillis = appliedHeartbeat;
         if (shouldLeaveCaughtUp(caughtUp, appliedOffset.get(), receivedOffset.get(), applyQueue.isEmpty())) {
             caughtUp = false;
             phase = "INCR_SYNCING";
@@ -835,7 +838,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             phase = "CAUGHT_UP";
             reporter.transition(originalTask.id(), SyncContractStatus.CAUGHT_UP, 0L, null, null,
                     "target checkpoint caught up with received offset");
-            saveMetric(true);
+            saveMetric();
         }
     }
 
@@ -872,7 +875,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         if (now - lastMetricNanos < metricIntervalNanos)
             return;
         lastMetricNanos = now;
-        saveMetric(false);
+        saveMetric();
     }
 
     private void pruneSpoolThrottled() throws IOException {
@@ -883,26 +886,30 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         spool.pruneCommandsThrough(persistedOffset);
     }
 
-    private void saveMetric(boolean forcedCaughtUp) {
+    private void saveMetric() {
         Instant now = Instant.now();
         long elapsedMillis = Math.max(1, Duration.between(lastMetricAt, now).toMillis());
         long currentReceived = receivedOffset.get();
         long currentApplied = appliedOffset.get();
         long sourceBytesPerSecond = Math.max(0, currentReceived - lastMetricReceived) * 1000 / elapsedMillis;
         long targetBytesPerSecond = Math.max(0, currentApplied - lastMetricApplied) * 1000 / elapsedMillis;
-        long gap = Math.max(0, receivedOffset.get() - appliedOffset.get());
-        Long timestampLag = lastAppliedHeartbeatMillis <= 0
-                ? null
-                : (now.toEpochMilli() - lastAppliedHeartbeatMillis) / 1000;
-        Long reportedTimestampLag = timestampLag;
-        if (forcedCaughtUp && reportedTimestampLag == null)
-            reportedTimestampLag = 0L;
-        Long estimatedLag = targetBytesPerSecond > 0 ? gap / targetBytesPerSecond : null;
-        Long eta = calculateCatchUpEta(gap, sourceBytesPerSecond, targetBytesPerSecond);
+        // RPO (ADR-043 §2): zero only when the reader's last reading of the source's offset is
+        // fresh, is of this replication id and is covered by what the target has applied; the
+        // estimate then counts the bytes the source had propagated but the target has not
+        // applied, which are more than the reader has taken in so far.
+        long gap = Math.max(0, currentReceived - currentApplied);
+        SourceOffsetWatermark.Watermark reading = watermark == null ? null : watermark.watermark();
+        long outstanding = Math.max(gap,
+                SourceOffsetWatermark.outstanding(reading, replicationId, currentApplied));
+        boolean provenZero = live
+                && SourceOffsetWatermark.provesZero(reading, replicationId, currentApplied, now);
+        Long estimatedLag = targetBytesPerSecond > 0 ? outstanding / targetBytesPerSecond : null;
+        Long eta = calculateCatchUpEta(outstanding, sourceBytesPerSecond, targetBytesPerSecond);
         sync.saveMetric(new WorkerSyncMetricSnapshot(originalTask.id(), CHANNEL,
-                reportedTimestampLag, estimatedLag, gap, 0,
+                provenZero ? 0L : null, estimatedLag, gap, 0,
                 sourceBytesPerSecond, targetBytesPerSecond, eta,
-                "OFFSET_THROUGHPUT", gap == 0 ? "HIGH" : "MEDIUM", now));
+                provenZero ? "OFFSET_WATERMARK" : "OFFSET_THROUGHPUT", provenZero ? "HIGH" : "MEDIUM",
+                now));
         lastMetricReceived = currentReceived;
         lastMetricApplied = currentApplied;
         lastMetricAt = now;
@@ -919,19 +926,6 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     static boolean shouldLeaveCaughtUp(boolean caughtUp, long appliedOffset, long receivedOffset,
             boolean applyQueueEmpty) {
         return caughtUp && (appliedOffset < receivedOffset || !applyQueueEmpty);
-    }
-
-    private long heartbeatTimestamp(ReplicationCommand command) {
-        List<byte[]> arguments = command.arguments();
-        if (!"SET".equals(command.name()) || arguments.size() < 3
-                || !java.util.Arrays.equals(arguments.get(1), heartbeatKey))
-            return 0;
-        try {
-            return Long.parseLong(
-                    new String(arguments.get(2), java.nio.charset.StandardCharsets.US_ASCII));
-        } catch (NumberFormatException ignored) {
-            throw new SyncBlockedException("BLOCKED_INVALID_HEARTBEAT", "task heartbeat value is invalid");
-        }
     }
 
     private int selectedDatabase(ReplicationCommand command) {
@@ -968,18 +962,10 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         return configured > 0 ? configured : incrementalApplyPipelineSize;
     }
 
-    private void maybeWriteHeartbeat() throws IOException {
-        leaseGuard.assertValid();
-        heartbeat.write();
-    }
-
-    private TargetCommandSession openHeartbeatSession() throws IOException {
+    /** The watermark's own connection to the source; it only reads {@code INFO replication} (ADR-043 §2). */
+    private TargetCommandSession openWatermarkSession() throws IOException {
         return new TargetCommandSession(sourceProfile, sourceEndpoint, originalTask.sourceDb(),
                 originalTask.id(), connectTimeout, fullApplySocketTimeout);
-    }
-
-    private void refreshSourceEndpoint() throws IOException {
-        sourceEndpoint = endpoints.resolvePrimary(sourceProfile);
     }
 
     private SourceReplicationSession openSource() throws IOException {
@@ -1071,9 +1057,9 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         sourceEndpoint = current;
         source = new SourceReplicationSession(sourceProfile, sourceEndpoint, connectTimeout);
         continueFrom(source, offset, "new Sentinel master cannot continue from the current replication offset");
-        // The heartbeat session still points at the old master: drop it, the next write reopens
-        // against sourceEndpoint.
-        heartbeat.reset();
+        // The watermark's connection still points at the old master: drop it, the next reading
+        // reopens against sourceEndpoint.
+        watermark.reset();
         sync.appendTaskEvent(originalTask.id(), "sync:" + targetFence.workerId(),
                 "SOURCE_MASTER_CHANGED from=" + address(previous) + " to=" + address(sourceEndpoint));
     }

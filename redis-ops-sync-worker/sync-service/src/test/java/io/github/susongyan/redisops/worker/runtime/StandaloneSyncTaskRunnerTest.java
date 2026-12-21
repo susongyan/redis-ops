@@ -22,7 +22,7 @@ class StandaloneSyncTaskRunnerTest {
     }
 
     @Test
-    void keepsCaughtUpStateForImmediatelyAppliedHeartbeatOrSmallBatch() {
+    void keepsCaughtUpStateForABatchThatIsAppliedTheMomentItIsQueued() {
         assertFalse(StandaloneSyncTaskRunner.shouldLeaveCaughtUp(true, 200, 200, true));
     }
 

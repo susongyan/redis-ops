@@ -21,15 +21,15 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 
-public final class TargetCommandSession implements AutoCloseable, SourceHeartbeat.Session {
+public final class TargetCommandSession implements AutoCloseable, SourceOffsetWatermark.Session {
     private final Socket socket;
     private final RespCodec codec;
     private final byte[] checkpointKey;
-    private final byte[] heartbeatKey;
     private final byte[] fenceKey;
     private final byte[] fullProgressPrefix;
     private final long taskId;
 
+    /** {@code hb} is no longer written (ADR-043); a leftover of a task that ran before it is still that task's own. */
     private static final java.util.Set<String> RESERVED_KEY_TYPES = java.util.Set.of("ckpt", "hb", "fence", "cursor",
             "full_progress");
     /** DEL commands in flight per pipelined chunk of deleteKeys. */
@@ -55,10 +55,10 @@ public final class TargetCommandSession implements AutoCloseable, SourceHeartbea
     }
 
     /**
-     * Session to one Cluster node whose own reserved keys are those of {@code slot}: the heartbeat
-     * and full-progress keys always, the fence and cursor pair only when {@code slot} is the
-     * channel's anchor (ADR-040 §1). A session on any other slot never reads or writes the pair;
-     * its keyspace entry for the cursor merely keeps the ownership checks consistent.
+     * Session to one Cluster node whose own reserved keys are those of {@code slot}: the
+     * full-progress keys always, the fence and cursor pair only when {@code slot} is the channel's
+     * anchor (ADR-040 §1). A session on any other slot never reads or writes the pair; its
+     * keyspace entry for the cursor merely keeps the ownership checks consistent.
      */
     static TargetCommandSession clusterSlot(WorkerRedisConnectionProfile profile, RedisEndpoint endpoint,
             long taskId, Duration connectTimeout, Duration socketTimeout, String channel, int slot)
@@ -66,7 +66,7 @@ public final class TargetCommandSession implements AutoCloseable, SourceHeartbea
         byte[] progress = ClusterSlotKeyspace.fullProgress(taskId, channel, slot, 0);
         int separator = lastIndexOf(progress, (byte) ':');
         Keyspace keyspace = new Keyspace(ClusterSlotKeyspace.cursor(taskId, channel, slot),
-                heartbeatKey(taskId, channel, slot), ClusterSlotKeyspace.fence(taskId, channel, slot),
+                ClusterSlotKeyspace.fence(taskId, channel, slot),
                 java.util.Arrays.copyOf(progress, separator + 1));
         return new TargetCommandSession(profile, endpoint, 0, taskId, connectTimeout, socketTimeout, keyspace,
                 false);
@@ -88,7 +88,6 @@ public final class TargetCommandSession implements AutoCloseable, SourceHeartbea
         codec = new RespCodec(new BufferedInputStream(socket.getInputStream(), 64 * 1024),
                 new BufferedOutputStream(socket.getOutputStream(), 64 * 1024));
         checkpointKey = keyspace.checkpoint();
-        heartbeatKey = keyspace.heartbeat();
         fenceKey = keyspace.fence();
         fullProgressPrefix = keyspace.fullProgressPrefix();
         this.taskId = taskId;
@@ -114,6 +113,65 @@ public final class TargetCommandSession implements AutoCloseable, SourceHeartbea
             if (ownedByTask(key, taskId))
                 own.add(key);
         return deleteKeys(own);
+    }
+
+    /** How long a replication reader waits for {@code INFO replication}: it reads the offset between two commands. */
+    private static final int REPLICATION_OFFSET_TIMEOUT_MILLIS = 3000;
+
+    /**
+     * Replication id and offset of the connected node, as {@code INFO replication} reports them for a
+     * master (ADR-043 §2); empty when the node is not a master or reports no offset, which proves
+     * nothing. Read with a short timeout: the caller is a replication reader, which must not wait
+     * on it.
+     */
+    public Optional<SourceOffsetWatermark.MasterOffset> replicationOffset() throws IOException {
+        int previousTimeout = socket.getSoTimeout();
+        socket.setSoTimeout(Math.min(previousTimeout, REPLICATION_OFFSET_TIMEOUT_MILLIS));
+        try {
+            RespValue response = command("INFO", "replication");
+            failOnError(response, "INFO replication");
+            if (!(response instanceof RespValue.Bulk bulk))
+                throw new RespProtocolException("INFO replication returned an unexpected response");
+            return parseReplicationOffset(new String(bulk.value(), StandardCharsets.US_ASCII));
+        } finally {
+            socket.setSoTimeout(previousTimeout);
+        }
+    }
+
+    /**
+     * {@code master_replid} and {@code master_repl_offset} of an {@code INFO replication} reply; empty
+     * unless the node says it is a master and reports both. A replica reports the id of its master but
+     * no offset of its own, so an id without an offset proves nothing.
+     */
+    static Optional<SourceOffsetWatermark.MasterOffset> parseReplicationOffset(String info) {
+        String role = null;
+        String replicationId = null;
+        Long offset = null;
+        for (String line : info.split("\\r?\\n")) {
+            int colon = line.indexOf(':');
+            if (colon < 0)
+                continue;
+            String value = line.substring(colon + 1).strip();
+            switch (line.substring(0, colon)) {
+                case "role" -> role = value;
+                case "master_replid" -> replicationId = value;
+                case "master_repl_offset" -> offset = parseOffset(value);
+                default -> {
+                }
+            }
+        }
+        if (!"master".equals(role) || replicationId == null || replicationId.isEmpty() || offset == null)
+            return Optional.empty();
+        return Optional.of(new SourceOffsetWatermark.MasterOffset(replicationId, offset));
+    }
+
+    private static Long parseOffset(String value) {
+        try {
+            long offset = Long.parseLong(value);
+            return offset < 0 ? null : offset;
+        } catch (NumberFormatException unparsable) {
+            return null;
+        }
     }
 
     void requireMultiKeyVersion(io.github.susongyan.redisops.sync.contract.SyncCommandPolicy policy)
@@ -242,7 +300,6 @@ public final class TargetCommandSession implements AutoCloseable, SourceHeartbea
         List<byte[]> foreign = new java.util.ArrayList<>();
         for (byte[] key : scanReservedKeys()) {
             if (!java.util.Arrays.equals(key, checkpointKey)
-                    && !java.util.Arrays.equals(key, heartbeatKey)
                     && !java.util.Arrays.equals(key, fenceKey)
                     && !startsWith(key, fullProgressPrefix)
                     && !ownedByTask(key, taskId))
@@ -583,33 +640,6 @@ public final class TargetCommandSession implements AutoCloseable, SourceHeartbea
     }
 
     record KeyProbe(String type, Long memoryBytes) {
-    }
-
-    /** TTL of the heartbeat key, in milliseconds: long enough that a few missed ticks do not clear it. */
-    static final long HEARTBEAT_TTL_MILLIS = 60_000L;
-
-    /**
-     * {@code SET hb <timestamp>} then {@code PEXPIRE hb 60000}, one round trip. The write lands in
-     * the source's replication stream and the runner applies it to the target as it is, so it may
-     * not use an option an older Redis lacks (ADR-040 §6): a 7.x source rewrites {@code SET … PX}
-     * into {@code SET … PXAT}, which a target before 6.2 refuses. Every source propagates a plain
-     * {@code SET} and turns {@code PEXPIRE} into a {@code PEXPIREAT} of its own clock, and every
-     * target accepts both. The expiry stays relative for that reason: a skewed worker clock must
-     * not be able to expire the heartbeat the moment it is written.
-     */
-    public void writeHeartbeat(long timestampMillis) throws IOException {
-        codec.writeCommandBuffered(bytes("SET"), heartbeatKey, bytes(Long.toString(timestampMillis)));
-        codec.writeCommandBuffered(bytes("PEXPIRE"), heartbeatKey, bytes(Long.toString(HEARTBEAT_TTL_MILLIS)));
-        codec.flush();
-        expectOk(codec.read(), "SET heartbeat");
-        RespValue expiry = codec.read();
-        failOnError(expiry, "PEXPIRE heartbeat");
-        if (!(expiry instanceof RespValue.IntegerValue))
-            throw new RespProtocolException("PEXPIRE heartbeat returned an unexpected response");
-    }
-
-    public void deleteHeartbeat() throws IOException {
-        failOnError(command(bytes("DEL"), heartbeatKey), "DEL heartbeat");
     }
 
     public void loadFunction(byte[] payload, TargetFence expectedFence, LeaseGuard leaseGuard) throws IOException {
@@ -1001,13 +1031,8 @@ public final class TargetCommandSession implements AutoCloseable, SourceHeartbea
         String safeChannel = safeChannel(channel);
         return new Keyspace(
                 bytes("__redis_ops_sync_ckpt__:{" + taskId + "}:" + safeChannel),
-                bytes("__redis_ops_sync_hb__:{" + taskId + "}:" + safeChannel),
                 bytes("__redis_ops_sync_fence__:{" + taskId + "}:" + safeChannel),
                 bytes("__redis_ops_sync_full_progress__:{" + taskId + "}:" + safeChannel + ":"));
-    }
-
-    private static byte[] heartbeatKey(long taskId, String channel, int slot) {
-        return ClusterSlotKeyspace.heartbeat(taskId, safeChannel(channel), slot);
     }
 
     static String safeChannel(String channel) {
@@ -1023,10 +1048,9 @@ public final class TargetCommandSession implements AutoCloseable, SourceHeartbea
         throw new IllegalArgumentException("full progress key has no separator");
     }
 
-    private record Keyspace(byte[] checkpoint, byte[] heartbeat, byte[] fence, byte[] fullProgressPrefix) {
+    private record Keyspace(byte[] checkpoint, byte[] fence, byte[] fullProgressPrefix) {
         private Keyspace {
             checkpoint = checkpoint.clone();
-            heartbeat = heartbeat.clone();
             fence = fence.clone();
             fullProgressPrefix = fullProgressPrefix.clone();
         }
