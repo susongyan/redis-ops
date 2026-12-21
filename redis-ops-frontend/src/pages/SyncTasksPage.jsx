@@ -30,7 +30,15 @@ import {
   SettingOutlined,
 } from '@ant-design/icons'
 import { api } from '../api.js'
-import { syncWorkerStatus, workerRegistryStatus, syncWorkerOptions, workerAddress, workerHealthUrl } from '../syncWorkerStatus.js'
+import {
+  syncWorkerStatus,
+  workerRegistryStatus,
+  syncWorkerOptions,
+  workerAddress,
+  workerHealthUrl,
+  isAssignedWorkerOffline,
+  buildStartWorkerPayload,
+} from '../syncWorkerStatus.js'
 import { previewSyncKeys } from '../syncKeyRules.js'
 
 const PRECHECK_NOTE_PREVIEW_COUNT = 4
@@ -168,6 +176,7 @@ export default function SyncTasksPage() {
   const [startTask, setStartTask] = useState(null)
   const [precheckTask, setPrecheckTask] = useState(null)
   const [registry, setRegistry] = useState([])
+  const [registryUnavailable, setRegistryUnavailable] = useState(false)
   const [finishTask, setFinishTask] = useState(null)
   const [restartTask, setRestartTask] = useState(null)
   const [capabilities, setCapabilities] = useState(null)
@@ -182,6 +191,7 @@ export default function SyncTasksPage() {
   const [finishForm] = Form.useForm()
   const [restartForm] = Form.useForm()
   const startResetMode = Form.useWatch('resetMode', startForm) || 'PRESERVE'
+  const startWorkerInstance = Form.useWatch('workerInstance', startForm)
   const restartResetMode = Form.useWatch('resetMode', restartForm) || 'PRESERVE'
   const relationId = Form.useWatch('relationId', form)
   const selectedSourceClusterId = Form.useWatch('sourceClusterId', form)
@@ -324,8 +334,10 @@ export default function SyncTasksPage() {
       setIdcs(idcRows)
       try {
         setRegistry(await api.syncWorkers())
+        setRegistryUnavailable(false)
       } catch {
         setRegistry([])
+        setRegistryUnavailable(true)
       }
     } catch (error) {
       message.error(error.message)
@@ -588,16 +600,23 @@ export default function SyncTasksPage() {
     startForm.resetFields()
     startForm.setFieldsValue({ resetMode: 'PRESERVE', workerInstance: task.assignedWorker || undefined })
     setStartTask(task)
+    api.syncWorkers().then((list) => {
+      setRegistry(list)
+      setRegistryUnavailable(false)
+    }).catch(() => {
+      setRegistryUnavailable(true)
+    })
   }
 
   const submitStart = async () => {
     try {
       const values = await startForm.validateFields()
+      const workerPayload = buildStartWorkerPayload(values.workerInstance, startTask.assignedWorker)
       await api.startSyncTask(startTask.id, startTask.version, {
         resetMode: values.resetMode,
         writeFenced: values.writeFenced,
         allowTargetFlush: values.resetMode === 'FLUSH' ? values.allowTargetFlush : false,
-        workerInstance: values.workerInstance || null,
+        ...workerPayload,
       })
       setStartTask(null)
       await refreshAfterAction(startTask.id, '启动命令已提交')
@@ -1132,16 +1151,29 @@ export default function SyncTasksPage() {
           <Form.Item
             name="workerInstance"
             label="执行 Worker"
-            extra="未选择时沿用预检查分配的 Worker；预检查也未指定则任意在线 Worker 可认领"
+            extra={startTask?.assignedWorker
+              ? '默认沿用预检指派的 Worker（须在线）；可改选其他在线 Worker，或清空选择以清除预检指派改为自动分配'
+              : '未选择时由任意在线 Worker 自动认领；也可指定某台在线 Worker 执行'}
           >
             <Select
               allowClear
               showSearch
               optionFilterProp="label"
               placeholder="自动分配（任意在线 Worker）"
-              options={syncWorkerOptions(registry, workersUnavailable)}
+              options={syncWorkerOptions(registry, registryUnavailable)}
             />
           </Form.Item>
+          {startTask?.assignedWorker
+            && startWorkerInstance === startTask.assignedWorker
+            && isAssignedWorkerOffline(startTask.assignedWorker, registry, registryUnavailable) && (
+            <Alert
+              type="warning"
+              showIcon
+              style={{ marginBottom: 16 }}
+              message={`预检指派的 Worker「${startTask.assignedWorker}」当前离线或未注册`}
+              description="直接启动会被后端拒绝（WORKER_UNAVAILABLE）；请改选其他在线 Worker，或点击上方清除按钮改为自动分配。"
+            />
+          )}
           <Form.Item name="resetMode" label="目标数据处理" rules={[{ required: true }]}>
             <Radio.Group optionType="button" buttonStyle="solid">
               <Radio.Button value="PRESERVE">保留（不清空）</Radio.Button>

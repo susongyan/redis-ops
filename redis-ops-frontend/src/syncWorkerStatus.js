@@ -40,3 +40,24 @@ export function syncWorkerOptions(registry, unavailable = false) {
     disabled: !worker.online,
   }))
 }
+
+// True when a task has a precheck-assigned worker that is missing from the registry or offline.
+export function isAssignedWorkerOffline(assignedWorker, registry, unavailable = false) {
+  if (!assignedWorker || unavailable) return false
+  const entry = (registry || []).find(worker => worker.instanceName === assignedWorker)
+  return !entry || !entry.online
+}
+
+// Preserves CONTRACT.md 契约 3 on POST /sync-tasks/{id}/start:
+// workerInstance=null keeps the precheck assignment unless clearWorkerAssignment=true is sent.
+export function buildStartWorkerPayload(selectedWorker, assignedWorker) {
+  const selected = typeof selectedWorker === 'string' && selectedWorker.trim() ? selectedWorker.trim() : null
+  const previous = typeof assignedWorker === 'string' && assignedWorker.trim() ? assignedWorker.trim() : null
+  if (selected == null) {
+    return { workerInstance: null, clearWorkerAssignment: Boolean(previous) }
+  }
+  if (selected === previous) {
+    return { workerInstance: null, clearWorkerAssignment: false }
+  }
+  return { workerInstance: selected, clearWorkerAssignment: false }
+}

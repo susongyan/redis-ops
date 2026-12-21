@@ -1,6 +1,14 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { syncWorkerStatus, workerRegistryStatus, syncWorkerOptions, workerAddress, workerHealthUrl } from './syncWorkerStatus.js'
+import {
+  syncWorkerStatus,
+  workerRegistryStatus,
+  syncWorkerOptions,
+  workerAddress,
+  workerHealthUrl,
+  isAssignedWorkerOffline,
+  buildStartWorkerPayload,
+} from './syncWorkerStatus.js'
 
 test('unknown, released, expired and valid leases are distinct', () => {
   assert.equal(syncWorkerStatus(null).label, '状态未获取')
@@ -45,4 +53,43 @@ test('worker address and health url degrade gracefully on partial registry rows'
   assert.equal(workerHealthUrl({ workerIp: '10.0.0.1' }), null)
   assert.equal(workerHealthUrl({ workerPort: 19090 }), null)
   assert.equal(workerHealthUrl(null), null)
+})
+
+test('detects offline or missing precheck-assigned worker without false alarms when registry unavailable', () => {
+  const registry = [
+    { instanceName: 'worker-a', online: true },
+    { instanceName: 'worker-b', online: false },
+  ]
+  assert.equal(isAssignedWorkerOffline(null, registry, false), false)
+  assert.equal(isAssignedWorkerOffline('worker-a', registry, false), false)
+  assert.equal(isAssignedWorkerOffline('worker-b', registry, false), true)
+  assert.equal(isAssignedWorkerOffline('worker-purged', registry, false), true)
+  assert.equal(isAssignedWorkerOffline('worker-b', registry, true), false)
+})
+
+test('builds start worker payload preserving contract 3 keep vs clear vs reassign semantics', () => {
+  assert.deepEqual(buildStartWorkerPayload(undefined, null), {
+    workerInstance: null,
+    clearWorkerAssignment: false,
+  })
+  assert.deepEqual(buildStartWorkerPayload('worker-a', 'worker-a'), {
+    workerInstance: null,
+    clearWorkerAssignment: false,
+  })
+  assert.deepEqual(buildStartWorkerPayload(undefined, 'worker-a'), {
+    workerInstance: null,
+    clearWorkerAssignment: true,
+  })
+  assert.deepEqual(buildStartWorkerPayload(null, 'worker-a'), {
+    workerInstance: null,
+    clearWorkerAssignment: true,
+  })
+  assert.deepEqual(buildStartWorkerPayload('worker-b', 'worker-a'), {
+    workerInstance: 'worker-b',
+    clearWorkerAssignment: false,
+  })
+  assert.deepEqual(buildStartWorkerPayload('worker-b', null), {
+    workerInstance: 'worker-b',
+    clearWorkerAssignment: false,
+  })
 })
