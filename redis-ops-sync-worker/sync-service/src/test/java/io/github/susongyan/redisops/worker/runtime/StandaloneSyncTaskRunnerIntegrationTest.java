@@ -47,6 +47,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.ArgumentMatchers.startsWith;
 import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.timeout;
@@ -1338,6 +1339,64 @@ class StandaloneSyncTaskRunnerIntegrationTest {
                 await(() -> taskRpo.subList(resumed, taskRpo.size()).contains(0L), runner);
             } finally {
                 runner.close();
+            }
+        } finally {
+            sourceClient.shutdown();
+            targetClient.shutdown();
+        }
+    }
+
+    /**
+     * ADR-040 §3, the revision of 2026-12-08: the resume clears the catch-up flag, so an idle task
+     * reports CAUGHT_UP again. Before, nothing made the applier leave its catch-up when the queue was
+     * empty at the resume, and the task stayed in the INCR_SYNCING of the resume (the runner itself
+     * in PAUSED) until the next command arrived. The PINGs of the source are silenced for the test so
+     * that nothing arrives.
+     */
+    @Test
+    void aResumeOfAnIdleTaskReportsCaughtUpAgain() throws Exception {
+        RedisClient sourceClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6390"));
+        RedisClient targetClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6391"));
+        WorkerRedisConnectionProfilePort profiles = clusterId -> new WorkerRedisConnectionProfile(clusterId,
+                WorkerClusterMode.STANDALONE, List.of("127.0.0.1:" + (clusterId == 1 ? 6390 : 6391)),
+                null, null, "NONE", null);
+        WorkerSyncTask task = task(204, "epoch-resume-idle");
+        SyncRunnerStateReporter reporter = mock(SyncRunnerStateReporter.class);
+        WorkerSyncExecutionPort sync = mock(WorkerSyncExecutionPort.class);
+        try (var source = sourceClient.connect(); var target = targetClient.connect()) {
+            var control = source.sync();
+            String pingPeriod = control.configGet("repl-ping-replica-period").get("repl-ping-replica-period");
+            control.configSet("repl-ping-replica-period", "3600");
+            control.flushall();
+            target.sync().flushall();
+            control.set("plain", "copied");
+            var runner = new StandaloneSyncTaskRunner(task, false, profiles, sync, reporter,
+                    new SpoolKeyProvider("v1:" + Base64.getEncoder().encodeToString(new byte[32])),
+                    new RedisDataEndpointResolver(5000), new ObjectMapper(), dataDirectory, 1024 * 1024,
+                    Duration.ofSeconds(5), Duration.ofSeconds(10), 4, 32, 8, 100, 4 * 1024 * 1024L,
+                    64 * 1024 * 1024L, Duration.ofSeconds(2), Duration.ofSeconds(1), splitSettings(),
+                    new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
+            try {
+                runner.prepare();
+                runner.leaseAcquired(runtime(task.id(), 1));
+                runner.start();
+                await(() -> "copied".equals(target.sync().get("plain")) && "CAUGHT_UP".equals(runner.phase()),
+                        runner);
+
+                // Nothing is pending and nothing arrives: only the resume itself can move the task back.
+                runner.pause();
+                assertEquals("PAUSED", runner.phase());
+                clearInvocations(reporter);
+
+                runner.resume();
+                await(() -> "CAUGHT_UP".equals(runner.phase()), runner);
+                // The coordinator moves the task to INCR_SYNCING for the resume; only the runner can move
+                // it back.
+                verify(reporter).transition(eq(task.id()), eq(SyncContractStatus.CAUGHT_UP), eq(0L), isNull(),
+                        isNull(), any());
+            } finally {
+                runner.close();
+                control.configSet("repl-ping-replica-period", pingPeriod);
             }
         } finally {
             sourceClient.shutdown();

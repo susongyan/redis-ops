@@ -106,7 +106,8 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     private long lastMetricApplied;
     private Instant lastMetricAt = Instant.now();
     private long lastSourceMasterCheckNanos;
-    private boolean caughtUp;
+    /** Cleared by {@link #resume()} from the control thread; the applier is the only one to set it. */
+    private volatile boolean caughtUp;
     /**
      * The full data is on the target and the applier works on the stream: only now does {@code appliedOffset}
      * mean what the offset watermark compares it with.
@@ -300,9 +301,14 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     @Override
     public void resume() {
         requirePrepared();
+        // The coordinator moves the task to INCR_SYNCING for the resume (ADR-040 §3, 2026-12-08):
+        // the catch-up is reported again from here. Nothing else made the applier leave its catch-up
+        // when the queue was empty, and the task stayed in INCR_SYNCING until the next command.
+        // Both writes precede the un-paused flag the applier waits on, so it sees them.
+        phase = "RESUMING";
+        caughtUp = false;
         paused.set(false);
         if (pipeline == null || pipeline.isDone()) {
-            phase = "RESUMING";
             pipeline = workers.submit(this::runRecoveryPipeline);
         }
     }

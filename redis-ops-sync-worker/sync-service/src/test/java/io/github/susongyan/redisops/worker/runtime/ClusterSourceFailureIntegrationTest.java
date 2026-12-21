@@ -55,6 +55,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -188,6 +189,39 @@ class ClusterSourceFailureIntegrationTest {
                     && "CAUGHT_UP".equals(fixture.runner.phase()), fixture.runner, "the resume to catch up");
             await(() -> fixture.taskRpo.subList(resumed, fixture.taskRpo.size()).contains(0L),
                     "the proven RPO of zero to reach the task again");
+            assertHealthy(fixture.runner);
+            fixture.assertNothingWrittenToTheSource();
+        }
+    }
+
+    /**
+     * ADR-040 §3, the revision of 2026-12-08: a skipped-only batch leaves a channel's catch-up flag as
+     * it is, so a resume whose backlog holds nothing but skipped commands (the PING an idle source
+     * sends every ten seconds, a write to a reserved key) used to leave the task in INCR_SYNCING until
+     * the next real write (platform task 70). The resume clears the flag: the channel reports caught-up
+     * again as soon as the skipped commands are applied.
+     */
+    @Test
+    void aResumeWithOnlySkippedCommandsPendingReportsCaughtUpAgain() throws Exception {
+        try (var fixture = new Fixture(218)) {
+            fixture.startAndCatchUp();
+            fixture.runner.pause();
+            // A write to a key of the reserved namespace reaches the replica and the planner skips it.
+            fixture.source().set("__redis_ops_sync_skipped:probe", "never applied");
+            int mark = fixture.metrics.size();
+            fixture.awaitMetricIndex(mark, metric -> metric.replicationOffsetGap() > 0);
+            assertNull(fixture.target().get("__redis_ops_sync_skipped:probe"), "a paused runner applies nothing");
+            clearInvocations(reporter);
+
+            fixture.runner.resume();
+            awaitHealthy(() -> "CAUGHT_UP".equals(fixture.runner.phase()), fixture.runner,
+                    "the resumed runner to report caught-up again");
+            // The coordinator moves the task to INCR_SYNCING for the resume; only the runner can move it
+            // back, and it has nothing but a skipped command to go by.
+            verify(reporter).transition(eq(fixture.taskId), eq(SyncContractStatus.CAUGHT_UP), eq(0L), any(),
+                    any(), any());
+            assertNull(fixture.target().get("__redis_ops_sync_skipped:probe"),
+                    "the skipped write must not reach the target");
             assertHealthy(fixture.runner);
             fixture.assertNothingWrittenToTheSource();
         }

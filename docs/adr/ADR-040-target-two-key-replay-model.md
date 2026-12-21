@@ -8,7 +8,8 @@
   不再阻塞；2026-12-07 修订第 5 节：diskless 全量之后按 100 ms 轮询补发 ACK，首批命令不再等一个
   读超时；2026-12-07 修订第 6 节：源端心跳改为 `SET` 加 `PEXPIRE`，被拒记录按批内条数说明其余命令
   是否生效；2026-12-08 [ADR-043](ADR-043-source-offset-watermark.md) 取消源端心跳，第 6 节里关于
-  心跳的两段只作历史记录）
+  心跳的两段只作历史记录；2026-12-08 修订第 3 节：恢复时清掉追平标志，空闲任务恢复后重新报告
+  追平）
 - 日期：2026-12-03（修订 2026-12-04、2026-12-05、2026-12-07、2026-12-08）
 - 决策者：susongyan
 - 关联契约：ADR-002（目标 fence 的排斥边界，本文修订）、ADR-004（失败关闭，保持）、
@@ -121,6 +122,17 @@ appliedOffset 立即推进，cursor 记为待写；下一个含目标命令的�
 超过 5 秒，恢复时至多重放这 5 秒内已判定跳过的命令并再次跳过。先读校验再写是必须的：若把
 fence 校验和 cursor 写入合在一次 flush，旧 Writer 会在新 Owner 已经推进 cursor 之后把它写回
 旧值。
+
+**2026-12-08 修订：追平标志在恢复时清掉。** 追平（任务 `CAUGHT_UP`）的判定是"已应用偏移等于
+已收到偏移、待应用队列为空"，只含被跳过命令的批次不改变追平标志，这两条不变。新增一条：恢复
+（resume）时 runner 先把追平标志清掉。协调器恢复任务时先把任务置为 `INCR_SYNCING` 再恢复
+runner，此后只有 runner 能把任务报回 `CAUGHT_UP`；此前标志在暂停与恢复之间保持为真——集群
+runner 只有含目标命令的批次才会让它离开追平，恢复后待应用的只有被跳过的命令（空闲源端每
+`repl-ping-replica-period` 一条的 `PING`）时任务就一直停在 `INCR_SYNCING`，直到下一条真实写入；
+单机 runner 在恢复时队列为空的话也是一样，直到下一条命令到达（至多一个
+`repl-ping-replica-period`）。2026-12-08 经平台验证 [ADR-043](ADR-043-source-offset-watermark.md)
+时发现（任务 70：恢复后 7 分钟仍是 `INCR_SYNCING`，一条 `INCR` 之后才回到 `CAUGHT_UP`）。清掉
+之后，应用循环在下一次轮询时按上面的判定重新报告追平；有积压时照旧先应用再报告。
 
 单机目标：`[WATCH fence ckpt, GET fence, GET ckpt]` → `[MULTI, N 条命令, EXEC, WATCH fence
 ckpt, GET fence]` → `[MULTI, SET ckpt, EXEC]`，仍是 3 次往返。`EXEC` 会清掉连接上的全部

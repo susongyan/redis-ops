@@ -602,6 +602,12 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         }
 
         private void start(boolean resume) {
+            // The coordinator moves the task to INCR_SYNCING for the resume (ADR-040 §3, 2026-12-08):
+            // the catch-up is reported again from here. A skipped-only backlog (an idle source's PING)
+            // would otherwise never leave the flag, and the task stayed in INCR_SYNCING until the next
+            // real write.
+            if (resume)
+                caughtUp = false;
             if (pipeline != null && !pipeline.isDone())
                 return;
             pipeline = executor.submit(() -> run(resume || recovery));
