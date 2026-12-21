@@ -1280,9 +1280,11 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     }
 
     private void prepareSpool() throws IOException {
+        // The spool directory is bound to the full sync epoch (ADR-047): a fresh full sync never
+        // reads the previous epoch's segments, and a recovery continues only its own epoch's.
         EncryptedSpool primary = new EncryptedSpool(dataDirectory, originalTask.id(), null,
-                spoolKeys.taskKey(originalTask.id()), spoolKeys.encryption(), segmentBytes,
-                originalTask.spoolLimitBytes());
+                originalTask.fullSyncEpoch(), recovery, spoolKeys.taskKey(originalTask.id()), spoolKeys.encryption(),
+                segmentBytes, originalTask.spoolLimitBytes());
         if (transactionBatcher != null)
             primary.limitCommandRecordReads(32L * 1024 * 1024);
         try {
@@ -1295,8 +1297,8 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             spoolFallback = true;
             Path takeoverDirectory = dataDirectory.resolve("takeover-" + java.util.UUID.randomUUID());
             spool = new EncryptedSpool(takeoverDirectory, originalTask.id(), null,
-                    spoolKeys.taskKey(originalTask.id()), spoolKeys.encryption(), segmentBytes,
-                    originalTask.spoolLimitBytes());
+                    originalTask.fullSyncEpoch(), recovery, spoolKeys.taskKey(originalTask.id()),
+                    spoolKeys.encryption(), segmentBytes, originalTask.spoolLimitBytes());
             if (transactionBatcher != null)
                 spool.limitCommandRecordReads(32L * 1024 * 1024);
             spool.prepare();

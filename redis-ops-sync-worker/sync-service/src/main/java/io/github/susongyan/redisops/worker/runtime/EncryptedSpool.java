@@ -9,6 +9,9 @@ import javax.crypto.Cipher;
 import javax.crypto.CipherInputStream;
 import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import java.io.*;
 import java.security.GeneralSecurityException;
 import java.nio.charset.StandardCharsets;
@@ -21,6 +24,7 @@ import java.util.*;
 import java.util.function.LongConsumer;
 
 public final class EncryptedSpool implements AutoCloseable {
+    private static final Logger log = LoggerFactory.getLogger(EncryptedSpool.class);
     // SunJCE's AES/GCM Cipher.update() buffers all input and emits nothing until doFinal, and its
     // internal buffer is copied on every append — Cipher{Input,Output}Stream over GCM therefore
     // degrades quadratically (20MB ≈ 55s, 237MB ≈ hours). The RDB stream is framed instead: each
@@ -36,8 +40,18 @@ public final class EncryptedSpool implements AutoCloseable {
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final String RDB_ENCRYPTED_FILE = "full.rdb.enc";
     private static final String RDB_PLAIN_FILE = "full.rdb.plain";
+    /** Directory name prefix of the epoch layout: {@code <taskId>/epoch-<fullSyncEpoch>/} (ADR-047). */
+    static final String EPOCH_DIRECTORY_PREFIX = "epoch-";
 
-    private final Path directory;
+    private Path directory;
+    /** The full sync epoch the spool belongs to; null is the pre-epoch (legacy) layout. */
+    private final String fullSyncEpoch;
+    /** True when this start continues the epoch (resume / takeover) instead of beginning it. */
+    private final boolean recovery;
+    private final Path dataDirectory;
+    private final String channel;
+    /** Set by prepare() when a recovery falls back to the legacy layout. */
+    private boolean legacyLayout;
     private final long taskId;
     private final byte[] key;
     private final SpoolEncryption encryption;
@@ -69,19 +83,38 @@ public final class EncryptedSpool implements AutoCloseable {
 
     public EncryptedSpool(Path dataDirectory, long taskId, String channel, byte[] key, SpoolEncryption encryption,
             long segmentBytes, long limitBytes) {
+        this(dataDirectory, taskId, channel, null, false, key, encryption, segmentBytes, limitBytes);
+    }
+
+    /**
+     * {@code fullSyncEpoch} null is the legacy layout, {@code <data-dir>/<taskId>/[channel]}. Non-null it
+     * is the epoch layout of ADR-047, {@code <data-dir>/<taskId>/epoch-<fullSyncEpoch>/[channel]}, whose
+     * directory is picked by {@link #prepare()} (the constructor does no I/O): a start that begins the
+     * epoch ({@code recovery} false) only ever uses, and wipes, its own directory; a recovery continues
+     * it, and falls back to the legacy layout only while no epoch directory has ever been created for
+     * the task.
+     */
+    public EncryptedSpool(Path dataDirectory, long taskId, String channel, String fullSyncEpoch, boolean recovery,
+            byte[] key, SpoolEncryption encryption, long segmentBytes, long limitBytes) {
         if (segmentBytes < 1024)
             throw new IllegalArgumentException("segmentBytes must be at least 1024");
         if (encryption == null)
             throw new IllegalArgumentException("spool encryption mode is required");
         if (key == null && encryption == SpoolEncryption.AES_GCM)
             throw new IllegalArgumentException("AES_GCM spool requires a key");
+        if (channel != null && (channel.isBlank() || !channel.matches("[A-Za-z0-9._-]+")))
+            throw new IllegalArgumentException("invalid spool channel");
+        if (fullSyncEpoch != null && !fullSyncEpoch.matches("[A-Za-z0-9._-]+"))
+            throw new IllegalArgumentException("invalid spool epoch");
         Path taskDirectory = dataDirectory.resolve(Long.toString(taskId));
-        if (channel != null) {
-            if (channel.isBlank() || !channel.matches("[A-Za-z0-9._-]+"))
-                throw new IllegalArgumentException("invalid spool channel");
-            taskDirectory = taskDirectory.resolve(channel);
-        }
-        this.directory = taskDirectory;
+        if (fullSyncEpoch == null)
+            this.directory = channel == null ? taskDirectory : taskDirectory.resolve(channel);
+        else
+            this.directory = null;
+        this.fullSyncEpoch = fullSyncEpoch;
+        this.recovery = recovery;
+        this.dataDirectory = dataDirectory;
+        this.channel = channel;
         this.taskId = taskId;
         this.key = key == null ? null : key.clone();
         this.encryption = encryption;
@@ -90,6 +123,8 @@ public final class EncryptedSpool implements AutoCloseable {
     }
 
     public void prepare() throws IOException {
+        if (fullSyncEpoch != null)
+            directory = resolveEpochDirectory();
         Files.createDirectories(directory);
         lockChannel = FileChannel.open(directory.resolve(".owner.lock"),
                 StandardOpenOption.CREATE, StandardOpenOption.WRITE);
@@ -103,10 +138,96 @@ public final class EncryptedSpool implements AutoCloseable {
             closeLock();
             throw new SpoolLockedException("sync spool is already owned by another process");
         }
+        wipeFreshEpochDirectory();
         bytes = directoryBytes();
         if (bytes > limitBytes)
             throw new IllegalStateException("sync spool already exceeds configured limit");
         segment = existingSegments().stream().mapToInt(this::segmentNumber).max().orElse(-1) + 1;
+    }
+
+    /**
+     * True while the spool lives in the legacy layout, {@code <data-dir>/<taskId>/[channel]}: always
+     * for the legacy constructors, and for a recovery that found no epoch directory.
+     */
+    public boolean legacyLayout() {
+        return fullSyncEpoch == null || legacyLayout;
+    }
+
+    /** True for a directory of the epoch layout, i.e. one named {@code epoch-*} (ADR-047). */
+    static boolean isEpochDirectory(Path path) {
+        return path != null && Files.isDirectory(path)
+                && path.getFileName().toString().startsWith(EPOCH_DIRECTORY_PREFIX);
+    }
+
+    /**
+     * Picks the directory of this start (ADR-047). A start that begins the epoch only ever uses its
+     * own directory. A recovery continues its own epoch's directory when there is one, and falls back
+     * to the legacy layout only while no epoch directory has ever existed for the task on this disk:
+     * once one has, whatever is left in the legacy layout is older than every epoch.
+     */
+    private Path resolveEpochDirectory() throws IOException {
+        Path taskDirectory = dataDirectory.resolve(Long.toString(taskId));
+        Path epochDirectory = withChannel(taskDirectory.resolve(EPOCH_DIRECTORY_PREFIX + fullSyncEpoch));
+        if (!recovery || Files.isDirectory(epochDirectory))
+            return epochDirectory;
+        Path legacyDirectory = withChannel(taskDirectory);
+        if (Files.isDirectory(legacyDirectory) && !hasEpochDirectory(taskDirectory)) {
+            legacyLayout = true;
+            log.info("sync spool of task {} continues epoch {} in the legacy layout directory {}", taskId,
+                    fullSyncEpoch, legacyDirectory);
+            return legacyDirectory;
+        }
+        return epochDirectory;
+    }
+
+    private Path withChannel(Path path) {
+        return channel == null ? path : path.resolve(channel);
+    }
+
+    private boolean hasEpochDirectory(Path taskDirectory) throws IOException {
+        if (!Files.isDirectory(taskDirectory))
+            return false;
+        try (var entries = Files.list(taskDirectory)) {
+            return entries.anyMatch(EncryptedSpool::isEpochDirectory);
+        }
+    }
+
+    /**
+     * A start that begins an epoch leaves nothing of the previous attempt in its own directory: the
+     * same epoch is retried after a start that died half-way, and its RDB, metadata, segments and
+     * .tmp files all belong to that attempt. Runs with the lock held - a live owner would still be
+     * writing - and before the byte count and segment number, which must not see the leftovers. A
+     * file that cannot be deleted fails the start.
+     */
+    private void wipeFreshEpochDirectory() throws IOException {
+        if (fullSyncEpoch == null || recovery)
+            return;
+        long wiped = 0;
+        try (var entries = Files.list(directory)) {
+            for (Path entry : entries.filter(entry -> !".owner.lock".equals(entry.getFileName().toString()))
+                    .toList()) {
+                try (var contents = Files.walk(entry)) {
+                    for (Path path : contents.sorted(Comparator.reverseOrder()).toList()) {
+                        Files.delete(path);
+                        wiped++;
+                    }
+                }
+            }
+        }
+        if (wiped > 0)
+            fsyncDirectory();
+    }
+
+    /**
+     * Best effort: makes the directory's recent creations, renames and deletions survive a crash of
+     * the machine. A filesystem that refuses it only gets a warning.
+     */
+    private void fsyncDirectory() {
+        try (FileChannel channel = FileChannel.open(directory, StandardOpenOption.READ)) {
+            channel.force(true);
+        } catch (IOException error) {
+            log.warn("cannot fsync spool directory {}: {}", directory, error.getMessage());
+        }
     }
 
     public long writeRdb(InputStream source, long length, String eofMarker) throws IOException {

@@ -573,7 +573,8 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                     targetProfile.mode() == WorkerClusterMode.CLUSTER,
                     commandPolicy(), task.sourceDb());
             this.spool = new EncryptedSpool(dataDirectory, task.id(), spec.channel(),
-                    spoolKeys.taskKey(task.id()), spoolKeys.encryption(), segmentBytes, spoolLimit);
+                    task.fullSyncEpoch(), recovery, spoolKeys.taskKey(task.id()), spoolKeys.encryption(),
+                    segmentBytes, spoolLimit);
             if (transactionBatcher != null)
                 this.spool.limitCommandRecordReads(32L * 1024 * 1024);
             this.fullProgress = new FullSyncProgressTracker(task.id(), task.fullSyncEpoch(), spec.channel(),

@@ -83,6 +83,8 @@ epoch（fullSyncEpoch）隔离不同轮全量；generation 隔离同任务不同
 
 **崩溃恢复三级递降**：目标 checkpoint 直接续传（PSYNC continue）→ spool 重放（`forEachCommandAfter(applied)`）→ spool 元数据全量重跑；spool 目录被锁则 takeover 目录降级重放（`StandaloneSyncTaskRunner.java:314-345`）。续传时源端答 `FULLRESYNC <replId> <offset>` 且 replId、offset 都与通道停下时一致，说明全量之后源端没有传播过任何命令（Redis 拒绝位于 backlog 首字节之前的偏移，而 backlog 恰在本通道全量起点之后一字节创建，"全量后一条命令都没消费"的通道每次重连都是这个答复）：丢弃源端送来的 RDB、从原偏移继续（`SourceReplicationSession.startsAtOurOffset`），不再 `BLOCKED_REQUIRES_FULL_RESYNC`；replId 或 offset 不同照旧阻塞。
 
+**spool 目录绑定 epoch（ADR-047）**：本地 spool 落在 `{data-dir}/{taskId}/epoch-{fullSyncEpoch}/`（集群再加 `{channel}/`），回放只会读到当前 epoch 的段。新 epoch 启动只用自己的目录，拿到目录锁后先清空再 fsync 目录；同 epoch 恢复继续用当前 epoch 的目录，只有本机从未有过该任务的 `epoch-*` 目录时才回退到升级前的旧布局目录（`takeover-<uuid>` 降级目录同样按 epoch 分）。被取代的 epoch 目录由 `SpoolRetentionWorker` 在下一轮清扫删除（目录锁可全部取得、且 60 秒内没有变化才删），事件 `SPOOL_EPOCH_PURGED current=<epoch> bytes=<n>`。
+
 ## 7. 安全设计
 
 - **静态凭据**：`redis_cluster_secret` 表 AES-256-GCM（IV=密文前 12B，AAD 绑定 secret_uuid），密钥环来自 `REDIS_OPS_CREDENTIAL_KEYS` 环境变量、禁空默认；明文只存 char[] 且 close 时清零（`WorkerCredentialDecryptor.java:24-81`）。
