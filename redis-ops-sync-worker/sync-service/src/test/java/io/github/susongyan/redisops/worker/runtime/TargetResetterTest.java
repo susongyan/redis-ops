@@ -1,20 +1,25 @@
 package io.github.susongyan.redisops.worker.runtime;
 
+import io.github.susongyan.redisops.worker.domain.WorkerClusterStatus;
+import io.github.susongyan.redisops.worker.domain.WorkerClusterView;
 import io.github.susongyan.redisops.worker.persistence.WorkerAssetReadPort;
-import io.github.susongyan.redisops.worker.persistence.WorkerTopologyPort;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
 import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.mockito.Mockito.mock;
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
 
 class TargetResetterTest {
 
     @Test
     void flushTimeoutScalesWithKeyCountAndStaysBounded() {
         TargetResetter resetter = new TargetResetter(mock(WorkerAssetReadPort.class),
-                mock(WorkerRedisConnectionProfilePort.class), mock(WorkerTopologyPort.class), 30, 60, 900);
+                mock(WorkerRedisConnectionProfilePort.class), mock(RedisDataEndpointResolver.class), 30, 60, 900);
         assertEquals(Duration.ofSeconds(30), resetter.flushTimeoutFor(0));
         assertEquals(Duration.ofSeconds(36), resetter.flushTimeoutFor(100_000));
         assertEquals(Duration.ofSeconds(90), resetter.flushTimeoutFor(1_000_000));
@@ -25,7 +30,86 @@ class TargetResetterTest {
     @Test
     void flushTimeoutNeverGoesBelowTheConfiguredBase() {
         TargetResetter resetter = new TargetResetter(mock(WorkerAssetReadPort.class),
-                mock(WorkerRedisConnectionProfilePort.class), mock(WorkerTopologyPort.class), 30, 0, 900);
+                mock(WorkerRedisConnectionProfilePort.class), mock(RedisDataEndpointResolver.class), 30, 0, 900);
         assertEquals(Duration.ofSeconds(30), resetter.flushTimeoutFor(500_000_000));
+    }
+
+    @Test
+    void clusterFlushResolvesLiveMastersDeduplicatesMultiRangeMastersAndUsesDbZero() throws Exception {
+        WorkerAssetReadPort clusters = mock(WorkerAssetReadPort.class);
+        RedisDataEndpointResolver endpoints = mock(RedisDataEndpointResolver.class);
+        when(clusters.get(22L)).thenReturn(new WorkerClusterView(22L, WorkerClusterMode.CLUSTER, "7.0.10",
+                "target", WorkerClusterStatus.ACTIVE));
+        WorkerRedisConnectionProfilePort profiles = id -> new WorkerRedisConnectionProfile(id,
+                WorkerClusterMode.CLUSTER, List.of("10.0.0.1:7001"), null, null, "NONE", null);
+        when(endpoints.resolveClusterMasters(any())).thenReturn(List.of(
+                new RedisDataEndpointResolver.ClusterMaster(new RedisEndpoint("10.0.0.1", 7001), "n1", 0, 5000),
+                new RedisDataEndpointResolver.ClusterMaster(new RedisEndpoint("10.0.0.2", 7002), "n2", 5001, 10000),
+                // Same master owns a second disjoint slot range: must be flushed only once.
+                new RedisDataEndpointResolver.ClusterMaster(new RedisEndpoint("10.0.0.1", 7001), "n1", 10001, 16383)));
+
+        List<String> flushed = new ArrayList<>();
+        TargetResetter resetter = recordingResetter(clusters, profiles, endpoints, flushed);
+
+        List<TargetResetter.ResetResult> results = resetter.flush(22L, 3);
+        assertEquals(List.of("10.0.0.1:7001/db0", "10.0.0.2:7002/db0"), flushed);
+        assertEquals(2, results.size());
+        assertTrue(results.stream().allMatch(TargetResetter.ResetResult::success));
+    }
+
+    @Test
+    void clusterFlushFailsClosedWhenLiveResolutionIsEmptyOrThrows() throws Exception {
+        WorkerAssetReadPort clusters = mock(WorkerAssetReadPort.class);
+        RedisDataEndpointResolver endpoints = mock(RedisDataEndpointResolver.class);
+        when(clusters.get(22L)).thenReturn(new WorkerClusterView(22L, WorkerClusterMode.CLUSTER, "7.0.10",
+                "target", WorkerClusterStatus.ACTIVE));
+        WorkerRedisConnectionProfilePort profiles = id -> new WorkerRedisConnectionProfile(id,
+                WorkerClusterMode.CLUSTER, List.of("10.0.0.1:7001"), null, null, "NONE", null);
+        TargetResetter resetter = recordingResetter(clusters, profiles, endpoints, new ArrayList<>());
+
+        when(endpoints.resolveClusterMasters(any())).thenReturn(List.of());
+        IllegalStateException empty = assertThrows(IllegalStateException.class, () -> resetter.flush(22L, 0));
+        assertTrue(empty.getMessage().contains("no live master nodes"), empty.getMessage());
+
+        when(endpoints.resolveClusterMasters(any())).thenThrow(new IOException("all seeds unreachable"));
+        IllegalStateException ioError = assertThrows(IllegalStateException.class, () -> resetter.flush(22L, 0));
+        assertTrue(ioError.getMessage().contains("failed to resolve live target masters"), ioError.getMessage());
+        assertInstanceOf(IOException.class, ioError.getCause());
+    }
+
+    @Test
+    void sentinelAndStandaloneFlushResolveLivePrimaryAndFailClosedOnMissingSeeds() throws Exception {
+        WorkerAssetReadPort clusters = mock(WorkerAssetReadPort.class);
+        RedisDataEndpointResolver endpoints = mock(RedisDataEndpointResolver.class);
+        when(clusters.get(30L)).thenReturn(new WorkerClusterView(30L, WorkerClusterMode.SENTINEL, "7.0.10",
+                "sentinel-target", WorkerClusterStatus.ACTIVE));
+        when(clusters.get(31L)).thenReturn(new WorkerClusterView(31L, WorkerClusterMode.STANDALONE, "7.0.10",
+                "standalone-target", WorkerClusterStatus.ACTIVE));
+        when(endpoints.resolvePrimary(any())).thenReturn(new RedisEndpoint("10.0.0.9", 6379));
+
+        List<String> flushed = new ArrayList<>();
+        TargetResetter sentinelResetter = recordingResetter(clusters, id -> new WorkerRedisConnectionProfile(id,
+                WorkerClusterMode.SENTINEL, List.of("10.0.0.8:26379"), "mymaster", null, "NONE", null),
+                endpoints, flushed);
+        assertEquals(1, sentinelResetter.flush(30L, 4).size());
+        assertEquals(List.of("10.0.0.9:6379/db4"), flushed);
+
+        TargetResetter emptySeedResetter = recordingResetter(clusters, id -> new WorkerRedisConnectionProfile(id,
+                WorkerClusterMode.STANDALONE, List.of(), null, null, "NONE", null),
+                endpoints, new ArrayList<>());
+        IllegalStateException missingSeeds = assertThrows(IllegalStateException.class,
+                () -> emptySeedResetter.flush(31L, 0));
+        assertTrue(missingSeeds.getMessage().contains("no configured seed endpoints"), missingSeeds.getMessage());
+    }
+
+    private static TargetResetter recordingResetter(WorkerAssetReadPort clusters,
+            WorkerRedisConnectionProfilePort profiles, RedisDataEndpointResolver endpoints, List<String> flushed) {
+        return new TargetResetter(clusters, profiles, endpoints, 30, 60, 900) {
+            @Override
+            ResetResult flushEndpoint(WorkerRedisConnectionProfile profile, String host, int port, int database) {
+                flushed.add(host + ":" + port + "/db" + database);
+                return new ResetResult(host + ":" + port, database, true, null, Instant.now());
+            }
+        };
     }
 }

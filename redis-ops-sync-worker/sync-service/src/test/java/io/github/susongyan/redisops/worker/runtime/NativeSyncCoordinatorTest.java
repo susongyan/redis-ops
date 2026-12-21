@@ -12,6 +12,7 @@ import java.util.List;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
@@ -202,6 +203,7 @@ class NativeSyncCoordinatorTest {
         NativeSyncRunnerManager runners = mock(NativeSyncRunnerManager.class);
         WorkerSyncTask task = task();
         when(service.get(1)).thenReturn(task);
+        when(resetter.flush(22, 0)).thenReturn(flushedOk());
         var coordinator = new NativeSyncCoordinator(service, prechecks, resetter, runners,
                 mock(SyncReservedKeyJanitor.class), "test", 30);
 
@@ -259,6 +261,27 @@ class NativeSyncCoordinatorTest {
     }
 
     @Test
+    void emptyTargetFlushResultFailsClosedAndNeverStartsRunner() {
+        WorkerSyncStatePort service = mock(WorkerSyncStatePort.class);
+        SyncPrecheckExecutor prechecks = mock(SyncPrecheckExecutor.class);
+        TargetResetter resetter = mock(TargetResetter.class);
+        NativeSyncRunnerManager runners = mock(NativeSyncRunnerManager.class);
+        WorkerSyncTask task = task();
+        when(service.get(1)).thenReturn(task);
+        when(service.canTransitionTo(1, SyncContractStatus.FAILED)).thenReturn(true);
+        when(resetter.flush(22, 0)).thenReturn(List.of());
+        var coordinator = new NativeSyncCoordinator(service, prechecks, resetter, runners,
+                mock(SyncReservedKeyJanitor.class), "test", 30);
+
+        IllegalStateException error = assertThrows(IllegalStateException.class, () -> coordinator.start(1));
+        assertTrue(error.getMessage().contains("produced no node results"), error.getMessage());
+        verify(runners, never()).start(anyLong());
+        verify(runners).abort(eq(1L), any());
+        verify(service).engineTransition(eq(1L), eq(0L), eq(SyncContractStatus.FAILED), isNull(), isNull(),
+                contains("produced no node results"), contains("produced no node results"), anyString());
+    }
+
+    @Test
     void startDropsATornDownZombieBeforeTheFreshFullSync() {
         WorkerSyncStatePort service = mock(WorkerSyncStatePort.class);
         SyncPrecheckExecutor prechecks = mock(SyncPrecheckExecutor.class);
@@ -269,6 +292,7 @@ class NativeSyncCoordinatorTest {
         // The task ended BLOCKED/FAILED and was restarted through precheck + start on the instance
         // that still manages its torn-down runner (it keeps renewing the runtime lease).
         when(service.runtime(1)).thenReturn(Optional.of(previousRuntime("BLOCKED")));
+        when(resetter.flush(22, 0)).thenReturn(flushedOk());
         var coordinator = new NativeSyncCoordinator(service, prechecks, resetter, runners,
                 mock(SyncReservedKeyJanitor.class), "test", 30);
 
@@ -320,6 +344,7 @@ class NativeSyncCoordinatorTest {
         // The earlier delivery claimed the runtime before it died. Nothing was replicated (a
         // STARTING task never reached its channels), so recovery would only end up BLOCKED.
         when(service.runtime(1)).thenReturn(Optional.of(previousRuntime("CLAIMED")));
+        when(resetter.flush(22, 0)).thenReturn(flushedOk());
         var coordinator = new NativeSyncCoordinator(service, prechecks, resetter, runners,
                 mock(SyncReservedKeyJanitor.class), "test", 30);
 
@@ -365,6 +390,7 @@ class NativeSyncCoordinatorTest {
         NativeSyncRunnerManager runners = mock(NativeSyncRunnerManager.class);
         WorkerSyncTask task = task();
         when(service.get(1)).thenReturn(task);
+        when(resetter.flush(22, 0)).thenReturn(flushedOk());
         // The START job claimed the runtime and then died. Nothing was replicated, so resuming has
         // no checkpoint to continue from and only ends up BLOCKED_REQUIRES_FULL_RESYNC.
         var coordinator = new NativeSyncCoordinator(service, prechecks, resetter, runners,
@@ -448,6 +474,7 @@ class NativeSyncCoordinatorTest {
         WorkerSyncTask task = task(SyncContractStatus.RESUMING, 0);
         when(service.get(1)).thenReturn(task);
         when(runners.isManaged(1)).thenReturn(true);
+        when(resetter.flush(22, 0)).thenReturn(flushedOk());
         var coordinator = new NativeSyncCoordinator(service, prechecks, resetter, runners,
                 mock(SyncReservedKeyJanitor.class), "test", 30);
 
@@ -544,6 +571,10 @@ class NativeSyncCoordinatorTest {
         verify(service).engineTransition(eq(1L), eq(0L), eq(SyncContractStatus.FAILED), isNull(), isNull(),
                 eq("RESUMING: IllegalStateException: not ready"),
                 eq("sync runner failed (RESUMING): IllegalStateException: not ready"), anyString());
+    }
+
+    private static List<TargetResetter.ResetResult> flushedOk() {
+        return List.of(new TargetResetter.ResetResult("target:6379", 0, true, null, Instant.now()));
     }
 
     private static WorkerSyncRuntime previousRuntime(String phase) {

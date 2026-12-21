@@ -405,7 +405,8 @@ class ClusterSyncTaskRunnerIntegrationTest {
             sourceCommands.set("{a}:plain", "ok");
             sourceCommands.rpush("{a}:lsrc", "x", "y");
             sourceCommands.hset("{b}:src-hash", Map.of("k1", "v1", "k2", "v2"));
-            WorkerSyncTask task = task(207, 3, 2, "epoch-standalone-cluster-class-a");
+            WorkerSyncTask task = task(207, 3, 2, "epoch-standalone-cluster-class-a",
+                    "{\"policyVersion\":\"v3\",\"allowSafeSplit\":true}");
             ClusterSyncTaskRunner runner = runner(task, false, mixedProfiles(), keyRing());
             try {
                 runner.prepare();
@@ -1150,7 +1151,8 @@ class ClusterSyncTaskRunnerIntegrationTest {
                 assertEquals(List.of("m2"), targetCommands.zrange("{adr}:zset", 0, -1));
                 assertEquals(Long.valueOf(1L),
                         targetCommands.xpending("{adr}:stream", "grp").getConsumerMessageCount().get("c2"));
-                assertEquals(List.of("Catania", "Palermo"), targetCommands.zrange("{adr}:geodst", 0, -1));
+                // STORE (without STOREDIST) stores the 52-bit geohash as ZSET score: Palermo < Catania.
+                assertEquals(List.of("Palermo", "Catania"), targetCommands.zrange("{adr}:geodst", 0, -1));
 
                 if (sourceAtLeast70 && targetAtLeast70) {
                     await(() -> {

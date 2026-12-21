@@ -1,58 +1,81 @@
 package io.github.susongyan.redisops.worker.runtime;
 
 import io.github.susongyan.redisops.worker.domain.WorkerClusterView;
-import io.github.susongyan.redisops.worker.domain.WorkerRedisNode;
 import io.github.susongyan.redisops.worker.persistence.WorkerAssetReadPort;
-import io.github.susongyan.redisops.worker.persistence.WorkerTopologyPort;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisURI;
 import org.springframework.stereotype.Component;
 
+import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 
+/**
+ * Resets a sync target before a fresh full sync in {@code FLUSH} mode. Always resolves live
+ * target masters through {@link RedisDataEndpointResolver} rather than the offline asset node
+ * table, and fails closed if topology resolution fails or yields no master nodes (ADR-046).
+ */
 @Component
 public class TargetResetter {
     private final WorkerAssetReadPort clusters;
     private final WorkerRedisConnectionProfilePort profiles;
-    private final WorkerTopologyPort topology;
+    private final RedisDataEndpointResolver endpoints;
     private final long flushBaseTimeoutSeconds;
     private final long flushPerMillionKeysSeconds;
     private final long flushMaxTimeoutSeconds;
+
     public TargetResetter(WorkerAssetReadPort clusters, WorkerRedisConnectionProfilePort profiles,
-            WorkerTopologyPort topology,
+            RedisDataEndpointResolver endpoints,
             @org.springframework.beans.factory.annotation.Value("${sync.engine.target-flush-base-timeout-seconds:30}") long flushBaseTimeoutSeconds,
             @org.springframework.beans.factory.annotation.Value("${sync.engine.target-flush-timeout-per-million-keys-seconds:60}") long flushPerMillionKeysSeconds,
             @org.springframework.beans.factory.annotation.Value("${sync.engine.target-flush-max-timeout-seconds:900}") long flushMaxTimeoutSeconds) {
         this.clusters = clusters;
         this.profiles = profiles;
-        this.topology = topology;
+        this.endpoints = endpoints;
         this.flushBaseTimeoutSeconds = flushBaseTimeoutSeconds;
         this.flushPerMillionKeysSeconds = flushPerMillionKeysSeconds;
         this.flushMaxTimeoutSeconds = flushMaxTimeoutSeconds;
     }
+
     public List<ResetResult> flush(long clusterId, int database) {
         WorkerClusterView cluster = clusters.get(clusterId);
         List<ResetResult> results = new ArrayList<>();
         try (WorkerRedisConnectionProfile profile = profiles.get(clusterId)) {
-            if (cluster.mode() == WorkerClusterMode.CLUSTER) {
-                for (WorkerRedisNode node : topology.discover(cluster))
-                    if ("MASTER".equals(node.role()))
-                        results.add(flushEndpoint(profile, node.host(), node.port(), 0));
-            } else if (cluster.mode() == WorkerClusterMode.SENTINEL) {
-                WorkerRedisNode master = topology.discover(cluster).stream().filter(x -> "MASTER".equals(x.role()))
-                        .findFirst().orElseThrow();
-                results.add(flushEndpoint(profile, master.host(), master.port(), database));
-            } else {
-                RedisEndpoint endpoint = RedisEndpoint.parse(profile.seedEndpoints().get(0));
-                results.add(flushEndpoint(profile, endpoint.host(), endpoint.port(), database));
-            }
+            Set<RedisEndpoint> targets = resolveMasters(cluster, profile);
+            if (targets.isEmpty())
+                throw new IllegalStateException("target cluster " + clusterId
+                        + " resolved no live master nodes to flush");
+            int targetDb = cluster.mode() == WorkerClusterMode.CLUSTER ? 0 : database;
+            for (RedisEndpoint endpoint : targets)
+                results.add(flushEndpoint(profile, endpoint.host(), endpoint.port(), targetDb));
         }
         return results;
     }
-    private ResetResult flushEndpoint(WorkerRedisConnectionProfile profile, String host, int port, int database) {
+
+    private Set<RedisEndpoint> resolveMasters(WorkerClusterView cluster, WorkerRedisConnectionProfile profile) {
+        try {
+            if (cluster.mode() == WorkerClusterMode.CLUSTER) {
+                Set<RedisEndpoint> masters = new LinkedHashSet<>();
+                for (RedisDataEndpointResolver.ClusterMaster master : endpoints.resolveClusterMasters(profile))
+                    masters.add(master.endpoint());
+                return masters;
+            }
+            if (profile.seedEndpoints().isEmpty())
+                throw new IllegalStateException("target cluster " + cluster.id()
+                        + " has no configured seed endpoints");
+            RedisEndpoint primary = endpoints.resolvePrimary(profile);
+            return primary == null ? Set.of() : Set.of(primary);
+        } catch (IOException error) {
+            throw new IllegalStateException("failed to resolve live target masters for cluster " + cluster.id(),
+                    error);
+        }
+    }
+
+    ResetResult flushEndpoint(WorkerRedisConnectionProfile profile, String host, int port, int database) {
         String endpoint = host + ":" + port;
         RedisURI.Builder builder = RedisURI.builder().withHost(host).withPort(port).withDatabase(database)
                 .withTimeout(Duration.ofSeconds(10));
@@ -67,7 +90,8 @@ public class TargetResetter {
             // FLUSHDB is O(N) and blocks the server; the URI timeout that covers the handshake would
             // abort a large flush client-side while the server keeps flushing. Probe DBSIZE (O(1))
             // and widen just this command's timeout by the key count.
-            connection.setTimeout(flushTimeoutFor(connection.sync().dbsize()));
+            Long keys = connection.sync().dbsize();
+            connection.setTimeout(flushTimeoutFor(keys == null ? 0L : keys));
             connection.sync().flushdb();
             return new ResetResult(endpoint, database, true, null, Instant.now());
         } catch (RuntimeException error) {

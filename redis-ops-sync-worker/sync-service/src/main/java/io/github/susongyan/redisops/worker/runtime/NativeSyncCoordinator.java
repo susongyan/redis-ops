@@ -201,8 +201,9 @@ public class NativeSyncCoordinator {
         if (task.flushTarget()) {
             List<TargetResetter.ResetResult> resetResults = resetter.flush(task.targetClusterId(),
                     task.targetDb());
-            if (resetResults == null)
-                resetResults = List.of();
+            if (resetResults == null || resetResults.isEmpty())
+                throw new IllegalStateException(
+                        "target flush produced no node results for cluster " + task.targetClusterId());
             for (TargetResetter.ResetResult result : resetResults)
                 service.appendEngineEvent(taskId,
                         "TARGET_FLUSH endpoint=" + result.endpoint() + " db=" + result.database()

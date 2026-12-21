@@ -721,7 +721,8 @@ class StandaloneSyncTaskRunnerIntegrationTest {
             source.sync().zadd("dg:src-zset", 1.5, "m1", 2.5, "m2");
             source.sync().rpush("dg:src-list", "x1", "x2");
             source.sync().set("dg:src-str", "hello");
-            WorkerSyncTask task = task(206, "epoch-class-a");
+            WorkerSyncTask task = task(206, "epoch-class-a", "[\"*\"]", "[]",
+                    "{\"policyVersion\":\"v3\",\"allowSafeSplit\":true}");
             WorkerRedisConnectionProfilePort profiles = clusterId -> new WorkerRedisConnectionProfile(clusterId,
                     WorkerClusterMode.STANDALONE, List.of("127.0.0.1:" + (clusterId == 1 ? 6390 : 6391)),
                     null, null, "NONE", null);
@@ -1184,12 +1185,13 @@ class StandaloneSyncTaskRunnerIntegrationTest {
                 assertEquals(1, target.sync().xpending("adr:stream", "grp").getCount());
                 assertEquals(Long.valueOf(1L),
                         target.sync().xpending("adr:stream", "grp").getConsumerMessageCount().get("c2"));
-                assertEquals(List.of("Catania", "Palermo"), target.sync().zrange("adr:geodst", 0, -1));
+                // STORE (without STOREDIST) stores the 52-bit geohash as ZSET score: Palermo < Catania.
+                assertEquals(List.of("Palermo", "Catania"), target.sync().zrange("adr:geodst", 0, -1));
                 assertTrue(receivedPubSub.contains("adr:chan=hello-pubsub"),
                         "PUBLISH must reach standalone target subscribers: " + receivedPubSub);
                 if (bothAtLeast62) {
                     assertEquals(List.of("a", "b"), target.sync().zrange("adr:zdst", 0, -1));
-                    assertEquals(List.of("Catania", "Palermo"), target.sync().zrange("adr:gsdst", 0, -1));
+                    assertEquals(List.of("Palermo", "Catania"), target.sync().zrange("adr:gsdst", 0, -1));
                 }
                 if (bothAtLeast70) {
                     String echoed = target.sync().dispatch(RawKeyword.FCALL, new ValueOutput<>(StringCodec.UTF8),
