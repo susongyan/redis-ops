@@ -14,6 +14,7 @@ import io.lettuce.core.XReadArgs;
 import io.lettuce.core.api.StatefulRedisConnection;
 import io.lettuce.core.api.sync.RedisCommands;
 import org.junit.jupiter.api.Test;
+import org.opentest4j.AssertionFailedError;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockito.ArgumentCaptor;
@@ -39,6 +40,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
@@ -1154,6 +1156,11 @@ class StandaloneSyncTaskRunnerIntegrationTest {
             metrics.add(invocation.getArgument(0));
             return null;
         }).when(sync).saveMetric(any());
+        List<Long> taskRpo = new CopyOnWriteArrayList<>();
+        doAnswer(invocation -> {
+            taskRpo.add(invocation.getArgument(1));
+            return null;
+        }).when(sync).updateTaskRpo(anyLong(), any());
         try (var source = sourceClient.connect(); var target = targetClient.connect()) {
             source.sync().flushall();
             target.sync().flushall();
@@ -1182,6 +1189,9 @@ class StandaloneSyncTaskRunnerIntegrationTest {
                         .allMatch(metric -> Long.valueOf(0L).equals(metric.rpoSeconds())
                                 && "OFFSET_WATERMARK".equals(metric.rpoMethod())),
                         metrics.toString());
+                // The task carries what the samples conclude (ADR-043), not the zero of its catch-up
+                // transition for as long as it runs.
+                assertEquals(0L, taskRpo.get(taskRpo.size() - 1), taskRpo.toString());
 
                 // Nothing was written to the source, and neither side holds a heartbeat key.
                 assertTrue(source.sync().keys("__redis_ops_sync_hb__*").isEmpty());
@@ -1189,6 +1199,76 @@ class StandaloneSyncTaskRunnerIntegrationTest {
                 long master = masterOffset(source.sync());
                 assertTrue(runner.diagnostics().startsWith("received=" + master + ", applied=" + master + ","),
                         runner.diagnostics());
+            } finally {
+                runner.close();
+            }
+        } finally {
+            sourceClient.shutdown();
+            targetClient.shutdown();
+        }
+    }
+
+    /**
+     * ADR-043 on a pause: the paused runner keeps sampling, so the source moving on shows as a
+     * growing gap, no RPO on the sample and an empty RPO on the task; the resume catches up and both
+     * say zero again. Before, the paused applier skipped its sampler and the task kept the zero of
+     * its catch-up for the whole pause.
+     */
+    @Test
+    void aPausedTaskKeepsSamplingAndItsRpoEmptiesOnceTheSourceMoves() throws Exception {
+        RedisClient sourceClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6390"));
+        RedisClient targetClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6391"));
+        WorkerRedisConnectionProfilePort profiles = clusterId -> new WorkerRedisConnectionProfile(clusterId,
+                WorkerClusterMode.STANDALONE, List.of("127.0.0.1:" + (clusterId == 1 ? 6390 : 6391)),
+                null, null, "NONE", null);
+        WorkerSyncExecutionPort sync = mock(WorkerSyncExecutionPort.class);
+        List<WorkerSyncMetricSnapshot> metrics = new CopyOnWriteArrayList<>();
+        doAnswer(invocation -> {
+            metrics.add(invocation.getArgument(0));
+            return null;
+        }).when(sync).saveMetric(any());
+        List<Long> taskRpo = new CopyOnWriteArrayList<>();
+        doAnswer(invocation -> {
+            taskRpo.add(invocation.getArgument(1));
+            return null;
+        }).when(sync).updateTaskRpo(anyLong(), any());
+        try (var source = sourceClient.connect(); var target = targetClient.connect()) {
+            source.sync().flushall();
+            target.sync().flushall();
+            source.sync().set("base", "copied");
+            var runner = runner(task(186, "epoch-paused-rpo"), sync, profiles,
+                    "v1:" + Base64.getEncoder().encodeToString(new byte[32]), splitSettings());
+            try {
+                runner.prepare();
+                runner.leaseAcquired(runtime(186, 1));
+                runner.start();
+                await(() -> "copied".equals(target.sync().get("base")) && "CAUGHT_UP".equals(runner.phase()),
+                        runner);
+                awaitMetric(metrics, 0, metric -> metric.rpoSeconds() != null);
+                await(() -> !taskRpo.isEmpty() && taskRpo.get(taskRpo.size() - 1) != null, runner);
+
+                runner.pause();
+                int mirrored = taskRpo.size();
+                int samplesBeforePause = metrics.size();
+                source.sync().set("while-paused", "waiting for the resume");
+                try {
+                    await(() -> taskRpo.subList(mirrored, taskRpo.size()).contains(null), runner);
+                } catch (AssertionFailedError timeout) {
+                    fail(timeout.getMessage() + "; mirrored since the pause: "
+                            + taskRpo.subList(mirrored, taskRpo.size()) + "; samples since the pause: "
+                            + metrics.subList(samplesBeforePause, metrics.size()));
+                }
+                assertNull(target.sync().get("while-paused"), "a paused runner applies nothing");
+                WorkerSyncMetricSnapshot paused = metrics.get(metrics.size() - 1);
+                assertNull(paused.rpoSeconds(), paused.toString());
+                assertEquals(0L, paused.targetBytesPerSecond(), "nothing is applied: " + paused);
+                assertNull(paused.estimatedLagSeconds(), "no rate to estimate with: " + paused);
+
+                int resumed = taskRpo.size();
+                runner.resume();
+                await(() -> "waiting for the resume".equals(target.sync().get("while-paused"))
+                        && "CAUGHT_UP".equals(runner.phase()), runner);
+                await(() -> taskRpo.subList(resumed, taskRpo.size()).contains(0L), runner);
             } finally {
                 runner.close();
             }

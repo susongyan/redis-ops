@@ -122,6 +122,7 @@ class ClusterSourceFailureIntegrationTest {
     void aSourceThatRefusesInfoCostsTheRpoNotTheTask() throws Exception {
         try (var fixture = new Fixture(212)) {
             fixture.startAndCatchUp();
+            int mirrored = fixture.taskRpo.size();
             // An ACL or a renamed command refuses every reading, for as long as the task runs.
             fixture.proxy.rejectEveryInfoWith("NOPERM INFO is not allowed");
 
@@ -148,6 +149,45 @@ class ClusterSourceFailureIntegrationTest {
             assertNull(degraded.estimatedLagSeconds(), "nothing is left to apply on an idle channel");
             assertEquals(0L, degraded.replicationOffsetGap());
             assertEquals("MEDIUM", degraded.confidence());
+            // The task says the same: its RPO is empty from the first unproven sample on.
+            await(() -> fixture.taskRpo.subList(mirrored, fixture.taskRpo.size()).contains(null),
+                    "the task's RPO to empty");
+            assertHealthy(fixture.runner);
+            fixture.assertNothingWrittenToTheSource();
+        }
+    }
+
+    /**
+     * A paused runner keeps sampling (ADR-043): the source moves on while nothing is applied, so
+     * the gap grows, no sample claims an RPO and the task's RPO empties. Before, the paused channel
+     * skipped its sampler and the task kept the RPO of zero of its catch-up for the whole pause.
+     */
+    @Test
+    void aPausedRunnerKeepsSamplingAndTheTaskRpoEmptiesOnceTheSourceMoves() throws Exception {
+        try (var fixture = new Fixture(217)) {
+            fixture.startAndCatchUp();
+            fixture.runner.pause();
+            int mirrored = fixture.taskRpo.size();
+            fixture.source().set("while-paused", "waiting for the resume");
+
+            await(() -> fixture.taskRpo.subList(mirrored, fixture.taskRpo.size()).contains(null),
+                    "the task's RPO to empty while paused");
+            assertNull(fixture.target().get("while-paused"), "a paused runner applies nothing");
+            int mark = fixture.metrics.size();
+            fixture.awaitMetricIndex(mark, metric -> metric.rpoSeconds() == null);
+            WorkerSyncMetricSnapshot paused = fixture.metrics.get(fixture.metrics.size() - 1);
+            assertNull(paused.rpoSeconds(), paused.toString());
+            assertEquals("OFFSET_THROUGHPUT", paused.rpoMethod(), paused.toString());
+            assertTrue(paused.replicationOffsetGap() > 0, "the received but unapplied bytes: " + paused);
+            assertEquals(0L, paused.targetBytesPerSecond(), "nothing is applied: " + paused);
+            assertNull(paused.estimatedLagSeconds(), "no rate to estimate with: " + paused);
+
+            int resumed = fixture.taskRpo.size();
+            fixture.runner.resume();
+            awaitHealthy(() -> "waiting for the resume".equals(fixture.target().get("while-paused"))
+                    && "CAUGHT_UP".equals(fixture.runner.phase()), fixture.runner, "the resume to catch up");
+            await(() -> fixture.taskRpo.subList(resumed, fixture.taskRpo.size()).contains(0L),
+                    "the proven RPO of zero to reach the task again");
             assertHealthy(fixture.runner);
             fixture.assertNothingWrittenToTheSource();
         }
@@ -329,6 +369,8 @@ class ClusterSourceFailureIntegrationTest {
         private final SimpleMeterRegistry meters = new SimpleMeterRegistry();
         /** Every metric sample of the task, in order. */
         private final List<WorkerSyncMetricSnapshot> metrics = new CopyOnWriteArrayList<>();
+        /** Every RPO the runner mirrored into the task, in order; {@code null} is an emptied one. */
+        private final List<Long> taskRpo = new CopyOnWriteArrayList<>();
 
         Fixture(long taskId) throws IOException {
             this.taskId = taskId;
@@ -351,6 +393,10 @@ class ClusterSourceFailureIntegrationTest {
                 metrics.add(invocation.getArgument(0));
                 return null;
             }).when(port).saveMetric(any());
+            doAnswer(invocation -> {
+                taskRpo.add(invocation.getArgument(1));
+                return null;
+            }).when(port).updateTaskRpo(anyLong(), any());
         }
 
         /** Readings of the offset watermark the reader gave up on (refused or dropped), all channels. */
@@ -381,6 +427,9 @@ class ClusterSourceFailureIntegrationTest {
             WorkerSyncMetricSnapshot idle = awaitMetric(0,
                     metric -> metric.rpoSeconds() != null && metric.capturedAt().isAfter(caughtUp.capturedAt()));
             assertEquals(0L, idle.rpoSeconds(), "an idle task keeps its RPO of zero");
+            // The task carries what the samples conclude (ADR-043), not the zero of its catch-up
+            // transition for as long as it runs.
+            await(() -> taskRpo.contains(0L), "the proven RPO of zero to reach the task");
         }
 
         /** The first sample from {@code from} on that satisfies the condition; fails when none comes. */

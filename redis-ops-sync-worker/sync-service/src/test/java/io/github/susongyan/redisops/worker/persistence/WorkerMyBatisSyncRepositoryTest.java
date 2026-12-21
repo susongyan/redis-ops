@@ -48,6 +48,22 @@ class WorkerMyBatisSyncRepositoryTest {
                 .contains("start_job.job_type='SYNC_START' AND start_job.biz_id=capability_task.id ")
                 .contains("start_job.status IN ('PENDING','RETRY','RUNNING')))");
     }
+    @Test
+    void rpoObservationIsWrittenAsIsAndLeavesStatusAndVersionAlone() {
+        org.apache.ibatis.session.Configuration configuration = new org.apache.ibatis.session.Configuration();
+        configuration.addMapper(WorkerSyncMapper.class);
+        String sql = configuration.getMappedStatement(WorkerSyncMapper.class.getName() + ".updateTaskRpo")
+                .getBoundSql(java.util.Map.of("taskId", 7L)).getSql();
+        // One column of the sampler's own: no status, no version (ADR-043).
+        assertThat(sql).contains("UPDATE sync_task SET last_rpo_seconds=? WHERE id=?").doesNotContain("status")
+                .doesNotContain("version");
+
+        repository.updateTaskRpo(7, 0L);
+        // An unproven RPO empties the column instead of keeping the earlier zero.
+        repository.updateTaskRpo(7, null);
+        verify(mapper).updateTaskRpo(7L, 0L);
+        verify(mapper).updateTaskRpo(7L, null);
+    }
 
     private final WorkerSyncMapper mapper = mock(WorkerSyncMapper.class);
     private final WorkerMyBatisSyncRepository repository = new WorkerMyBatisSyncRepository(mapper, "10.0.0.12");

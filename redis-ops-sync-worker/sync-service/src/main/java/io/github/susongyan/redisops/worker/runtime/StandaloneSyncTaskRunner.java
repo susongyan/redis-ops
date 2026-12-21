@@ -650,9 +650,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     private void applyLive() throws Exception {
         while (!cancelled.get() && !stoppedByFailure.get()) {
             if (paused.get()) {
-                // A paused task keeps a cursor that matches its in-memory offset (ADR-040 §3).
-                flushDeferredCursor();
-                Thread.sleep(50);
+                pausedTurn();
                 continue;
             }
             ReplicationCommand command = applyQueue.poll(250, TimeUnit.MILLISECONDS);
@@ -680,10 +678,23 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         }
     }
 
+    /**
+     * One turn of the applier while the task is paused: the deferred cursor goes out first (ADR-040
+     * §3, it must not wait behind the permission gate of a drain) and the sampler keeps sampling
+     * (ADR-043), because the source moves on while nothing is applied.
+     */
+    private void pausedTurn() throws IOException {
+        flushDeferredCursor();
+        LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(50));
+        saveMetricThrottled();
+    }
+
     private void applyBatchWhenAllowed(List<ReplicationCommand> commands) throws IOException {
-        // A pause or drain must not find a deferred write behind the permission gate.
-        if (paused.get())
-            flushDeferredCursor();
+        // A pause that lands while a batch is in hand, or between taking a batch and asking for the
+        // permission, keeps the applier here until the resume: an idle poll can still return a
+        // command for a moment after the pause. It takes the same turns as the apply loop meanwhile.
+        while (paused.get() && !cancelled.get() && !stoppedByFailure.get())
+            pausedTurn();
         waitForApplyPermission();
         try {
             applyBatch(commands);
@@ -910,6 +921,9 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                 sourceBytesPerSecond, targetBytesPerSecond, eta,
                 provenZero ? "OFFSET_WATERMARK" : "OFFSET_THROUGHPUT", provenZero ? "HIGH" : "MEDIUM",
                 now));
+        // The task's RPO is the latest observation (ADR-043): a transition alone carried it before,
+        // which left the zero of the catch-up on the task through backlogs and pauses.
+        sync.updateTaskRpo(originalTask.id(), provenZero ? 0L : null);
         lastMetricReceived = currentReceived;
         lastMetricApplied = currentApplied;
         lastMetricAt = now;

@@ -186,6 +186,10 @@ public class WorkerMyBatisSyncRepository implements WorkerSyncStatePort, WorkerS
     public void saveMetric(WorkerSyncMetricSnapshot metric) {
         mapper.insertMetric(metric);
     }
+    @Override
+    public void updateTaskRpo(long taskId, Long rpoSeconds) {
+        mapper.updateTaskRpo(taskId, rpoSeconds);
+    }
 
     @Override
     public void updateRuntimeObservation(WorkerRuntimeObservation observation) {

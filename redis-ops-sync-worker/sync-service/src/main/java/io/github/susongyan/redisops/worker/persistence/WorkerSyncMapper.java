@@ -141,6 +141,16 @@ public interface WorkerSyncMapper {
             @Param("status") String status, @Param("rpoSeconds") Long rpoSeconds,
             @Param("blockedReason") String blockedReason, @Param("error") String error);
 
+    /**
+     * The task's RPO is an observation of the runner's sampler, not a versioned field: the latest
+     * sample is mirrored into it, empty included, so a transition cannot leave the RPO of an
+     * earlier catch-up on the task (ADR-043).
+     */
+    @Update("""
+            UPDATE sync_task SET last_rpo_seconds=#{rpoSeconds} WHERE id=#{taskId}
+            """)
+    int updateTaskRpo(@Param("taskId") long taskId, @Param("rpoSeconds") Long rpoSeconds);
+
     @Insert("""
             INSERT INTO sync_task_event(task_id,from_status,to_status,operator_id,message)
             VALUES(#{taskId},#{fromStatus},#{toStatus},#{operator},#{message})

@@ -17,6 +17,8 @@ public interface WorkerSyncExecutionPort {
     void upsertChannel(WorkerSyncChannelCheckpoint checkpoint);
 
     void saveMetric(WorkerSyncMetricSnapshot metric);
+    /** Mirrors the latest RPO observation into the task; {@code null} empties it (ADR-043). */
+    void updateTaskRpo(long taskId, Long rpoSeconds);
 
     void updateRuntimeObservation(WorkerRuntimeObservation observation);
 }

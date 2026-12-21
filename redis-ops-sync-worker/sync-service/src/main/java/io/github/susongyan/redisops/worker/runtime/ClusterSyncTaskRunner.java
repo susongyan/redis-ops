@@ -67,6 +67,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
     private final Object applyGate = new Object();
     private final Object throttleGate = new Object();
     private final List<Channel> channels = new CopyOnWriteArrayList<>();
+    private final AtomicLong lastRpoMirrorNanos = new AtomicLong();
     private volatile WorkerSyncTask limits;
     private volatile String phase = "CREATED";
     private volatile TargetFence fence;
@@ -527,6 +528,8 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
          */
         private volatile boolean live;
         private volatile boolean caughtUp;
+        /** What the last sample concluded about an RPO of zero; read by {@link #mirrorRpo()} of any channel. */
+        private volatile boolean rpoProvenZero;
         private volatile int sourceDatabase;
         private volatile String replicationId;
         private volatile long fullRdbBytes;
@@ -895,9 +898,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         private void applyLive() throws Exception {
             while (!cancelled.get() && !stopped.get()) {
                 if (paused.get()) {
-                    // A paused channel keeps a cursor that matches its in-memory offset (ADR-040 §3).
-                    flushDeferredCursor();
-                    Thread.sleep(50);
+                    pausedTurn();
                     continue;
                 }
                 ReplicationCommand first = queue.poll(250, TimeUnit.MILLISECONDS);
@@ -992,6 +993,12 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         }
 
         private void applyBatch(List<ReplicationCommand> commands) throws IOException {
+            // A pause that lands while a batch is in hand, or between taking a batch and asking for
+            // the permission, keeps the applier here until the resume: an idle poll can still return
+            // a command for a moment after the pause. It takes the same turns as the apply loop
+            // meanwhile.
+            while (paused.get() && !cancelled.get() && !stopped.get())
+                pausedTurn();
             if (transactionBatcher == null) {
                 applyOrdinaryBatch(commands);
                 return;
@@ -1217,6 +1224,17 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                     replicationId, received.get(), applied.get(), status, Instant.now(), Instant.now()));
         }
 
+        /**
+         * One turn of the applier while the channel is paused: the deferred cursor goes out first
+         * (ADR-040 §3, it must not wait behind the permission of a drain) and the sampler keeps
+         * sampling (ADR-043), because the source moves on while nothing is applied.
+         */
+        private void pausedTurn() throws IOException {
+            flushDeferredCursor();
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(50));
+            saveMetric();
+        }
+
         private void saveMetric() {
             long nowNanos = System.nanoTime();
             if (nowNanos - lastMetricNanos < metricInterval.toNanos())
@@ -1245,6 +1263,21 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             lastMetricAt = now;
             lastReceivedMetric = received.get();
             lastAppliedMetric = applied.get();
+            rpoProvenZero = provenZero;
+            mirrorRpo();
+        }
+
+        /**
+         * The task's RPO is the latest observation of all its channels (ADR-043): zero only while
+         * every channel proves it, empty otherwise. A status transition alone carried it before,
+         * which left the zero of the catch-up on the task through backlogs and pauses.
+         */
+        private void mirrorRpo() {
+            long nowNanos = System.nanoTime();
+            long last = lastRpoMirrorNanos.get();
+            if (nowNanos - last < metricInterval.toNanos() || !lastRpoMirrorNanos.compareAndSet(last, nowNanos))
+                return;
+            sync.updateTaskRpo(task.id(), channels.stream().allMatch(channel -> channel.rpoProvenZero) ? 0L : null);
         }
 
         private void finish() {

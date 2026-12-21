@@ -128,10 +128,12 @@ class ClusterRestoreNodeBatchRedisTest {
                     List.of(request(firstSlot, "good"), new RestoreRequest(key(firstSlot, "bad").getBytes(
                             StandardCharsets.US_ASCII), -1, garbage)),
                     guard));
-            // The refusal names the value and the target's reply (ADR-041 §2), never the value.
+            // The refusal names the value and the target's reply (ADR-041 §2), never the value. The
+            // garbage is 18 bytes; a payload that long has a trailer, and its bytes 8 and 9 ('d',
+            // 'b') read as version 25188.
             assertTrue(refused.getMessage().startsWith("target rejected RESTORE with \"ERR"), refused.getMessage());
-            assertTrue(refused.getMessage().contains(": RDB type 110 (unknown), 17 payload bytes, footer RDB "
-                    + "version -1, batch item 2 of 2; key=" + key(firstSlot, "bad")), refused.getMessage());
+            assertTrue(refused.getMessage().contains(": RDB type 110 (unknown), 18 payload bytes, footer RDB "
+                    + "version 25188, batch item 2 of 2; key=" + key(firstSlot, "bad")), refused.getMessage());
             assertEquals(TargetErrorClass.PERMANENT, refused.errorClass());
             // Every reply of the flush was consumed: the same connection serves the next batch.
             target.restoreNodeBatch(List.of(request(firstSlot, "next")), guard);
