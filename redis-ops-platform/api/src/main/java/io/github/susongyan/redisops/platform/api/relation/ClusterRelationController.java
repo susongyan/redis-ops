@@ -79,9 +79,10 @@ public class ClusterRelationController {
         return wrap(idempotency.execute(op, key, "SWITCHOVER_START", id, () -> sync.startSwitchover(id, op),
                 x -> x.id().toString(), sid -> sync.getSwitchover(Long.parseLong(sid))), r);
     }
-    public record RelationRequest(@NotBlank String name, RelationType relationType, @NotNull Long primaryClusterId,
-            @NotNull Long standbyClusterId, RelationStatus status, @Positive long desiredRpoSeconds,
-            String description, String serviceDomain) {
+    public record RelationRequest(@NotBlank @Size(max = 128) String name, RelationType relationType,
+            @NotNull Long primaryClusterId, @NotNull Long standbyClusterId, RelationStatus status,
+            @Positive long desiredRpoSeconds, @Size(max = 512) String description,
+            @Size(max = 512, message = "serviceDomain must be at most 512 characters") String serviceDomain) {
     }
     public record RelationDetail(ClusterRelation relation, List<SyncTask> tasks, List<Switchover> switchovers,
             List<RelationFailover> failovers) {

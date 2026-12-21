@@ -130,6 +130,19 @@ class DomainTopologyServiceTest {
     }
 
     @Test
+    void multipleEntriesAreResolvedTogetherPortSuffixesIgnoredUnionDrivesVerdict() {
+        when(relations.find(3L)).thenReturn(Optional.of(
+                relation(ActiveSide.PRIMARY, "a.example:6380, b.example:6380")));
+        resolver.answers.put("a.example", List.of("10.1.1.9")); // 命中主集群
+        resolver.answers.put("b.example", List.of("10.9.9.9")); // 未识别(VIP)
+        nodes(11, "10.1.1.9");
+        nodes(22, "10.2.2.9");
+        var r = service.check(3);
+        assertEquals(DomainCheckVerdict.PRIMARY, r.verdict());
+        assertEquals(Boolean.TRUE, r.consistent());
+    }
+
+    @Test
     void missingRelationStill404s() {
         when(relations.find(anyLong())).thenReturn(Optional.empty());
         assertThrows(BusinessException.class, () -> service.check(404));

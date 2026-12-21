@@ -39,7 +39,10 @@ public class DomainTopologyService {
         if (domain == null || domain.isBlank())
             return new DomainCheckResult(null, List.of(), DomainCheckVerdict.NO_DOMAIN,
                     relation.activeSide(), null);
-        List<String> ips = resolveQuietly(domain);
+        // 支持填多个入口(逗号/分号/空白分隔,可带端口如 host:6379——比对只看主机名),判定按解析 IP 的并集算
+        List<String> ips = java.util.Arrays.stream(domain.split("[,;\\s]+")).map(String::trim)
+                .filter(s -> !s.isEmpty()).map(s -> s.replaceFirst(":\\d+$", ""))
+                .flatMap(s -> resolveQuietly(s).stream()).distinct().toList();
         if (ips.isEmpty())
             return new DomainCheckResult(domain, List.of(), DomainCheckVerdict.RESOLVE_FAILED,
                     relation.activeSide(), null);
