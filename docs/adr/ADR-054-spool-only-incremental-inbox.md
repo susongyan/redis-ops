@@ -89,12 +89,16 @@ spool 前面的一层内存预读缓存，不是绕盘旁路；它能省下的�
 - **缺记录检查每批都做**：比原来严，且由上面的不变量保证不误报。
 - **内存**：增量阶段不再驻留 10,000 条 / 32 MiB 的命令，只剩在途批与事务装配器。
 - **可观测性**：发版后 `/actuator/prometheus` 里 `sync_inbox_*` 两个序列消失，引用它们的看板会空（已知）。
-  更直接的"被限速耗时"指标归到任务级 Prometheus 指标（ADR-055）。
+  更直接的"被限速耗时"指标归到任务级 Prometheus 指标（尚未立项）。
 - `next` 的 250 ms 上限不变 → 暂停/取消/租约检查的节律不变；PAUSE 期间不调 `next`，恢复后从游标续读。
 - 90% 的 spool 背压仍在两个 runner 的读循环里（`ClusterSyncTaskRunner.java:1142`、
   `StandaloneSyncTaskRunner.java:748`），不受影响。2026-12-19 修订（[ADR-053](ADR-053-absolute-expiry-rewriting.md)
   文末）：等待改为只在事务外、停下时封掉活动段、空闲的写线程也 prune，超硬限由写前
   `BLOCKED_SPOOL_LIMIT_EXCEEDED` 封任务——否则限额低于段大小 ÷ 0.9 时读线程冻在 90% 线上。
+- 2026-12-19 修订（[ADR-055](ADR-055-task-level-memory-incremental-buffer.md)）：纯 spool 仍是 `SPOOL` 任务
+  （默认）唯一的增量路径，但不再是唯一的路径——`sync_task.buffer_mode = MEMORY` 的任务追平后切到内存相，
+  命令只经按任务共享的内存池交给写线程，进程内不回落 spool；续传点由"spool 末尾"推广为
+  `max(游标, spool 末尾)`，本文的路径在 spool 相里结果不变。
 
 ## 没选的做法
 
@@ -104,7 +108,7 @@ spool 前面的一层内存预读缓存，不是绕盘旁路；它能省下的�
 - **回放免重解码（零拷贝/池化缓冲）**：CPU 翻倍是这次接受的代价，另立项。
 - **读线程 FINISH 等 `drained()`**：持续写入 + 限速下永不完成（设计核查时发现）。
 - **"被限速"耗时指标（`ApplyPacer` park 时长）**：比删掉的事件更直接，作为任务级 Prometheus 指标的第一版
-  内容（ADR-055）。
+  内容（尚未立项）。
 
 ## 落地与验证
 

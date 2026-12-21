@@ -2751,7 +2751,7 @@ class StandaloneSyncTaskRunnerIntegrationTest {
                 SyncContractStatus.STARTING, "NATIVE_JAVA", 0, 0,
                 includes, excludes, policy, "PRESERVE",
                 rateLimitOps,
-                100_000_000, spoolLimitBytes, 4, 8, incrementalApplyPipelineSize, "START", true, "integration",
+                100_000_000, spoolLimitBytes, 4, 8, incrementalApplyPipelineSize, "SPOOL", "START", true, "integration",
                 null, epoch, null, null, 0, now, now, null);
     }
 

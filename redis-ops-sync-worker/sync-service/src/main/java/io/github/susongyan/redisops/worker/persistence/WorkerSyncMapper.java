@@ -21,7 +21,7 @@ public interface WorkerSyncMapper {
             + "CAST(command_policy_json AS CHAR) command_policy_json,reset_mode,rate_limit_ops,"
             + "bandwidth_limit_bytes_per_second,"
             + "spool_limit_bytes,full_apply_concurrency,full_apply_pipeline_size,incremental_apply_pipeline_size,"
-            + "desired_action,write_fenced,"
+            + "buffer_mode,desired_action,write_fenced,"
             + "write_fence_note,blocked_reason,full_sync_epoch,last_rpo_seconds,last_error,version,created_at,"
             + "updated_at,finished_at";
 

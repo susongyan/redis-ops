@@ -197,6 +197,7 @@ class SyncReservedKeyJanitorTest {
         Instant now = Instant.now();
         return new WorkerSyncTask(id, "SYNC-T", null, 11, 22, "ADHOC", "FULL_AND_INCREMENTAL", status,
                 "NATIVE_JAVA", 0, 0, "[\"*\"]", "[]", "{}", "FLUSH", 50_000, 100_000_000, 1024 * 1024, 4, 100, 100,
+                "SPOOL",
                 "START", true, "fence", null, "epoch", null, null, 0, now, now, null);
     }
 

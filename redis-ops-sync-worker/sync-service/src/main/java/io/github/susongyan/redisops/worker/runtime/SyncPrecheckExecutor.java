@@ -37,6 +37,8 @@ public class SyncPrecheckExecutor {
     private final long segmentBytes;
     private final java.time.Duration socketTimeout;
     private final boolean downgradeMigration;
+    /** What a MEMORY task may hold in memory (ADR-055): the source's backlog is held against its budget. */
+    private final MemoryInboxSettings memoryInbox;
 
     public SyncPrecheckExecutor(WorkerAssetReadPort clusters, WorkerRedisConnectionProfilePort profiles,
             WorkerTopologyPort topology, WorkerSyncStatePort state, WorkerSyncExecutionPort execution,
@@ -44,7 +46,8 @@ public class SyncPrecheckExecutor {
             @Value("${sync.engine.data-dir:./data/sync}") Path dataDirectory,
             @Value("${sync.engine.segment-bytes:268435456}") long segmentBytes,
             @Value("${sync.engine.full-apply-socket-timeout-ms:300000}") long socketTimeoutMillis,
-            @Value("${sync.engine.precheck-downgrade-migration:false}") boolean downgradeMigration) {
+            @Value("${sync.engine.precheck-downgrade-migration:false}") boolean downgradeMigration,
+            MemoryInboxConfig memoryInboxConfig) {
         this.clusters = clusters;
         this.profiles = profiles;
         this.topology = topology;
@@ -57,6 +60,7 @@ public class SyncPrecheckExecutor {
         this.segmentBytes = segmentBytes;
         this.socketTimeout = java.time.Duration.ofMillis(socketTimeoutMillis);
         this.downgradeMigration = downgradeMigration;
+        this.memoryInbox = Objects.requireNonNull(memoryInboxConfig, "memory inbox config is required").settings();
     }
 
     public WorkerSyncPrecheckReport execute(WorkerSyncTask task) {
@@ -80,6 +84,7 @@ public class SyncPrecheckExecutor {
         downgradeRisk(checks, version, source);
         targetDataRisk(checks, task);
         passed &= check(checks, "TARGET_BULK_LIMIT", () -> targetBulkLimit(task));
+        sourceReplicationBufferRisk(checks, task);
         sourceKeySampleRisk(checks, task, version);
         Instant checked = Instant.now();
         String report;
@@ -537,6 +542,74 @@ public class SyncPrecheckExecutor {
                         : "")
                 + "; rebuilt collections may use a different encoding than the source"
                 + " (functionally equivalent, memory footprint may differ)";
+    }
+
+    /**
+     * ADR-055: a MEMORY task resumes from what was applied, not from the disk, so what a crash loses
+     * of the pool and what the source writes until the restart must be in the source's replication
+     * backlog. Read on every source master; one below the memory budget can never cover a full pool,
+     * which is a WARNING: the backlog is the source's configuration, not the task's, and the task is
+     * right as long as it keeps up. Nothing is added for a SPOOL task, whose backlog is on the disk.
+     */
+    void sourceReplicationBufferRisk(List<Map<String, Object>> checks, WorkerSyncTask task) {
+        if (!WorkerSyncTask.BUFFER_MODE_MEMORY.equals(task.bufferMode()))
+            return;
+        long budget = memoryInbox.budgetBytes();
+        long minBacklog = Long.MAX_VALUE;
+        int nodes = 0;
+        int defaulted = 0;
+        boolean unreadable = false;
+        try (WorkerRedisConnectionProfile profile = profiles.get(task.sourceClusterId())) {
+            List<RedisEndpoint> sources = new ArrayList<>();
+            if (profile.mode() == WorkerClusterMode.CLUSTER) {
+                Set<RedisEndpoint> masters = new LinkedHashSet<>();
+                for (RedisDataEndpointResolver.ClusterMaster master : endpoints.resolveClusterMasters(profile))
+                    masters.add(master.endpoint());
+                sources.addAll(masters);
+            } else {
+                sources.add(endpoints.resolvePrimary(profile));
+            }
+            List<TargetCommandSession> sessions = new ArrayList<>();
+            try {
+                for (RedisEndpoint node : sources) {
+                    // The session is made inside the count: a node that cannot be reached is a node
+                    // whose backlog is not known, not the end of the count.
+                    nodes++;
+                    try {
+                        TargetCommandSession session = profile.mode() == WorkerClusterMode.CLUSTER
+                                ? TargetCommandSession.clusterSlot(profile, node, task.id(),
+                                        java.time.Duration.ofSeconds(10), socketTimeout, "precheck", 0)
+                                : new TargetCommandSession(profile, node, task.sourceDb(), task.id(),
+                                        java.time.Duration.ofSeconds(10), socketTimeout);
+                        sessions.add(session);
+                        minBacklog = Math.min(minBacklog, session.configBytes("repl-backlog-size"));
+                    } catch (Exception failure) {
+                        // The Redis default: 1 MB, which no MEMORY task's restart fits into.
+                        defaulted++;
+                        minBacklog = Math.min(minBacklog, 1048576L);
+                    }
+                }
+            } finally {
+                for (TargetCommandSession session : sessions)
+                    session.close();
+            }
+        } catch (Exception failure) {
+            // SOURCE_CONNECTION reports it; here it only leaves the backlog unknown.
+            unreadable = true;
+        }
+        String sizes = "repl-backlog-size min=" + (nodes == 0 ? "unknown" : minBacklog) + " over " + nodes
+                + " source node(s)"
+                + (defaulted > 0 ? "; " + defaulted + " node(s) unreadable, assumed the Redis default 1MB" : "")
+                + (unreadable ? "; the source nodes could not be listed" : "");
+        if (unreadable || minBacklog < budget)
+            checks.add(Map.of("name", "SOURCE_REPLICATION_BUFFER", "status", "WARNING", "message",
+                    sizes + " < memory budget " + budget + ": a MEMORY task resumes from the applied offset, the"
+                            + " source backlog must cover the pool lost at a crash and the writes until the"
+                            + " restart; raise repl-backlog-size on the source or keep the task on SPOOL"));
+        else
+            checks.add(Map.of("name", "SOURCE_REPLICATION_BUFFER", "status", "PASSED", "message",
+                    sizes + " >= memory budget " + budget + "; it still has to cover the writes of a restart"
+                            + " or a long pause on top"));
     }
 
     /**

@@ -1862,7 +1862,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
                 "MIGRATION", "FULL_AND_INCREMENTAL", SyncContractStatus.STARTING, "NATIVE_JAVA", 0, 0,
                 includes, "[]", policy, "FLUSH",
                 rateLimitOps,
-                100_000_000, spoolLimitBytes, 4, 8, incrementalApplyPipelineSize, "START", true,
+                100_000_000, spoolLimitBytes, 4, 8, incrementalApplyPipelineSize, "SPOOL", "START", true,
                 "cluster integration", null, epoch, null, null, 0, now, now, null);
     }
 

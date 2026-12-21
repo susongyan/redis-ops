@@ -44,7 +44,9 @@ class StandaloneSyncTaskRunnerFactoryTest {
         var precheck = new SyncPrecheckExecutor(assets, profiles, null, null, null,
                 new com.fasterxml.jackson.databind.ObjectMapper(), endpoints,
                 new SplitKeySettingsConfig(0, 0, 128, 4 * 1024 * 1024L, 0, 0, "FAIL", 5000),
-                Path.of("data"), 1024, 300000, false);
+                Path.of("data"), 1024, 300000, false,
+                new MemoryInboxConfig(0, MemoryInboxSettings.DEFAULT_SWITCH_BYTES,
+                        MemoryInboxSettings.DEFAULT_PARK_MILLIS));
         org.junit.jupiter.api.Assertions.assertEquals("INFO server: source=[5.0.14] -> target=[5.0.14]",
                 precheck.compatibleVersions(task("{\"policyVersion\":\"v3\"}")).message());
         org.junit.jupiter.api.Assertions.assertTrue(assertThrows(IllegalStateException.class,
@@ -163,8 +165,8 @@ class StandaloneSyncTaskRunnerFactoryTest {
                     null, new RedisDataEndpointResolver(1000), new com.fasterxml.jackson.databind.ObjectMapper(),
                     new io.micrometer.core.instrument.simple.SimpleMeterRegistry(), Path.of("data"), 1024, 200,
                     1048576L, 1000, 300000, 4, 10, 1, 100, 4 * 1024 * 1024L, 64 * 1024 * 1024L,
-                    new SplitKeySettingsConfig(0, 0, 128, 4 * 1024 * 1024L, 0, 0, "FAIL", 5000), config, 2000, 1000,
-                    true, true);
+                    new SplitKeySettingsConfig(0, 0, 128, 4 * 1024 * 1024L, 0, 0, "FAIL", 5000), config.limits(),
+                    2000, 1000, true, true, MemoryInboxSettings.defaults());
             SyncTaskRunner runner = factory.create(task(), false);
             assertEquals(custom,
                     org.springframework.test.util.ReflectionTestUtils.getField(runner, "replicationLimits"));
@@ -203,15 +205,56 @@ class StandaloneSyncTaskRunnerFactoryTest {
         }
     }
 
+    /**
+     * ADR-055: a MEMORY task's runner gets the pool, the switch bytes and the park time; a SPOOL task's
+     * runner gets none whatever the worker's settings; the legacy constructor gives a MEMORY task the
+     * defaults.
+     */
+    @Test
+    void memoryInboxReachesBothRunnersForMemoryTasksOnly() {
+        MemoryInboxSettings settings = new MemoryInboxSettings(256L * 1024 * 1024, 4096, 5000);
+        for (WorkerClusterMode mode : List.of(WorkerClusterMode.CLUSTER, WorkerClusterMode.STANDALONE)) {
+            SyncTaskRunner memory = factory(mode, true, true, settings).create(task("{}", "MEMORY"), false);
+            assertEquals(settings.budgetBytes(),
+                    ((MemoryInboxPool) org.springframework.test.util.ReflectionTestUtils.getField(memory,
+                            "memoryPool")).budgetBytes());
+            assertEquals(settings.switchBytes(),
+                    org.springframework.test.util.ReflectionTestUtils.getField(memory, "memorySwitchBytes"));
+            assertEquals(java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(settings.parkMillis()),
+                    org.springframework.test.util.ReflectionTestUtils.getField(memory, "memoryParkNanos"));
+            org.junit.jupiter.api.Assertions.assertNull(org.springframework.test.util.ReflectionTestUtils.getField(
+                    factory(mode, true, true, settings).create(task(), false), "memoryPool"));
+            SyncTaskRunner legacy = factory(profiles(mode, WorkerClusterMode.STANDALONE), 4, 10, 1)
+                    .create(task("{}", "MEMORY"), false);
+            assertEquals(MemoryInboxSettings.defaults().budgetBytes(),
+                    ((MemoryInboxPool) org.springframework.test.util.ReflectionTestUtils.getField(legacy,
+                            "memoryPool")).budgetBytes());
+            org.junit.jupiter.api.Assertions.assertNull(
+                    org.springframework.test.util.ReflectionTestUtils.getField(factory(profiles(mode,
+                            WorkerClusterMode.STANDALONE), 4, 10, 1).create(task(), false), "memoryPool"));
+        }
+        assertEquals(MemoryInboxSettings.defaults().parkMillis(), MemoryInboxSettings.DEFAULT_PARK_MILLIS);
+        assertEquals(Runtime.getRuntime().maxMemory() / MemoryInboxSettings.AUTO_BUDGET_SHARE,
+                MemoryInboxSettings.defaults().budgetBytes());
+        assertThrows(IllegalArgumentException.class, () -> new MemoryInboxSettings(1024, 32, 1000));
+        assertThrows(IllegalArgumentException.class, () -> new MemoryInboxSettings(1024 * 1024, 0, 1000));
+        assertThrows(IllegalArgumentException.class, () -> new MemoryInboxSettings(1024 * 1024, 32, 999));
+    }
+
     private static StandaloneSyncTaskRunnerFactory factory(WorkerClusterMode mode, boolean freshFullOnResume,
             boolean absoluteExpiry) {
+        return factory(mode, freshFullOnResume, absoluteExpiry, MemoryInboxSettings.defaults());
+    }
+
+    private static StandaloneSyncTaskRunnerFactory factory(WorkerClusterMode mode, boolean freshFullOnResume,
+            boolean absoluteExpiry, MemoryInboxSettings memoryInbox) {
         return new StandaloneSyncTaskRunnerFactory(profiles(mode, WorkerClusterMode.STANDALONE), null, null, null,
                 new RedisDataEndpointResolver(1000), new com.fasterxml.jackson.databind.ObjectMapper(),
                 new io.micrometer.core.instrument.simple.SimpleMeterRegistry(), Path.of("data"), 1024, 200,
                 1048576L, 1000, 300000, 4, 10, 1, 100, 4 * 1024 * 1024L, 64 * 1024 * 1024L,
                 new SplitKeySettingsConfig(0, 0, 128, 4 * 1024 * 1024L, 0, 0, "FAIL", 5000),
-                new ReplicationLimitsConfig(1024, 100, 100, 1024, 1024, 1024), 2000, 1000, freshFullOnResume,
-                absoluteExpiry);
+                new ReplicationLimitsConfig(1024, 100, 100, 1024, 1024, 1024).limits(), 2000, 1000,
+                freshFullOnResume, absoluteExpiry, memoryInbox);
     }
 
     private static StandaloneSyncTaskRunnerFactory factory(int concurrency, int queueCapacity,
@@ -261,10 +304,13 @@ class StandaloneSyncTaskRunnerFactoryTest {
         return task("{}");
     }
     private static WorkerSyncTask task(String policy) {
+        return task(policy, "SPOOL");
+    }
+    private static WorkerSyncTask task(String policy, String bufferMode) {
         Instant now = Instant.now();
         return new WorkerSyncTask(1L, "SYNC-1", null, 1, 2, "MIGRATION", "FULL_AND_INCREMENTAL",
                 SyncContractStatus.STARTING, "NATIVE_JAVA", 0, 0,
-                "[\"*\"]", "[]", policy, "PRESERVE", 50_000, 100_000_000, 1024 * 1024, 4, 8, 8, "START", true, "test",
-                null, "epoch", null, null, 0, now, now, null);
+                "[\"*\"]", "[]", policy, "PRESERVE", 50_000, 100_000_000, 1024 * 1024, 4, 8, 8, bufferMode, "START",
+                true, "test", null, "epoch", null, null, 0, now, now, null);
     }
 }

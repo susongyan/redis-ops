@@ -48,7 +48,9 @@ class LiveVersionPrecheckTest {
         functionQueries.clear();
         return new SyncPrecheckExecutor(assets, profiles, null, null, null, new ObjectMapper(), endpoints,
                 new SplitKeySettingsConfig(67108864, 0, 512, 4194304, 503316480, 0, "FAIL", 5000),
-                Path.of("data"), 1024, 300000, downgradeMigration) {
+                Path.of("data"), 1024, 300000, downgradeMigration,
+                new MemoryInboxConfig(0, MemoryInboxSettings.DEFAULT_SWITCH_BYTES,
+                        MemoryInboxSettings.DEFAULT_PARK_MILLIS)) {
             @Override
             List<String> functionLibraries(WorkerRedisConnectionProfile profile, RedisEndpoint node,
                     int database, long taskId) throws java.io.IOException {
@@ -72,7 +74,8 @@ class LiveVersionPrecheckTest {
         Instant now = Instant.now();
         return new WorkerSyncTask(1L, "SYNC", relation, 1, 2, "MIGRATION", "FULL_AND_INCREMENTAL",
                 SyncContractStatus.STARTING, "NATIVE_JAVA", 0, 0, "[\"*\"]", "[]", "{\"policyVersion\":\"v3\"}",
-                "PRESERVE", 50000, 100000000, 1048576, 4, 8, 8, "START", true, "test", null, "epoch", null, null, 0,
+                "PRESERVE", 50000, 100000000, 1048576, 4, 8, 8, "SPOOL", "START", true, "test", null, "epoch", null,
+                null, 0,
                 now, now, null);
     }
 

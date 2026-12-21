@@ -41,6 +41,14 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
     // resume finds it; these phases can only continue through a fresh recovery runner.
     private static final Set<String> TORN_DOWN_PHASES = Set.of("BLOCKED", "FAILED", "CANCELLED", "FINISHED",
             "LEASE_LOST");
+    /** The least time between two task events of the same kind of the memory phase (ADR-055). */
+    private static final long MEMORY_EVENT_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(60);
+
+    /** The memory phase's back-pressure as a channel's reader sees it (ADR-055), each a task event, throttled. */
+    private enum MemoryEvent {
+        STALLED, DISCONNECTED, RECONNECTED
+    }
+
     private final WorkerSyncTask task;
     private final boolean recovery;
     private final WorkerRedisConnectionProfilePort profiles;
@@ -96,6 +104,13 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
     private ReplicationLimits replicationLimits = ReplicationLimits.defaults();
     /** A resume starts a cursor-less channel's full sync over when the source cannot continue it (ADR-052). */
     private volatile boolean freshFullOnResume = true;
+    /**
+     * The memory phase of a MEMORY task (ADR-055): null for a SPOOL task, whose commands all go to
+     * the disk. The pool is the task's, shared by every channel; set before prepare().
+     */
+    private volatile MemoryInboxPool memoryPool;
+    private volatile long memorySwitchBytes;
+    private volatile long memoryParkNanos;
     private final SplitKeySettings splitSettings;
     private final io.micrometer.core.instrument.MeterRegistry meters;
 
@@ -333,6 +348,20 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
      */
     public void configureAbsoluteExpiry(boolean enabled) {
         this.absoluteExpiryEnabled = enabled;
+    }
+
+    /**
+     * That the task's incremental commands, once each channel's applier has caught up, pass through
+     * memory alone (ADR-055): the pool's budget per task - one pool, shared by every channel, a hot
+     * shard may use it whole - the backlog to switch below and the time a stalled reader waits before
+     * it drops its link. To be called before {@link #prepare()}; without it every command goes to the
+     * spool.
+     */
+    public void configureMemoryInbox(MemoryInboxSettings settings) {
+        Objects.requireNonNull(settings, "memory inbox settings are required");
+        this.memoryPool = new MemoryInboxPool(settings.budgetBytes());
+        this.memorySwitchBytes = settings.switchBytes();
+        this.memoryParkNanos = TimeUnit.MILLISECONDS.toNanos(settings.parkMillis());
     }
 
     /**
@@ -646,6 +675,12 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         private volatile long fullRdbBytes;
         private volatile RedisEndpoint sourceEndpoint;
         private volatile SourceReplicationSession source;
+        /** This channel's reader only: its source link was dropped by the memory phase's back-pressure (ADR-055). */
+        private boolean sourceParked;
+        /** This channel's reader only: the memory phase's back-pressure before each read (ADR-055). */
+        private final MemoryBackpressure backpressure = new MemoryBackpressure();
+        /** This channel's reader only: when each kind of the memory phase's events was last written (ADR-055). */
+        private final long[] memoryEventNanos = new long[MemoryEvent.values().length];
         private volatile TargetCommandSession singleTarget;
         /** The source's replication offset as the reader last read it (ADR-043 §2); it decides an RPO of zero. */
         private volatile SourceOffsetWatermark watermark;
@@ -685,6 +720,8 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                     spec.channel());
             this.expiryUnavailable = meters.counter("sync_absolute_expiry_unavailable_total", "channel",
                     spec.channel());
+            // No memory phase event as yet: the first of each kind is written whenever it comes.
+            Arrays.fill(memoryEventNanos, System.nanoTime() - MEMORY_EVENT_INTERVAL_NANOS);
             this.executor = Executors.newFixedThreadPool(2, runnable -> {
                 Thread thread = new Thread(runnable, "redis-cluster-sync-" + task.id() + "-" + spec.channel());
                 thread.setDaemon(true);
@@ -819,7 +856,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             }
             received.set(continuation);
             try {
-                connectPartial(continuation, true);
+                connectPartial(continuation, true, "source channel backlog cannot continue at offset " + continuation);
             } catch (SyncBlockedException refused) {
                 // A channel without a cursor has nothing to lose but time: its slots on the target
                 // are a partial RESTORE of an RDB the source sends whole again.
@@ -884,9 +921,15 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             fullRdbBytes = rdbBytes;
         }
 
+        /**
+         * Where a resume asks the source to continue the channel: the spool's last durable record and
+         * where the target stopped, whichever is further. In the memory phase the disk ends behind
+         * the target (ADR-055): what was applied from the queue is not on it, and the source is asked
+         * to continue from the cursor then, as from a record.
+         */
         private long continuationOffset(long fallback) {
             long durableEnd = spool.durableEndOffset();
-            return durableEnd >= 0 ? durableEnd : fallback;
+            return durableEnd >= 0 ? Math.max(durableEnd, fallback) : fallback;
         }
 
         private EncryptedSpool newSpool(boolean continuing) {
@@ -904,13 +947,18 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                     spec.channel());
             // The switch may be turned while the task runs, and the watermark is made by initialize(),
             // after the constructor: both are read as they stand at every publish (ADR-053).
-            return new IncrementalInbox(spool, received, applied::get,
+            IncrementalInbox inbox = new IncrementalInbox(spool, received, applied::get,
                     replicationLimits.incrementalBatchMaxBytes(),
                     () -> absoluteExpiryEnabled, () -> {
                         SourceOffsetWatermark current = watermark;
                         return current == null ? SourceOffsetWatermark.NO_READING : current.clockOffsetMillis();
                     },
                     count -> journalFailed.increment(count));
+            // A MEMORY task may leave the disk behind once its applier has caught up (ADR-055); every
+            // inbox of the task starts on the disk, whatever a resume finds.
+            if (memoryPool != null)
+                inbox.enableMemoryPhase(memoryPool, memorySwitchBytes);
+            return inbox;
         }
 
         /**
@@ -1134,6 +1182,13 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                     if (finishing && !inbox.insideTransaction()
                             && (transactionBatcher == null || !transactionBatcher.hasOpenTransaction()))
                         return;
+                    // The memory phase's budget stands before each read (ADR-055); it also makes a parked
+                    // link again. Null ends the reader: finishing with the link down, cancelled or stopped.
+                    if (sourceParked || inbox.inMemoryPhase()) {
+                        leaseGuard.assertValid();
+                        if (!awaitMemoryRoom())
+                            return;
+                    }
                     ReplicationCommand command = source.readCommand();
                     inbox.publish(command);
                     source.acknowledge(command.endOffset());
@@ -1171,7 +1226,9 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                     log.warn("Cluster sync task {} channel {}: source read interrupted at offset {}, reconnecting",
                             task.id(), spec.channel(), received.get(), error);
                     try {
-                        reconnect(received.get());
+                        reconnect(received.get(), "source channel backlog cannot continue after disconnect at offset "
+                                + received.get());
+                        linkRestored();
                     } catch (Exception reconnectFailure) {
                         // reconnect() also raises unchecked failures (PSYNC answered FULLRESYNC or
                         // an error, source topology changed). Escaping readLoop here used to vanish
@@ -1192,6 +1249,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                     pausedTurn();
                     continue;
                 }
+                switchToMemoryIfNeeded();
                 List<ReplicationCommand> batch = inbox.next(incrementalBatchSize(),
                         TimeUnit.MILLISECONDS.toNanos(250));
                 if (batch.isEmpty()) {
@@ -1234,6 +1292,106 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                 }
                 saveMetric();
             }
+        }
+
+        /**
+         * The applier's switch to the memory phase (ADR-055), once the backlog behind it is below the
+         * switch bytes and the stream stands outside a transaction: from here the reader queues what
+         * it receives against the task's pool instead of writing it to the disk. Not while finishing -
+         * the rest of the stream is the spool's - and once only: the inbox never goes back. The switch
+         * point is {@code at}; what is on disk up to it is replayed as before and pruned as it is applied.
+         */
+        private void switchToMemoryIfNeeded() throws IOException {
+            if (memoryPool == null || finishing || inbox.inMemoryPhase())
+                return;
+            long split = inbox.switchToMemory();
+            if (split < 0)
+                return;
+            targetEvent("INCREMENTAL_BUFFER_SWITCHED channel=" + spec.channel() + " at=" + split + " lagBytes="
+                    + inbox.lagBytes() + " budgetBytes=" + memoryPool.budgetBytes());
+            // The disk of what was applied so far goes now: the spool takes nothing more.
+            spool.pruneCommandsThrough(persisted);
+        }
+
+        /**
+         * The memory phase's back-pressure, before each read (ADR-055), by {@link MemoryBackpressure}:
+         * at the budget, outside a transaction, the reader stops reading; after {@link #memoryParkNanos}
+         * of that it drops the link, and makes it again, from what was received, once the pool is half
+         * empty - a source whose backlog no longer reaches that far blocks with
+         * {@code BLOCKED_REQUIRES_FULL_RESYNC}. While finishing it goes on waiting and never drops the
+         * link. Reader's thread.
+         *
+         * @return whether to read on; false when the reader ends here: cancelled, stopped, or
+         *         finishing with the link down
+         */
+        private boolean awaitMemoryRoom() throws IOException, InterruptedException {
+            while (!cancelled.get() && !stopped.get()) {
+                switch (backpressure.step(sourceParked, finishing, inbox.insideTransaction(),
+                        memoryPool.full(), memoryPool.hasRoomToResume(), System.nanoTime(), memoryParkNanos)) {
+                    case READ -> {
+                        return true;
+                    }
+                    case STALLED -> memoryEvent(MemoryEvent.STALLED, "the memory buffer is at its budget ("
+                            + MemoryInboxSettings.mib(memoryPool.budgetBytes())
+                            + "), the reader stops reading until the applier has made room");
+                    case DROP_LINK -> {
+                        closeQuietly(source);
+                        source = null;
+                        sourceParked = true;
+                        memoryEvent(MemoryEvent.DISCONNECTED, "the memory buffer stayed at its budget for "
+                                + TimeUnit.NANOSECONDS.toMillis(memoryParkNanos)
+                                + " ms, the source link is dropped at offset " + received.get()
+                                + " until the buffer falls to half");
+                    }
+                    case MAKE_LINK -> {
+                        // Dated as of now: the gap in the refusal is what the source has beyond what was received.
+                        watermark.read();
+                        reconnect(received.get(), memoryRefusal());
+                        linkRestored();
+                        return true;
+                    }
+                    case END -> {
+                        return false;
+                    }
+                    case WAIT -> {
+                    }
+                }
+                Thread.sleep(100);
+            }
+            return false;
+        }
+
+        /** The link is made again after the memory phase dropped it: the reads go on from {@code received}. */
+        private void linkRestored() {
+            if (!sourceParked)
+                return;
+            sourceParked = false;
+            memoryEvent(MemoryEvent.RECONNECTED, "the source link is made again from offset " + received.get()
+                    + " as the memory buffer fell to half its budget");
+        }
+
+        /** The refusal of a link the memory phase makes again (ADR-055): what the source would have to resend. */
+        private String memoryRefusal() {
+            SourceOffsetWatermark current = watermark;
+            SourceOffsetWatermark.Watermark reading = current == null ? null : current.watermark();
+            long at = received.get();
+            String gap = "unknown";
+            if (reading != null && reading.offset().replicationId().equals(replicationId)) {
+                long gapBytes = Math.max(0, reading.offset().offset() - at);
+                gap = gapBytes + " (source offset " + reading.offset().offset() + ")";
+            }
+            return "the source channel backlog cannot continue a memory buffer: bufferMode=MEMORY channel="
+                    + spec.channel() + " received=" + at + " gapBytes=" + gap;
+        }
+
+        /** One line per kind per channel per minute: a stalled reader polls a hundred times a second. */
+        private void memoryEvent(MemoryEvent kind, String line) {
+            long now = System.nanoTime();
+            if (now - memoryEventNanos[kind.ordinal()] < MEMORY_EVENT_INTERVAL_NANOS)
+                return;
+            memoryEventNanos[kind.ordinal()] = now;
+            if (channelFence != null)
+                targetEvent("MEMORY_BUFFER_" + kind.name() + " channel=" + spec.channel() + " " + line);
         }
 
         /**
@@ -1438,7 +1596,13 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             return session;
         }
 
-        private void connectPartial(long offset, boolean startReader) throws IOException {
+        /**
+         * PSYNC at {@code offset} and switches the session to the command stream; a FULLRESYNC that
+         * does not start where the channel stopped blocks with {@code refusal}, one that does has its
+         * RDB drained and the stream continued. The reader starts behind the answer when
+         * {@code startReader}.
+         */
+        private void connectPartial(long offset, boolean startReader, String refusal) throws IOException {
             reconnectEndpoint();
             // The link may have moved to another node: the watermark's connection follows on its
             // next reading.
@@ -1452,8 +1616,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                     // channel stopped, the source session drains, the session is closed below so the
                     // master stops streaming an RDB nobody will read.
                     if (!SourceReplicationSession.startsAtOurOffset(full, replicationId, offset))
-                        throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC",
-                                "source channel backlog cannot continue at offset " + offset);
+                        throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC", refusal);
                     log.info(
                             "Cluster sync task {} channel {}: the source offers a full resync at offset {} where the channel stopped, discarded the RDB ({} bytes)",
                             task.id(), spec.channel(), offset, source.drainRdb(full));
@@ -1470,9 +1633,9 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                 reader = executor.submit(this::readLoop);
         }
 
-        private void reconnect(long offset) throws IOException {
+        private void reconnect(long offset, String refusal) throws IOException {
             closeQuietly(source);
-            connectPartial(offset, false);
+            connectPartial(offset, false, refusal);
         }
 
         private void reconnectEndpoint() throws IOException {

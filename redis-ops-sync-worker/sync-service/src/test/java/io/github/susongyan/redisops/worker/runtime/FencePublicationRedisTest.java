@@ -251,7 +251,7 @@ class FencePublicationRedisTest {
         return new WorkerSyncTask(TASK_ID, "SYNC-IT-FENCE-" + TASK_ID, null, 1, 2, "MIGRATION",
                 "FULL_AND_INCREMENTAL", SyncContractStatus.STARTING, "NATIVE_JAVA", 0, 0, "[\"*\"]", "[]",
                 "{\"policyVersion\":\"v3\",\"allowSafeSplit\":true}", "PRESERVE", 50_000, 100_000_000,
-                50 * 1024 * 1024, 4, 8, 100, "START", true, "fence publication integration", null,
+                50 * 1024 * 1024, 4, 8, 100, "SPOOL", "START", true, "fence publication integration", null,
                 "epoch-fence-" + TASK_ID, null, null, 0, now, now, null);
     }
 

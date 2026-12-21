@@ -123,7 +123,7 @@ class RunnerSlotOccupancyTest {
         Instant now = Instant.now();
         return new WorkerSyncTask(17L, "SYNC-17", null, 11, 22, "MIGRATION", "FULL_AND_INCREMENTAL",
                 SyncContractStatus.INCR_SYNCING, "NATIVE_JAVA", 0, 0, "[\"*\"]", "[]", "{}", "PRESERVE", 50_000,
-                100_000_000, 64L * 1024 * 1024, 1, 100, 100, "START", true, "ticket", null, "test-epoch", null,
+                100_000_000, 64L * 1024 * 1024, 1, 100, 100, "SPOOL", "START", true, "ticket", null, "test-epoch", null,
                 null, 1, now, now, null);
     }
 }

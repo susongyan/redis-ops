@@ -45,14 +45,16 @@ class SyncPrecheckSamplingRedisTest {
             return new RedisEndpoint("127.0.0.1", (int) (profile.clusterId() == 1 ? 6390 : 6391));
         });
         return new SyncPrecheckExecutor(assets, profiles, null, null, null, new ObjectMapper(), endpoints,
-                split, Path.of("data"), 1024, 300000, false);
+                split, Path.of("data"), 1024, 300000, false,
+                new MemoryInboxConfig(0, MemoryInboxSettings.DEFAULT_SWITCH_BYTES,
+                        MemoryInboxSettings.DEFAULT_PARK_MILLIS));
     }
 
     private static WorkerSyncTask task() {
         Instant now = Instant.now();
         return new WorkerSyncTask(1L, "SYNC", null, 1, 2, "MIGRATION", "FULL_AND_INCREMENTAL",
                 SyncContractStatus.STARTING, "NATIVE_JAVA", 0, 0, "[\"*\"]", "[]",
-                "{\"allowSafeSplit\":true}", "PRESERVE", 50000, 100000000, 1048576, 4, 8, 8, "START", true,
+                "{\"allowSafeSplit\":true}", "PRESERVE", 50000, 100000000, 1048576, 4, 8, 8, "SPOOL", "START", true,
                 "test", null, "epoch", null, null, 0, now, now, null);
     }
 

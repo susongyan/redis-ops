@@ -691,11 +691,16 @@ public final class TargetCommandSession implements AutoCloseable, SourceOffsetWa
 
     /** Live {@code proto-max-bulk-len} (bytes); one element argument may not exceed this. */
     long protoMaxBulkLen() throws IOException {
-        RespValue response = command("CONFIG", "GET", "proto-max-bulk-len");
+        return configBytes("proto-max-bulk-len");
+    }
+
+    /** Live {@code CONFIG GET} of a byte-valued parameter, such as {@code repl-backlog-size}. */
+    long configBytes(String parameter) throws IOException {
+        RespValue response = command("CONFIG", "GET", parameter);
         if (response instanceof RespValue.Array array && array.values().size() == 2
                 && array.values().get(1) instanceof RespValue.Bulk bulk)
             return Long.parseLong(new String(bulk.value(), StandardCharsets.US_ASCII).trim());
-        throw new RespProtocolException("CONFIG GET proto-max-bulk-len returned an unexpected response");
+        throw new RespProtocolException("CONFIG GET " + parameter + " returned an unexpected response");
     }
 
     /**

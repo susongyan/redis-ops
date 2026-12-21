@@ -44,14 +44,16 @@ class SyncPrecheckCommandHistoryTest {
                 mock(WorkerTopologyPort.class), null, mock(WorkerSyncExecutionPort.class), new ObjectMapper(),
                 mock(RedisDataEndpointResolver.class),
                 new SplitKeySettingsConfig(0, 0, 128, 4 * 1024 * 1024L, 0, 0, "FAIL", 5000), data, 1024, 300000,
-                true);
+                true, new MemoryInboxConfig(0, MemoryInboxSettings.DEFAULT_SWITCH_BYTES,
+                        MemoryInboxSettings.DEFAULT_PARK_MILLIS));
     }
 
     private static WorkerSyncTask task(String policyJson) {
         Instant now = Instant.now();
         return new WorkerSyncTask(1L, "SYNC", null, 1, 2, "MIGRATION", "FULL_AND_INCREMENTAL",
                 SyncContractStatus.STARTING, "NATIVE_JAVA", 0, 0, "[\"*\"]", "[]", policyJson,
-                "PRESERVE", 50000, 100000000, 1048576, 4, 8, 8, "START", true, "test", null, "epoch", null, null, 0,
+                "PRESERVE", 50000, 100000000, 1048576, 4, 8, 8, "SPOOL", "START", true, "test", null, "epoch", null,
+                null, 0,
                 now, now, null);
     }
 

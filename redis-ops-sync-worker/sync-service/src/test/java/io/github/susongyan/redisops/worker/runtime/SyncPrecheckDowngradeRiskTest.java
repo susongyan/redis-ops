@@ -54,7 +54,8 @@ class SyncPrecheckDowngradeRiskTest {
                 WorkerClusterMode.STANDALONE, List.of("127.0.0.1:" + (1 + id)), null, null, "NONE", null), topology,
                 null, execution, new ObjectMapper(), endpoints,
                 new SplitKeySettingsConfig(0, 0, 128, 4 * 1024 * 1024L, 0, 0, "FAIL", 5000), data, 1024, 300000,
-                true) {
+                true, new MemoryInboxConfig(0, MemoryInboxSettings.DEFAULT_SWITCH_BYTES,
+                        MemoryInboxSettings.DEFAULT_PARK_MILLIS)) {
             @Override
             SourceCommands readSourceCommands(WorkerSyncTask task, WorkerClusterMode mode) throws Exception {
                 if (failure != null)
@@ -74,7 +75,8 @@ class SyncPrecheckDowngradeRiskTest {
         Instant now = Instant.now();
         return new WorkerSyncTask(1L, "SYNC", null, 1, 2, "MIGRATION", "FULL_AND_INCREMENTAL",
                 SyncContractStatus.STARTING, "NATIVE_JAVA", 0, 0, "[\"*\"]", "[]", "{\"policyVersion\":\"v3\"}",
-                "PRESERVE", 50000, 100000000, 1048576, 4, 8, 8, "START", true, "test", null, "epoch", null, null, 0,
+                "PRESERVE", 50000, 100000000, 1048576, 4, 8, 8, "SPOOL", "START", true, "test", null, "epoch", null,
+                null, 0,
                 now, now, null);
     }
 

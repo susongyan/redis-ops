@@ -56,6 +56,9 @@ replaySpool()；applyLive()
 - **续传偏移用 spool 末尾而不是游标偏移**：有游标分支今天 PSYNC 的偏移是回放后的 `applied`（= spool
   末尾）；现在先连，所以显式取 `durableEndOffset`（RDB 不是命令记录，没有记录时为 -1，此时退回
   游标/baseOffset，与今天等价）。游标分支的 `replaySpool()` 仍从游标偏移开始。
+  2026-12-19 修订（[ADR-055](ADR-055-task-level-memory-incremental-buffer.md)）：续传点推广为
+  `max(游标偏移, spool 末尾)`，两个 runner 的 `continuationOffset` 同改。spool 相里末尾不小于游标，结果与本文
+  相同；`buffer_mode = MEMORY` 的任务追平后命令不再落盘，末尾停在切换点（或没有记录），这时取游标。
 - **为什么先起读线程再回放是安全的**：`IncrementalInbox.next()` 在 QUEUED 态不过滤已应用命令，但两个
   runner 的 `applyBatch` 都跳过 `endOffset <= applied`（ADR-049“重投无害”）；ACK 策略
   `acknowledgeUpTo(spool, applied)` 保证不 ACK 既未落盘又未应用的记录；spool 90% 水位背压照旧。全新

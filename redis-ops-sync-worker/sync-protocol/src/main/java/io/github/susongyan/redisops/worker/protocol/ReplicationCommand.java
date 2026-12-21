@@ -56,6 +56,13 @@ public record ReplicationCommand(String name, List<byte[]> arguments, long start
     public int argumentCount() {
         return arguments.size();
     }
+    /** Sum of the argument lengths, the name not counted; creates no copies. */
+    public long argumentBytes() {
+        long bytes = 0;
+        for (byte[] argument : arguments)
+            bytes += argument.length;
+        return bytes;
+    }
     /**
      * {@code (3 arguments)}, not counting the name: all a record says about the arguments of a
      * command the worker refused to plan (ADR-042 §4) — without a key table for that command,
