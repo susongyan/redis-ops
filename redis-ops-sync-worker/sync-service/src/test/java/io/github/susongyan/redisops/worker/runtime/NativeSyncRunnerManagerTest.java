@@ -96,8 +96,8 @@ class NativeSyncRunnerManagerTest {
     void keepsRenewingWhenRenewalOutcomeIsUnknown() {
         WorkerSyncStatePort sync = mock(WorkerSyncStatePort.class);
         stubRuntimeClaim(sync);
-        FakeRunner failing = new FakeRunner();
-        FakeRunner healthy = new FakeRunner();
+        FakeRunner failing = new FakeRunner(null);
+        FakeRunner healthy = new FakeRunner(null);
         AtomicInteger created = new AtomicInteger();
         NativeSyncRunnerManager manager = new NativeSyncRunnerManager(sync,
                 (task, recovery) -> created.getAndIncrement() == 0 ? failing : healthy, 2);

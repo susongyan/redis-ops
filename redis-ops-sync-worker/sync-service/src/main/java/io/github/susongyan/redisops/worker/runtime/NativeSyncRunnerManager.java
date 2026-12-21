@@ -227,7 +227,9 @@ public class NativeSyncRunnerManager {
 
     public void renewLeases() {
         for (ManagedRunner managed : new ArrayList<>(active.values())) {
-            if (!renew(managed)) {
+            try {
+                if (renew(managed))
+                    continue;
                 // The control tables keep no trace of this: the lease has expired or another
                 // instance claimed it, so this runner is not the lease owner in any row any more.
                 log.warn("sync task {} runner dropped: its runtime lease is no longer held by this instance",
@@ -238,6 +240,13 @@ public class NativeSyncRunnerManager {
                 } finally {
                     remove(managed, "LEASE_LOST", "runtime lease renewal failed", true);
                 }
+            } catch (RuntimeException error) {
+                // The outcome is unknown (database unreachable, reply lost), not a lost lease: the
+                // runner keeps its current LeaseGuard deadline and stops on its own when that
+                // elapses, and the next tick retries. Letting this escape would suppress every
+                // later execution of the scheduled task and strand all tasks on this worker while
+                // the process heartbeat keeps reporting it online.
+                log.warn("lease renewal outcome unknown for task {}: {}", managed.taskId(), safe(error));
             }
         }
     }
