@@ -126,8 +126,10 @@ export default function SyncTasksPage() {
   const [eventPageSize, setEventPageSize] = useState(20)
   const [channelFlash, setChannelFlash] = useState(0)
   const [metricFlash, setMetricFlash] = useState(0)
+  const [fullProgressFlash, setFullProgressFlash] = useState(0)
   const channelSignatureRef = useRef('')
   const metricSignatureRef = useRef('')
+  const fullProgressSignatureRef = useRef('')
   const [startTask, setStartTask] = useState(null)
   const [precheckTask, setPrecheckTask] = useState(null)
   const [registry, setRegistry] = useState([])
@@ -255,15 +257,20 @@ export default function SyncTasksPage() {
 
   const applyDetailSnapshot = (result, animate = true) => {
     const nextChannelSignature = channelSignature(result.channels)
-    const nextMetricSignature = `${metricSignature(result.metrics)}|${fullProgressSignature(result.fullProgress)}`
+    const nextMetricSignature = metricSignature(result.metrics)
+    const nextFullProgressSignature = fullProgressSignature(result.fullProgress)
     if (animate && channelSignatureRef.current && channelSignatureRef.current !== nextChannelSignature) {
       setChannelFlash((value) => value + 1)
     }
     if (animate && metricSignatureRef.current && metricSignatureRef.current !== nextMetricSignature) {
       setMetricFlash((value) => value + 1)
     }
+    if (animate && fullProgressSignatureRef.current && fullProgressSignatureRef.current !== nextFullProgressSignature) {
+      setFullProgressFlash((value) => value + 1)
+    }
     channelSignatureRef.current = nextChannelSignature
     metricSignatureRef.current = nextMetricSignature
+    fullProgressSignatureRef.current = nextFullProgressSignature
     setDetail(result)
   }
 
@@ -1364,8 +1371,8 @@ export default function SyncTasksPage() {
 
         <h3 className="sync-live-heading">
           全量同步进度
-          {metricFlash > 0 && detail?.fullProgress?.length > 0 && (
-            <span key={`full-${metricFlash}`} className="sync-update-pulse" aria-label="全量同步进度已更新" />
+          {fullProgressFlash > 0 && detail?.fullProgress?.length > 0 && (
+            <span key={`full-${fullProgressFlash}`} className="sync-update-pulse" aria-label="全量同步进度已更新" />
           )}
         </h3>
         {detail?.fullProgress?.length > 0 ? (() => {
@@ -1382,8 +1389,8 @@ export default function SyncTasksPage() {
           const splitSkippedBytes = channels.reduce((sum, item) => sum + (item.splitSkippedBytes || 0), 0)
           return (
             <div
-              key={`full-progress-${metricFlash}`}
-              className={`sync-live-panel ${metricFlash > 0 ? 'sync-live-panel-updated' : ''}`}
+              key={`full-progress-${fullProgressFlash}`}
+              className={`sync-live-panel ${fullProgressFlash > 0 ? 'sync-live-panel-updated' : ''}`}
             >
               <Descriptions
                 bordered
