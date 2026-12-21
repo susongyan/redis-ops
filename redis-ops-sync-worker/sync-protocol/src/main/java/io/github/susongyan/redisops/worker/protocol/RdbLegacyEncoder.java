@@ -3,6 +3,7 @@ package io.github.susongyan.redisops.worker.protocol;
 import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -65,6 +66,46 @@ final class RdbLegacyEncoder {
                     + ") for target " + target + ": " + error.getMessage()
                     + UnsupportedTargetEncodingException.keyLabel(key), error);
         }
+    }
+
+    /**
+     * Re-encodes a {@code RESTORE} dump payload ({@code [type][body][2B LE RDB version][8B LE CRC64]})
+     * for {@code target} (ADR-045 Class A). Returns {@code payload} unchanged when the footer RDB
+     * version is already at most {@code target.rdbVersion()} and {@code target.loads(type)}.
+     * Otherwise verifies the input CRC64 first (failing closed on truncation or mismatch), converts
+     * incompatible encodings via {@link #convert(byte[], byte[], RdbTarget)} when needed, and writes
+     * a fresh footer carrying {@code target.rdbVersion()} and its CRC64.
+     */
+    static byte[] reencodeDumpPayload(byte[] key, byte[] payload, RdbTarget target) {
+        if (payload == null || payload.length < 11)
+            throw new RespProtocolException("corrupt RESTORE dump payload: truncated ("
+                    + (payload == null ? 0 : payload.length) + " bytes)"
+                    + UnsupportedTargetEncodingException.keyLabel(key));
+        int footer = payload.length - 10;
+        int payloadVersion = (payload[footer] & 0xff) | ((payload[footer + 1] & 0xff) << 8);
+        int type = payload[0] & 0xff;
+        if (payloadVersion <= target.rdbVersion() && target.loads(type))
+            return payload;
+        int crcOffset = payload.length - 8;
+        long expectedCrc = RedisCrc64.update(0L, payload, 0, crcOffset);
+        long actualCrc = 0L;
+        for (int i = 0; i < 8; i++)
+            actualCrc |= (payload[crcOffset + i] & 0xffL) << (8 * i);
+        if (expectedCrc != actualCrc)
+            throw new RespProtocolException("corrupt RESTORE dump payload: CRC64 mismatch"
+                    + UnsupportedTargetEncodingException.keyLabel(key));
+        byte[] object = Arrays.copyOf(payload, footer);
+        if (!target.loads(type))
+            object = convert(key, object, target);
+        byte[] out = new byte[object.length + 10];
+        System.arraycopy(object, 0, out, 0, object.length);
+        int version = target.rdbVersion();
+        out[object.length] = (byte) (version & 0xff);
+        out[object.length + 1] = (byte) ((version >>> 8) & 0xff);
+        long crc = RedisCrc64.update(0L, out, 0, object.length + 2);
+        for (int i = 0; i < 8; i++)
+            out[object.length + 2 + i] = (byte) ((crc >>> (8 * i)) & 0xff);
+        return out;
     }
 
     /** The type's name for messages; the table is {@link RdbTypes#typeName}. */

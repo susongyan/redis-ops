@@ -72,11 +72,40 @@ public final class RdbTarget {
         return sourceRdbVersion > LOWEST_RDB_VERSION;
     }
 
-    /** The older of two nodes of one cluster: its limits are the cluster's. */
+    /** The older of two nodes of one cluster by {@code (major, minor)}: its limits are the cluster's. */
     public static RdbTarget oldest(RdbTarget left, RdbTarget right) {
         Objects.requireNonNull(left);
         Objects.requireNonNull(right);
-        return left.rdbVersion() <= right.rdbVersion() ? left : right;
+        return left.compareRelease(right) <= 0 ? left : right;
+    }
+
+    /** The newer of two nodes of one cluster by {@code (major, minor)}. */
+    public static RdbTarget newest(RdbTarget left, RdbTarget right) {
+        Objects.requireNonNull(left);
+        Objects.requireNonNull(right);
+        return left.compareRelease(right) >= 0 ? left : right;
+    }
+
+    /** Compares two release lines by {@code (major, minor)}; patch levels are ignored. */
+    public int compareRelease(RdbTarget other) {
+        Objects.requireNonNull(other);
+        int cmp = Integer.compare(this.major, other.major);
+        return cmp != 0 ? cmp : Integer.compare(this.minor, other.minor);
+    }
+
+    /** Whether this release line is strictly newer than {@code other} by {@code (major, minor)}. */
+    public boolean isNewerThan(RdbTarget other) {
+        return compareRelease(other) > 0;
+    }
+
+    /** Whether this release line is at least {@code major.minor}. */
+    public boolean atLeast(int major, int minor) {
+        return this.major > major || this.major == major && this.minor >= minor;
+    }
+
+    /** Whether this release line is strictly below {@code major.minor}. */
+    public boolean isBelow(int major, int minor) {
+        return this.major < major || this.major == major && this.minor < minor;
     }
 
     /** The version string this was created from, e.g. {@code 5.0.7}. */

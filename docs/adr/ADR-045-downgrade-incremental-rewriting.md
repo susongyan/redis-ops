@@ -1,11 +1,12 @@
-# ADR-045：降级迁移增量阶段按目标端版本改写业务命令（分层提案）
+# ADR-045：降级迁移增量阶段按目标端版本改写业务命令
 
-- 状态：Proposed（草案，未实施，待决策）
+- 状态：Accepted（2026-12-08 决策者批准 A 类实施：降级自动启用；候选 `XGROUP … ENTRIESREAD`
+  暂不纳入、保持阻塞；B / C 类不实施，仅作后续参考）
 - 日期：2026-12-08
 - 决策者：susongyan
 - 关联契约：ADR-040（目标侧两键模型、不确定批次重放幂等性）、ADR-041（全量按目标端版本
-  重编码；增量不改写业务命令的既有边界）、ADR-042（降级预检查与 `DOWNGRADE_RISK` 表）、
-  ADR-044（命令表缺口草案）
+  重编码；增量不改写业务命令的既有边界，A 类规则在本文修订）、ADR-042（降级预检查与
+  `DOWNGRADE_RISK` 表）、ADR-044（命令表缺口草案）
 - 涉及仓库：`redis-ops-sync`（仅 worker；平台与前端不改）
 
 ## 背景
@@ -23,45 +24,48 @@ ADR-041 与 ADR-042 完成后，高版本向低版本迁移（如 7.x → 5.x / 
 `XGROUP SETID … ENTRIESREAD`。结果是：**当前降级迁移实际上只能在源端停写（只读窗口）后跑
 全量追平并直接切换**，无法承载带过期写入的在线业务双写/灰度迁移。
 
-本文不预设必须全部改写，而是把增量改写按语义等价性和实现风险分为 A、B、C 三类，供决策者
-拍板：维持现状（停写窗口）、只做 A 类，还是继续做 B 类。
+本文把增量改写按语义等价性和实现风险分为 A、B、C 三类，2026-12-08 决策者拍板实施 **A 类**
+（四条纯语法与负载等价规则），保持 B / C 类与候选 `XGROUP … ENTRIESREAD` 阻塞不动。
 
-## 决策（提案）
+## 决策
 
 ### 1. 位置与边界：`TargetDialectRewriter`
 
-在 `CommandPlanner` 规划完成之后、发往 `TargetCommandSession` 之前增加一层
-`TargetDialectRewriter`，仅在**源端版本高于目标端版本**（基于已有的 `RdbTarget`）时启用；
-同版本或升级方向零开销、零改写。
+在 `CommandPlanner` / `SourceTransactionPlanner` 规划完成之后、发往 `TargetCommandSession` /
+`ClusterTargetRouter` 之前增加一层 `TargetDialectRewriter`。两个 runner 在 `prepare()` 阶段通过
+`RedisDataEndpointResolver.readServerVersion` 探测源端最高主节点版本与目标端最低主节点版本
+（基于 `RdbTarget`）：
 
-基本安全不变量（沿用 ADR-040）：
-
-- **原子性与重放幂等**：一条源命令改写成多条目标命令时，必须作为同一目标事务 / 同一批次
-  提交，并满足 ADR-040 的"不确定批次重放安全"——同一条源命令若因网络抖动被重放一次，不能把
-  目标端状态推偏（例如不能二次自减、二次弹出）。
-- **失败关闭**：凡是无法在目标端构造确定等价语义的命令或参数组合，一律原样拒绝或由
-  rewriter 显式 `BLOCKED`，绝不静默丢弃业务写入或参数。
-- **是否加配置开关**：默认跟随 `sync.engine.precheck-downgrade-migration` 或单独开关，待决策。
+- **降级自动启用，不加额外开关**：仅当源端高于目标端且命中 A 类门槛（源端 ≥ 6.2 且目标端
+  < 6.2，或源端 RDB 版本高于目标端 RDB 版本）时启用；同版本、升级方向或无需 A 类改写的版本对
+  直接返回 `NOOP`，零开销、零改写。
+- **原子性与重放幂等（沿用 ADR-040）**：一条源命令改写成多条目标命令时保持同一槽位、落在
+  同一目标批次（单机同一 `MULTI` / `EXEC`、集群同一节点顺序管道）；重放同一条源命令时，
+  `SET` + `PEXPIREAT` / `EXPIREAT` 以绝对时间戳幂等覆盖，`RESTORE` 原样携带选项，不会把目标
+  端状态推偏。
+- **失败关闭**：凡是不符合确定等价形态的参数组合一律原样保留由目标端拒绝；`RESTORE` 负载
+  截断、CRC64 不匹配按 `BLOCKED_COMMAND_ARGUMENTS` 阻塞，不支持重编码的 RDB 类型（高版本
+  stream、带字段过期的 hash 等）沿用 `UnsupportedTargetEncodingException` 按
+  `BLOCKED_UNSUPPORTED_TARGET_ENCODING` 阻塞（仅记键名，不记值，符合 ADR-039）。
 
 ### 2. 分层分类
 
-#### A 类：纯语法 / 负载等价改写（不读目标端，优先推荐）
+#### A 类：纯语法 / 负载等价改写（已批准，本期实施）
 
-只看命令本身的参数即可改写，不依赖目标端当前状态，天然满足重放幂等，收益/风险比最高：
+只看命令本身的参数即可改写，不依赖目标端当前状态，满足重放幂等，收益/风险比最高：
 
-| 传播出的命令 | 触发条件（目标低于） | 改写结果 | 备注 |
+| 传播出的命令 | 触发条件 | 改写结果 | 备注 |
 |---|---|---|---|
-| `SET k v PXAT <ms>` | < 6.2 | `SET k v` + `PEXPIREAT k <ms>`（同批） | 解决 `SETEX`、`PSETEX`、`SET … EX/PX/EXAT/PXAT` 最大痛点；也覆盖 `SET k v EXAT <s>`（换算毫秒） |
-| `XADD k NOMKSTREAM <id> …` | < 6.2 | 去掉 `NOMKSTREAM` | 源端传播该条说明源端流已存在；仅当目标端该键被外部删掉时才会多建一条 |
-| `LMOVE src dst RIGHT LEFT` | < 6.2 | `RPOPLPUSH src dst` | 仅 `RIGHT LEFT` 方向；其它三种方向归入 B 类 |
-| `RESTORE k ttl <payload> …` | 目标 RDB 版本低于源端 | 复用 ADR-041 `RdbLegacyEncoder.convert` 重编码负载后再转发 | stream 等不支持重编码的类型照旧失败关闭 |
+| `SET k v PXAT <ms>` / `SET k v EXAT <s>` | 源端 ≥ 6.2 且目标端 < 6.2 | `SET k v` + `PEXPIREAT k <ms>` / `EXPIREAT k <s>`（同批同槽） | 仅精确匹配 5 参数且时间戳为合法 64 位整数；`EXAT` 直接改用 `EXPIREAT` 避免毫秒乘法溢出；覆盖 7.0+ 源端的 `SETEX`、`PSETEX`、`SET … EX/PX/EXAT/PXAT` 与 6.2 源端的 `EXAT/PXAT`；其它参数组合原样透传 |
+| `XADD k [options] <id> …` 含 `NOMKSTREAM` | 源端 ≥ 6.2 且目标端 < 6.2 | 仅去掉 `<id>` 之前的 `NOMKSTREAM` | 扫描 `MAXLEN [~\|=] <count>` 与 `NOMKSTREAM`，遇 `*` 或合法流 ID 即止，绝不改写字段名/值里的 `NOMKSTREAM`；若同时带 `MINID`、`LIMIT` 或未知选项则原样透传失败关闭 |
+| `LMOVE src dst RIGHT LEFT` | 源端 ≥ 6.2 且目标端 < 6.2 | `RPOPLPUSH src dst` | 仅精确匹配 5 参数的 `RIGHT LEFT`（含 `BLMOVE … RIGHT LEFT` 传播形式）；其余三种方向归入 B 类原样透传 |
+| `RESTORE k ttl <payload> [opts…]` | 源端 RDB 版本 > 目标端 RDB 版本 | 校验输入 CRC64，复用 ADR-041 `RdbLegacyEncoder.convert` 重编码不兼容类型并重写尾部 2 字节 RDB 版本与 8 字节 CRC64 | 若负载尾部版本 ≤ 目标端 RDB 版本且目标端能读该类型则零拷贝透传；末尾 `REPLACE`/`ABSTTL`/`IDLETIME`/`FREQ` 原样保留；高版本 stream、带字段过期的 hash、截断或损坏负载失败关闭 |
 
-**A 类候选（有可观测元数据损失，需显式拍板）**：
+**不纳入本期（决策者 2026-12-08 确认保持阻塞）**：
 
 - `XGROUP SETID k g id ENTRIESREAD n` / `XGROUP CREATE k g id [MKSTREAM] ENTRIESREAD n`
-  （目标 < 7.0）→ 去掉 `ENTRIESREAD n`。5.0 / 6.2 本来就没有 `entries-read` 字段，丢失的是
-  `XINFO GROUPS` 里的 lag 统计，不影响消费位点 `last-delivered-id` 和 PEL。若不放行，任何带
-  `NOACK` 的 `XREADGROUP` 读到新条目都会在 7.x → 5.x/6.x 上阻塞。
+  （目标 < 7.0）：去掉 `ENTRIESREAD n` 会丢弃 `XINFO GROUPS` 里的 lag 统计；决策者决定**暂不
+  纳入，保持阻塞**，继续在 `DOWNGRADE_RISK` 提示。
 
 #### B 类：需读目标端当前状态，或由 worker 下发脚本执行（复杂度与风险高一档）
 
@@ -104,10 +108,17 @@ ADR-041 与 ADR-042 完成后，高版本向低版本迁移（如 7.x → 5.x / 
 
 ### 3. 与预检查 `DOWNGRADE_RISK`（ADR-042）的联动
 
-若批准实施 A 类（或 A + B 类），`DowngradeRefusals` 同步收窄：已被透明改写的行（例如做完 A
-类后，`SETEX`、`PSETEX` 与 `SET … PXAT`）从 `DOWNGRADE_RISK` 移除或在说明里标明"已由 worker
-自动改写"；仍未改写的行继续在预检查中告警，保持"预检查说的风险 == 增量阶段真正会阻塞的
-命令"。
+`DowngradeRefusals` 与 `SyncPrecheckExecutor.downgradeRisk` 同步收窄，保持"预检查说的风险
+== 增量阶段真正会阻塞的命令"：
+
+- 移除 `SETEX`、`PSETEX` 与 `SET … PXAT`（< 6.2）行；保留 `SET … KEEPTTL`（< 6.0）行。
+- `LMOVE` / `BLMOVE` 与 `COPY` 拆分：`LMOVE` / `BLMOVE` 注明"仅 `RIGHT LEFT` 自动改写成
+  `RPOPLPUSH`，其余三种方向仍原样传播"；`COPY` 单独保留。
+- `XADD` / `XTRIM` 去掉 `NOMKSTREAM`，仅保留 `MINID / LIMIT`。
+- `RESTORE` 注明"已按目标端 RDB 版本自动重编码兼容类型；高版本 stream、带字段过期的 hash
+  等不支持重编码的类型仍会阻塞"。
+- `XGROUP … ENTRIESREAD`、`EXPIRE … NX/XX/GT/LT`、`INCRBYFLOAT` 等保留不动。
+- `PARAMETER_VERSIONS` 同步更新 `SET`、`LMOVE`、`XADD`、`RESTORE` 文案。
 
 ## 后果
 

@@ -77,6 +77,8 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
     private long lastApplyNanos;
     private WorkerRedisConnectionProfile sourceProfile;
     private WorkerRedisConnectionProfile targetProfile;
+    /** ADR-045 Class A downgrade incremental rewriter; stays NOOP on same-version and upgrade runs. */
+    private TargetDialectRewriter dialectRewriter = TargetDialectRewriter.NOOP;
     private final SplitKeySettings splitSettings;
     private final io.micrometer.core.instrument.MeterRegistry meters;
 
@@ -130,6 +132,10 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             KeyFilter filter = new KeyFilter(patterns(task.includePatternsJson()),
                     patterns(task.excludePatternsJson()));
             List<SourceSpec> sources = sourceSpecs();
+            dialectRewriter = TargetEncodingResolver.resolveDialectRewriter(
+                    sourceProfile, sources.stream().map(SourceSpec::endpoint).toList(),
+                    targetProfile, null,
+                    endpoints, task.id());
             long perChannelLimit = Math.max(segmentBytes, task.spoolLimitBytes() / Math.max(1, sources.size()));
             int taskConcurrency = task.fullApplyConcurrency() > 0 ? task.fullApplyConcurrency() : fullConcurrency;
             // Lanes are borrowed dynamically: each channel may run the full task budget. Skewed channels
@@ -1025,12 +1031,13 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                     var result = transactionPlanner.plan(unit, sourceDatabase);
                     if (result.plan().disposition() == CommandPlan.Disposition.BLOCK)
                         throw new SyncBlockedException(result.plan().reason(), "source transaction cannot be applied");
+                    CommandPlan plan = TargetEncodingResolver.rewriteForTarget(dialectRewriter, result.plan());
                     for (var command : unit.commands())
                         throttle(command, 1);
                     sourceDatabase = result.sourceDatabase();
-                    boolean deferred = commit(result.plan().commands(), unit.endOffset());
+                    boolean deferred = commit(plan.commands(), unit.endOffset());
                     var observations = new SyncCommandObservations.Batch();
-                    observations.transaction(unit, result.plan());
+                    observations.transaction(unit, plan);
                     observations.confirmed();
                     caughtUp &= deferred;
                     updateChannelThrottled();
@@ -1065,6 +1072,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                                 : "BLOCKED_UNSUPPORTED_COMMAND",
                                 command.name() + " at offset " + command.endOffset()
                                         + command.argumentCountLabel() + ": " + plan.reason());
+                    plan = TargetEncodingResolver.rewriteForTarget(dialectRewriter, plan);
                     throttle(command, plan.commands().size());
                     planned.addAll(plan.commands());
                     observations.ordinary(command, plan);

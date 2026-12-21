@@ -8,10 +8,14 @@ import io.github.susongyan.redisops.worker.domain.WorkerSyncTask;
 import io.github.susongyan.redisops.worker.persistence.WorkerSyncExecutionPort;
 import io.lettuce.core.Consumer;
 import io.lettuce.core.ExpireArgs;
+import io.lettuce.core.LMoveArgs;
 import io.lettuce.core.LettuceFutures;
+import io.lettuce.core.Range;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisFuture;
 import io.lettuce.core.RedisURI;
+import io.lettuce.core.RestoreArgs;
+import io.lettuce.core.SetArgs;
 import io.lettuce.core.XAddArgs;
 import io.lettuce.core.XReadArgs;
 import io.lettuce.core.api.StatefulRedisConnection;
@@ -621,27 +625,28 @@ class StandaloneSyncTaskRunnerIntegrationTest {
     }
 
     /**
-     * ADR-041 §1: the worker forwards business commands as the source propagated them. A 7.x master
-     * rewrites {@code SETEX} into {@code SET key value PXAT <ms>} before it travels, and
-     * {@code PXAT} exists from 6.2 only, so an older target refuses the command. The task blocks on
-     * it: the blocked reason, {@code last_error} and the poison event name the key, the command as
-     * the source propagated it and the error word, and the value never reaches the target.
-     * Disposable instances only (source 6390 on 7.x, target 6391 before 6.2).
+     * ADR-041 §1 & ADR-045: forms not covered by Class A rewriting are still forwarded as the
+     * source propagated them. A 6.0+ master rewrites {@code INCRBYFLOAT} into
+     * {@code SET key <new value> KEEPTTL} before it travels, and {@code KEEPTTL} exists from 6.0
+     * only, so a 5.0 target refuses the command. The task blocks on it: the blocked reason,
+     * {@code last_error} and the poison event name the key, the command as the source propagated it
+     * and the error word, and the value never reaches the target. Disposable instances only (source
+     * 6390 on 7.x, target 6391 before 6.0).
      */
     @Test
-    void aSetexA7xSourceRewroteBlocksATargetWithoutPxatWithTheRecord() throws Exception {
+    void anIncrbyfloatA7xSourceRewroteBlocksATargetWithoutKeepttlWithTheRecord() throws Exception {
         RedisClient sourceClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6390"));
         RedisClient targetClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6391"));
         try (var source = sourceClient.connect(); var target = targetClient.connect()) {
             String sourceVersion = infoField(source.sync().info("server"), "redis_version");
             String targetVersion = infoField(target.sync().info("server"), "redis_version");
-            assumeTrue(major(sourceVersion) >= 7 && olderThan(targetVersion, 6, 2),
-                    "a 7.x source and a target before 6.2 are needed, not " + sourceVersion + " -> "
+            assumeTrue(major(sourceVersion) >= 7 && olderThan(targetVersion, 6, 0),
+                    "a 7.x source and a target before 6.0 are needed, not " + sourceVersion + " -> "
                             + targetVersion);
             source.sync().flushall();
             target.sync().flushall();
             source.sync().set("plain", "copied");
-            WorkerSyncTask task = task(199, "epoch-pxat");
+            WorkerSyncTask task = task(199, "epoch-keepttl");
             WorkerRedisConnectionProfilePort profiles = clusterId -> new WorkerRedisConnectionProfile(clusterId,
                     WorkerClusterMode.STANDALONE, List.of("127.0.0.1:" + (clusterId == 1 ? 6390 : 6391)),
                     null, null, "NONE", null);
@@ -659,26 +664,141 @@ class StandaloneSyncTaskRunnerIntegrationTest {
                 runner.start();
                 await(() -> "copied".equals(target.sync().get("plain")), runner);
 
-                source.sync().setex("dg:ttl", 600, "with a ttl");
+                source.sync().incrbyfloat("dg:float", 1.5);
                 await(() -> "BLOCKED".equals(runner.phase()), runner);
                 // The batch holds that one command, so nothing of it was applied. last_error is the
                 // phase and the chain; the reason is the contract's; the poison event carries the
                 // key, the command name as the source propagated it and the error word.
-                // An ERR of SET names the releases of KEEPTTL and PXAT (ADR-042 §4).
+                String versions = TargetCommandRejectedException.parameterVersions("SET", "ERR");
                 String refusal = "the target kept refusing a command of the batch: "
-                        + "target rejected SET at index 0 (ERR, nothing applied)；参数版本：KEEPTTL 6.0 起；"
-                        + "PXAT / EXAT 6.2 起（7.0 起的源端把 SETEX、SET … EX/PX 改写成 PXAT 再传播）";
+                        + "target rejected SET at index 0 (ERR, nothing applied)；参数版本：" + versions;
                 assertTrue(runner.lastFailure().endsWith(": " + refusal), runner.lastFailure());
                 verify(reporter).transition(eq(task.id()), eq(SyncContractStatus.BLOCKED), isNull(),
                         eq("BLOCKED_TARGET_COMMAND_REJECTED"), eq(runner.lastFailure()),
                         startsWith("sync runner blocked ("));
                 verify(sync).appendTaskEvent(eq(task.id()), anyString(),
-                        eq("TARGET_COMMAND_REJECTED key=dg:ttl command=SET error=ERR index=0 rejected=1"
-                                + " 参数版本：KEEPTTL 6.0 起；PXAT / EXAT 6.2 起"
-                                + "（7.0 起的源端把 SETEX、SET … EX/PX 改写成 PXAT 再传播）"));
+                        eq("TARGET_COMMAND_REJECTED key=dg:float command=SET error=ERR index=0 rejected=1"
+                                + " 参数版本：" + versions));
                 verify(sync).appendTaskEvent(eq(task.id()), anyString(), startsWith("BLOCKED generation="));
-                assertNull(target.sync().get("dg:ttl"), "the refused command must not take effect");
-                assertEquals("with a ttl", source.sync().get("dg:ttl"));
+                assertNull(target.sync().get("dg:float"), "the refused command must not take effect");
+                assertEquals("1.5", source.sync().get("dg:float"));
+            } finally {
+                runner.close();
+            }
+        } finally {
+            sourceClient.shutdown();
+            targetClient.shutdown();
+        }
+    }
+
+    /**
+     * ADR-045 Class A: on a 7.x -&gt; &lt;6.2 downgrade, all four Class A rules ({@code SET PXAT/EXAT}
+     * including {@code SETEX/PSETEX/SET EX/PX}, {@code XADD NOMKSTREAM}, {@code LMOVE RIGHT LEFT},
+     * and compatible {@code RESTORE} payloads) automatically succeed both outside and inside
+     * {@code MULTI/EXEC}, while an unconvertible {@code RESTORE} (7.x stream type 19) still blocks
+     * with {@code BLOCKED_UNSUPPORTED_TARGET_ENCODING}. Disposable instances only (source 6390 on
+     * 7.x, target 6391 before 6.2).
+     */
+    @Test
+    void classARewritesSucceedOnADowngradeTargetAndUnconvertibleRestoreBlocks() throws Exception {
+        RedisClient sourceClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6390"));
+        RedisClient targetClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6391"));
+        try (var source = sourceClient.connect(); var target = targetClient.connect()) {
+            String sourceVersion = infoField(source.sync().info("server"), "redis_version");
+            String targetVersion = infoField(target.sync().info("server"), "redis_version");
+            assumeTrue(major(sourceVersion) >= 7 && olderThan(targetVersion, 6, 2),
+                    "a 7.x source and a target before 6.2 are needed, not " + sourceVersion + " -> "
+                            + targetVersion);
+            source.sync().flushall();
+            target.sync().flushall();
+            source.sync().set("plain", "copied");
+            // Seed structures on source so incremental NOMKSTREAM, LMOVE and DUMP/RESTORE use real 7.x encodings.
+            source.sync().rpush("dg:lsrc", "a", "b", "c");
+            source.sync().hset("dg:src-hash", Map.of("f1", "v1", "f2", "v2"));
+            source.sync().zadd("dg:src-zset", 1.5, "m1", 2.5, "m2");
+            source.sync().rpush("dg:src-list", "x1", "x2");
+            source.sync().set("dg:src-str", "hello");
+            WorkerSyncTask task = task(206, "epoch-class-a");
+            WorkerRedisConnectionProfilePort profiles = clusterId -> new WorkerRedisConnectionProfile(clusterId,
+                    WorkerClusterMode.STANDALONE, List.of("127.0.0.1:" + (clusterId == 1 ? 6390 : 6391)),
+                    null, null, "NONE", null);
+            SyncRunnerStateReporter reporter = mock(SyncRunnerStateReporter.class);
+            WorkerSyncExecutionPort sync = mock(WorkerSyncExecutionPort.class);
+            var runner = new StandaloneSyncTaskRunner(task, false, profiles, sync, reporter,
+                    new SpoolKeyProvider("v1:" + Base64.getEncoder().encodeToString(new byte[32])),
+                    new RedisDataEndpointResolver(5000), new ObjectMapper(), dataDirectory, 1024 * 1024,
+                    Duration.ofSeconds(5), Duration.ofSeconds(10), 4, 32, 8, 100, 4 * 1024 * 1024L,
+                    64 * 1024 * 1024L, Duration.ofSeconds(2), Duration.ofSeconds(1), splitSettings(),
+                    new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
+            try {
+                runner.prepare();
+                runner.leaseAcquired(runtime(task.id(), 1));
+                runner.start();
+                await(() -> "copied".equals(target.sync().get("plain")), runner);
+
+                // 1. SETEX / PSETEX / SET EX / PX / EXAT / PXAT -> SET + PEXPIREAT/EXPIREAT
+                long futureSec = Instant.now().getEpochSecond() + 600;
+                long futureMs = Instant.now().toEpochMilli() + 600_000;
+                source.sync().setex("dg:setex", 600, "v-setex");
+                source.sync().psetex("dg:psetex", 600_000, "v-psetex");
+                source.sync().set("dg:ex", "v-ex", SetArgs.Builder.ex(600));
+                source.sync().set("dg:px", "v-px", SetArgs.Builder.px(600_000));
+                source.sync().set("dg:exat", "v-exat", SetArgs.Builder.exAt(futureSec));
+                source.sync().set("dg:pxat", "v-pxat", SetArgs.Builder.pxAt(futureMs));
+
+                // 2. XADD NOMKSTREAM (including a field literally named NOMKSTREAM)
+                source.sync().xadd("dg:stream", Map.of("init", "1"));
+                source.sync().xadd("dg:stream", new XAddArgs().nomkstream(), Map.of("f", "v"));
+                source.sync().xadd("dg:stream", new XAddArgs().nomkstream(), Map.of("NOMKSTREAM", "kept"));
+
+                // 3. LMOVE RIGHT LEFT -> RPOPLPUSH
+                assertEquals("c", source.sync().lmove("dg:lsrc", "dg:ldst", LMoveArgs.Builder.rightLeft()));
+
+                // 4. RESTORE of v10 listpack hash/zset/list & string dumps -> re-encoded to v9
+                byte[] hashDump = source.sync().dump("dg:src-hash");
+                byte[] zsetDump = source.sync().dump("dg:src-zset");
+                byte[] listDump = source.sync().dump("dg:src-list");
+                byte[] strDump = source.sync().dump("dg:src-str");
+                source.sync().restore("dg:rest-hash", hashDump, new RestoreArgs().ttl(600_000).replace(true));
+                source.sync().restore("dg:rest-zset", zsetDump, new RestoreArgs().ttl(600_000).replace(true));
+                source.sync().restore("dg:rest-list", listDump, new RestoreArgs().ttl(600_000).replace(true));
+                source.sync().restore("dg:rest-str", strDump, new RestoreArgs().ttl(600_000).replace(true));
+
+                // 5. MULTI/EXEC mixing rewritten commands (v3 policy executes source transactions)
+                source.sync().multi();
+                source.sync().setex("dg:tx-setex", 600, "v-tx");
+                source.sync().lmove("dg:lsrc", "dg:ldst", LMoveArgs.Builder.rightLeft());
+                source.sync().xadd("dg:stream", new XAddArgs().nomkstream(), Map.of("tx", "yes"));
+                source.sync().exec();
+
+                await(() -> "v-tx".equals(target.sync().get("dg:tx-setex"))
+                        && "hello".equals(target.sync().get("dg:rest-str")), runner);
+
+                for (String key : List.of("dg:setex", "dg:psetex", "dg:ex", "dg:px", "dg:exat", "dg:pxat",
+                        "dg:tx-setex")) {
+                    assertNotNull(target.sync().get(key), key);
+                    assertTrue(target.sync().pttl(key) > 0, key + " must carry a positive TTL");
+                }
+                assertEquals(List.of("a"), target.sync().lrange("dg:lsrc", 0, -1));
+                assertEquals(List.of("b", "c"), target.sync().lrange("dg:ldst", 0, -1));
+                var streamEntries = target.sync().xrange("dg:stream", Range.unbounded());
+                assertEquals(4, streamEntries.size());
+                assertEquals(Map.of("NOMKSTREAM", "kept"), streamEntries.get(2).getBody());
+                assertEquals(Map.of("tx", "yes"), streamEntries.get(3).getBody());
+                assertEquals(Map.of("f1", "v1", "f2", "v2"), target.sync().hgetall("dg:rest-hash"));
+                assertTrue(target.sync().pttl("dg:rest-hash") > 0);
+                assertEquals(List.of("m1", "m2"), target.sync().zrange("dg:rest-zset", 0, -1));
+                assertEquals(List.of("x1", "x2"), target.sync().lrange("dg:rest-list", 0, -1));
+
+                // 6. Unconvertible 7.x stream dump (RDB type 19) blocks with BLOCKED_UNSUPPORTED_TARGET_ENCODING.
+                byte[] streamDump = source.sync().dump("dg:stream");
+                source.sync().restore("dg:restore-stream", streamDump, new RestoreArgs().ttl(0).replace(true));
+                await(() -> "BLOCKED".equals(runner.phase()), runner);
+                verify(reporter).transition(eq(task.id()), eq(SyncContractStatus.BLOCKED), isNull(),
+                        eq("BLOCKED_UNSUPPORTED_TARGET_ENCODING"), eq(runner.lastFailure()),
+                        startsWith("sync runner blocked ("));
+                assertTrue(runner.lastFailure().endsWith("; key=dg:restore-stream"), runner.lastFailure());
+                assertEquals(0L, target.sync().exists("dg:restore-stream"));
             } finally {
                 runner.close();
             }

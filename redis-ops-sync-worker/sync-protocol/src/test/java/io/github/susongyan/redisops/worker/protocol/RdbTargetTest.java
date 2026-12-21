@@ -94,11 +94,24 @@ class RdbTargetTest {
 
     @Test
     void theOlderNodeOfAClusterSetsTheLimits() {
-        RdbTarget five = RdbTarget.of("5.0.7"), seven = RdbTarget.of("7.0.10"),
-                sevenOhTwo = RdbTarget.of("7.0.15");
+        RdbTarget five = RdbTarget.of("5.0.7"), sixOh = RdbTarget.of("6.0.20"), sixTwo = RdbTarget.of("6.2.24"),
+                seven = RdbTarget.of("7.0.10");
         assertSame(five, RdbTarget.oldest(seven, five));
         assertSame(five, RdbTarget.oldest(five, seven));
+        // 6.0 and 6.2 share RDB version 9, so oldest/newest must compare (major, minor), not RDB version.
+        assertSame(sixOh, RdbTarget.oldest(sixTwo, sixOh));
+        assertSame(sixOh, RdbTarget.oldest(sixOh, sixTwo));
+        assertSame(sixTwo, RdbTarget.newest(sixTwo, sixOh));
+        assertSame(sixTwo, RdbTarget.newest(sixOh, sixTwo));
+        assertSame(seven, RdbTarget.newest(five, seven));
         assertSame(seven, RdbTarget.oldest(seven, sevenTwoPatch()));
+        assertTrue(sixTwo.isNewerThan(sixOh));
+        assertFalse(sixOh.isNewerThan(sixTwo));
+        assertFalse(seven.isNewerThan(sevenTwoPatch()), "patch level does not make a release newer");
+        assertTrue(sixOh.isBelow(6, 2));
+        assertFalse(sixTwo.isBelow(6, 2));
+        assertTrue(sixTwo.atLeast(6, 2));
+        assertFalse(sixOh.atLeast(6, 2));
         assertEquals(seven, sevenTwoPatch(), "the patch level does not matter");
         assertEquals(seven.hashCode(), sevenTwoPatch().hashCode());
         assertNotEquals(seven, five);

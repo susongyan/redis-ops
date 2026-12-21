@@ -84,9 +84,9 @@ class SyncPrecheckDowngradeRiskTest {
 
     @Test
     void risksAreSortedByCallsAndThenByName() {
-        var risks = SyncPrecheckExecutor.downgradeRisks(Map.of("SET", 9L, "SETEX", 5L, "LPOP", 9L, "EXPIRE", 99L),
+        var risks = SyncPrecheckExecutor.downgradeRisks(Map.of("SET", 9L, "INCRBYFLOAT", 5L, "LPOP", 9L, "EXPIRE", 99L),
                 "7.0.10", "5.0.7");
-        assertEquals(List.of("EXPIRE|99", "LPOP|9", "SET|9", "SETEX|5"), risks.stream()
+        assertEquals(List.of("EXPIRE|99", "LPOP|9", "SET|9", "INCRBYFLOAT|5"), risks.stream()
                 .map(risk -> risk.get("command") + "|" + risk.get("calls")).toList());
         assertEquals(List.of("calls", "category", "command", "reason"),
                 risks.get(0).keySet().stream().sorted().toList());
@@ -108,8 +108,8 @@ class SyncPrecheckDowngradeRiskTest {
         var executor = fixture("7.0.10", "6.2.24");
         executor.downgradeRisk(checks, downgrade("7.0.10", "6.2.24"), executor.sourceCommands(task()));
         assertEquals("WARNING", checks.get(0).get("status"));
-        assertEquals("源端历史统计里的 1 种写入，目标端 6.2.24 不认识 7.0.10 传播出来的形式（见下）；"
-                + "同步期间再来一条，任务就 BLOCKED，不能跳过，只能停写后重新全量。"
+        assertEquals("源端历史统计里的 1 种写入，目标端 6.2.24 不认识 7.0.10 传播出来的形式（见下；A 类纯语法改写与兼容 RESTORE 重编码已自动处理，"
+                + "此处仅列仍会阻塞的形态）；同步期间再来一条，任务就 BLOCKED，不能跳过，只能停写后重新全量。"
                 + "降级迁移建议在源端停写（只读窗口）之后做，全量追平后直接切换；历史调用不代表同步期间一定发生",
                 checks.get(0).get("message"));
         var risks = (List<Map<String, Object>>) checks.get(0).get("risks");
@@ -119,8 +119,9 @@ class SyncPrecheckDowngradeRiskTest {
         executor = fixture("6.2.24", "5.0.7");
         executor.downgradeRisk(checks, downgrade("6.2.24", "5.0.7"), executor.sourceCommands(task()));
         assertEquals(Map.of("name", "DOWNGRADE_RISK", "status", "PASSED", "message",
-                "源端历史统计里没有目标端 5.0.7 不认识的写入（按命令名看，分不出参数）；"
-                        + "增量阶段出现 SET … EX/PX 这类写入仍会阻塞；历史调用不代表同步期间一定发生"),
+                "源端历史统计里没有目标端 5.0.7 不认识且未自动改写的写入（按命令名看，分不出参数）；"
+                        + "仅纯语法 / 负载重编码的 A 类命令已自动改写，增量阶段出现带条件的 EXPIRE、KEEPTTL、非 RIGHT LEFT 的 LMOVE 等仍会阻塞；"
+                        + "历史调用不代表同步期间一定发生"),
                 checks.get(0));
     }
 
@@ -139,8 +140,8 @@ class SyncPrecheckDowngradeRiskTest {
         var executor = fixture("7.0.10", "5.0.7");
         executor.downgradeRisk(checks, downgrade("7.0.10", "5.0.7"), executor.sourceCommands(task()));
         assertEquals("WARNING", checks.get(0).get("status"));
-        assertEquals("源端历史统计里的 3 种写入，目标端 5.0.7 不认识 7.0.10 传播出来的形式（见下）；"
-                + "同步期间再来一条，任务就 BLOCKED，不能跳过，只能停写后重新全量。"
+        assertEquals("源端历史统计里的 3 种写入，目标端 5.0.7 不认识 7.0.10 传播出来的形式（见下；A 类纯语法改写与兼容 RESTORE 重编码已自动处理，"
+                + "此处仅列仍会阻塞的形态）；同步期间再来一条，任务就 BLOCKED，不能跳过，只能停写后重新全量。"
                 + "降级迁移建议在源端停写（只读窗口）之后做，全量追平后直接切换；历史调用不代表同步期间一定发生",
                 checks.get(0).get("message"));
         var risks = (List<Map<String, Object>>) checks.get(0).get("risks");
@@ -157,15 +158,16 @@ class SyncPrecheckDowngradeRiskTest {
         executor = fixture("6.0.20", "5.0.7");
         executor.downgradeRisk(checks, downgrade("6.0.20", "5.0.7"), executor.sourceCommands(task()));
         assertEquals(Map.of("name", "DOWNGRADE_RISK", "status", "PASSED", "message",
-                "源端历史统计里没有目标端 5.0.7 不认识的写入（按命令名看，分不出参数）；"
-                        + "增量阶段出现 SET … EX/PX 这类写入仍会阻塞；历史调用不代表同步期间一定发生"),
+                "源端历史统计里没有目标端 5.0.7 不认识且未自动改写的写入（按命令名看，分不出参数）；"
+                        + "仅纯语法 / 负载重编码的 A 类命令已自动改写，增量阶段出现带条件的 EXPIRE、KEEPTTL、非 RIGHT LEFT 的 LMOVE 等仍会阻塞；"
+                        + "历史调用不代表同步期间一定发生"),
                 checks.get(0));
     }
 
     @Test
     @SuppressWarnings("unchecked")
     void aDowngradeListsEveryRefusedWriteWithTheVersions() throws Exception {
-        history.putAll(Map.of("SETEX", 5L, "SET", 9L, "GET", 3L));
+        history.putAll(Map.of("INCRBYFLOAT", 5L, "SETEX", 11L, "SET", 9L, "GET", 3L));
         var executor = fixture("7.0.10", "5.0.7");
         List<Map<String, Object>> checks = new ArrayList<>();
         executor.downgradeRisk(checks, downgrade("7.0.10", "5.0.7"), executor.sourceCommands(task()));
@@ -173,27 +175,27 @@ class SyncPrecheckDowngradeRiskTest {
         var entry = checks.get(0);
         assertEquals("DOWNGRADE_RISK", entry.get("name"));
         assertEquals("WARNING", entry.get("status"));
-        assertEquals("源端历史统计里的 2 种写入，目标端 5.0.7 不认识 7.0.10 传播出来的形式（见下）；"
-                + "同步期间再来一条，任务就 BLOCKED，不能跳过，只能停写后重新全量。"
+        assertEquals("源端历史统计里的 2 种写入，目标端 5.0.7 不认识 7.0.10 传播出来的形式（见下；A 类纯语法改写与兼容 RESTORE 重编码已自动处理，"
+                + "此处仅列仍会阻塞的形态）；同步期间再来一条，任务就 BLOCKED，不能跳过，只能停写后重新全量。"
                 + "降级迁移建议在源端停写（只读窗口）之后做，全量追平后直接切换；历史调用不代表同步期间一定发生",
                 entry.get("message"));
         var risks = (List<Map<String, Object>>) entry.get("risks");
-        assertEquals(List.of("SET|9|带过期的传播成 SET k v PXAT <毫秒>（PXAT 6.2 起；6.2 源端只有应用直接写 EXAT / PXAT "
-                + "才这样，7.0 起 EX / PX 也改写成它）；带 KEEPTTL 的 SET k v KEEPTTL 原样传播（KEEPTTL 6.0 起）",
-                "SETEX|5|传播成 SET k v PXAT <毫秒>（PXAT 6.2 起）"),
+        assertEquals(List.of("SET|9|带 KEEPTTL 的 SET k v KEEPTTL 原样传播（KEEPTTL 6.0 起）",
+                "INCRBYFLOAT|5|传播成 SET k <新值> KEEPTTL（KEEPTTL 6.0 起）"),
                 risks.stream().map(risk -> risk.get("command") + "|" + risk.get("calls") + "|" + risk.get("reason"))
                         .toList());
     }
 
     @Test
     void nothingRefusedIsPassedButStillWarnsAboutTheArgumentsItCannotSee() throws Exception {
-        history.put("SET", 3L);
-        var executor = fixture("7.4.2", "7.0.10");
+        history.put("SETEX", 3L);
+        var executor = fixture("7.0.10", "6.0.20");
         List<Map<String, Object>> checks = new ArrayList<>();
-        executor.downgradeRisk(checks, downgrade("7.4.2", "7.0.10"), executor.sourceCommands(task()));
+        executor.downgradeRisk(checks, downgrade("7.0.10", "6.0.20"), executor.sourceCommands(task()));
         assertEquals(Map.of("name", "DOWNGRADE_RISK", "status", "PASSED", "message",
-                "源端历史统计里没有目标端 7.0.10 不认识的写入（按命令名看，分不出参数）；"
-                        + "增量阶段出现 SET … EX/PX 这类写入仍会阻塞；历史调用不代表同步期间一定发生"),
+                "源端历史统计里没有目标端 6.0.20 不认识且未自动改写的写入（按命令名看，分不出参数）；"
+                        + "仅纯语法 / 负载重编码的 A 类命令已自动改写，增量阶段出现带条件的 EXPIRE、KEEPTTL、非 RIGHT LEFT 的 LMOVE 等仍会阻塞；"
+                        + "历史调用不代表同步期间一定发生"),
                 checks.get(0));
     }
 
@@ -228,7 +230,7 @@ class SyncPrecheckDowngradeRiskTest {
     @Test
     @SuppressWarnings("unchecked")
     void theReportCarriesTheEntryRightAfterTheCommandHistory() throws Exception {
-        history.put("SETEX", 5L);
+        history.put("INCRBYFLOAT", 5L);
         when(execution.savePrecheck(any())).thenAnswer(call -> call.getArgument(0));
         var json = new ObjectMapper();
         var report = json.readValue(fixture("7.0.10", "5.0.7").execute(task()).reportJson(),
@@ -245,7 +247,7 @@ class SyncPrecheckDowngradeRiskTest {
         var risk = checks.get(13);
         assertEquals("WARNING", risk.get("status"));
         var risks = (List<Map<String, Object>>) risk.get("risks");
-        assertEquals("SETEX", risks.get(0).get("command"));
+        assertEquals("INCRBYFLOAT", risks.get(0).get("command"));
         assertEquals(5, ((Number) risks.get(0).get("calls")).intValue());
         // The entry never flips the verdict: only the check that opens a session to a closed port fails.
         assertEquals(List.of("RESERVED_NAMESPACE"),

@@ -3,9 +3,14 @@ package io.github.susongyan.redisops.worker.runtime;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
+import io.github.susongyan.redisops.worker.protocol.CommandPlan;
 import io.github.susongyan.redisops.worker.protocol.RdbTarget;
+import io.github.susongyan.redisops.worker.protocol.RedisCrc64;
+import io.github.susongyan.redisops.worker.protocol.TargetDialectRewriter;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.ConnectException;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 
@@ -77,6 +82,84 @@ class TargetEncodingResolverTest {
         IOException error = assertThrows(IOException.class, () -> resolver().targetFor(10));
         assertEquals("the target has no master to read a Redis version from", error.getMessage());
         verify(endpoints, never()).readServerVersion(any(), any());
+    }
+
+    @Test
+    void dialectRewriterUsesNewestSourceAgainstOldestTargetAndStaysNoopOnSameVersionOrUpgrade() throws Exception {
+        WorkerRedisConnectionProfile source = new WorkerRedisConnectionProfile(1L,
+                WorkerClusterMode.CLUSTER, List.of("source:6379"), "master", null, "NONE", null);
+        RedisEndpoint srcOld = new RedisEndpoint("src-old", 6379);
+        RedisEndpoint srcNew = new RedisEndpoint("src-new", 6379);
+
+        // Source has 6.0 and 6.2; target has 6.2 and 6.0 -> newest source (6.2) vs oldest target (6.0) activates!
+        when(endpoints.resolveClusterMasters(target))
+                .thenReturn(List.of(master(primary, 0, 8000), master(replicaOfThePast, 8001, 16383)));
+        when(endpoints.readServerVersion(source, srcOld)).thenReturn("6.0.20");
+        when(endpoints.readServerVersion(source, srcNew)).thenReturn("6.2.24");
+        when(endpoints.readServerVersion(target, primary)).thenReturn("6.2.24");
+        when(endpoints.readServerVersion(target, replicaOfThePast)).thenReturn("6.0.20");
+
+        TargetDialectRewriter active = TargetEncodingResolver.resolveDialectRewriter(
+                source, List.of(srcOld, srcNew, srcOld), target, null, endpoints, 7L);
+        assertTrue(active.active());
+        verify(endpoints, times(1)).readServerVersion(source, srcOld);
+        verify(endpoints, times(1)).readServerVersion(source, srcNew);
+
+        // Upgrade (6.0 -> 7.0) stays NOOP.
+        when(endpoints.readServerVersion(source, srcOld)).thenReturn("6.0.20");
+        when(endpoints.readServerVersion(target, primary)).thenReturn("7.0.10");
+        TargetDialectRewriter upgrade = TargetEncodingResolver.resolveDialectRewriter(
+                source, List.of(srcOld), target, List.of(primary), endpoints, 7L);
+        assertSame(TargetDialectRewriter.NOOP, upgrade);
+    }
+
+    @Test
+    void rewriteForTargetMapsDumpFailuresToSyncBlockedWithoutDisplacingKeyLabel() {
+        TargetDialectRewriter rewriter = TargetDialectRewriter.forVersions(
+                RdbTarget.of("7.0.10"), RdbTarget.of("5.0.7"));
+
+        // Unconvertible RDB type (stream v2, type 19) -> BLOCKED_UNSUPPORTED_TARGET_ENCODING with ; key= at end.
+        byte[] streamV2 = dumpPayload(new byte[]{19, 0}, 10);
+        CommandPlan restoreStream = new CommandPlan(CommandPlan.Disposition.APPLY, List.of(
+                new CommandPlan.PlannedCommand(5, List.of(
+                        ascii("RESTORE"), ascii("s:orders"), ascii("0"), streamV2))),
+                null);
+        SyncBlockedException unsupported = assertThrows(SyncBlockedException.class,
+                () -> TargetEncodingResolver.rewriteForTarget(rewriter, restoreStream));
+        assertEquals("BLOCKED_UNSUPPORTED_TARGET_ENCODING", unsupported.reason());
+        assertNull(unsupported.getCause());
+        assertTrue(FailureDetail.describe(unsupported).endsWith("; key=s:orders"),
+                FailureDetail.describe(unsupported));
+
+        // Corrupt dump payload (bad CRC64) -> BLOCKED_COMMAND_ARGUMENTS with ; key= at end.
+        byte[] badCrc = dumpPayload(new byte[]{0, 1, 'a'}, 10);
+        badCrc[badCrc.length - 1] ^= 1;
+        CommandPlan restoreCorrupt = new CommandPlan(CommandPlan.Disposition.APPLY, List.of(
+                new CommandPlan.PlannedCommand(5, List.of(
+                        ascii("RESTORE"), ascii("k:bad"), ascii("0"), badCrc))),
+                null);
+        SyncBlockedException corrupt = assertThrows(SyncBlockedException.class,
+                () -> TargetEncodingResolver.rewriteForTarget(rewriter, restoreCorrupt));
+        assertEquals("BLOCKED_COMMAND_ARGUMENTS", corrupt.reason());
+        assertNull(corrupt.getCause());
+        assertTrue(FailureDetail.describe(corrupt).endsWith("; key=k:bad"),
+                FailureDetail.describe(corrupt));
+    }
+
+    private static byte[] ascii(String text) {
+        return text.getBytes(StandardCharsets.US_ASCII);
+    }
+
+    private static byte[] dumpPayload(byte[] object, int rdbVersion) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream(object.length + 10);
+        out.writeBytes(object);
+        out.write(rdbVersion & 0xff);
+        out.write((rdbVersion >>> 8) & 0xff);
+        byte[] prefix = out.toByteArray();
+        long crc = RedisCrc64.calculate(prefix);
+        for (int i = 0; i < 8; i++)
+            out.write((int) (crc >>> (8 * i)) & 0xff);
+        return out.toByteArray();
     }
 
     private static RedisDataEndpointResolver.ClusterMaster master(RedisEndpoint endpoint, int from, int to) {

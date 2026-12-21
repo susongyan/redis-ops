@@ -813,12 +813,13 @@ public class SyncPrecheckExecutor {
         String note = "；历史调用不代表同步期间一定发生";
         if (risks.isEmpty())
             checks.add(Map.of("name", "DOWNGRADE_RISK", "status", "PASSED", "message",
-                    "源端历史统计里没有目标端 " + target + " 不认识的写入（按命令名看，分不出参数）；"
-                            + "增量阶段出现 SET … EX/PX 这类写入仍会阻塞" + note));
+                    "源端历史统计里没有目标端 " + target + " 不认识且未自动改写的写入（按命令名看，分不出参数）；"
+                            + "仅纯语法 / 负载重编码的 A 类命令已自动改写，增量阶段出现带条件的 EXPIRE、KEEPTTL、非 RIGHT LEFT 的 LMOVE 等仍会阻塞" + note));
         else
             checks.add(Map.of("name", "DOWNGRADE_RISK", "status", "WARNING", "message",
                     "源端历史统计里的 " + risks.size() + " 种写入，目标端 " + target + " 不认识 " + sourceVersion
-                            + " 传播出来的形式（见下）；同步期间再来一条，任务就 BLOCKED，不能跳过，只能停写后重新全量。"
+                            + " 传播出来的形式（见下；A 类纯语法改写与兼容 RESTORE 重编码已自动处理，此处仅列仍会阻塞的形态）；"
+                            + "同步期间再来一条，任务就 BLOCKED，不能跳过，只能停写后重新全量。"
                             + "降级迁移建议在源端停写（只读窗口）之后做，全量追平后直接切换" + note,
                     "risks", risks));
     }

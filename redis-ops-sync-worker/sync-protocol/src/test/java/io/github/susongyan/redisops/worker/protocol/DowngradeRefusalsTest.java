@@ -26,11 +26,12 @@ class DowngradeRefusalsTest {
     }
 
     @Test
-    void a70SourceToA50TargetRefusesEveryRow() {
-        // 5.0.7 reads neither the 6.2 nor the 7.0 forms, and its RDB version is the lower.
+    void a70SourceToA50TargetRefusesEveryNonRewrittenRow() {
+        // 5.0.7 reads neither the 6.2 nor the 7.0 forms, and its RDB version is the lower;
+        // SETEX / PSETEX are rewritten to SET + PEXPIREAT by ADR-045 Class A and are no longer listed.
         assertEquals(List.of("BLMOVE", "BLMPOP", "COPY", "EXPIRE", "INCRBYFLOAT", "LMOVE", "LMPOP", "LPOP",
-                "PSETEX", "RESTORE", "RPOP", "SET", "SETEX", "XADD", "XCLAIM", "XGROUP", "XREADGROUP", "XSETID",
-                "XTRIM", "ZADD"), names(history(EVERY_COMMAND), "7.0.10", "5.0.7"));
+                "RESTORE", "RPOP", "SET", "XADD", "XCLAIM", "XGROUP", "XREADGROUP", "XSETID", "XTRIM", "ZADD"),
+                names(history(EVERY_COMMAND), "7.0.10", "5.0.7"));
     }
 
     @Test
@@ -56,13 +57,12 @@ class DowngradeRefusalsTest {
         Map<String, Long> all = history(EVERY_COMMAND);
         List<String> toA50 = names(all, "7.0.10", "5.0.7");
         assertEquals(toA50, names(all, "7.0.10", "5.0.14"));
-        // 6.0 and 6.1 read KEEPTTL; what a 6.2 target reads on top is left below.
-        List<String> below62 = List.of("BLMOVE", "BLMPOP", "COPY", "EXPIRE", "LMOVE", "LMPOP", "LPOP", "PSETEX",
-                "RESTORE", "RPOP", "SET", "SETEX", "XADD", "XCLAIM", "XGROUP", "XREADGROUP", "XSETID", "XTRIM",
-                "ZADD");
+        // 6.0 and 6.1 read KEEPTTL and Class A rewrites SET PXAT/EXAT, so SET/SETEX/PSETEX/INCRBYFLOAT are gone.
+        List<String> below62 = List.of("BLMOVE", "BLMPOP", "COPY", "EXPIRE", "LMOVE", "LMPOP", "LPOP",
+                "RESTORE", "RPOP", "XADD", "XCLAIM", "XGROUP", "XREADGROUP", "XSETID", "XTRIM", "ZADD");
         assertEquals(below62, names(all, "7.0.10", "6.0.20"));
         assertEquals(below62, names(all, "7.0.10", "6.1.0"));
-        // 6.2 reads every 6.2 form; EXPIRE's option, the 7.0 stream forms and RESTORE's RDB version are left.
+        // 6.2 reads every 6.2 form; EXPIRE's option, the 7.0 stream forms and RESTORE's unconvertible types are left.
         assertEquals(List.of("EXPIRE", "RESTORE", "XCLAIM", "XGROUP", "XREADGROUP", "XSETID"),
                 names(all, "7.0.10", "6.2.24"));
         assertEquals(List.of("EXPIRE", "RESTORE", "XCLAIM", "XGROUP", "XREADGROUP", "XSETID"),
@@ -70,7 +70,7 @@ class DowngradeRefusalsTest {
         assertEquals(List.of("RESTORE"), names(all, "7.4.12", "7.2.17"));
         assertTrue(names(all, "7.0.10", "7.0.10").isEmpty());
         assertTrue(names(all, "8.0.3", "7.4.12").isEmpty());
-        // A 6.2 source has neither the SETEX nor the LMPOP rewrite; XGROUP CREATECONSUMER is 6.2.
+        // A 6.2 source has neither the LMPOP rewrite nor 7.0 stream forms; XGROUP CREATECONSUMER is 6.2.
         assertEquals(List.of("BLMOVE", "COPY", "INCRBYFLOAT", "LMOVE", "LPOP", "RPOP", "SET", "XADD", "XGROUP",
                 "XREADGROUP", "XTRIM", "ZADD"), names(all, "6.2.24", "5.0.14"));
         // 6.0 and earlier only KEEPTTL.
@@ -79,19 +79,24 @@ class DowngradeRefusalsTest {
     }
 
     @Test
-    void setListsEveryFormTheTargetRefusesOnce() {
-        String pxat = "带过期的传播成 SET k v PXAT <毫秒>（PXAT 6.2 起；6.2 源端只有应用直接写 EXAT / PXAT 才这样，"
-                + "7.0 起 EX / PX 也改写成它）";
+    void setOnlyFlagsKeepttlBelow60AndSetexIsRewrittenByClassA() {
         String keepttl = "带 KEEPTTL 的 SET k v KEEPTTL 原样传播（KEEPTTL 6.0 起）";
         Map<String, Long> set = history("SET");
-        assertEquals(List.of(new DowngradeRefusals.Form("SET", pxat + "；" + keepttl)),
+        assertEquals(List.of(new DowngradeRefusals.Form("SET", keepttl)),
                 DowngradeRefusals.refused(set, "7.0.10", "5.0.7"));
-        assertEquals(List.of(new DowngradeRefusals.Form("SET", pxat)),
-                DowngradeRefusals.refused(set, "7.0.10", "6.0.20"));
+        assertTrue(DowngradeRefusals.refused(set, "7.0.10", "6.0.20").isEmpty(),
+                "6.0 reads KEEPTTL and Class A rewrites SET PXAT/EXAT");
         assertEquals(List.of(new DowngradeRefusals.Form("SET", keepttl)),
                 DowngradeRefusals.refused(set, "6.0.20", "5.0.14"));
-        // SETEX travels as is before 7.0, and every target reads it.
+        // SETEX / PSETEX are rewritten by Class A on 7.0+ -> <6.2 and travel natively from <=6.2.
+        assertTrue(DowngradeRefusals.refused(history("SETEX", "PSETEX"), "7.0.10", "5.0.7").isEmpty());
         assertTrue(DowngradeRefusals.refused(history("SETEX", "PSETEX"), "6.2.24", "5.0.14").isEmpty());
+        // LMOVE and COPY have separate reasons after ADR-045 Class A; XADD no longer warns about NOMKSTREAM.
+        assertEquals(List.of(
+                new DowngradeRefusals.Form("COPY", "COPY 原样传播（6.2 起）"),
+                new DowngradeRefusals.Form("LMOVE", "仅 RIGHT LEFT 自动改写成 RPOPLPUSH；其余三种方向仍原样传播（LMOVE 6.2 起）"),
+                new DowngradeRefusals.Form("XADD", "带 MINID / LIMIT 的原样传播（6.2 起）")),
+                DowngradeRefusals.refused(history("LMOVE", "COPY", "XADD"), "7.0.10", "5.0.7"));
     }
 
     @Test
@@ -154,7 +159,8 @@ class DowngradeRefusalsTest {
 
     @Test
     void restoreFollowsTheRdbVersions() {
-        assertEquals(List.of(new DowngradeRefusals.Form("RESTORE", "负载尾部的 RDB 版本（源端 10、目标端 9）或值类型目标端拒绝")),
+        assertEquals(List.of(new DowngradeRefusals.Form("RESTORE",
+                "负载含目标端无法重编码的高版本值类型（如高版本 stream、带字段过期的 hash）时会阻塞（源端 RDB 10、目标端 9；兼容类型与尾部版本号已自动重编码）")),
                 DowngradeRefusals.refused(Map.of("RESTORE", 2L), "7.0.10", "6.2.24"));
         assertTrue(DowngradeRefusals.refused(Map.of("RESTORE", 2L), "6.2.24", "5.0.14").isEmpty());
         assertTrue(DowngradeRefusals.refused(Map.of("RESTORE", 2L), "8.4.1", "7.4.12").isEmpty());
@@ -163,8 +169,8 @@ class DowngradeRefusalsTest {
 
     @Test
     void parameterVersionsFollowTheNameTheTargetSaw() {
-        assertEquals("KEEPTTL 6.0 起；PXAT / EXAT 6.2 起（7.0 起的源端把 SETEX、SET … EX/PX "
-                + "改写成 PXAT 再传播）", DowngradeRefusals.parameterVersions("SET"));
+        assertEquals("KEEPTTL 6.0 起（INCRBYFLOAT 传播成 SET k <新值> KEEPTTL）；PXAT / EXAT 6.2 起"
+                + "（纯 5 参形式已自动改写，其余组合仍原样转发）", DowngradeRefusals.parameterVersions("SET"));
         assertEquals("个数参数 6.2 起（7.0 起的源端把带 LEFT 的 LMPOP / BLMPOP 传播成 LPOP k n）",
                 DowngradeRefusals.parameterVersions("lpop"));
         // Every form a target refuses (the table above) has its versions, by the name the target saw.

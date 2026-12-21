@@ -56,8 +56,8 @@ class TargetCommandRejectedExceptionTest {
         // An ERR adds the releases the arguments arrived with (ADR-042 §4), behind whatever else
         // the record names: the node, or how much of the batch took effect.
         String versions = "；参数版本：" + TargetCommandRejectedException.parameterVersions("SET", "ERR");
-        assertEquals("；参数版本：KEEPTTL 6.0 起；PXAT / EXAT 6.2 起（7.0 起的源端把 SETEX、SET … EX/PX "
-                + "改写成 PXAT 再传播）", versions);
+        assertEquals("；参数版本：KEEPTTL 6.0 起（INCRBYFLOAT 传播成 SET k <新值> KEEPTTL）；PXAT / EXAT 6.2 起"
+                + "（纯 5 参形式已自动改写，其余组合仍原样转发）", versions);
         assertEquals("SET", pxat.command());
         assertEquals("target rejected SET at index 0 (ERR, after other commands took effect)" + versions,
                 pxat.getMessage());

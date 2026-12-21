@@ -8,8 +8,13 @@ import io.github.susongyan.redisops.worker.domain.WorkerSyncTask;
 import io.github.susongyan.redisops.worker.persistence.WorkerSyncExecutionPort;
 import io.github.susongyan.redisops.worker.protocol.RedisSlot;
 import io.github.susongyan.redisops.worker.runtime.RedisDataEndpointResolver.ClusterMaster;
+import io.lettuce.core.LMoveArgs;
+import io.lettuce.core.Range;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisURI;
+import io.lettuce.core.RestoreArgs;
+import io.lettuce.core.SetArgs;
+import io.lettuce.core.XAddArgs;
 import io.lettuce.core.cluster.RedisClusterClient;
 import io.lettuce.core.api.StatefulRedisConnection;
 import org.junit.jupiter.api.Test;
@@ -300,14 +305,15 @@ class ClusterSyncTaskRunnerIntegrationTest {
     }
 
     /**
-     * ADR-041 §1 on a Cluster target: a 7.x master propagates {@code SETEX} as
-     * {@code SET key value PXAT <ms>}, and {@code PXAT} exists from 6.2 only. The worker forwards
-     * the command as it travelled, the master that owns the key refuses it, and the channel blocks
-     * with the key, the command name as the source propagated it, the error word and the node in
-     * the record. Disposable instances only (standalone source on 7.x, Cluster target before 6.2).
+     * ADR-041 §1 & ADR-045 on a Cluster target: a 6.0+ master propagates {@code INCRBYFLOAT} as
+     * {@code SET key <new value> KEEPTTL}, and {@code KEEPTTL} exists from 6.0 only (not rewritten
+     * by Class A). The worker forwards the command as it travelled, the master that owns the key
+     * refuses it, and the channel blocks with the key, the command name as the source propagated
+     * it, the error word and the node in the record. Disposable instances only (standalone source
+     * on 7.x, Cluster target before 6.0).
      */
     @Test
-    void aSetexA7xSourceRewroteBlocksAClusterTargetBefore62WithTheNodeInTheRecord() throws Exception {
+    void anIncrbyfloatA7xSourceRewroteBlocksAClusterTargetBefore60WithTheNodeInTheRecord() throws Exception {
         flushStandalone(STANDALONE_SOURCE);
         flushMasters(TARGET_PORTS);
         RedisClient sourceClient = RedisClient.create("redis://127.0.0.1:" + STANDALONE_SOURCE);
@@ -318,10 +324,10 @@ class ClusterSyncTaskRunnerIntegrationTest {
             String sourceVersion = infoField(sourceCommands.info("server"), "redis_version");
             assumeTrue(major(sourceVersion) >= 7, "a 7.x source is needed, not " + sourceVersion);
             for (int port : TARGET_PORTS)
-                assumeTrue(olderThan(nodeVersion(port), 6, 2),
-                        "a target master before 6.2 is needed, not " + port);
+                assumeTrue(olderThan(nodeVersion(port), 6, 0),
+                        "a target master before 6.0 is needed, not " + port);
             sourceCommands.set("{a}:str", "plain");
-            WorkerSyncTask task = task(202, 3, 2, "epoch-standalone-cluster-pxat");
+            WorkerSyncTask task = task(202, 3, 2, "epoch-standalone-cluster-keepttl");
             SyncRunnerStateReporter reporter = mock(SyncRunnerStateReporter.class);
             WorkerSyncExecutionPort sync = mock(WorkerSyncExecutionPort.class);
             ClusterSyncTaskRunner runner = runner(task, false, mixedProfiles(), keyRing(), sync, reporter,
@@ -333,11 +339,10 @@ class ClusterSyncTaskRunnerIntegrationTest {
                 await(() -> "plain".equals(targetCommands.get("{a}:str"))
                         && "CAUGHT_UP".equals(runner.phase()), runner);
 
-                sourceCommands.setex("{a}:ttl", 600, "with a ttl");
+                sourceCommands.incrbyfloat("{a}:float", 1.5);
                 awaitPhase(runner, "BLOCKED");
                 // What shares the batch with the refused command is not fixed, so neither the
                 // index nor what took effect ahead of it is asserted; the node is always named.
-                // An ERR of SET names the releases of KEEPTTL and PXAT (ADR-042 §4).
                 String versions = TargetCommandRejectedException.parameterVersions("SET", "ERR");
                 ArgumentCaptor<String> events = ArgumentCaptor.forClass(String.class);
                 verify(sync, atLeastOnce()).appendTaskEvent(eq(task.id()), anyString(), events.capture());
@@ -345,7 +350,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
                         .filter(line -> line.startsWith("TARGET_COMMAND_REJECTED ")).findFirst()
                         .orElseThrow(() -> new AssertionError(
                                 "no TARGET_COMMAND_REJECTED event among " + events.getAllValues()));
-                assertTrue(poison.matches("TARGET_COMMAND_REJECTED key=\\{a}:ttl command=SET error=ERR "
+                assertTrue(poison.matches("TARGET_COMMAND_REJECTED key=\\{a}:float command=SET error=ERR "
                         + "index=\\d+ rejected=\\d+ node=127\\.0\\.0\\.1:75\\d\\d"
                         + java.util.regex.Pattern.quote(" 参数版本：" + versions)), poison);
                 // The reporter gets the chain as the blocked reason's detail; last_error names the
@@ -359,7 +364,71 @@ class ClusterSyncTaskRunnerIntegrationTest {
                         + "took effect), node 127\\.0\\.0\\.1:75\\d\\d\\)"
                         + java.util.regex.Pattern.quote("；参数版本：" + versions)), detail.getValue());
                 assertTrue(runner.lastFailure().endsWith("): " + detail.getValue()), runner.lastFailure());
-                assertNull(targetCommands.get("{a}:ttl"), "the refused command must not take effect");
+                assertNull(targetCommands.get("{a}:float"), "the refused command must not take effect");
+            } finally {
+                runner.close();
+            }
+        } finally {
+            sourceClient.shutdown();
+            targetClient.shutdown();
+        }
+    }
+
+    /**
+     * ADR-045 Class A on a Cluster target: all four Class A rules ({@code SET PXAT/EXAT} via
+     * {@code SETEX/PSETEX/SET EX/EXAT}, {@code XADD NOMKSTREAM}, {@code LMOVE RIGHT LEFT} within
+     * one hash slot, and v10 -&gt; v9 {@code RESTORE} payload re-encoding) automatically succeed
+     * across target masters when downgrading from 7.x to &lt;6.2.
+     */
+    @Test
+    void classARewritesSucceedAgainstAClusterTargetBefore62() throws Exception {
+        flushStandalone(STANDALONE_SOURCE);
+        flushMasters(TARGET_PORTS);
+        RedisClient sourceClient = RedisClient.create("redis://127.0.0.1:" + STANDALONE_SOURCE);
+        RedisClusterClient targetClient = clusterClient(TARGET_PORTS);
+        try (var source = sourceClient.connect(); var target = targetClient.connect()) {
+            var sourceCommands = source.sync();
+            var targetCommands = target.sync();
+            String sourceVersion = infoField(sourceCommands.info("server"), "redis_version");
+            assumeTrue(major(sourceVersion) >= 7, "a 7.x source is needed, not " + sourceVersion);
+            for (int port : TARGET_PORTS)
+                assumeTrue(olderThan(nodeVersion(port), 6, 2),
+                        "a target master before 6.2 is needed, not " + port);
+            sourceCommands.set("{a}:plain", "ok");
+            sourceCommands.rpush("{a}:lsrc", "x", "y");
+            sourceCommands.hset("{b}:src-hash", Map.of("k1", "v1", "k2", "v2"));
+            WorkerSyncTask task = task(207, 3, 2, "epoch-standalone-cluster-class-a");
+            ClusterSyncTaskRunner runner = runner(task, false, mixedProfiles(), keyRing());
+            try {
+                runner.prepare();
+                runner.leaseAcquired(runtime(task.id(), 1));
+                runner.start();
+                await(() -> "ok".equals(targetCommands.get("{a}:plain"))
+                        && "CAUGHT_UP".equals(runner.phase()), runner);
+
+                sourceCommands.setex("{a}:setex", 600, "v1");
+                sourceCommands.psetex("{b}:psetex", 600_000, "v2");
+                sourceCommands.set("{c}:exat", "v3", SetArgs.Builder.exAt(Instant.now().getEpochSecond() + 600));
+                sourceCommands.xadd("{a}:stream", Map.of("init", "1"));
+                sourceCommands.xadd("{a}:stream", new XAddArgs().nomkstream(), Map.of("NOMKSTREAM", "val"));
+                assertEquals("y", sourceCommands.lmove("{a}:lsrc", "{a}:ldst", LMoveArgs.Builder.rightLeft()));
+                byte[] hashDump = sourceCommands.dump("{b}:src-hash");
+                sourceCommands.restore("{c}:rest-hash", hashDump, new RestoreArgs().ttl(600_000).replace(true));
+
+                await(() -> "v1".equals(targetCommands.get("{a}:setex"))
+                        && "v2".equals(targetCommands.get("{b}:psetex"))
+                        && "v3".equals(targetCommands.get("{c}:exat"))
+                        && Map.of("k1", "v1", "k2", "v2").equals(targetCommands.hgetall("{c}:rest-hash")), runner);
+
+                assertTrue(targetCommands.pttl("{a}:setex") > 0);
+                assertTrue(targetCommands.pttl("{b}:psetex") > 0);
+                assertTrue(targetCommands.pttl("{c}:exat") > 0);
+                assertTrue(targetCommands.pttl("{c}:rest-hash") > 0);
+                assertEquals(List.of("x"), targetCommands.lrange("{a}:lsrc", 0, -1));
+                assertEquals(List.of("y"), targetCommands.lrange("{a}:ldst", 0, -1));
+                var entries = targetCommands.xrange("{a}:stream", Range.unbounded());
+                assertEquals(2, entries.size());
+                assertEquals(Map.of("NOMKSTREAM", "val"), entries.get(1).getBody());
             } finally {
                 runner.close();
             }

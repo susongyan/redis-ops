@@ -1,12 +1,17 @@
 package io.github.susongyan.redisops.worker.runtime;
 
+import io.github.susongyan.redisops.worker.protocol.CommandPlan;
 import io.github.susongyan.redisops.worker.protocol.RdbStreamParser;
 import io.github.susongyan.redisops.worker.protocol.RdbTarget;
+import io.github.susongyan.redisops.worker.protocol.RespProtocolException;
+import io.github.susongyan.redisops.worker.protocol.TargetDialectRewriter;
+import io.github.susongyan.redisops.worker.protocol.UnsupportedTargetEncodingException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Set;
 
 /**
@@ -43,33 +48,82 @@ final class TargetEncodingResolver implements RdbStreamParser.TargetLookup {
 
     /** Every distinct master of the target, read once each; the cluster is as old as its oldest node. */
     private RdbTarget oldestMaster() throws IOException {
-        Set<RedisEndpoint> masters = new LinkedHashSet<>();
-        try {
-            for (RedisDataEndpointResolver.ClusterMaster master : endpoints.resolveClusterMasters(profile))
-                masters.add(master.endpoint());
-        } catch (IOException | RuntimeException error) {
-            throw new IOException("cannot resolve the target endpoints to read their Redis version", error);
-        }
-        RdbTarget oldest = null;
-        for (RedisEndpoint endpoint : masters)
-            oldest = oldest == null ? versionOf(endpoint) : RdbTarget.oldest(oldest, versionOf(endpoint));
-        if (oldest == null)
-            throw new IOException("the target has no master to read a Redis version from");
-        return oldest;
+        return extremeRelease(profile, null, endpoints, "target", false,
+                "for which no full sync payload can be encoded");
     }
 
-    private RdbTarget versionOf(RedisEndpoint endpoint) throws IOException {
+    /**
+     * Resolves the ADR-045 Class A incremental command rewriter from the live Redis versions of
+     * source and target masters: the newest source master against the oldest target master.
+     * Same-version and upgrade migrations return {@link TargetDialectRewriter#NOOP}.
+     */
+    static TargetDialectRewriter resolveDialectRewriter(WorkerRedisConnectionProfile sourceProfile,
+            List<RedisEndpoint> sourceEndpoints, WorkerRedisConnectionProfile targetProfile,
+            List<RedisEndpoint> targetEndpoints, RedisDataEndpointResolver endpoints, long taskId)
+            throws IOException {
+        RdbTarget highestSource = extremeRelease(sourceProfile, sourceEndpoints, endpoints, "source", true,
+                "for which no target dialect can be resolved");
+        RdbTarget lowestTarget = extremeRelease(targetProfile, targetEndpoints, endpoints, "target", false,
+                "for which no target dialect can be resolved");
+        TargetDialectRewriter rewriter = TargetDialectRewriter.forVersions(highestSource, lowestTarget);
+        if (rewriter.active())
+            log.info("Sync task {}: downgrade Class A incremental rewriting enabled ({} -> {})",
+                    taskId, highestSource, lowestTarget);
+        return rewriter;
+    }
+
+    /**
+     * Applies {@code rewriter} to {@code plan}, mapping dump re-encoding failures to
+     * {@link SyncBlockedException} without duplicating the error text or displacing {@code ; key=}.
+     */
+    static CommandPlan rewriteForTarget(TargetDialectRewriter rewriter, CommandPlan plan) {
+        try {
+            return rewriter.rewrite(plan);
+        } catch (UnsupportedTargetEncodingException error) {
+            throw new SyncBlockedException("BLOCKED_UNSUPPORTED_TARGET_ENCODING", error.getMessage());
+        } catch (RespProtocolException error) {
+            throw new SyncBlockedException("BLOCKED_COMMAND_ARGUMENTS", error.getMessage());
+        }
+    }
+
+    private static RdbTarget extremeRelease(WorkerRedisConnectionProfile profile, List<RedisEndpoint> explicitEndpoints,
+            RedisDataEndpointResolver endpoints, String side, boolean newest, String rangeReason) throws IOException {
+        Set<RedisEndpoint> masters = new LinkedHashSet<>();
+        if (explicitEndpoints != null) {
+            masters.addAll(explicitEndpoints);
+        } else {
+            try {
+                for (RedisDataEndpointResolver.ClusterMaster master : endpoints.resolveClusterMasters(profile))
+                    masters.add(master.endpoint());
+            } catch (IOException | RuntimeException error) {
+                throw new IOException("cannot resolve the " + side + " endpoints to read their Redis version", error);
+            }
+        }
+        RdbTarget extreme = null;
+        for (RedisEndpoint endpoint : masters) {
+            RdbTarget release = versionOf(profile, endpoint, endpoints, side, rangeReason);
+            extreme = extreme == null
+                    ? release
+                    : newest ? RdbTarget.newest(extreme, release) : RdbTarget.oldest(extreme, release);
+        }
+        if (extreme == null)
+            throw new IOException("the " + side + " has no master to read a Redis version from");
+        return extreme;
+    }
+
+    private static RdbTarget versionOf(WorkerRedisConnectionProfile profile, RedisEndpoint endpoint,
+            RedisDataEndpointResolver endpoints, String side, String rangeReason) throws IOException {
         String version;
         try {
             version = endpoints.readServerVersion(profile, endpoint);
         } catch (IOException | RuntimeException error) {
-            throw new IOException("cannot read the Redis version of target " + address(endpoint), error);
+            throw new IOException("cannot read the Redis version of " + side + " " + address(endpoint), error);
         }
         try {
             return RdbTarget.of(version);
         } catch (IllegalArgumentException error) {
-            throw new IOException("target " + address(endpoint) + " reports Redis version \"" + version
-                    + "\", for which no full sync payload can be encoded: " + error.getMessage(), error);
+            throw new IOException(side + " " + address(endpoint) + " reports Redis version \"" + version
+                    + "\", " + rangeReason + ": " + error.getMessage(), error);
         }
     }
 

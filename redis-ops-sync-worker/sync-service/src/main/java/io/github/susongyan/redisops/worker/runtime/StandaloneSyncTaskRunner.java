@@ -119,6 +119,8 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     private final DeferredCursor deferredCursor = new DeferredCursor();
     /** Where the target cursor was last confirmed: the spool is pruned no further than this. */
     private volatile long persistedOffset = -1;
+    /** ADR-045 Class A downgrade incremental rewriter; stays NOOP on same-version and upgrade runs. */
+    private TargetDialectRewriter dialectRewriter = TargetDialectRewriter.NOOP;
 
     StandaloneSyncTaskRunner(WorkerSyncTask task, boolean recovery, WorkerRedisConnectionProfilePort profiles,
             WorkerSyncExecutionPort sync, SyncRunnerStateReporter reporter, SpoolKeyProvider spoolKeys,
@@ -177,6 +179,10 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                         "this runner currently supports Standalone and Sentinel data nodes");
             sourceEndpoint = endpoints.resolvePrimary(sourceProfile);
             targetEndpoint = endpoints.resolvePrimary(targetProfile);
+            dialectRewriter = TargetEncodingResolver.resolveDialectRewriter(
+                    sourceProfile, List.of(sourceEndpoint),
+                    targetProfile, List.of(targetEndpoint),
+                    endpoints, originalTask.id());
             filter = new KeyFilter(patterns(originalTask.includePatternsJson()),
                     patterns(originalTask.excludePatternsJson()));
             planner = new CommandPlanner(filter, false, commandPolicy(), originalTask.sourceDb());
@@ -728,12 +734,13 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             var result = transactionPlanner.plan(unit, sourceDatabase);
             if (result.plan().disposition() == CommandPlan.Disposition.BLOCK)
                 throw new SyncBlockedException(result.plan().reason(), "source transaction cannot be applied");
+            CommandPlan plan = TargetEncodingResolver.rewriteForTarget(dialectRewriter, result.plan());
             for (var command : unit.commands())
                 throttle(command);
             sourceDatabase = result.sourceDatabase();
             var observations = new SyncCommandObservations.Batch();
-            observations.transaction(unit, result.plan());
-            commitPlanned(result.plan().commands(), unit.endOffset(), observations);
+            observations.transaction(unit, plan);
+            commitPlanned(plan.commands(), unit.endOffset(), observations);
         }
     }
 
@@ -769,6 +776,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                         : "BLOCKED_UNSUPPORTED_COMMAND",
                         "command " + command.name() + " at offset " + command.endOffset()
                                 + command.argumentCountLabel() + " cannot be applied");
+            plan = TargetEncodingResolver.rewriteForTarget(dialectRewriter, plan);
             planned.addAll(plan.commands());
             observations.ordinary(command, plan);
             throttle(command);
