@@ -16,10 +16,12 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 public final class TargetCommandSession implements AutoCloseable, SourceOffsetWatermark.Session {
     private final Socket socket;
@@ -238,6 +240,62 @@ public final class TargetCommandSession implements AutoCloseable, SourceOffsetWa
             result.merge(command, Long.parseLong(count), Long::sum);
         }
         return Map.copyOf(result);
+    }
+
+    /**
+     * Names of commands on the connected node that write or may replicate without being read-only
+     * (ADR-044 §5). Calls {@code COMMAND} and recursively walks Redis 7.0+'s subcommands slot
+     * (index 9), normalizing {@code '|'} to a space and uppercasing to match {@link #commandStats()}.
+     */
+    public Set<String> replicatingCommands() throws IOException {
+        return parseReplicatingCommands(command("COMMAND"));
+    }
+
+    static Set<String> parseReplicatingCommands(RespValue response) throws RespProtocolException {
+        if (!(response instanceof RespValue.Array entries))
+            throw new RespProtocolException("COMMAND returned an unexpected response");
+        Set<String> commands = new LinkedHashSet<>();
+        collectReplicatingCommands(entries, commands);
+        return Set.copyOf(commands);
+    }
+
+    private static void collectReplicatingCommands(RespValue.Array entries, Set<String> out)
+            throws RespProtocolException {
+        for (RespValue item : entries.values()) {
+            if (!(item instanceof RespValue.Array info) || info.values().size() < 3)
+                throw new RespProtocolException("COMMAND returned an unexpected entry");
+            String rawName = respText(info.values().get(0));
+            if (rawName == null)
+                throw new RespProtocolException("COMMAND returned an unexpected command name");
+            if (!(info.values().get(2) instanceof RespValue.Array flagValues))
+                throw new RespProtocolException("COMMAND returned an unexpected flags entry");
+            boolean write = false, mayReplicate = false, readonly = false;
+            for (RespValue flagValue : flagValues.values()) {
+                String flag = respText(flagValue);
+                if (flag == null)
+                    continue;
+                switch (flag.toLowerCase(Locale.ROOT)) {
+                    case "write" -> write = true;
+                    case "may_replicate" -> mayReplicate = true;
+                    case "readonly" -> readonly = true;
+                    default -> {
+                    }
+                }
+            }
+            if (write || (mayReplicate && !readonly))
+                out.add(rawName.replace('|', ' ').toUpperCase(Locale.ROOT));
+            if (info.values().size() > 9 && info.values().get(9) instanceof RespValue.Array subcommands
+                    && !subcommands.values().isEmpty())
+                collectReplicatingCommands(subcommands, out);
+        }
+    }
+
+    private static String respText(RespValue value) {
+        if (value instanceof RespValue.Bulk bulk)
+            return new String(bulk.value(), StandardCharsets.UTF_8);
+        if (value instanceof RespValue.Simple simple)
+            return simple.value();
+        return null;
     }
 
     /**

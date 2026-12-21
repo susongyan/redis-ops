@@ -170,12 +170,14 @@ class DowngradeRefusalsTest {
     @Test
     void parameterVersionsFollowTheNameTheTargetSaw() {
         assertEquals("KEEPTTL 6.0 起（INCRBYFLOAT 传播成 SET k <新值> KEEPTTL）；PXAT / EXAT 6.2 起"
-                + "（纯 5 参形式已自动改写，其余组合仍原样转发）", DowngradeRefusals.parameterVersions("SET"));
+                + "（纯 5 参形式已自动改写，其余组合仍原样转发）；IFEQ / IFNE / IFDEQ / IFDNE 8.4 起",
+                DowngradeRefusals.parameterVersions("SET"));
         assertEquals("个数参数 6.2 起（7.0 起的源端把带 LEFT 的 LMPOP / BLMPOP 传播成 LPOP k n）",
                 DowngradeRefusals.parameterVersions("lpop"));
         // Every form a target refuses (the table above) has its versions, by the name the target saw.
-        for (String seen : List.of("SET", "ZADD", "LPOP", "RPOP", "LMOVE", "COPY", "XADD", "XTRIM", "PEXPIREAT",
-                "RESTORE", "XGROUP", "XSETID"))
+        for (String seen : List.of("SET", "ZADD", "LPOP", "RPOP", "LMOVE", "COPY", "ZRANGESTORE", "GEOSEARCHSTORE",
+                "XADD", "XTRIM", "PEXPIREAT", "RESTORE", "XGROUP", "XSETID", "FUNCTION", "HPEXPIREAT", "HPERSIST",
+                "HSETEX", "XDELEX", "XACKDEL"))
             assertFalse(DowngradeRefusals.parameterVersions(seen).isEmpty(), seen);
         // What the application wrote is not what the target saw: nothing under those names.
         for (String written : List.of("SETEX", "PSETEX", "INCRBYFLOAT", "LMPOP", "BLMPOP", "BLMOVE", "EXPIRE",
@@ -189,6 +191,22 @@ class DowngradeRefusalsTest {
         assertEquals("", DowngradeRefusals.parameterVersions("INCR"));
         assertEquals("", DowngradeRefusals.parameterVersions("?"));
         assertEquals("", DowngradeRefusals.parameterVersions(null));
+    }
+
+    @Test
+    void adr044VersionedAdditionsFollowTheirExactReleaseThresholds() {
+        var added = history("ZRANGESTORE", "GEOSEARCHSTORE", "FUNCTION LOAD", "HEXPIRE", "HPEXPIREAT", "HPERSIST",
+                "HSETEX", "XDELEX", "XACKDEL", "XADD", "SET");
+        assertEquals(List.of("GEOSEARCHSTORE", "ZRANGESTORE"),
+                names(history("ZRANGESTORE", "GEOSEARCHSTORE", "FUNCTION LOAD"), "6.2.24", "6.0.20"));
+        assertEquals(List.of("FUNCTION LOAD"),
+                names(history("ZRANGESTORE", "GEOSEARCHSTORE", "FUNCTION LOAD"), "7.0.10", "6.2.24"));
+        assertEquals(List.of("HEXPIRE", "HPERSIST", "HPEXPIREAT"),
+                names(added, "7.4.12", "7.2.17"));
+        assertEquals(List.of("HSETEX"), names(added, "8.0.3", "7.4.12"));
+        assertEquals(List.of("XACKDEL", "XADD", "XDELEX"), names(added, "8.2.12", "8.0.3"));
+        assertEquals(List.of("SET"), names(added, "8.4.1", "8.2.12"));
+        assertTrue(names(added, "8.4.1", "8.4.1").isEmpty());
     }
 
     @Test

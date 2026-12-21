@@ -18,6 +18,7 @@ public final class CommandPlanner {
     private final boolean clusterTarget;
     private final SyncCommandPolicy policy;
     private final int sourceDatabase;
+    private final boolean targetSupportsFunctions;
 
     public CommandPlanner(KeyFilter filter, boolean clusterTarget) {
         this(filter, clusterTarget, SyncCommandPolicy.strict());
@@ -27,10 +28,15 @@ public final class CommandPlanner {
     }
     public CommandPlanner(KeyFilter filter, boolean clusterTarget, SyncCommandPolicy policy,
             int sourceDatabase) {
+        this(filter, clusterTarget, policy, sourceDatabase, true);
+    }
+    public CommandPlanner(KeyFilter filter, boolean clusterTarget, SyncCommandPolicy policy,
+            int sourceDatabase, boolean targetSupportsFunctions) {
         this.filter = filter;
         this.clusterTarget = clusterTarget;
         this.policy = Objects.requireNonNull(policy, "policy");
         this.sourceDatabase = sourceDatabase;
+        this.targetSupportsFunctions = targetSupportsFunctions;
     }
 
     public CommandPlan plan(ReplicationCommand command) {
@@ -40,6 +46,10 @@ public final class CommandPlanner {
         String name = command.name();
         if (SyncCommandCapabilities.skipped(name))
             return CommandPlan.skip();
+        if (name.equals("PUBLISH"))
+            return planPublish(args);
+        if (name.equals("FUNCTION"))
+            return planFunction(args);
         if (policy.supportsMultiKey() && SyncCommandCapabilities.conditionalMultiKey(name)) {
             if (policy.additionallyBlocks(name))
                 return CommandPlan.block("BLOCKED_COMMAND_POLICY");
@@ -69,6 +79,47 @@ public final class CommandPlanner {
             }
         }
         return CommandPlan.block("unsupported replication command: " + name);
+    }
+
+    private CommandPlan planPublish(List<byte[]> args) {
+        if (policy.additionallyBlocks("PUBLISH"))
+            return CommandPlan.block("BLOCKED_COMMAND_POLICY");
+        if (args.size() != 3)
+            return CommandPlan.block("BLOCKED_COMMAND_ARGUMENTS");
+        if (clusterTarget)
+            return CommandPlan.skip();
+        return new CommandPlan(CommandPlan.Disposition.APPLY,
+                List.of(new CommandPlan.PlannedCommand(-1, args)), null);
+    }
+
+    private CommandPlan planFunction(List<byte[]> args) {
+        if (args.size() < 2)
+            return CommandPlan.block("BLOCKED_COMMAND_ARGUMENTS");
+        String sub = new String(args.get(1), StandardCharsets.US_ASCII).toUpperCase(Locale.ROOT);
+        if (sub.equals("LOAD")) {
+            if (policy.additionallyBlocks("FUNCTION"))
+                return CommandPlan.block("BLOCKED_COMMAND_POLICY");
+            byte[] payload;
+            if (args.size() == 3) {
+                payload = args.get(2);
+            } else if (args.size() == 4
+                    && new String(args.get(2), StandardCharsets.US_ASCII).equalsIgnoreCase("REPLACE")) {
+                payload = args.get(3);
+            } else {
+                return CommandPlan.block("BLOCKED_COMMAND_ARGUMENTS");
+            }
+            if (!targetSupportsFunctions)
+                return CommandPlan.block("BLOCKED_UNSUPPORTED_REDIS_VERSION");
+            List<byte[]> rewritten = List.of(args.get(0), args.get(1),
+                    "REPLACE".getBytes(StandardCharsets.US_ASCII), payload);
+            int slot = clusterTarget ? CommandPlan.ALL_MASTERS_SLOT : -1;
+            return new CommandPlan(CommandPlan.Disposition.APPLY,
+                    List.of(new CommandPlan.PlannedCommand(slot, rewritten)), null);
+        }
+        String full = "FUNCTION " + sub;
+        if (SyncCommandCapabilities.hardBlocked(full))
+            return CommandPlan.block("command cannot be safely transformed: " + full);
+        return CommandPlan.block("unsupported replication command: FUNCTION");
     }
 
     private CommandPlan multiKey(String name, List<byte[]> args) {

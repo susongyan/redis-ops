@@ -35,6 +35,36 @@ public final class CommandKeySemantics {
             keys.add(new KeyArgument(1, Role.WRITE));
             for (int i = 2; i < args.size(); i++)
                 keys.add(new KeyArgument(i, Role.READ));
+        } else if (name.equals("ZRANGESTORE")) {
+            require(args.size() >= 5);
+            keys.add(new KeyArgument(1, Role.WRITE));
+            keys.add(new KeyArgument(2, Role.READ));
+        } else if (name.equals("GEOSEARCHSTORE")) {
+            require(args.size() >= 8);
+            keys.add(new KeyArgument(1, Role.WRITE));
+            keys.add(new KeyArgument(2, Role.READ));
+        } else if (name.equals("GEORADIUS") || name.equals("GEORADIUSBYMEMBER")) {
+            int base = name.equals("GEORADIUS") ? 6 : 5;
+            require(args.size() >= base + 2);
+            int storeKeyIndex = -1;
+            for (int i = base; i < args.size(); i++) {
+                String option = text(args.get(i));
+                if (option.equals("ASC") || option.equals("DESC") || option.equals("ANY")) {
+                    continue;
+                } else if (option.equals("COUNT")) {
+                    require(++i < args.size());
+                    require(positiveLong(args.get(i)));
+                } else if (option.equals("STORE") || option.equals("STOREDIST")) {
+                    require(storeKeyIndex < 0 && ++i < args.size());
+                    storeKeyIndex = i;
+                } else {
+                    require(false);
+                }
+            }
+            require(storeKeyIndex >= 0);
+            // Emit the written destination key first so rejection diagnostics report the target key.
+            keys.add(new KeyArgument(storeKeyIndex, Role.WRITE));
+            keys.add(new KeyArgument(1, Role.READ));
         } else if (Set.of("RENAME", "RENAMENX", "SMOVE", "LMOVE", "RPOPLPUSH").contains(name)) {
             require(args.size() == (name.equals("SMOVE") ? 4 : name.equals("LMOVE") ? 5 : 3));
             if (name.equals("LMOVE")) {
@@ -114,6 +144,20 @@ public final class CommandKeySemantics {
             require(result <= Integer.MAX_VALUE);
         }
         return (int) result;
+    }
+    private static boolean positiveLong(byte[] value) {
+        if (value.length == 0 || value.length > 19)
+            return false;
+        long result = 0;
+        for (byte digit : value) {
+            if (digit < '0' || digit > '9')
+                return false;
+            int d = digit - '0';
+            if (result > (Long.MAX_VALUE - d) / 10)
+                return false;
+            result = result * 10 + d;
+        }
+        return result > 0;
     }
     private static boolean validWeight(byte[] value) {
         // Bound scalar parsing; never include command arguments in the resulting error.

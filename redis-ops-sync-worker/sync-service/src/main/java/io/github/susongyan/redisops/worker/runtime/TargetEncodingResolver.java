@@ -53,11 +53,19 @@ final class TargetEncodingResolver implements RdbStreamParser.TargetLookup {
     }
 
     /**
-     * Resolves the ADR-045 Class A incremental command rewriter from the live Redis versions of
-     * source and target masters: the newest source master against the oldest target master.
-     * Same-version and upgrade migrations return {@link TargetDialectRewriter#NOOP}.
+     * Live target-side incremental capabilities resolved during runner {@code prepare()}: the
+     * ADR-045 Class A rewriter and whether every target master is Redis 7.0+ (ADR-044 §3
+     * {@code FUNCTION LOAD} gate).
      */
-    static TargetDialectRewriter resolveDialectRewriter(WorkerRedisConnectionProfile sourceProfile,
+    record TargetDialect(TargetDialectRewriter rewriter, boolean targetSupportsFunctions) {
+    }
+
+    /**
+     * Resolves the ADR-045 Class A incremental command rewriter and ADR-044 target capability
+     * flags from the live Redis versions of source and target masters: the newest source master
+     * against the oldest target master.
+     */
+    static TargetDialect resolveTargetDialect(WorkerRedisConnectionProfile sourceProfile,
             List<RedisEndpoint> sourceEndpoints, WorkerRedisConnectionProfile targetProfile,
             List<RedisEndpoint> targetEndpoints, RedisDataEndpointResolver endpoints, long taskId)
             throws IOException {
@@ -69,7 +77,20 @@ final class TargetEncodingResolver implements RdbStreamParser.TargetLookup {
         if (rewriter.active())
             log.info("Sync task {}: downgrade Class A incremental rewriting enabled ({} -> {})",
                     taskId, highestSource, lowestTarget);
-        return rewriter;
+        return new TargetDialect(rewriter, lowestTarget.atLeast(7, 0));
+    }
+
+    /**
+     * Resolves the ADR-045 Class A incremental command rewriter from the live Redis versions of
+     * source and target masters: the newest source master against the oldest target master.
+     * Same-version and upgrade migrations return {@link TargetDialectRewriter#NOOP}.
+     */
+    static TargetDialectRewriter resolveDialectRewriter(WorkerRedisConnectionProfile sourceProfile,
+            List<RedisEndpoint> sourceEndpoints, WorkerRedisConnectionProfile targetProfile,
+            List<RedisEndpoint> targetEndpoints, RedisDataEndpointResolver endpoints, long taskId)
+            throws IOException {
+        return resolveTargetDialect(sourceProfile, sourceEndpoints, targetProfile, targetEndpoints, endpoints, taskId)
+                .rewriter();
     }
 
     /**

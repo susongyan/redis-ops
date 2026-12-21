@@ -97,7 +97,63 @@ class SyncCommandPolicyTest {
         assertTrue(SyncCommandCapabilities.safeSplit("MSET"));
         assertTrue(SyncCommandCapabilities.hardBlocked("EVAL"));
         assertTrue(SyncCommandCapabilities.destructive("FLUSHDB"));
+        assertTrue(SyncCommandCapabilities.destructive("SFLUSH"));
+        assertTrue(SyncCommandCapabilities.keylessForward("PUBLISH"));
+        assertTrue(SyncCommandCapabilities.keylessForward("FUNCTION LOAD"));
         assertTrue(SyncCommandCapabilities.skipped("REPLCONF"));
         assertFalse(SyncCommandCapabilities.singleKey("FUTURECMD"));
+    }
+
+    @Test
+    void adr044SingleKeyAndConditionalMultiKeyAdditionsMatchPolicyVersions() {
+        var v1 = SyncCommandPolicy.strict();
+        var v3 = new SyncCommandPolicy(false, true, Set.of(), "v3");
+        for (String command : Set.of("SETRANGE", "ZPOPMIN", "ZPOPMAX", "LPUSHX", "RPUSHX", "XCLAIM",
+                "HPEXPIREAT", "HPERSIST", "HSETEX", "XDELEX", "XACKDEL")) {
+            assertTrue(SyncCommandCapabilities.singleKey(command), command);
+            var capability = SyncCommandCapabilities.classify(command, true, v1);
+            assertEquals("SUPPORTED", capability.category(), command);
+            assertFalse(capability.currentlyBlocked(), command);
+        }
+        for (String command : Set.of("ZRANGESTORE", "GEOSEARCHSTORE", "GEORADIUS", "GEORADIUSBYMEMBER")) {
+            assertTrue(SyncCommandCapabilities.conditionalMultiKey(command), command);
+            assertEquals("HARD_BLOCKED", SyncCommandCapabilities.classify(command, true, v1).category(), command);
+            assertTrue(SyncCommandCapabilities.classify(command, true, v1).currentlyBlocked(), command);
+            assertEquals("CONDITIONAL", SyncCommandCapabilities.classify(command, true, v3).category(), command);
+            assertFalse(SyncCommandCapabilities.classify(command, true, v3).currentlyBlocked(), command);
+        }
+    }
+
+    @Test
+    void adr044KeylessForwardAndExplicitRejectionsAreClassifiedDeterministically() {
+        var v3 = new SyncCommandPolicy(false, true, Set.of(), "v3");
+        assertEquals("CONDITIONAL", SyncCommandCapabilities.classify("PUBLISH", false, v3).category());
+        assertFalse(SyncCommandCapabilities.classify("PUBLISH", false, v3).currentlyBlocked());
+        assertEquals("IGNORED", SyncCommandCapabilities.classify("PUBLISH", true, v3).category());
+        assertFalse(SyncCommandCapabilities.classify("PUBLISH", true, v3).currentlyBlocked());
+        var blockPublish = new SyncCommandPolicy(false, true, Set.of("PUBLISH"), "v3");
+        assertEquals("POLICY_BLOCKED", SyncCommandCapabilities.classify("PUBLISH", false, blockPublish).category());
+        assertTrue(SyncCommandCapabilities.classify("PUBLISH", true, blockPublish).currentlyBlocked());
+
+        for (boolean cluster : new boolean[]{false, true}) {
+            var load = SyncCommandCapabilities.classify("FUNCTION LOAD", cluster, v3);
+            assertEquals("CONDITIONAL", load.category());
+            assertFalse(load.currentlyBlocked());
+        }
+        var blockFunction = new SyncCommandPolicy(false, true, Set.of("FUNCTION"), "v3");
+        assertEquals("POLICY_BLOCKED", SyncCommandCapabilities.classify("FUNCTION LOAD", false, blockFunction).category());
+        assertTrue(SyncCommandCapabilities.classify("FUNCTION LOAD", true, blockFunction).currentlyBlocked());
+
+        for (String command : Set.of("MOVE", "SWAPDB", "PFDEBUG", "RESTORE-ASKING", "MIGRATE", "MSETEX",
+                "TRIMSLOTS", "FUNCTION DELETE", "FUNCTION FLUSH", "FUNCTION RESTORE", "SFLUSH")) {
+            var capability = SyncCommandCapabilities.classify(command, false, new SyncCommandPolicy(true, true, Set.of(), "v3"));
+            assertEquals("HARD_BLOCKED", capability.category(), command);
+            assertTrue(capability.currentlyBlocked(), command);
+            assertFalse(capability.configurable(), command);
+        }
+        assertTrue(SyncCommandCapabilities.all(false, v3).stream()
+                .map(SyncCommandCapability::command)
+                .collect(java.util.stream.Collectors.toSet())
+                .containsAll(Set.of("PUBLISH", "FUNCTION LOAD", "XCLAIM", "ZRANGESTORE", "SFLUSH", "MOVE")));
     }
 }

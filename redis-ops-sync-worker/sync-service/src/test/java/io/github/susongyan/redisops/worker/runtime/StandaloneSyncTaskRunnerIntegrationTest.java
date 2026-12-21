@@ -21,7 +21,10 @@ import io.lettuce.core.XReadArgs;
 import io.lettuce.core.api.StatefulRedisConnection;
 import io.lettuce.core.api.sync.RedisCommands;
 import io.lettuce.core.codec.StringCodec;
+import io.lettuce.core.output.IntegerOutput;
 import io.lettuce.core.output.StatusOutput;
+import io.lettuce.core.output.ValueOutput;
+import io.lettuce.core.pubsub.RedisPubSubAdapter;
 import io.lettuce.core.protocol.CommandArgs;
 import io.lettuce.core.protocol.ProtocolKeyword;
 import org.junit.jupiter.api.Test;
@@ -596,12 +599,12 @@ class StandaloneSyncTaskRunnerIntegrationTest {
                 runner.start();
                 await(() -> "copied".equals(target.sync().get("plain")), runner);
 
-                source.sync().setrange("uk:secret-key", 0, "secret-value");
+                source.sync().msetnx(Map.of("uk:secret-key", "secret-value"));
                 await(() -> "BLOCKED".equals(runner.phase()), runner);
-                // SETRANGE key offset value: three arguments beside the name, and none of them in the
+                // MSETNX key value: two arguments beside the name, and none of them in the
                 // record — the name and the offset only.
                 assertTrue(runner.lastFailure()
-                        .matches(".+ command SETRANGE at offset [0-9]+ [(]3 arguments[)] cannot be applied"),
+                        .matches(".+ command MSETNX at offset [0-9]+ [(]2 arguments[)] cannot be applied"),
                         runner.lastFailure());
                 assertFalse(runner.lastFailure().contains("secret"), runner.lastFailure());
                 verify(reporter).transition(eq(task.id()), eq(SyncContractStatus.BLOCKED), isNull(),
@@ -1086,9 +1089,185 @@ class StandaloneSyncTaskRunnerIntegrationTest {
         }
     }
 
-    /** A command this Lettuce has no typed method for: {@code XSETID} with its 7.0 options. */
+    /**
+     * ADR-044: commands added to SINGLE_KEY, CONDITIONAL_MULTI_KEY and KEYLESS_FORWARD replicate
+     * end-to-end on standalone targets (6390 → 6391) under v3 policy, including real Pub/Sub
+     * delivery and Redis 7.0+ {@code FUNCTION LOAD} when both ends support it.
+     */
+    @Test
+    void adr044CommandsReplicateEndToEndOnStandalone() throws Exception {
+        RedisClient sourceClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6390"));
+        RedisClient targetClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6391"));
+        try (var source = sourceClient.connect();
+                var target = targetClient.connect();
+                var targetSub = targetClient.connectPubSub()) {
+            String sourceVersion = infoField(source.sync().info("server"), "redis_version");
+            String targetVersion = infoField(target.sync().info("server"), "redis_version");
+            boolean bothAtLeast62 = !olderThan(sourceVersion, 6, 2) && !olderThan(targetVersion, 6, 2);
+            boolean bothAtLeast70 = major(sourceVersion) >= 7 && major(targetVersion) >= 7;
+            source.sync().flushall();
+            target.sync().flushall();
+            if (major(sourceVersion) >= 7)
+                source.sync().dispatch(RawKeyword.FUNCTION, new StatusOutput<>(StringCodec.UTF8),
+                        new CommandArgs<String, String>(StringCodec.UTF8).add("FLUSH"));
+            if (major(targetVersion) >= 7)
+                target.sync().dispatch(RawKeyword.FUNCTION, new StatusOutput<>(StringCodec.UTF8),
+                        new CommandArgs<String, String>(StringCodec.UTF8).add("FLUSH"));
+
+            source.sync().set("adr:str", "hello world");
+            source.sync().lpush("adr:list", "mid");
+            source.sync().zadd("adr:zset", 1.0, "m1", 2.0, "m2", 3.0, "m3");
+            source.sync().geoadd("adr:geo", 13.361389, 38.115556, "Palermo", 15.087269, 37.502669, "Catania");
+
+            List<String> receivedPubSub = new CopyOnWriteArrayList<>();
+            targetSub.addListener(new RedisPubSubAdapter<>() {
+                @Override
+                public void message(String channel, String message) {
+                    receivedPubSub.add(channel + "=" + message);
+                }
+            });
+            targetSub.sync().subscribe("adr:chan");
+
+            Wired wired = wired(208, "epoch-adr044-standalone", "{\"policyVersion\":\"v3\",\"allowSafeSplit\":true}");
+            var runner = wired.runner();
+            try {
+                runner.prepare();
+                runner.leaseAcquired(runtime(208, 1));
+                runner.start();
+                await(() -> "hello world".equals(target.sync().get("adr:str")), runner);
+
+                // SINGLE_KEY additions: SETRANGE, LPUSHX, RPUSHX, ZPOPMIN, ZPOPMAX, XCLAIM (via XREADGROUP)
+                source.sync().setrange("adr:str", 6, "redis");
+                source.sync().lpushx("adr:list", "head");
+                source.sync().rpushx("adr:list", "tail");
+                source.sync().zpopmin("adr:zset");
+                source.sync().zpopmax("adr:zset");
+
+                String streamId = source.sync().xadd("adr:stream", Map.of("k", "v"));
+                source.sync().xgroupCreate(XReadArgs.StreamOffset.from("adr:stream", "0-0"), "grp");
+                source.sync().xreadgroup(Consumer.from("grp", "c1"), XReadArgs.StreamOffset.lastConsumed("adr:stream"));
+                source.sync().xclaim("adr:stream", Consumer.from("grp", "c2"), 0L, streamId);
+
+                // CONDITIONAL_MULTI_KEY: GEORADIUS ... STORE (+ ZRANGESTORE & GEOSEARCHSTORE on 6.2+)
+                source.sync().dispatch(RawKeyword.GEORADIUS, new IntegerOutput<>(StringCodec.UTF8),
+                        new CommandArgs<String, String>(StringCodec.UTF8).addKey("adr:geo")
+                                .add(15.0).add(37.0).add(200.0).add("km").add("ASC").add("STORE").addKey("adr:geodst"));
+                if (bothAtLeast62) {
+                    source.sync().zadd("adr:zsrc", 1.0, "a", 2.0, "b");
+                    source.sync().dispatch(RawKeyword.ZRANGESTORE, new IntegerOutput<>(StringCodec.UTF8),
+                            new CommandArgs<String, String>(StringCodec.UTF8).addKey("adr:zdst").addKey("adr:zsrc")
+                                    .add(0).add(-1));
+                    source.sync().dispatch(RawKeyword.GEOSEARCHSTORE, new IntegerOutput<>(StringCodec.UTF8),
+                            new CommandArgs<String, String>(StringCodec.UTF8).addKey("adr:gsdst").addKey("adr:geo")
+                                    .add("FROMLONLAT").add(15.0).add(37.0).add("BYRADIUS").add(200.0).add("km")
+                                    .add("ASC"));
+                }
+
+                // KEYLESS_FORWARD: PUBLISH (delivered to live subscriber on standalone target)
+                source.sync().publish("adr:chan", "hello-pubsub");
+
+                // KEYLESS_FORWARD: FUNCTION LOAD (on 7.0 -> 7.0)
+                if (bothAtLeast70) {
+                    String lib = "#!lua name=adr044lib\n"
+                            + "redis.register_function('adr044echo', function(keys, args) return args[1] end)";
+                    source.sync().dispatch(RawKeyword.FUNCTION, new ValueOutput<>(StringCodec.UTF8),
+                            new CommandArgs<String, String>(StringCodec.UTF8).add("LOAD").add(lib));
+                }
+
+                source.sync().set("adr:done", "yes");
+                await(() -> "yes".equals(target.sync().get("adr:done"))
+                        && receivedPubSub.contains("adr:chan=hello-pubsub"), runner);
+
+                assertEquals("hello redis", target.sync().get("adr:str"));
+                assertEquals(List.of("head", "mid", "tail"), target.sync().lrange("adr:list", 0, -1));
+                assertEquals(List.of("m2"), target.sync().zrange("adr:zset", 0, -1));
+                assertEquals(1, target.sync().xpending("adr:stream", "grp").getCount());
+                assertEquals(Long.valueOf(1L),
+                        target.sync().xpending("adr:stream", "grp").getConsumerMessageCount().get("c2"));
+                assertEquals(List.of("Catania", "Palermo"), target.sync().zrange("adr:geodst", 0, -1));
+                assertTrue(receivedPubSub.contains("adr:chan=hello-pubsub"),
+                        "PUBLISH must reach standalone target subscribers: " + receivedPubSub);
+                if (bothAtLeast62) {
+                    assertEquals(List.of("a", "b"), target.sync().zrange("adr:zdst", 0, -1));
+                    assertEquals(List.of("Catania", "Palermo"), target.sync().zrange("adr:gsdst", 0, -1));
+                }
+                if (bothAtLeast70) {
+                    String echoed = target.sync().dispatch(RawKeyword.FCALL, new ValueOutput<>(StringCodec.UTF8),
+                            new CommandArgs<String, String>(StringCodec.UTF8).add("adr044echo").add(0)
+                                    .add("from-target"));
+                    assertEquals("from-target", echoed);
+                }
+            } finally {
+                runner.close();
+                if (major(sourceVersion) >= 7)
+                    source.sync().dispatch(RawKeyword.FUNCTION, new StatusOutput<>(StringCodec.UTF8),
+                            new CommandArgs<String, String>(StringCodec.UTF8).add("FLUSH"));
+                if (major(targetVersion) >= 7)
+                    target.sync().dispatch(RawKeyword.FUNCTION, new StatusOutput<>(StringCodec.UTF8),
+                            new CommandArgs<String, String>(StringCodec.UTF8).add("FLUSH"));
+            }
+        } finally {
+            sourceClient.shutdown();
+            targetClient.shutdown();
+        }
+    }
+
+    /**
+     * ADR-044 §3: when the source is Redis 7.0+ and the target is older than 7.0, a replicated
+     * {@code FUNCTION LOAD} blocks before reaching the target with
+     * {@code BLOCKED_UNSUPPORTED_REDIS_VERSION}, and script source never appears in any record.
+     */
+    @Test
+    void adr044FunctionLoadBlocksWhenTargetIsBelow70() throws Exception {
+        RedisClient sourceClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6390"));
+        RedisClient targetClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6391"));
+        try (var source = sourceClient.connect(); var target = targetClient.connect()) {
+            String sourceVersion = infoField(source.sync().info("server"), "redis_version");
+            String targetVersion = infoField(target.sync().info("server"), "redis_version");
+            assumeTrue(major(sourceVersion) >= 7 && olderThan(targetVersion, 7, 0),
+                    "a 7.x source and a target before 7.0 are needed, not " + sourceVersion + " -> "
+                            + targetVersion);
+            source.sync().flushall();
+            target.sync().flushall();
+            source.sync().dispatch(RawKeyword.FUNCTION, new StatusOutput<>(StringCodec.UTF8),
+                    new CommandArgs<String, String>(StringCodec.UTF8).add("FLUSH"));
+            source.sync().set("plain", "copied");
+
+            Wired wired = wired(209, "epoch-adr044-fn-block", "{\"policyVersion\":\"v3\",\"allowSafeSplit\":true}");
+            var runner = wired.runner();
+            try {
+                runner.prepare();
+                runner.leaseAcquired(runtime(209, 1));
+                runner.start();
+                await(() -> "copied".equals(target.sync().get("plain")), runner);
+
+                String secretLib = "#!lua name=adr044secret\n"
+                        + "redis.register_function('f1', function() return 'top-secret-body' end)";
+                source.sync().dispatch(RawKeyword.FUNCTION, new ValueOutput<>(StringCodec.UTF8),
+                        new CommandArgs<String, String>(StringCodec.UTF8).add("LOAD").add(secretLib));
+                await(() -> "BLOCKED".equals(runner.phase()), runner);
+                verify(wired.reporter()).transition(eq(209L), eq(SyncContractStatus.BLOCKED), isNull(),
+                        eq("BLOCKED_UNSUPPORTED_REDIS_VERSION"), eq(runner.lastFailure()),
+                        startsWith("sync runner blocked ("));
+                assertFalse(runner.lastFailure().contains("top-secret-body"), runner.lastFailure());
+                var events = ArgumentCaptor.<String>captor();
+                verify(wired.sync(), atLeastOnce()).appendTaskEvent(eq(209L), anyString(), events.capture());
+                assertTrue(events.getAllValues().stream().noneMatch(line -> line.contains("top-secret-body")),
+                        events.getAllValues().toString());
+            } finally {
+                runner.close();
+                source.sync().dispatch(RawKeyword.FUNCTION, new StatusOutput<>(StringCodec.UTF8),
+                        new CommandArgs<String, String>(StringCodec.UTF8).add("FLUSH"));
+            }
+        } finally {
+            sourceClient.shutdown();
+            targetClient.shutdown();
+        }
+    }
+
+    /** Commands this Lettuce has no typed method for or needs raw argument layout for. */
     private enum RawKeyword implements ProtocolKeyword {
-        XSETID;
+        XSETID, GEORADIUS, GEOSEARCHSTORE, ZRANGESTORE, FUNCTION, FCALL;
 
         @Override
         public byte[] getBytes() {

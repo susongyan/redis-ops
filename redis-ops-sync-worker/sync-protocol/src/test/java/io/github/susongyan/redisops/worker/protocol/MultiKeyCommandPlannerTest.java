@@ -21,7 +21,11 @@ class MultiKeyCommandPlannerTest {
             new String[]{"PFMERGE", "{biz}:out", "{biz}:a", "{biz}:b"},
             new String[]{"ZUNIONSTORE", "{biz}:out", "2", "{biz}:a", "{biz}:b"},
             new String[]{"ZINTERSTORE", "{biz}:out", "2", "{biz}:a", "{biz}:b"},
-            new String[]{"ZDIFFSTORE", "{biz}:out", "2", "{biz}:a", "{biz}:b"});
+            new String[]{"ZDIFFSTORE", "{biz}:out", "2", "{biz}:a", "{biz}:b"},
+            new String[]{"ZRANGESTORE", "{biz}:out", "{biz}:a", "0", "-1"},
+            new String[]{"GEOSEARCHSTORE", "{biz}:out", "{biz}:a", "FROMMEMBER", "m1", "BYRADIUS", "10", "km"},
+            new String[]{"GEORADIUS", "{biz}:a", "13.3", "38.1", "100", "km", "STORE", "{biz}:out"},
+            new String[]{"GEORADIUSBYMEMBER", "{biz}:a", "m1", "100", "km", "STOREDIST", "{biz}:out"});
 
     @Test
     void everyFirstBatchCommandHasExplicitVersionAndTopologyAdmission() {

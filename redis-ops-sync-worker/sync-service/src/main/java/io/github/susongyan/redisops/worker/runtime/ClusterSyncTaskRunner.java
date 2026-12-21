@@ -79,6 +79,8 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
     private WorkerRedisConnectionProfile targetProfile;
     /** ADR-045 Class A downgrade incremental rewriter; stays NOOP on same-version and upgrade runs. */
     private TargetDialectRewriter dialectRewriter = TargetDialectRewriter.NOOP;
+    /** ADR-044 §3: whether every target master is Redis 7.0+ and can load Redis Functions. */
+    private boolean targetSupportsFunctions = true;
     private final SplitKeySettings splitSettings;
     private final io.micrometer.core.instrument.MeterRegistry meters;
 
@@ -132,10 +134,12 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             KeyFilter filter = new KeyFilter(patterns(task.includePatternsJson()),
                     patterns(task.excludePatternsJson()));
             List<SourceSpec> sources = sourceSpecs();
-            dialectRewriter = TargetEncodingResolver.resolveDialectRewriter(
+            TargetEncodingResolver.TargetDialect dialect = TargetEncodingResolver.resolveTargetDialect(
                     sourceProfile, sources.stream().map(SourceSpec::endpoint).toList(),
                     targetProfile, null,
                     endpoints, task.id());
+            dialectRewriter = dialect.rewriter();
+            targetSupportsFunctions = dialect.targetSupportsFunctions();
             long perChannelLimit = Math.max(segmentBytes, task.spoolLimitBytes() / Math.max(1, sources.size()));
             int taskConcurrency = task.fullApplyConcurrency() > 0 ? task.fullApplyConcurrency() : fullConcurrency;
             // Lanes are borrowed dynamically: each channel may run the full task budget. Skewed channels
@@ -563,7 +567,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             this.restoreQueueMaxBytes = restoreQueueMaxBytes;
             this.sourceEndpoint = spec.endpoint();
             this.planner = new CommandPlanner(filter, targetProfile.mode() == WorkerClusterMode.CLUSTER,
-                    commandPolicy(), task.sourceDb());
+                    commandPolicy(), task.sourceDb(), targetSupportsFunctions);
             this.transactionBatcher = commandPolicy().supportsTransactions() ? new SourceExecutionBatcher() : null;
             this.transactionPlanner = new SourceTransactionPlanner(filter,
                     targetProfile.mode() == WorkerClusterMode.CLUSTER,

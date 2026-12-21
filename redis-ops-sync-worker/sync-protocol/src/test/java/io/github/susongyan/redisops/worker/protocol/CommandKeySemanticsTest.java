@@ -78,4 +78,47 @@ class CommandKeySemanticsTest {
                 () -> CommandKeySemantics.describe("MSET", args("MSET", "a", "1", "b")));
         assertTrue(CommandKeySemantics.describe("CUSTOM", args("CUSTOM", "a")).isEmpty());
     }
+
+    @Test
+    void adr044RangeAndGeoStoreCommandsExtractWriteAndReadKeysStrictly() {
+        var zrange = CommandKeySemantics
+                .describe("ZRANGESTORE", args("ZRANGESTORE", "dst", "src", "0", "-1", "REV"))
+                .orElseThrow();
+        assertEquals(List.of(new CommandKeySemantics.KeyArgument(1, CommandKeySemantics.Role.WRITE),
+                new CommandKeySemantics.KeyArgument(2, CommandKeySemantics.Role.READ)), zrange.keys());
+
+        var geosearch = CommandKeySemantics.describe("GEOSEARCHSTORE",
+                args("GEOSEARCHSTORE", "dst", "src", "FROMMEMBER", "m1", "BYRADIUS", "5", "km", "ASC", "STOREDIST"))
+                .orElseThrow();
+        assertEquals(List.of(new CommandKeySemantics.KeyArgument(1, CommandKeySemantics.Role.WRITE),
+                new CommandKeySemantics.KeyArgument(2, CommandKeySemantics.Role.READ)), geosearch.keys());
+
+        var georadius = CommandKeySemantics.describe("GEORADIUS",
+                args("GEORADIUS", "src", "13.36", "38.11", "100", "km", "COUNT", "10", "ANY", "ASC", "STORE", "dst"))
+                .orElseThrow();
+        assertEquals(List.of(new CommandKeySemantics.KeyArgument(11, CommandKeySemantics.Role.WRITE),
+                new CommandKeySemantics.KeyArgument(1, CommandKeySemantics.Role.READ)), georadius.keys());
+
+        var geobymember = CommandKeySemantics.describe("GEORADIUSBYMEMBER",
+                args("GEORADIUSBYMEMBER", "src", "Palermo", "100", "km", "DESC", "STOREDIST", "dst"))
+                .orElseThrow();
+        assertEquals(List.of(new CommandKeySemantics.KeyArgument(7, CommandKeySemantics.Role.WRITE),
+                new CommandKeySemantics.KeyArgument(1, CommandKeySemantics.Role.READ)), geobymember.keys());
+
+        for (var invalid : List.of(
+                args("ZRANGESTORE", "dst", "src", "0"),
+                args("GEOSEARCHSTORE", "dst", "src", "FROMMEMBER", "m1", "BYRADIUS", "5"),
+                args("GEORADIUS", "src", "13", "38", "10", "km"),
+                args("GEORADIUS", "src", "13", "38", "10", "km", "WITHDIST", "STORE", "dst"),
+                args("GEORADIUS", "src", "13", "38", "10", "km", "STORE", "d1", "STOREDIST", "d2"),
+                args("GEORADIUS", "src", "13", "38", "10", "km", "COUNT", "0", "STORE", "dst"),
+                args("GEORADIUS", "src", "13", "38", "10", "km", "COUNT", "secret", "STORE", "dst"),
+                args("GEORADIUS", "src", "13", "38", "10", "km", "UNKNOWN", "STORE", "dst"),
+                args("GEORADIUSBYMEMBER", "src", "m", "10", "km", "STORE"))) {
+            String name = new String(invalid.get(0), StandardCharsets.US_ASCII);
+            var error = assertThrows(IllegalArgumentException.class,
+                    () -> CommandKeySemantics.describe(name, invalid), name);
+            assertEquals("INVALID_COMMAND_KEY_ARGUMENTS", error.getMessage());
+        }
+    }
 }

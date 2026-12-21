@@ -8,20 +8,24 @@ import java.util.Set;
 
 public final class SyncCommandCapabilities {
     private static final Set<String> SINGLE_KEY = Set.of("SET", "SETEX", "PSETEX", "SETNX", "APPEND", "GETSET",
-            "INCR", "DECR", "INCRBY", "DECRBY", "INCRBYFLOAT", "HSET", "HMSET", "HSETNX", "HDEL",
-            "HINCRBY", "HINCRBYFLOAT", "LPUSH", "RPUSH", "LPOP", "RPOP", "LSET", "LTRIM", "LREM",
-            "LINSERT", "SADD", "SREM", "ZADD", "ZREM", "ZINCRBY", "ZREMRANGEBYRANK", "ZREMRANGEBYSCORE",
-            "ZREMRANGEBYLEX", "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "PERSIST", "SETBIT", "BITFIELD",
-            "PFADD", "XADD", "XACK", "XDEL", "XTRIM", "XSETID", "XGROUP", "RESTORE");
+            "SETRANGE", "INCR", "DECR", "INCRBY", "DECRBY", "INCRBYFLOAT", "HSET", "HMSET", "HSETNX", "HDEL",
+            "HINCRBY", "HINCRBYFLOAT", "HPEXPIREAT", "HPERSIST", "HSETEX", "LPUSH", "RPUSH", "LPUSHX", "RPUSHX",
+            "LPOP", "RPOP", "LSET", "LTRIM", "LREM", "LINSERT", "SADD", "SREM", "ZADD", "ZREM", "ZINCRBY",
+            "ZPOPMIN", "ZPOPMAX", "ZREMRANGEBYRANK", "ZREMRANGEBYSCORE", "ZREMRANGEBYLEX", "EXPIRE", "PEXPIRE",
+            "EXPIREAT", "PEXPIREAT", "PERSIST", "SETBIT", "BITFIELD", "PFADD", "XADD", "XACK", "XDEL", "XTRIM",
+            "XSETID", "XGROUP", "XCLAIM", "XDELEX", "XACKDEL", "RESTORE");
     private static final Set<String> SAFE_SPLIT = Set.of("MSET", "DEL", "UNLINK");
     private static final Set<String> HARD_BLOCKED = Set.of("MSETNX", "RENAME", "RENAMENX", "BITOP",
-            "SUNIONSTORE", "SINTERSTORE", "SDIFFSTORE", "ZUNIONSTORE", "ZINTERSTORE", "ZDIFFSTORE", "SMOVE",
-            "LMOVE", "RPOPLPUSH", "BRPOPLPUSH", "COPY", "SORT", "EVAL", "EVALSHA", "FCALL", "FCALL_RO",
-            "MULTI", "EXEC", "DISCARD");
-    private static final Set<String> DESTRUCTIVE = Set.of("FLUSHDB", "FLUSHALL");
+            "SUNIONSTORE", "SINTERSTORE", "SDIFFSTORE", "ZUNIONSTORE", "ZINTERSTORE", "ZDIFFSTORE", "ZRANGESTORE",
+            "GEOSEARCHSTORE", "GEORADIUS", "GEORADIUSBYMEMBER", "SMOVE", "LMOVE", "RPOPLPUSH", "BRPOPLPUSH", "COPY",
+            "SORT", "EVAL", "EVALSHA", "FCALL", "FCALL_RO", "MULTI", "EXEC", "DISCARD", "MOVE", "SWAPDB", "PFDEBUG",
+            "RESTORE-ASKING", "MIGRATE", "MSETEX", "TRIMSLOTS", "FUNCTION DELETE", "FUNCTION FLUSH",
+            "FUNCTION RESTORE");
+    private static final Set<String> DESTRUCTIVE = Set.of("FLUSHDB", "FLUSHALL", "SFLUSH");
     private static final Set<String> CONDITIONAL_MULTI_KEY = Set.of("MSETNX", "RENAME", "RENAMENX", "BITOP",
-            "SUNIONSTORE", "SINTERSTORE", "SDIFFSTORE", "ZUNIONSTORE", "ZINTERSTORE", "ZDIFFSTORE", "SMOVE",
-            "LMOVE", "RPOPLPUSH", "COPY", "PFMERGE");
+            "SUNIONSTORE", "SINTERSTORE", "SDIFFSTORE", "ZUNIONSTORE", "ZINTERSTORE", "ZDIFFSTORE", "ZRANGESTORE",
+            "GEOSEARCHSTORE", "GEORADIUS", "GEORADIUSBYMEMBER", "SMOVE", "LMOVE", "RPOPLPUSH", "COPY", "PFMERGE");
+    private static final Set<String> KEYLESS_FORWARD = Set.of("PUBLISH", "FUNCTION LOAD");
     private static final Set<String> SKIPPED = Set.of("SELECT", "PING", "REPLCONF");
 
     private SyncCommandCapabilities() {
@@ -42,6 +46,10 @@ public final class SyncCommandCapabilities {
         return CONDITIONAL_MULTI_KEY.contains(command);
     }
 
+    public static boolean keylessForward(String command) {
+        return KEYLESS_FORWARD.contains(command);
+    }
+
     public static boolean destructive(String command) {
         return DESTRUCTIVE.contains(command);
     }
@@ -56,6 +64,20 @@ public final class SyncCommandCapabilities {
             return new SyncCommandCapability(command, blocked ? "POLICY_BLOCKED" : "CONDITIONAL",
                     "仅复制流完整事务；整组同范围、Cluster 同 Slot；最多 10000 条 / 16 MiB", true, blocked);
         }
+        if ("PUBLISH".equals(command)) {
+            if (policy.additionallyBlocks("PUBLISH"))
+                return new SyncCommandCapability(command, "POLICY_BLOCKED", "任务策略显式屏蔽", true, true);
+            if (clusterTarget)
+                return new SyncCommandCapability(command, "IGNORED", "无键命令，仅单机目标原样转发；Cluster 目标跳过", true, false);
+            return new SyncCommandCapability(command, "CONDITIONAL",
+                    "无键命令，仅单机目标原样转发；不经 Key 过滤，受任务策略屏蔽控制", true, false);
+        }
+        if ("FUNCTION LOAD".equals(command)) {
+            if (policy.additionallyBlocks("FUNCTION"))
+                return new SyncCommandCapability(command, "POLICY_BLOCKED", "任务策略显式屏蔽（屏蔽 FUNCTION）", true, true);
+            return new SyncCommandCapability(command, "CONDITIONAL",
+                    "无键命令，要求目标 Redis 7.0+；按 FUNCTION LOAD REPLACE 转发，Cluster 广播至全部主节点", true, false);
+        }
         if (policy.supportsMultiKey() && conditionalMultiKey(command)) {
             if (policy.additionallyBlocks(command))
                 return new SyncCommandCapability(command, "POLICY_BLOCKED", "任务策略显式屏蔽", true, true);
@@ -64,6 +86,8 @@ public final class SyncCommandCapabilities {
                             + "；读写范围完整；Cluster 必须同 Slot；COPY 不跨 DB；不拆分",
                     false, false);
         }
+        if ("FCALL".equals(command))
+            return new SyncCommandCapability(command, "HARD_BLOCKED", "仅传播函数内写入效果，按内部命令校验；若原样出现仍阻塞", false, true);
         if (hardBlocked(command))
             return new SyncCommandCapability(command, "HARD_BLOCKED", "无法保证等价转换或原子性", false, true);
         if (destructive(command))
@@ -88,6 +112,7 @@ public final class SyncCommandCapabilities {
         known.addAll(SAFE_SPLIT);
         known.addAll(HARD_BLOCKED);
         known.addAll(CONDITIONAL_MULTI_KEY);
+        known.addAll(KEYLESS_FORWARD);
         known.addAll(DESTRUCTIVE);
         known.addAll(SKIPPED);
         known.addAll(policy.additionalBlockedCommands());

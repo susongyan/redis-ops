@@ -760,6 +760,80 @@ public class SyncPrecheckExecutor {
                 + ", unknownCommands=BLOCK";
     }
 
+    /**
+     * ADR-044 §5: commands always evaluated in {@code SOURCE_COMMAND_HISTORY} even when older
+     * Redis releases (5.0 / 6.x) omit {@code write}/{@code may_replicate} flags for them, plus
+     * transaction delimiters.
+     */
+    private static final Set<String> ALWAYS_EVALUATED_HISTORY_COMMANDS = Set.of(
+            "PUBLISH", "EVAL", "EVALSHA", "FCALL", "MULTI", "EXEC", "DISCARD");
+
+    /**
+     * ADR-044 §5: static fallback covering all standard Redis 5.0-8.4 commands that carry
+     * {@code write} or {@code may_replicate} without {@code readonly}, used only when live
+     * {@code COMMAND} is unavailable (ACL / renamed command).
+     */
+    static final Set<String> STATIC_REPLICATING_COMMANDS = Set.of(
+            "APPEND", "BITFIELD", "BITOP", "BLMOVE", "BLMPOP", "BLPOP", "BRPOP", "BRPOPLPUSH",
+            "BZMPOP", "BZPOPMAX", "BZPOPMIN", "COPY", "DECR", "DECRBY", "DEL", "DELEX", "EVAL",
+            "EVALSHA", "EXPIRE", "EXPIREAT", "FCALL", "FLUSHALL", "FLUSHDB", "FUNCTION DELETE",
+            "FUNCTION FLUSH", "FUNCTION LOAD", "FUNCTION RESTORE", "GEOADD", "GEORADIUS",
+            "GEORADIUSBYMEMBER", "GEOSEARCHSTORE", "GETDEL", "GETEX", "GETSET", "HDEL", "HEXPIRE",
+            "HEXPIREAT", "HGETDEL", "HGETEX", "HINCRBY", "HINCRBYFLOAT", "HMSET", "HPERSIST",
+            "HPEXPIRE", "HPEXPIREAT", "HSET", "HSETEX", "HSETNX", "INCR", "INCRBY", "INCRBYFLOAT",
+            "LINSERT", "LMOVE", "LMPOP", "LPOP", "LPUSH", "LPUSHX", "LREM", "LSET", "LTRIM",
+            "MIGRATE", "MOVE", "MSET", "MSETEX", "MSETNX", "PERSIST", "PEXPIRE", "PEXPIREAT",
+            "PFADD", "PFDEBUG", "PFMERGE", "PSETEX", "PUBLISH", "RENAME", "RENAMENX", "RESTORE",
+            "RESTORE-ASKING", "RPOP", "RPOPLPUSH", "RPUSH", "RPUSHX", "SADD", "SDIFFSTORE", "SET",
+            "SETBIT", "SETEX", "SETNX", "SETRANGE", "SFLUSH", "SINTERSTORE", "SMOVE", "SORT",
+            "SPOP", "SPUBLISH", "SREM", "SUNIONSTORE", "SWAPDB", "TRIMSLOTS", "UNLINK", "XACK",
+            "XACKDEL", "XADD", "XAUTOCLAIM", "XCLAIM", "XDEL", "XDELEX", "XGROUP", "XGROUP CREATE",
+            "XGROUP CREATECONSUMER", "XGROUP DELCONSUMER", "XGROUP DESTROY", "XGROUP SETID",
+            "XREADGROUP", "XSETID", "XTRIM", "ZADD", "ZDIFFSTORE", "ZINCRBY", "ZINTERSTORE",
+            "ZMPOP", "ZPOPMAX", "ZPOPMIN", "ZRANGESTORE", "ZREM", "ZREMRANGEBYLEX",
+            "ZREMRANGEBYRANK", "ZREMRANGEBYSCORE", "ZUNIONSTORE");
+
+    /**
+     * ADR-044 §5: maps application-side command names recorded in {@code INFO commandstats} to
+     * the propagated command name the replication stream actually carries before classifying.
+     */
+    private static final Map<String, String> PROPAGATED_COMMAND_NAME = Map.ofEntries(
+            Map.entry("BLPOP", "LPOP"),
+            Map.entry("BRPOP", "RPOP"),
+            Map.entry("BZPOPMIN", "ZPOPMIN"),
+            Map.entry("BZPOPMAX", "ZPOPMAX"),
+            Map.entry("ZMPOP", "ZPOPMIN"),
+            Map.entry("BZMPOP", "ZPOPMIN"),
+            Map.entry("LMPOP", "LPOP"),
+            Map.entry("BLMPOP", "LPOP"),
+            Map.entry("BLMOVE", "LMOVE"),
+            Map.entry("BRPOPLPUSH", "RPOPLPUSH"),
+            Map.entry("GEOADD", "ZADD"),
+            Map.entry("GETSET", "SET"),
+            Map.entry("SETEX", "SET"),
+            Map.entry("PSETEX", "SET"),
+            Map.entry("INCRBYFLOAT", "SET"),
+            Map.entry("GETDEL", "DEL"),
+            Map.entry("DELEX", "DEL"),
+            Map.entry("MIGRATE", "DEL"),
+            Map.entry("GETEX", "PEXPIREAT"),
+            Map.entry("HINCRBYFLOAT", "HSET"),
+            Map.entry("SPOP", "SREM"),
+            Map.entry("HGETDEL", "HDEL"),
+            Map.entry("HEXPIRE", "HPEXPIREAT"),
+            Map.entry("HEXPIREAT", "HPEXPIREAT"),
+            Map.entry("HPEXPIRE", "HPEXPIREAT"),
+            Map.entry("HGETEX", "HPEXPIREAT"),
+            Map.entry("XREADGROUP", "XCLAIM"),
+            Map.entry("XAUTOCLAIM", "XCLAIM"),
+            Map.entry("XGROUP CREATE", "XGROUP"),
+            Map.entry("XGROUP SETID", "XGROUP"),
+            Map.entry("XGROUP DESTROY", "XGROUP"),
+            Map.entry("XGROUP CREATECONSUMER", "XGROUP"),
+            Map.entry("XGROUP DELCONSUMER", "XGROUP"));
+
+    private static final String COMMAND_METADATA_FALLBACK_NOTE = "（源端 COMMAND 不可用，已退回内置 Redis 5.0-8.4 写/复制命令静态清单，未覆盖第三方模块写命令）";
+
     void commandHistoryRisk(List<Map<String, Object>> checks, WorkerSyncTask task,
             SourceCommands source) {
         try {
@@ -767,13 +841,21 @@ public class SyncPrecheckExecutor {
                 throw source.failure();
             WorkerClusterView targetCluster = clusters.get(task.targetClusterId());
             SyncCommandPolicy policy = commandPolicy(task);
+            boolean clusterTarget = targetCluster.mode() == WorkerClusterMode.CLUSTER;
+            Set<String> evaluated = new HashSet<>(source.replicatingCommands());
+            if (source.commandMetadataFallback())
+                evaluated.addAll(STATIC_REPLICATING_COMMANDS);
+            evaluated.addAll(ALWAYS_EVALUATED_HISTORY_COMMANDS);
             List<Map<String, Object>> risks = source.calls().entrySet().stream()
+                    .filter(entry -> evaluated.contains(entry.getKey()))
                     .map(entry -> Map.entry(entry,
-                            SyncCommandCapabilities.classify(entry.getKey().split(" ", 2)[0],
-                                    targetCluster.mode() == WorkerClusterMode.CLUSTER, policy)))
+                            SyncCommandCapabilities.classify(
+                                    PROPAGATED_COMMAND_NAME.getOrDefault(entry.getKey(), entry.getKey()),
+                                    clusterTarget, policy)))
                     .filter(entry -> entry.getValue().currentlyBlocked())
                     .sorted(Comparator.<Map.Entry<Map.Entry<String, Long>, SyncCommandCapability>>comparingLong(
-                            entry -> entry.getKey().getValue()).reversed())
+                            entry -> entry.getKey().getValue()).reversed()
+                            .thenComparing(entry -> entry.getKey().getKey()))
                     .limit(50)
                     .map(entry -> Map.<String, Object>of(
                             "command", entry.getKey().getKey(),
@@ -781,12 +863,13 @@ public class SyncPrecheckExecutor {
                             "category", entry.getValue().category(),
                             "reason", entry.getValue().reason()))
                     .toList();
+            String fallbackNote = source.commandMetadataFallback() ? COMMAND_METADATA_FALLBACK_NOTE : "";
             if (risks.isEmpty()) {
                 checks.add(Map.of("name", "SOURCE_COMMAND_HISTORY", "status", "PASSED",
-                        "message", "INFO commandstats 中未发现已知的阻塞命令"));
+                        "message", "INFO commandstats 中未发现已知的阻塞命令" + fallbackNote));
             } else {
                 checks.add(Map.of("name", "SOURCE_COMMAND_HISTORY", "status", "WARNING",
-                        "message", "源端历史统计中存在可能阻塞同步的命令；历史调用不代表同步期间一定发生",
+                        "message", "源端历史统计中存在可能阻塞同步的命令；历史调用不代表同步期间一定发生" + fallbackNote,
                         "risks", risks));
             }
         } catch (Exception error) {
@@ -837,21 +920,28 @@ public class SyncPrecheckExecutor {
                 .toList();
     }
 
-    /** The source's {@code INFO commandstats} summed per command name, or the failure of the read. */
-    record SourceCommands(Map<String, Long> calls, Exception failure) {
+    /**
+     * The source's {@code INFO commandstats} summed per command name together with the live
+     * {@code COMMAND} write/replicating command set (or static fallback indicator), or the failure
+     * of the {@code INFO commandstats} read.
+     */
+    record SourceCommands(Map<String, Long> calls, Set<String> replicatingCommands,
+            boolean commandMetadataFallback, Exception failure) {
     }
 
     SourceCommands sourceCommands(WorkerSyncTask task) {
         try {
-            return new SourceCommands(sourceCommandStats(task, clusters.get(task.sourceClusterId()).mode()), null);
+            return readSourceCommands(task, clusters.get(task.sourceClusterId()).mode());
         } catch (Exception error) {
-            return new SourceCommands(Map.of(), error);
+            return new SourceCommands(Map.of(), Set.of(), false, error);
         }
     }
 
     /** Package-private so tests can stand in for the round trip. */
-    Map<String, Long> sourceCommandStats(WorkerSyncTask task, WorkerClusterMode mode) throws Exception {
+    SourceCommands readSourceCommands(WorkerSyncTask task, WorkerClusterMode mode) throws Exception {
         Map<String, Long> aggregated = new LinkedHashMap<>();
+        Set<String> replicating = new LinkedHashSet<>();
+        boolean fallback = false;
         try (WorkerRedisConnectionProfile profile = profiles.get(task.sourceClusterId())) {
             if (mode == WorkerClusterMode.CLUSTER) {
                 Set<RedisEndpoint> masters = new LinkedHashSet<>();
@@ -861,6 +951,11 @@ public class SyncPrecheckExecutor {
                     try (TargetCommandSession source = TargetCommandSession.clusterSlot(profile, master, task.id(),
                             java.time.Duration.ofSeconds(10), socketTimeout, "precheck-source", 0)) {
                         source.commandStats().forEach((command, calls) -> aggregated.merge(command, calls, Long::sum));
+                        try {
+                            replicating.addAll(source.replicatingCommands());
+                        } catch (Exception unavailable) {
+                            fallback = true;
+                        }
                     }
                 }
             } else {
@@ -868,10 +963,17 @@ public class SyncPrecheckExecutor {
                         endpoints.resolvePrimary(profile), task.sourceDb(), task.id(),
                         java.time.Duration.ofSeconds(10), socketTimeout)) {
                     aggregated.putAll(source.commandStats());
+                    try {
+                        replicating.addAll(source.replicatingCommands());
+                    } catch (Exception unavailable) {
+                        fallback = true;
+                    }
                 }
             }
         }
-        return aggregated;
+        if (fallback)
+            replicating.addAll(STATIC_REPLICATING_COMMANDS);
+        return new SourceCommands(Map.copyOf(aggregated), Set.copyOf(replicating), fallback, null);
     }
 
     private SyncCommandPolicy commandPolicy(WorkerSyncTask task) throws Exception {

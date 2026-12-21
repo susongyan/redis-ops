@@ -8,6 +8,7 @@ import io.github.susongyan.redisops.worker.domain.WorkerSyncTask;
 import io.github.susongyan.redisops.worker.persistence.WorkerSyncExecutionPort;
 import io.github.susongyan.redisops.worker.protocol.RedisSlot;
 import io.github.susongyan.redisops.worker.runtime.RedisDataEndpointResolver.ClusterMaster;
+import io.lettuce.core.Consumer;
 import io.lettuce.core.LMoveArgs;
 import io.lettuce.core.Range;
 import io.lettuce.core.RedisClient;
@@ -15,8 +16,15 @@ import io.lettuce.core.RedisURI;
 import io.lettuce.core.RestoreArgs;
 import io.lettuce.core.SetArgs;
 import io.lettuce.core.XAddArgs;
+import io.lettuce.core.XReadArgs;
 import io.lettuce.core.cluster.RedisClusterClient;
 import io.lettuce.core.api.StatefulRedisConnection;
+import io.lettuce.core.codec.StringCodec;
+import io.lettuce.core.output.IntegerOutput;
+import io.lettuce.core.output.StatusOutput;
+import io.lettuce.core.output.ValueOutput;
+import io.lettuce.core.protocol.CommandArgs;
+import io.lettuce.core.protocol.ProtocolKeyword;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.io.TempDir;
@@ -1070,6 +1078,132 @@ class ClusterSyncTaskRunnerIntegrationTest {
         String value = node.sync().get(key);
         assertNotNull(value, "channel cursor missing on the anchor node");
         return TargetCheckpoint.decode(value.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+    }
+
+    /**
+     * ADR-044 on Redis Cluster: newly supported SINGLE_KEY and same-slot CONDITIONAL_MULTI_KEY
+     * commands replicate end-to-end, and when both clusters are Redis 7.0+, a {@code FUNCTION LOAD}
+     * on one source master is broadcast via {@code ALL_MASTERS_SLOT} to every target master.
+     */
+    @Test
+    void adr044CommandsAndFunctionLoadBroadcastReplicateOnCluster() throws Exception {
+        flushMasters(SOURCE_PORTS);
+        flushMasters(TARGET_PORTS);
+        boolean sourceAtLeast70 = major(nodeVersion(SOURCE_PORTS.get(0))) >= 7;
+        boolean targetAtLeast70 = major(nodeVersion(TARGET_PORTS.get(0))) >= 7;
+        if (sourceAtLeast70)
+            flushFunctions(SOURCE_PORTS);
+        if (targetAtLeast70)
+            flushFunctions(TARGET_PORTS);
+        RedisClusterClient sourceClient = clusterClient(SOURCE_PORTS);
+        RedisClusterClient targetClient = clusterClient(TARGET_PORTS);
+        try (var source = sourceClient.connect(); var target = targetClient.connect()) {
+            var sourceCommands = source.sync();
+            var targetCommands = target.sync();
+            sourceCommands.set("{adr}:str", "hello world");
+            sourceCommands.lpush("{adr}:list", "mid");
+            sourceCommands.zadd("{adr}:zset", 1.0, "m1", 2.0, "m2", 3.0, "m3");
+            sourceCommands.geoadd("{adr}:geo", 13.361389, 38.115556, "Palermo", 15.087269, 37.502669, "Catania");
+
+            WorkerSyncTask task = task(202, 1, 2, "epoch-cluster-adr044",
+                    "{\"policyVersion\":\"v3\",\"allowSafeSplit\":true}", "[\"*\"]", 0);
+            ClusterSyncTaskRunner runner = runner(task, false, clusterProfiles(), keyRing());
+            try {
+                runner.prepare();
+                runner.leaseAcquired(runtime(task.id(), 1));
+                runner.start();
+                await(() -> "hello world".equals(targetCommands.get("{adr}:str")), runner);
+
+                sourceCommands.setrange("{adr}:str", 6, "redis");
+                sourceCommands.lpushx("{adr}:list", "head");
+                sourceCommands.rpushx("{adr}:list", "tail");
+                sourceCommands.zpopmin("{adr}:zset");
+                sourceCommands.zpopmax("{adr}:zset");
+                String streamId = sourceCommands.xadd("{adr}:stream", Map.of("k", "v"));
+                sourceCommands.xgroupCreate(XReadArgs.StreamOffset.from("{adr}:stream", "0-0"), "grp");
+                sourceCommands.xreadgroup(Consumer.from("grp", "c1"),
+                        XReadArgs.StreamOffset.lastConsumed("{adr}:stream"));
+                sourceCommands.xclaim("{adr}:stream", Consumer.from("grp", "c2"), 0L, streamId);
+                sourceCommands.dispatch(ClusterRawKeyword.GEORADIUS, new IntegerOutput<>(StringCodec.UTF8),
+                        new CommandArgs<String, String>(StringCodec.UTF8).addKey("{adr}:geo")
+                                .add(15.0).add(37.0).add(200.0).add("km").add("ASC").add("STORE")
+                                .addKey("{adr}:geodst"));
+
+                if (sourceAtLeast70 && targetAtLeast70) {
+                    String lib = "#!lua name=adr044cluster\n"
+                            + "redis.register_function('adr044ping', function(keys, args) return args[1] end)";
+                    RedisClient singleMaster = RedisClient.create("redis://127.0.0.1:" + SOURCE_PORTS.get(0));
+                    try (var conn = singleMaster.connect()) {
+                        conn.sync().dispatch(ClusterRawKeyword.FUNCTION, new ValueOutput<>(StringCodec.UTF8),
+                                new CommandArgs<String, String>(StringCodec.UTF8).add("LOAD").add(lib));
+                    } finally {
+                        singleMaster.shutdown();
+                    }
+                }
+
+                sourceCommands.set("{adr}:done", "yes");
+                await(() -> "yes".equals(targetCommands.get("{adr}:done")) && "CAUGHT_UP".equals(runner.phase()),
+                        runner);
+
+                assertEquals("hello redis", targetCommands.get("{adr}:str"));
+                assertEquals(List.of("head", "mid", "tail"), targetCommands.lrange("{adr}:list", 0, -1));
+                assertEquals(List.of("m2"), targetCommands.zrange("{adr}:zset", 0, -1));
+                assertEquals(Long.valueOf(1L),
+                        targetCommands.xpending("{adr}:stream", "grp").getConsumerMessageCount().get("c2"));
+                assertEquals(List.of("Catania", "Palermo"), targetCommands.zrange("{adr}:geodst", 0, -1));
+
+                if (sourceAtLeast70 && targetAtLeast70) {
+                    await(() -> {
+                        for (int targetPort : TARGET_PORTS) {
+                            RedisClient masterClient = RedisClient.create("redis://127.0.0.1:" + targetPort);
+                            try (var conn = masterClient.connect()) {
+                                String reply = conn.sync().dispatch(ClusterRawKeyword.FCALL,
+                                        new ValueOutput<>(StringCodec.UTF8),
+                                        new CommandArgs<String, String>(StringCodec.UTF8).add("adr044ping").add(0)
+                                                .add("port-" + targetPort));
+                                if (!("port-" + targetPort).equals(reply))
+                                    return false;
+                            } catch (RuntimeException notYetLoaded) {
+                                return false;
+                            } finally {
+                                masterClient.shutdown();
+                            }
+                        }
+                        return true;
+                    }, runner);
+                }
+            } finally {
+                runner.close();
+                if (sourceAtLeast70)
+                    flushFunctions(SOURCE_PORTS);
+                if (targetAtLeast70)
+                    flushFunctions(TARGET_PORTS);
+            }
+        } finally {
+            sourceClient.shutdown();
+            targetClient.shutdown();
+        }
+    }
+
+    private static void flushFunctions(List<Integer> ports) {
+        for (int port : ports) {
+            RedisClient client = RedisClient.create("redis://127.0.0.1:" + port);
+            try (var connection = client.connect()) {
+                connection.sync().dispatch(ClusterRawKeyword.FUNCTION, new StatusOutput<>(StringCodec.UTF8),
+                        new CommandArgs<String, String>(StringCodec.UTF8).add("FLUSH"));
+            } finally {
+                client.shutdown();
+            }
+        }
+    }
+
+    private enum ClusterRawKeyword implements ProtocolKeyword {
+        GEORADIUS, FUNCTION, FCALL;
+
+        @Override
+        public byte[] getBytes() {
+            return name().getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+        }
     }
 
     private static String nodeVersion(int port) {

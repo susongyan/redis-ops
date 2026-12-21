@@ -179,13 +179,15 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                         "this runner currently supports Standalone and Sentinel data nodes");
             sourceEndpoint = endpoints.resolvePrimary(sourceProfile);
             targetEndpoint = endpoints.resolvePrimary(targetProfile);
-            dialectRewriter = TargetEncodingResolver.resolveDialectRewriter(
+            TargetEncodingResolver.TargetDialect dialect = TargetEncodingResolver.resolveTargetDialect(
                     sourceProfile, List.of(sourceEndpoint),
                     targetProfile, List.of(targetEndpoint),
                     endpoints, originalTask.id());
+            dialectRewriter = dialect.rewriter();
             filter = new KeyFilter(patterns(originalTask.includePatternsJson()),
                     patterns(originalTask.excludePatternsJson()));
-            planner = new CommandPlanner(filter, false, commandPolicy(), originalTask.sourceDb());
+            planner = new CommandPlanner(filter, false, commandPolicy(), originalTask.sourceDb(),
+                    dialect.targetSupportsFunctions());
             if (commandPolicy().supportsTransactions()) {
                 transactionBatcher = new SourceExecutionBatcher();
                 transactionPlanner = new SourceTransactionPlanner(filter, false, commandPolicy(),

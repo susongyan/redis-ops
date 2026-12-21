@@ -56,10 +56,10 @@ class SyncPrecheckDowngradeRiskTest {
                 new SplitKeySettingsConfig(0, 0, 128, 4 * 1024 * 1024L, 0, 0, "FAIL", 5000), data, 1024, 300000,
                 true) {
             @Override
-            Map<String, Long> sourceCommandStats(WorkerSyncTask task, WorkerClusterMode mode) throws Exception {
+            SourceCommands readSourceCommands(WorkerSyncTask task, WorkerClusterMode mode) throws Exception {
                 if (failure != null)
                     throw failure;
-                return history;
+                return new SourceCommands(Map.copyOf(history), STATIC_REPLICATING_COMMANDS, false, null);
             }
 
             @Override

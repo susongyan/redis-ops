@@ -16,8 +16,22 @@ class TargetCommandRejectedExceptionTest {
         assertEquals("a", key("MSET", "a", "1", "b", "2"));
         assertEquals("dest", key("BITOP", "XOR", "dest", "a", "b"));
         assertEquals("a", key("RENAME", "a", "b"));
+        assertEquals("dst", key("ZRANGESTORE", "dst", "src", "0", "-1"));
+        assertEquals("dst", key("GEORADIUS", "src", "13.3", "38.1", "10", "km", "STORE", "dst"));
+        assertEquals("news", key("PUBLISH", "news", "secret-message"));
+        assertEquals("", key("FUNCTION", "LOAD", "REPLACE", "#!lua name=secret\nreturn 1"));
         assertEquals("", key("INCR"));
         assertEquals("k", key("SET", "k", "v"));
+        var fnErr = TargetCommandRejectedException.execTime(0,
+                command("FUNCTION", "LOAD", "REPLACE", "#!lua name=secret\nreturn 1"),
+                new RespValue.Error("ERR Error compiling function"));
+        assertFalse(fnErr.eventLine().contains("secret"), fnErr.eventLine());
+        assertFalse(fnErr.getMessage().contains("secret"), fnErr.getMessage());
+        var pubErr = TargetCommandRejectedException.execTime(0,
+                command("PUBLISH", "news", "secret-body"),
+                new RespValue.Error("ERR failed"));
+        assertFalse(pubErr.eventLine().contains("secret-body"), pubErr.eventLine());
+        assertFalse(pubErr.getMessage().contains("secret-body"), pubErr.getMessage());
     }
 
     @Test
@@ -57,7 +71,7 @@ class TargetCommandRejectedExceptionTest {
         // the record names: the node, or how much of the batch took effect.
         String versions = "；参数版本：" + TargetCommandRejectedException.parameterVersions("SET", "ERR");
         assertEquals("；参数版本：KEEPTTL 6.0 起（INCRBYFLOAT 传播成 SET k <新值> KEEPTTL）；PXAT / EXAT 6.2 起"
-                + "（纯 5 参形式已自动改写，其余组合仍原样转发）", versions);
+                + "（纯 5 参形式已自动改写，其余组合仍原样转发）；IFEQ / IFNE / IFDEQ / IFDNE 8.4 起", versions);
         assertEquals("SET", pxat.command());
         assertEquals("target rejected SET at index 0 (ERR, after other commands took effect)" + versions,
                 pxat.getMessage());
@@ -87,8 +101,9 @@ class TargetCommandRejectedExceptionTest {
     @Test
     void anErrNamesTheVersionsOfTheArgumentsOnlyWhereAFormHasSome() {
         // Every form the table of ADR-042 §2 lists, under the name the target saw.
-        for (String command : List.of("SET", "ZADD", "LPOP", "RPOP", "LMOVE", "COPY", "XADD", "XTRIM",
-                "PEXPIREAT", "RESTORE", "XGROUP", "XSETID"))
+        for (String command : List.of("SET", "ZADD", "LPOP", "RPOP", "LMOVE", "COPY", "ZRANGESTORE", "GEOSEARCHSTORE",
+                "XADD", "XTRIM", "PEXPIREAT", "RESTORE", "XGROUP", "XSETID", "FUNCTION", "HPEXPIREAT", "HPERSIST",
+                "HSETEX", "XDELEX", "XACKDEL"))
             assertFalse(TargetCommandRejectedException.parameterVersions(command, "ERR").isEmpty(), command);
         // 7.0 keeps the condition when it propagates an EXPIRE as PEXPIREAT; a target below 7.0
         // refuses it for the argument count, an ERR, and the record names the option's release.

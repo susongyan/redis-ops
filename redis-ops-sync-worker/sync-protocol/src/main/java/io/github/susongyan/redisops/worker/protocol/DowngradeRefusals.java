@@ -59,6 +59,8 @@ public final class DowngradeRefusals {
             new Row(new String[]{"LMOVE", "BLMOVE"}, v(6, 2), v(6, 2),
                     "仅 RIGHT LEFT 自动改写成 RPOPLPUSH；其余三种方向仍原样传播（LMOVE 6.2 起）"),
             new Row(new String[]{"COPY"}, v(6, 2), v(6, 2), "COPY 原样传播（6.2 起）"),
+            new Row(new String[]{"ZRANGESTORE"}, v(6, 2), v(6, 2), "ZRANGESTORE 原样传播（6.2 起）"),
+            new Row(new String[]{"GEOSEARCHSTORE"}, v(6, 2), v(6, 2), "GEOSEARCHSTORE 原样传播（6.2 起）"),
             new Row(new String[]{"XADD", "XTRIM"}, v(6, 2), v(6, 2), "带 MINID / LIMIT 的原样传播（6.2 起）"),
             new Row(new String[]{"EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT"}, v(7, 0), v(7, 0),
                     "带 NX / XX / GT / LT 的传播成 PEXPIREAT k <毫秒> <条件>（条件 7.0 起）"),
@@ -68,7 +70,16 @@ public final class DowngradeRefusals {
             new Row(new String[]{"XGROUP", "XGROUP CREATE", "XGROUP SETID", "XREADGROUP", "XCLAIM"}, v(7, 0), v(7, 0),
                     "CREATE / SETID 带 ENTRIESREAD 的原样传播（7.0 起；带 NOACK 的 XREADGROUP 读到新条目、带 LASTID "
                             + "的 XCLAIM 没认领到条目时源端自己传播，或应用直接写），目标端回 unknown subcommand"),
-            new Row(new String[]{"XSETID"}, v(7, 0), v(7, 0), "带 ENTRIESADDED / MAXDELETEDID 的原样传播（7.0 起），参数个数错误"));
+            new Row(new String[]{"XSETID"}, v(7, 0), v(7, 0), "带 ENTRIESADDED / MAXDELETEDID 的原样传播（7.0 起），参数个数错误"),
+            new Row(new String[]{"FUNCTION LOAD"}, v(7, 0), v(7, 0),
+                    "FUNCTION LOAD 原样传播（7.0 起），目标端不支持 Redis Functions"),
+            new Row(new String[]{"HPEXPIREAT", "HEXPIRE", "HEXPIREAT", "HPEXPIRE", "HGETEX"}, v(7, 4), v(7, 4),
+                    "Hash 字段过期传播成 HPEXPIREAT（7.4 起）"),
+            new Row(new String[]{"HPERSIST"}, v(7, 4), v(7, 4), "Hash 字段去过期 HPERSIST 原样传播（7.4 起）"),
+            new Row(new String[]{"HSETEX"}, v(8, 0), v(8, 0), "HSETEX 原样传播（8.0 起）"),
+            new Row(new String[]{"XDELEX", "XACKDEL"}, v(8, 2), v(8, 2), "Stream 删除/确认并删除命令原样传播（8.2 起）"),
+            new Row(new String[]{"XADD", "XTRIM"}, v(8, 2), v(8, 2), "带 KEEPREF / DELREF / ACKED 的原样传播（8.2 起）"),
+            new Row(new String[]{"SET"}, v(8, 4), v(8, 4), "带 IFEQ / IFNE / IFDEQ / IFDNE 的原样传播（8.4 起）"));
 
     private DowngradeRefusals() {
     }
@@ -120,18 +131,26 @@ public final class DowngradeRefusals {
 
     private static final Map<String, String> PARAMETER_VERSIONS = Map.ofEntries(
             Map.entry("SET", "KEEPTTL 6.0 起（INCRBYFLOAT 传播成 SET k <新值> KEEPTTL）；PXAT / EXAT 6.2 起"
-                    + "（纯 5 参形式已自动改写，其余组合仍原样转发）"),
+                    + "（纯 5 参形式已自动改写，其余组合仍原样转发）；IFEQ / IFNE / IFDEQ / IFDNE 8.4 起"),
             Map.entry("ZADD", "GT / LT 6.2 起"),
             Map.entry("LPOP", "个数参数 6.2 起（7.0 起的源端把带 LEFT 的 LMPOP / BLMPOP 传播成 LPOP k n）"),
             Map.entry("RPOP", "个数参数 6.2 起（7.0 起的源端把带 RIGHT 的 LMPOP / BLMPOP 传播成 RPOP k n）"),
             Map.entry("LMOVE", "LMOVE 6.2 起（BLMOVE 传播成它；仅 RIGHT LEFT 已自动改写成 RPOPLPUSH，其余方向仍原样转发）"),
             Map.entry("COPY", "COPY 6.2 起"),
-            Map.entry("XADD", "MINID / LIMIT 6.2 起（NOMKSTREAM 已自动剥离）"),
-            Map.entry("XTRIM", "MINID / LIMIT 6.2 起"),
+            Map.entry("ZRANGESTORE", "ZRANGESTORE 6.2 起"),
+            Map.entry("GEOSEARCHSTORE", "GEOSEARCHSTORE 6.2 起"),
+            Map.entry("XADD", "MINID / LIMIT 6.2 起（NOMKSTREAM 已自动剥离）；KEEPREF / DELREF / ACKED 8.2 起"),
+            Map.entry("XTRIM", "MINID / LIMIT 6.2 起；KEEPREF / DELREF / ACKED 8.2 起"),
             Map.entry("PEXPIREAT", "条件参数 NX / XX / GT / LT 7.0 起（7.0 起的源端把 EXPIRE / PEXPIRE / EXPIREAT "
                     + "改写成 PEXPIREAT 再传播，条件原样保留）"),
             Map.entry("XGROUP", "CREATECONSUMER 6.2 起；CREATE / SETID 的 ENTRIESREAD 7.0 起"),
             Map.entry("XSETID", "ENTRIESADDED / MAXDELETEDID 7.0 起"),
+            Map.entry("FUNCTION", "FUNCTION LOAD 7.0 起"),
+            Map.entry("HPEXPIREAT", "HPEXPIREAT 7.4 起（HEXPIRE / HEXPIREAT / HPEXPIRE / HGETEX 均传播为它）"),
+            Map.entry("HPERSIST", "HPERSIST 7.4 起"),
+            Map.entry("HSETEX", "HSETEX 8.0 起"),
+            Map.entry("XDELEX", "XDELEX 8.2 起"),
+            Map.entry("XACKDEL", "XACKDEL 8.2 起"),
             Map.entry("RESTORE", "负载里的 RDB 值类型无法重编码为目标端版本（兼容类型与尾部版本号已自动重编码）"));
 
     private static int[] v(int major, int minor) {

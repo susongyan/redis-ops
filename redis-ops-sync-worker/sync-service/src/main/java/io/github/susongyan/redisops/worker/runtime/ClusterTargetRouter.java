@@ -162,7 +162,7 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
     TargetCheckpoint apply(List<CommandPlan.PlannedCommand> commands, TargetCheckpoint checkpoint, TargetFence fence,
             LeaseGuard leaseGuard) throws IOException {
         for (CommandPlan.PlannedCommand command : commands)
-            if (command.slot() < 0)
+            if (command.slot() < 0 && command.slot() != CommandPlan.ALL_MASTERS_SLOT)
                 throw new SyncBlockedException("BLOCKED_CLUSTER_COMMAND",
                         "target Cluster command does not have a Redis slot");
         return applier().apply(new ClusterBatch(commands), checkpoint, fence, leaseGuard);
@@ -256,8 +256,11 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
         }
 
         private final List<Indexed> pending;
+        /** Masters that have already confirmed each {@link CommandPlan#ALL_MASTERS_SLOT} command. */
+        private final Map<Integer, Set<RedisEndpoint>> broadcastConfirmed = new HashMap<>();
         /** Size of the whole batch: with {@code pending} it tells how many were confirmed already. */
         private final int batchSize;
+        private int confirmedDeliveries;
 
         private ClusterBatch(List<CommandPlan.PlannedCommand> commands) {
             this.pending = new ArrayList<>();
@@ -275,9 +278,18 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
         public String resendDetail() {
             if (pending.isEmpty())
                 return "";
+            Set<MasterConnection> allMasters = new LinkedHashSet<>(Arrays.asList(slots));
             Set<MasterConnection> nodes = new HashSet<>();
-            for (Indexed command : pending)
-                nodes.add(connection(command.command().slot()));
+            for (Indexed command : pending) {
+                if (command.command().slot() == CommandPlan.ALL_MASTERS_SLOT) {
+                    Set<RedisEndpoint> confirmed = broadcastConfirmed.getOrDefault(command.index(), Set.of());
+                    for (MasterConnection master : allMasters)
+                        if (!confirmed.contains(master.endpoint))
+                            nodes.add(master);
+                } else {
+                    nodes.add(connection(command.command().slot()));
+                }
+            }
             return " nodes=" + nodes.size();
         }
 
@@ -289,10 +301,20 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
 
         @Override
         public void send(TargetFence fence, LeaseGuard leaseGuard) throws IOException {
+            Set<MasterConnection> allMasters = new LinkedHashSet<>(Arrays.asList(slots));
             Map<MasterConnection, List<Indexed>> byNode = new LinkedHashMap<>();
-            for (Indexed command : pending)
-                byNode.computeIfAbsent(connection(command.command().slot()), ignored -> new ArrayList<>())
-                        .add(command);
+            for (Indexed command : pending) {
+                if (command.command().slot() == CommandPlan.ALL_MASTERS_SLOT) {
+                    Set<RedisEndpoint> confirmed = broadcastConfirmed.computeIfAbsent(command.index(),
+                            ignored -> new HashSet<>());
+                    for (MasterConnection master : allMasters)
+                        if (!confirmed.contains(master.endpoint))
+                            byNode.computeIfAbsent(master, ignored -> new ArrayList<>()).add(command);
+                } else {
+                    byNode.computeIfAbsent(connection(command.command().slot()), ignored -> new ArrayList<>())
+                            .add(command);
+                }
+            }
             for (Map.Entry<MasterConnection, List<Indexed>> entry : byNode.entrySet()) {
                 MasterConnection node = entry.getKey();
                 List<Indexed> group = entry.getValue();
@@ -307,12 +329,26 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
                         refreshTopology();
                     // The nodes before this one were confirmed; on this node every command the
                     // target did not refuse went through, a pipeline being no transaction.
-                    int applied = batchSize - pending.size() + group.size() - rejected.rejected();
-                    throw rejected.atIndex(group.get(0).index() + rejected.index()).beside(applied)
+                    int applied = Math.max(batchSize - pending.size(), confirmedDeliveries)
+                            + group.size() - rejected.rejected();
+                    int rejectedBatchIndex = rejected.index() >= 0 && rejected.index() < group.size()
+                            ? group.get(rejected.index()).index()
+                            : group.get(0).index() + rejected.index();
+                    throw rejected.atIndex(rejectedBatchIndex).beside(applied)
                             .onNode(node.address());
                 }
-                pending.removeAll(group);
+                confirmedDeliveries += group.size();
+                for (Indexed item : group) {
+                    if (item.command().slot() == CommandPlan.ALL_MASTERS_SLOT)
+                        broadcastConfirmed.get(item.index()).add(node.endpoint);
+                    else
+                        pending.remove(item);
+                }
             }
+            pending.removeIf(item -> item.command().slot() == CommandPlan.ALL_MASTERS_SLOT
+                    && allMasters.stream().allMatch(
+                            master -> broadcastConfirmed.getOrDefault(item.index(), Set.of())
+                                    .contains(master.endpoint)));
         }
 
         @Override

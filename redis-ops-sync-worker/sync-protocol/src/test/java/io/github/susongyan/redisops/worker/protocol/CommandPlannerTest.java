@@ -112,4 +112,109 @@ class CommandPlannerTest {
         assertEquals(CommandPlan.Disposition.APPLY,
                 planner.plan(command("SET", "order:1", "1")).disposition());
     }
+
+    @Test
+    void adr044SingleKeyAdditionsPlanDirectlyWithKeyFilterAndSlot() {
+        var planner = new CommandPlanner(new KeyFilter(List.of("biz:*"), List.of()), true);
+        for (List<String> args : List.of(
+                List.of("SETRANGE", "biz:s", "0", "abc"),
+                List.of("ZPOPMIN", "biz:z", "2"),
+                List.of("ZPOPMAX", "biz:z"),
+                List.of("LPUSHX", "biz:l", "v"),
+                List.of("RPUSHX", "biz:l", "v"),
+                List.of("XCLAIM", "biz:st", "g", "c", "0", "1-0", "FORCE", "JUSTID", "LASTID", "1-0"),
+                List.of("HPEXPIREAT", "biz:h", "1799999999000", "FIELDS", "1", "f"),
+                List.of("HPERSIST", "biz:h", "FIELDS", "1", "f"),
+                List.of("HSETEX", "biz:h", "PXAT", "1799999999000", "FIELDS", "1", "f", "v"),
+                List.of("XDELEX", "biz:st", "IDS", "1", "1-0"),
+                List.of("XACKDEL", "biz:st", "g", "IDS", "1", "1-0"))) {
+            CommandPlan plan = planner.plan(command(args.toArray(String[]::new)));
+            assertEquals(CommandPlan.Disposition.APPLY, plan.disposition(), args.get(0));
+            assertEquals(RedisSlot.of(args.get(1).getBytes(StandardCharsets.UTF_8)), plan.commands().get(0).slot());
+            String[] outside = args.toArray(String[]::new);
+            outside[1] = "other:k";
+            assertEquals(CommandPlan.Disposition.SKIP, planner.plan(command(outside)).disposition(), args.get(0));
+        }
+    }
+
+    @Test
+    void adr044PublishForwardsOnStandaloneSkipsOnClusterAndHonorsPolicy() {
+        var filter = new KeyFilter(List.of("only:*"), List.of());
+        var v3 = new SyncCommandPolicy(false, true, Set.of(), "v3");
+
+        var standalone = new CommandPlanner(filter, false, v3, 0, true);
+        CommandPlan applied = standalone.plan(command("PUBLISH", "news", "hello"));
+        assertEquals(CommandPlan.Disposition.APPLY, applied.disposition());
+        assertEquals(-1, applied.commands().get(0).slot());
+        assertEquals(List.of("PUBLISH", "news", "hello"), applied.commands().get(0).arguments().stream()
+                .map(bytes -> new String(bytes, StandardCharsets.UTF_8)).toList());
+        assertEquals("BLOCKED_COMMAND_ARGUMENTS", standalone.plan(command("PUBLISH", "news")).reason());
+
+        var cluster = new CommandPlanner(filter, true, v3, 0, true);
+        assertEquals(CommandPlan.Disposition.SKIP, cluster.plan(command("PUBLISH", "news", "hello")).disposition());
+
+        var blockedPolicy = new SyncCommandPolicy(false, true, Set.of("PUBLISH"), "v3");
+        assertEquals("BLOCKED_COMMAND_POLICY",
+                new CommandPlanner(filter, false, blockedPolicy, 0, true).plan(command("PUBLISH", "news", "hi"))
+                        .reason());
+        assertEquals("BLOCKED_COMMAND_POLICY",
+                new CommandPlanner(filter, true, blockedPolicy, 0, true).plan(command("PUBLISH", "news", "hi"))
+                        .reason());
+    }
+
+    @Test
+    void adr044FunctionLoadNormalizesReplaceBroadcastsOnClusterAndGatesTargetVersion() {
+        var filter = new KeyFilter(List.of("only:*"), List.of());
+        var v3 = new SyncCommandPolicy(false, true, Set.of(), "v3");
+        String code = "#!lua name=mylib\nredis.register_function('f', function() return 1 end)";
+
+        // Standalone 7.0+: inserts REPLACE for ADR-040 replay idempotency.
+        var standalone = new CommandPlanner(filter, false, v3, 0, true);
+        CommandPlan loaded = standalone.plan(command("FUNCTION", "LOAD", code));
+        assertEquals(CommandPlan.Disposition.APPLY, loaded.disposition());
+        assertEquals(-1, loaded.commands().get(0).slot());
+        assertEquals(List.of("FUNCTION", "LOAD", "REPLACE", code), loaded.commands().get(0).arguments().stream()
+                .map(bytes -> new String(bytes, StandardCharsets.UTF_8)).toList());
+
+        // Cluster 7.0+: already having REPLACE stays normalized and targets ALL_MASTERS_SLOT.
+        var cluster = new CommandPlanner(filter, true, v3, 0, true);
+        CommandPlan clusterLoaded = cluster.plan(command("FUNCTION", "LOAD", "replace", code));
+        assertEquals(CommandPlan.Disposition.APPLY, clusterLoaded.disposition());
+        assertEquals(CommandPlan.ALL_MASTERS_SLOT, clusterLoaded.commands().get(0).slot());
+        assertEquals(List.of("FUNCTION", "LOAD", "REPLACE", code), clusterLoaded.commands().get(0).arguments().stream()
+                .map(bytes -> new String(bytes, StandardCharsets.UTF_8)).toList());
+
+        // Target < 7.0 blocks in planner without leaking payload.
+        var older = new CommandPlanner(filter, false, v3, 0, false);
+        CommandPlan tooOld = older.plan(command("FUNCTION", "LOAD", code));
+        assertEquals(CommandPlan.Disposition.BLOCK, tooOld.disposition());
+        assertEquals("BLOCKED_UNSUPPORTED_REDIS_VERSION", tooOld.reason());
+
+        // Policy block & malformed arguments & blocked subcommands (ADR-039: never leak payload).
+        var blockFn = new CommandPlanner(filter, false, new SyncCommandPolicy(false, true, Set.of("FUNCTION"), "v3"),
+                0, true);
+        assertEquals("BLOCKED_COMMAND_POLICY", blockFn.plan(command("FUNCTION", "LOAD", code)).reason());
+        assertEquals("BLOCKED_COMMAND_ARGUMENTS",
+                standalone.plan(command("FUNCTION", "LOAD", "BADOPT", code)).reason());
+        assertEquals("BLOCKED_COMMAND_ARGUMENTS", standalone.plan(command("FUNCTION", "LOAD")).reason());
+        for (String sub : List.of("DELETE", "FLUSH", "RESTORE")) {
+            CommandPlan blocked = standalone.plan(command("FUNCTION", sub, "secret-lib"));
+            assertEquals(CommandPlan.Disposition.BLOCK, blocked.disposition(), sub);
+            assertFalse(blocked.reason().contains("secret"), blocked.reason());
+        }
+        CommandPlan unknownSub = standalone.plan(command("FUNCTION", "SECRET_SUB", "secret-val"));
+        assertEquals(CommandPlan.Disposition.BLOCK, unknownSub.disposition());
+        assertFalse(unknownSub.reason().contains("SECRET"), unknownSub.reason());
+    }
+
+    @Test
+    void adr044ExplicitRejectionsAndSflushAreBlocked() {
+        var planner = new CommandPlanner(new KeyFilter(List.of("*"), List.of()), false,
+                new SyncCommandPolicy(true, true, Set.of(), "v3"), 0, true);
+        assertEquals("BLOCKED_DESTRUCTIVE_BATCH_CONFIRMATION", planner.plan(command("SFLUSH", "0", "1")).reason());
+        for (String name : List.of("MOVE", "SWAPDB", "PFDEBUG", "RESTORE-ASKING", "MIGRATE", "MSETEX", "TRIMSLOTS")) {
+            CommandPlan plan = planner.plan(command(name, "a", "b"));
+            assertEquals(CommandPlan.Disposition.BLOCK, plan.disposition(), name);
+        }
+    }
 }

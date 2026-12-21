@@ -105,12 +105,21 @@ class TargetEncodingResolverTest {
         verify(endpoints, times(1)).readServerVersion(source, srcOld);
         verify(endpoints, times(1)).readServerVersion(source, srcNew);
 
-        // Upgrade (6.0 -> 7.0) stays NOOP.
+        // ADR-044 §3: targetSupportsFunctions is true only when every target master is Redis 7.0+.
+        when(endpoints.readServerVersion(target, primary)).thenReturn("7.0.10");
+        when(endpoints.readServerVersion(target, replicaOfThePast)).thenReturn("6.2.24");
+        TargetEncodingResolver.TargetDialect mixedTarget = TargetEncodingResolver.resolveTargetDialect(
+                source, List.of(srcOld), target, null, endpoints, 7L);
+        assertFalse(mixedTarget.targetSupportsFunctions(),
+                "a 6.2 master in the target cluster means Functions are not supported across the target");
+
+        // Upgrade (6.0 -> 7.0) stays NOOP and supports Functions.
         when(endpoints.readServerVersion(source, srcOld)).thenReturn("6.0.20");
         when(endpoints.readServerVersion(target, primary)).thenReturn("7.0.10");
-        TargetDialectRewriter upgrade = TargetEncodingResolver.resolveDialectRewriter(
+        TargetEncodingResolver.TargetDialect upgrade = TargetEncodingResolver.resolveTargetDialect(
                 source, List.of(srcOld), target, List.of(primary), endpoints, 7L);
-        assertSame(TargetDialectRewriter.NOOP, upgrade);
+        assertSame(TargetDialectRewriter.NOOP, upgrade.rewriter());
+        assertTrue(upgrade.targetSupportsFunctions());
     }
 
     @Test

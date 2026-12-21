@@ -168,6 +168,16 @@ final class TargetCommandRejectedException extends RuntimeException {
     private static String keyOf(CommandPlan.PlannedCommand command) {
         List<byte[]> arguments = command.arguments();
         String name = new String(arguments.get(0), StandardCharsets.US_ASCII);
+        // ADR-039 / ADR-044 §3: FUNCTION carries script source and has no business key; PUBLISH
+        // carries channel (index 1) and message body (index 2, never logged).
+        if (name.equalsIgnoreCase("FUNCTION"))
+            return "";
+        if (name.equalsIgnoreCase("PUBLISH")) {
+            if (arguments.size() <= 1)
+                return "";
+            String channel = new String(arguments.get(1), StandardCharsets.UTF_8);
+            return channel.length() > 200 ? channel.substring(0, 200) + "…" : channel;
+        }
         int index;
         try {
             // The first key of the command, so that multi-key commands report the written key.

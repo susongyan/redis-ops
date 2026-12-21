@@ -17,8 +17,12 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 
 import io.lettuce.core.RedisClient;
 import io.github.susongyan.redisops.sync.contract.SyncContractStatus;
+import io.github.susongyan.redisops.worker.domain.WorkerClusterStatus;
+import io.github.susongyan.redisops.worker.domain.WorkerClusterView;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncTask;
 import io.github.susongyan.redisops.worker.persistence.WorkerAssetReadPort;
+import java.time.Duration;
+import java.util.Set;
 
 /**
  * Live P3 precheck sampling against the scratch fixture on 6390/6391 (start with
@@ -142,6 +146,55 @@ class SyncPrecheckSamplingRedisTest {
             assertEquals("PASSED", same.get("status"));
             assertNull(same.get("findings"));
             assertFalse(((String) same.get("message")).contains("stream 不是"), (String) same.get("message"));
+        } finally {
+            sourceClient.shutdown();
+        }
+    }
+
+    @Test
+    void liveCommandMetadataFiltersReadOnlyHistoryAndIncludesSubcommandWrites() throws Exception {
+        var profile = new WorkerRedisConnectionProfile(1L, WorkerClusterMode.STANDALONE,
+                List.of("127.0.0.1:6390"), null, null, "NONE", null);
+        try (var session = new TargetCommandSession(profile, new RedisEndpoint("127.0.0.1", 6390), 0, 1L,
+                Duration.ofSeconds(5), Duration.ofSeconds(10))) {
+            Set<String> replicating = session.replicatingCommands();
+            assertTrue(replicating.contains("SET"), "SET must be in live replicating commands");
+            assertTrue(replicating.contains("SETRANGE"), "SETRANGE must be in live replicating commands");
+            assertFalse(replicating.contains("GET"), "GET must be excluded");
+            assertFalse(replicating.contains("INFO"), "INFO must be excluded");
+            assertFalse(replicating.contains("PFCOUNT"), "PFCOUNT is readonly and must be excluded");
+            assertFalse(replicating.contains("FUNCTION LIST"), "FUNCTION LIST must be excluded");
+            String version = new RedisDataEndpointResolver(5000).readServerVersion(profile,
+                    new RedisEndpoint("127.0.0.1", 6390));
+            if (Integer.parseInt(version.substring(0, version.indexOf('.'))) >= 7) {
+                assertTrue(replicating.contains("FUNCTION LOAD"), "7.0+ FUNCTION LOAD must be walked");
+                assertTrue(replicating.contains("FUNCTION DELETE"), "7.0+ FUNCTION DELETE must be walked");
+                assertTrue(replicating.contains("XGROUP CREATE"), "7.0+ XGROUP CREATE must be walked");
+                assertFalse(replicating.contains("EVAL_RO"), "7.0+ EVAL_RO must be excluded");
+            }
+        }
+
+        // End-to-end SOURCE_COMMAND_HISTORY against live 6390 after read-only traffic + supported writes.
+        RedisClient sourceClient = RedisClient.create("redis://127.0.0.1:6390");
+        try (var source = sourceClient.connect()) {
+            source.sync().configResetstat();
+            source.sync().set("adr044:k", "hello");
+            source.sync().setrange("adr044:k", 0, "H");
+            source.sync().get("adr044:k");
+            source.sync().type("adr044:k");
+            source.sync().pttl("adr044:k");
+            source.sync().info("server");
+
+            Mockito.when(assets.get(1L)).thenReturn(new WorkerClusterView(1, WorkerClusterMode.STANDALONE, "7.0.10",
+                    "source", WorkerClusterStatus.ACTIVE));
+            Mockito.when(assets.get(2L)).thenReturn(new WorkerClusterView(2, WorkerClusterMode.STANDALONE, "7.0.10",
+                    "target", WorkerClusterStatus.ACTIVE));
+            var exec = executor(8192, 65536);
+            var history = exec.sourceCommands(task());
+            assertFalse(history.commandMetadataFallback(), "live COMMAND should succeed on scratch Redis");
+            List<Map<String, Object>> checks = new ArrayList<>();
+            exec.commandHistoryRisk(checks, task(), history);
+            assertEquals("PASSED", checks.get(0).get("status"), checks.get(0).toString());
         } finally {
             sourceClient.shutdown();
         }

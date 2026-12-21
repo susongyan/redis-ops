@@ -3,6 +3,13 @@ package io.github.susongyan.redisops.worker.protocol;
 import java.util.List;
 
 public record CommandPlan(Disposition disposition, List<PlannedCommand> commands, String reason) {
+    /**
+     * Reserved {@link PlannedCommand#slot()} value for a keyless command that must be applied to
+     * every master of a Cluster target (ADR-044 §3, {@code FUNCTION LOAD}). Standalone targets
+     * continue to use {@code -1}.
+     */
+    public static final int ALL_MASTERS_SLOT = -2;
+
     public enum Disposition {
         APPLY, SKIP, BLOCK
     }
