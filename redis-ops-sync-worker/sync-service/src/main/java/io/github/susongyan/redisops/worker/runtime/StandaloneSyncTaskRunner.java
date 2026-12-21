@@ -84,6 +84,9 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     private volatile String lastFailure;
     private volatile boolean readerStarted;
     private volatile boolean spoolFallback;
+    /** When the spool makes an appended record durable (ADR-048 §2); the factory sets it before prepare(). */
+    private long fsyncIntervalMillis = EncryptedSpool.DEFAULT_FSYNC_INTERVAL_MILLIS;
+    private long fsyncBatchBytes = EncryptedSpool.DEFAULT_FSYNC_BATCH_BYTES;
     private volatile SourceReplicationSession source;
     private volatile RedisEndpoint sourceEndpoint;
     private volatile RedisEndpoint targetEndpoint;
@@ -375,6 +378,21 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     @Override
     public void updateLimits(WorkerSyncTask task) {
         limits = task;
+    }
+
+    /**
+     * When the spool makes an appended record durable (ADR-048 §2): fdatasync every
+     * {@code intervalMillis}, or once {@code batchBytes} are appended without one; an interval of 0
+     * makes every record durable before its append returns. To be called before {@link #prepare()};
+     * the defaults are the spool's.
+     */
+    public void configureSpoolFsync(long intervalMillis, long batchBytes) {
+        if (intervalMillis < 0)
+            throw new IllegalArgumentException("fsync interval cannot be negative");
+        if (batchBytes < 1)
+            throw new IllegalArgumentException("fsync batch bytes must be positive");
+        this.fsyncIntervalMillis = intervalMillis;
+        this.fsyncBatchBytes = batchBytes;
     }
 
     @Override
@@ -1005,7 +1023,18 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             sync.appendTaskEvent(originalTask.id(), "sync:" + targetFence.workerId(),
                     "SOURCE_MASTER_CHANGED from=" + address(previous) + " to=" + address(sourceEndpoint));
         }
-        return new SourceReplicationSession(sourceProfile, sourceEndpoint, connectTimeout);
+        return openSourceSession();
+    }
+
+    /**
+     * A link to the source: it acknowledges no record that is neither on disk in the spool nor
+     * applied on the target (ADR-048 §2).
+     */
+    private SourceReplicationSession openSourceSession() throws IOException {
+        SourceReplicationSession session = new SourceReplicationSession(sourceProfile, sourceEndpoint,
+                connectTimeout);
+        session.acknowledgeUpTo(spool, appliedOffset::get);
+        return session;
     }
 
     /** Writes a cursor deferred by skipped batches once it has waited the idle period. */
@@ -1085,7 +1114,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         closeSource();
         RedisEndpoint previous = sourceEndpoint;
         sourceEndpoint = current;
-        source = new SourceReplicationSession(sourceProfile, sourceEndpoint, connectTimeout);
+        source = openSourceSession();
         continueFrom(source, offset, "new Sentinel master cannot continue from the current replication offset");
         // The watermark's connection still points at the old master: drop it, the next reading
         // reopens against sourceEndpoint.
@@ -1283,10 +1312,11 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         // The spool directory is bound to the full sync epoch (ADR-047): a fresh full sync never
         // reads the previous epoch's segments, and a recovery continues only its own epoch's.
         EncryptedSpool primary = new EncryptedSpool(dataDirectory, originalTask.id(), null,
-                originalTask.fullSyncEpoch(), recovery, spoolKeys.taskKey(originalTask.id()), spoolKeys.encryption(),
-                segmentBytes, originalTask.spoolLimitBytes());
+                originalTask.fullSyncEpoch(), recovery, spoolKeys.taskKey(originalTask.id()),
+                spoolKeys.encryption(), segmentBytes, originalTask.spoolLimitBytes());
         if (transactionBatcher != null)
             primary.limitCommandRecordReads(32L * 1024 * 1024);
+        primary.fsyncPolicy(fsyncIntervalMillis, fsyncBatchBytes);
         try {
             primary.prepare();
             spool = primary;
@@ -1301,6 +1331,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                     spoolKeys.encryption(), segmentBytes, originalTask.spoolLimitBytes());
             if (transactionBatcher != null)
                 spool.limitCommandRecordReads(32L * 1024 * 1024);
+            spool.fsyncPolicy(fsyncIntervalMillis, fsyncBatchBytes);
             spool.prepare();
         }
     }

@@ -85,10 +85,12 @@ epoch（fullSyncEpoch）隔离不同轮全量；generation 隔离同任务不同
 
 **spool 目录绑定 epoch（ADR-047）**：本地 spool 落在 `{data-dir}/{taskId}/epoch-{fullSyncEpoch}/`（集群再加 `{channel}/`），回放只会读到当前 epoch 的段。新 epoch 启动只用自己的目录，拿到目录锁后先清空再 fsync 目录；同 epoch 恢复继续用当前 epoch 的目录，只有本机从未有过该任务的 `epoch-*` 目录时才回退到升级前的旧布局目录（`takeover-<uuid>` 降级目录同样按 epoch 分）。被取代的 epoch 目录由 `SpoolRetentionWorker` 在下一轮清扫删除（目录锁可全部取得、且 60 秒内没有变化才删），事件 `SPOOL_EPOCH_PURGED current=<epoch> bytes=<n>`。
 
+**spool 组提交与读写提速（ADR-048）**：`append` 不再逐条 `fdatasync`，改为定时（`sync.engine.fsync-interval-ms`，默认 200）加批量（`fsync-batch-bytes`，默认 1 MiB）刷盘，配 0 退回逐条刷；明文写吞吐约 950 → 25 万条/秒。发给源端的 ACK 不超过 `max(已落盘 offset, 目标已应用游标, 命令流起点)`，所以断电最多丢最后一个刷盘窗口内未被 ACK 的记录（从源端重取），已确认的不丢。非正常退出后 `prepare()` 校验最后一段的记录完整性和偏移连续性、截掉残尾；正常关闭留 `.clean` 标记让下次启动免检。RDB、`full.meta`、新建段、新建目录仍是强刷屏障。回放按记录头先跳过游标之前的记录（明文 25–32 万 → 45–69 万条/秒）；prune 走段尾缓存，扫描移出 spool 锁，spool 内统一 1 秒节流。
+
 ## 7. 安全设计
 
 - **静态凭据**：`redis_cluster_secret` 表 AES-256-GCM（IV=密文前 12B，AAD 绑定 secret_uuid），密钥环来自 `REDIS_OPS_CREDENTIAL_KEYS` 环境变量、禁空默认；明文只存 char[] 且 close 时清零（`WorkerCredentialDecryptor.java:24-81`）。
-- **落盘数据**：spool 默认明文（`SYNC_ENGINE_SPOOL_ENCRYPTION=NONE`，换取同步热路径吞吐）；可显式配 `AES_GCM` 开启加密——per-task key = HMAC-SHA256(master, "redis-ops/sync-spool/v1"+taskId)，记录级随机 IV + GCM tag，AAD 绑定 taskId+kind+段号（防换段重放）；读取侧长度/CRC/认证三重校验，且按文件本身识别格式，切到 NONE 仍可恢复此前加密写出的 spool。
+- **落盘数据**：spool 默认明文（`SYNC_ENGINE_SPOOL_ENCRYPTION=NONE`，换取同步热路径吞吐）；可显式配 `AES_GCM` 开启加密——per-task key = HMAC-SHA256(master, "redis-ops/sync-spool/v1"+taskId)，记录级随机 IV + GCM tag，AAD 绑定 taskId+kind+段号（防换段重放）；读取侧长度/CRC/认证三重校验，且按文件本身识别格式，切到 NONE 仍可恢复此前加密写出的 spool（ADR-048 起回放对游标之前的记录只读记录头就跳过，不再做 CRC/认证——它们本来就被丢弃；非正常退出后 `prepare()` 对最后一段做一次完整校验并截掉残尾）。
 - **日志纪律**：错误消息截断脱敏入库；fence/checkpoint 解码 fail-closed 不回显原始字节。
 - **保留命名空间**：`__redis_ops_sync_*` 前缀在源端 skip、目标端 precheck 扫描冲突 fail-closed。
 
@@ -120,7 +122,7 @@ epoch（fullSyncEpoch）隔离不同轮全量；generation 隔离同任务不同
 | # | 问题 | 依据 | 影响 |
 |---|------|------|------|
 | 1 | **目标端会话无读超时**：`TargetCommandSession` 构造只设 connect 超时，不设 `SoTimeout`（56-72 行）；且 socket read 不响应中断，`cancel()` 的 `shutdownNow()` 解除不了阻塞 | 全部目标写路径 | 目标端 TCP 半开/主从切换挂起时，apply 线程**无限期阻塞**，任务既不死也不推进，需重启进程 |
-| 2 | **增量路径每批固定往返开销**：基准的两段式约 18 次往返/批（prepare + apply + confirm 三段 `WATCH`/`MULTI`/`EXEC`） | `apply()` 设计 | 小命令密集场景吞吐受限，单目标连接串行（Standalone）放大此问题。**已由 ADR-040 解决**：一批 3 次往返（集群按节点 `N+2`），瓶颈转移到 spool 逐命令 fsync |
+| 2 | **增量路径每批固定往返开销**：基准的两段式约 18 次往返/批（prepare + apply + confirm 三段 `WATCH`/`MULTI`/`EXEC`） | `apply()` 设计 | 小命令密集场景吞吐受限，单目标连接串行（Standalone）放大此问题。**已由 ADR-040 解决**：一批 3 次往返（集群按节点 `N+2`），瓶颈转移到 spool 逐命令 fsync；后者由 ADR-048 的组提交解除（约 950 → 25 万条/秒） |
 | 3 | **全量失败整轮重来**：checkpoint 粒度=整个 RDB | §4 | 百 GB 级任务在 99% 处失败也要全重跑（无断点） |
 | 4 | **Cluster 拓扑变化即 BLOCKED**（源 reshard、master 增减） | `ClusterSyncTaskRunner:839-856` | 迁移期间源集群 reshard 会中断同步，需人工恢复 |
 | 5 | **值路径内存放大**：RDB 值在 worker 堆内约 4 份拷贝 + 队列按条数背压 | `RdbStreamParser:94-102`、`FullRestorePool:70` | 大 key 场景 OOM 风险——即已立项的 big-key-split 方案要解决的问题（后续单独评审） |

@@ -10,6 +10,7 @@ import java.net.SocketTimeoutException;
 import java.time.Duration;
 import java.util.concurrent.TimeUnit;
 import java.util.function.LongConsumer;
+import java.util.function.LongSupplier;
 
 public final class SourceReplicationSession implements AutoCloseable {
     /**
@@ -24,6 +25,8 @@ public final class SourceReplicationSession implements AutoCloseable {
      * 6.0 and later also reaps it as an acknowledgement arrives, so there one poll is enough.
      */
     private static final int DISKLESS_ACK_POLL_MILLIS = 100;
+    /** How long an unchanged acknowledgement is left unsent before it is sent again as a heartbeat. */
+    private static final long ACK_HEARTBEAT_MILLIS = 1000;
 
     private final WorkerRedisConnectionProfile profile;
     private final RedisEndpoint endpoint;
@@ -33,6 +36,19 @@ public final class SourceReplicationSession implements AutoCloseable {
     private OutputStream output;
     private ReplicationHandshake handshake;
     private ReplicationCommandReader commands;
+    /** The end offset of the last spool record on disk, or -1 while none is known (ADR-048 §2). */
+    private volatile LongSupplier durableEnd = () -> -1L;
+    /** The offset the target has applied, or -1 while none is known. */
+    private volatile LongSupplier appliedEnd = () -> -1L;
+    /** Whether {@link #acknowledgeUpTo} bound this session to a spool and a target. */
+    private volatile boolean acknowledgementBounded;
+    /** Where the command stream of this link starts: everything up to it is accounted for elsewhere. */
+    private volatile long streamBaseOffset = -1;
+    /** The end acknowledged on this link, and when: the same one is not repeated per command. */
+    private volatile long lastAcknowledged = Long.MIN_VALUE;
+    private volatile long lastAcknowledgedNanos = Long.MIN_VALUE;
+    /** The clock of the acknowledgement heartbeat; replaced by the tests. */
+    LongSupplier nanoTime = System::nanoTime;
     /** The read timeout the caller asked for, which a read behind a diskless RDB polls within. */
     private volatile int readTimeoutMillis;
     /** Whether the next command read is the first behind a diskless RDB on this link. */
@@ -107,15 +123,31 @@ public final class SourceReplicationSession implements AutoCloseable {
     public long spoolRdb(ReplicationReply.FullResync reply, EncryptedSpool spool, LongConsumer progress)
             throws IOException {
         long bytes = spool.writeRdb(input, reply.transfer().length(), reply.transfer().eofMarker(), progress);
-        CountingInputStream counting = new CountingInputStream(input);
-        commands = new ReplicationCommandReader(new RespCodec(counting, output), counting, reply.offset());
+        startCommands(reply.offset());
         behindDisklessRdb = reply.transfer().diskless();
         return bytes;
     }
 
     public void continueCommands(long initialOffset) {
+        startCommands(initialOffset);
+    }
+
+    private void startCommands(long initialOffset) {
         CountingInputStream counting = new CountingInputStream(input);
         commands = new ReplicationCommandReader(new RespCodec(counting, output), counting, initialOffset);
+        streamBaseOffset = initialOffset;
+    }
+
+    /**
+     * Binds the session to where its commands are made safe: the spool they are appended to and the
+     * target's progress. From here an acknowledgement to the source passes no record that is neither
+     * on disk nor applied on the target (ADR-048 §2); a spool or a progress that is null counts for
+     * nothing.
+     */
+    public void acknowledgeUpTo(EncryptedSpool spool, LongSupplier appliedEnd) {
+        durableEnd = spool == null ? () -> -1L : spool::durableEndOffset;
+        this.appliedEnd = appliedEnd == null ? () -> -1L : appliedEnd;
+        acknowledgementBounded = true;
     }
 
     /**
@@ -176,7 +208,7 @@ public final class SourceReplicationSession implements AutoCloseable {
             // timeout is the only place that runs. The timeout is rethrown unchanged so the
             // runner keeps its idle handling (offset watermark, master refresh); a failed write escapes
             // as an IOException so the runner reconnects as on any read failure.
-            handshake.acknowledge(commands.offset());
+            acknowledgeNow(safeEnd(commands.offset()));
             throw idle;
         }
     }
@@ -231,8 +263,40 @@ public final class SourceReplicationSession implements AutoCloseable {
         }
     }
 
+    /**
+     * Acknowledges {@code offset}, or less: never past the last record on disk or applied on the
+     * target, whichever is further (ADR-048 §2). The source takes an acknowledgement for what is
+     * received - WAIT returns on it, and the backlog may move on - so one past a record that is
+     * neither would be a promise a power loss breaks.
+     *
+     * <p>
+     * The same end goes out once, not once per command: at the reader's pace that is a socket write
+     * per record for nothing. It is repeated after {@link #ACK_HEARTBEAT_MILLIS} all the same, so a
+     * source that waits on a stalled disk still sees the link alive.
+     */
     public void acknowledge(long offset) throws IOException {
+        long safe = safeEnd(offset);
+        if (safe <= lastAcknowledged
+                && nanoTime.getAsLong() - lastAcknowledgedNanos < TimeUnit.MILLISECONDS.toNanos(ACK_HEARTBEAT_MILLIS))
+            return;
+        acknowledgeNow(safe);
+    }
+
+    private void acknowledgeNow(long offset) throws IOException {
         handshake.acknowledge(offset);
+        lastAcknowledged = offset;
+        lastAcknowledgedNanos = nanoTime.getAsLong();
+    }
+
+    /** The furthest offset that may be acknowledged now: no further than {@code limit} either. */
+    private long safeEnd(long limit) {
+        // Not bound to a spool or a target: nothing holds an acknowledgement back.
+        if (!acknowledgementBounded)
+            return limit;
+        // Nothing on disk or applied yet behind the stream's base, as behind a fresh full sync until
+        // its first flush: the base stands for all of it - the RDB or the cursor behind it.
+        long safe = Math.max(Math.max(durableEnd.getAsLong(), appliedEnd.getAsLong()), streamBaseOffset);
+        return Math.min(limit, safe);
     }
 
     public void readTimeout(Duration timeout) throws IOException {

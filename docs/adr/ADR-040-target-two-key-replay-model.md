@@ -334,7 +334,7 @@ cursor 住在目标上，清库即失去恢复事实，不能靠重放补救。
   值无法解析）。
 - 有意接受的边界：批次中间崩溃或被接管 → 重放，重复 ≤1 批/节点；毒丸批次恢复时已生效部分
   重复一次；旧 Worker 在新 fence 后至多多写一批。三者的"一批"都是当前配置的增量批大小。
-- 读侧瓶颈随之转移到 spool 的逐命令 fsync（`EncryptedSpool.append`），组提交另立 ADR。
+- 读侧瓶颈随之转移到 spool 的逐命令 fsync（`EncryptedSpool.append`），组提交另立 ADR（见 ADR-048）。
 
 ## 替代方案与取舍
 

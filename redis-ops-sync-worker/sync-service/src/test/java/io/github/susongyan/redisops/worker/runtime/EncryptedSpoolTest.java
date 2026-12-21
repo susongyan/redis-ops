@@ -1,31 +1,404 @@
 package io.github.susongyan.redisops.worker.runtime;
 
 import io.github.susongyan.redisops.worker.protocol.ReplicationCommand;
+import io.github.susongyan.redisops.worker.protocol.RespProtocolException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.io.PushbackInputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 class EncryptedSpoolTest {
+    /** A segment of this size holds exactly two of {@link #sized(long, long)}, plaintext or sealed. */
+    private static final long TWO_RECORD_SEGMENT_BYTES = 1024;
+    private static final long LIMIT_BYTES = 16L * 1024 * 1024;
+    private static final byte[] KEY = new byte[32];
+    private static final List<SpoolEncryption> MODES = List.of(SpoolEncryption.NONE, SpoolEncryption.AES_GCM);
+
     @Test
-    void recordReadBudgetAppliesToReplayAndPruning(@TempDir Path path) throws Exception {
-        try (var spool = new EncryptedSpool(path, 78, new byte[32], 1024, 1024 * 1024)) {
-            spool.prepare();
+    void recordReadBudgetAppliesToReplayAndToInheritedSegmentsOnly(@TempDir Path path) throws Exception {
+        byte[] key = new byte[32];
+        try (EncryptedSpool writer = new EncryptedSpool(path, 78, key, 1024, 1024 * 1024)) {
+            writer.prepare();
             for (int i = 1; i <= 30; i++)
+                writer.append(command("INCR", "counter", i, i)); // eleven to a segment: 1-11 and 12-22 closed
+            writer.limitCommandRecordReads(32);
+            assertThrows(RespProtocolException.class,
+                    () -> writer.forEachCommandAfter(0, command -> fail("must reject before delivery")));
+            // The segments this run closed are known from memory: not one byte of them is read.
+            writer.pruneCommandsThrough(22);
+            assertEquals(List.of("commands-00000002.seg"), segments(writer.directory()));
+        }
+        try (EncryptedSpool reader = new EncryptedSpool(path, 78, key, 1024, 1024 * 1024)) {
+            reader.prepare();
+            reader.limitCommandRecordReads(32);
+            // What an earlier run left is read once - under the same budget.
+            assertThrows(RespProtocolException.class, () -> reader.pruneCommandsThrough(30));
+            assertEquals(List.of("commands-00000002.seg"), segments(reader.directory()));
+        }
+    }
+
+    @Test
+    void pruneDeletesClosedSegmentsFromTheTailCache(@TempDir Path path) throws Exception {
+        try (EncryptedSpool spool = plain(path, 31)) {
+            spool.prepare();
+            for (int i = 1; i <= 7; i++)
+                spool.append(sized(i, i)); // two to a segment: 1-2, 3-4 and 5-6 closed, 7 active
+            long first = recordBytes(spool.directory(), "commands-00000000.pseg");
+            assertEquals(first, recordBytes(spool.directory(), "commands-00000002.pseg"));
+            assertEquals(3 * first + first / 2, spool.bytes(), "every record on disk is on the books");
+            spool.pruneCommandsThrough(4);
+            assertEquals(List.of("commands-00000002.pseg", "commands-00000003.pseg"), segments(spool.directory()));
+            assertEquals(first / 2 * 3, spool.bytes(), "a deleted segment comes off by what it added");
+        }
+    }
+
+    @Test
+    void pruneKeepsASegmentWhoseTailIsBeyondTheCursor(@TempDir Path path) throws Exception {
+        Clock clock = new Clock();
+        try (EncryptedSpool spool = plain(path, 32)) {
+            spool.nanoTime = clock;
+            spool.prepare();
+            for (int i = 1; i <= 7; i++)
+                spool.append(sized(i, i));
+            spool.pruneCommandsThrough(3); // 1-2 go; 3-4 and 5-6 stay, their tails are past the cursor
+            assertEquals(List.of("commands-00000001.pseg", "commands-00000002.pseg", "commands-00000003.pseg"),
+                    segments(spool.directory()));
+            clock.tick();
+            spool.pruneCommandsThrough(3);
+            assertEquals(3, segments(spool.directory()).size(), "still past the cursor: still there");
+            clock.tick();
+            spool.pruneCommandsThrough(4); // the tail exactly
+            assertEquals(List.of("commands-00000002.pseg", "commands-00000003.pseg"), segments(spool.directory()));
+        }
+    }
+
+    @Test
+    void pruneScansSegmentsWrittenByAnotherProcessOnce(@TempDir Path path) throws Exception {
+        try (EncryptedSpool writer = plain(path, 33)) {
+            writer.prepare();
+            for (int i = 1; i <= 6; i++)
+                writer.append(sized(i, i));
+        }
+        Clock clock = new Clock();
+        try (EncryptedSpool spool = plain(path, 33)) {
+            spool.nanoTime = clock;
+            spool.prepare();
+            spool.append(sized(7, 7)); // this run starts a segment of its own, number 3
+            long first = Files.size(spool.directory().resolve("commands-00000000.pseg"));
+            Path second = spool.directory().resolve("commands-00000001.pseg");
+            long secondBytes = Files.size(second);
+            long before = spool.bytes();
+            // The earlier segments are read once, headers only: 1-2 go; 3-4 and 5-6 stay, remembered.
+            spool.pruneCommandsThrough(2);
+            assertEquals(List.of("commands-00000001.pseg", "commands-00000002.pseg", "commands-00000003.pseg"),
+                    segments(spool.directory()));
+            assertEquals(before - first, spool.bytes());
+            // What would fail a second read of 3-4. Its tail is known: it is not read.
+            Files.write(second, new byte[]{9, 9, 9}, StandardOpenOption.APPEND);
+            clock.tick();
+            spool.pruneCommandsThrough(4);
+            assertEquals(List.of("commands-00000002.pseg", "commands-00000003.pseg"), segments(spool.directory()));
+            assertEquals(before - first - secondBytes, spool.bytes());
+        }
+    }
+
+    @Test
+    void pruneRunsAtMostOncePerInterval(@TempDir Path path) throws Exception {
+        Clock clock = new Clock();
+        try (EncryptedSpool spool = plain(path, 34)) {
+            spool.nanoTime = clock;
+            spool.prepare();
+            for (int i = 1; i <= 7; i++)
+                spool.append(sized(i, i));
+            spool.pruneCommandsThrough(4);
+            assertEquals(List.of("commands-00000002.pseg", "commands-00000003.pseg"), segments(spool.directory()));
+            spool.append(sized(8, 8)); // 7-8 are closed now, behind the cursor
+            spool.pruneCommandsThrough(8); // the clock has not moved: nothing happens
+            assertEquals(List.of("commands-00000002.pseg", "commands-00000003.pseg"), segments(spool.directory()));
+            clock.tick();
+            spool.pruneCommandsThrough(8);
+            assertEquals(List.of("commands-00000003.pseg"), segments(spool.directory()));
+        }
+    }
+
+    @Test
+    void replayReturnsExactlyTheRecordsAfterTheCursor(@TempDir Path directory) throws Exception {
+        for (SpoolEncryption mode : MODES) {
+            try (EncryptedSpool spool = spool(forMode(directory, mode), 35, mode)) {
+                spool.prepare();
+                for (int i = 1; i <= 9; i++)
+                    spool.append(sized(i * 10 - 9, i * 10)); // two to a segment, each one byte behind the last
+                assertEquals(List.of(10L, 20L, 30L, 40L, 50L, 60L, 70L, 80L, 90L), ends(spool.commandsAfter(0)),
+                        mode.toString());
+                assertEquals(List.of(50L, 60L, 70L, 80L, 90L), ends(spool.commandsAfter(40)), mode.toString());
+                assertEquals(List.of(80L, 90L), ends(spool.commandsAfter(70)), mode.toString());
+                assertEquals(List.of(), ends(spool.commandsAfter(90)), mode.toString());
+                assertEquals(List.of(), ends(spool.commandsAfter(91)), mode.toString());
+            }
+        }
+    }
+
+    @Test
+    void replayHandlesRecordsLargerThanTheReadBuffer(@TempDir Path directory) throws Exception {
+        byte[] value = new byte[512 * 1024 + 7];
+        Arrays.fill(value, (byte) 'v');
+        for (SpoolEncryption mode : MODES) {
+            try (EncryptedSpool spool = spool(forMode(directory, mode), 36, mode)) {
+                spool.prepare();
+                spool.append(command("INCR", "counter", 1, 1));
+                spool.append(command("SET", "big", 2, 2, value));
+                spool.append(command("INCR", "counter", 3, 3));
+                List<ReplicationCommand> replayed = spool.commandsAfter(0);
+                assertEquals(List.of(1L, 2L, 3L), ends(replayed), mode.toString());
+                assertArrayEquals(value, replayed.get(1).arguments().get(2), mode.toString());
+                assertEquals(List.of(2L, 3L), ends(spool.commandsAfter(1)), mode.toString());
+            }
+        }
+    }
+
+    @Test
+    void durableEndAdvancesOnlyWhenASegmentIsClosed(@TempDir Path path) throws Exception {
+        try (EncryptedSpool spool = plain(path, 41)) {
+            spool.fsyncPolicy(Integer.MAX_VALUE, Long.MAX_VALUE); // neither the timer nor the batch rule
+            spool.prepare();
+            spool.append(sized(1, 1));
+            spool.append(sized(2, 2));
+            assertEquals(-1, spool.durableEndOffset(), "in the page cache only");
+            spool.append(sized(3, 3)); // closes the segment of 1-2, and a closed segment is on disk
+            assertEquals(2, spool.durableEndOffset());
+            spool.append(sized(4, 4));
+            assertEquals(2, spool.durableEndOffset(), "the new segment is not on disk yet");
+            spool.append(sized(5, 5));
+            assertEquals(4, spool.durableEndOffset());
+        }
+    }
+
+    @Test
+    void theBatchRuleFlushesAndPublishesTheDurableEnd(@TempDir Path path) throws Exception {
+        try (EncryptedSpool spool = plain(path, 47, 1024 * 1024)) {
+            spool.fsyncPolicy(Integer.MAX_VALUE, Long.MAX_VALUE);
+            spool.prepare();
+            spool.append(command("INCR", "counter", 1, 1));
+            spool.fsyncPolicy(Integer.MAX_VALUE, 4 * recordBytes(spool.directory(), "commands-00000000.pseg"));
+            for (int i = 2; i <= 7; i++) {
                 spool.append(command("INCR", "counter", i, i));
-            spool.limitCommandRecordReads(32);
-            assertThrows(io.github.susongyan.redisops.worker.protocol.RespProtocolException.class,
-                    () -> spool.forEachCommandAfter(0, command -> fail("must reject before delivery")));
-            assertThrows(io.github.susongyan.redisops.worker.protocol.RespProtocolException.class,
-                    () -> spool.pruneCommandsThrough(30));
+                assertEquals(i < 4 ? -1 : 4, spool.durableEndOffset(), "record " + i);
+            }
+            spool.append(command("INCR", "counter", 8, 8)); // the second batch
+            assertEquals(8, spool.durableEndOffset());
+        }
+    }
+
+    @Test
+    void theTimerFlushesTheTrailingRecords(@TempDir Path path) throws Exception {
+        try (EncryptedSpool spool = plain(path, 48, 1024 * 1024)) {
+            spool.fsyncPolicy(20, Long.MAX_VALUE); // by the timer only
+            spool.prepare();
+            for (int i = 1; i <= 3; i++)
+                spool.append(command("INCR", "counter", i, i));
+            awaitDurable(spool, 3);
+            spool.append(command("INCR", "counter", 4, 4));
+            spool.append(command("INCR", "counter", 5, 5));
+            awaitDurable(spool, 5);
+        }
+    }
+
+    @Test
+    void aZeroIntervalMakesEveryRecordDurableBeforeAppendReturns(@TempDir Path path) throws Exception {
+        try (EncryptedSpool spool = plain(path, 49, 1024 * 1024)) {
+            spool.fsyncPolicy(0, 1024);
+            spool.prepare();
+            for (int i = 1; i <= 3; i++) {
+                spool.append(command("INCR", "counter", i, i));
+                assertEquals(i, spool.durableEndOffset());
+            }
+        }
+    }
+
+    @Test
+    void rejectsAnInvalidFsyncPolicy() {
+        var spool = plain(Path.of("unused"), 50);
+        assertEquals("fsync interval cannot be negative",
+                assertThrows(IllegalArgumentException.class, () -> spool.fsyncPolicy(-1, 1024)).getMessage());
+        assertEquals("fsync batch bytes must be positive",
+                assertThrows(IllegalArgumentException.class, () -> spool.fsyncPolicy(200, 0)).getMessage());
+    }
+
+    /**
+     * What a power loss leaves behind in the last segment, between two fdatasyncs: a record cut in
+     * half, a block that never reached the disk and reads as zeros, or one that arrived whole but
+     * whose payload did not. All of it is cut back to the last record that is whole.
+     */
+    @Test
+    void prepareCutsATornTailBackToTheLastWholeRecord(@TempDir Path directory) throws Exception {
+        for (SpoolEncryption mode : MODES) {
+            Path path = forMode(directory, mode);
+            Path segment;
+            byte[] cut;
+            byte[][] tears;
+            try (EncryptedSpool writer = spool(path, 51, mode)) {
+                writer.fsyncPolicy(0, 1024);
+                writer.prepare();
+                for (int i = 1; i <= 4; i++)
+                    writer.append(command("INCR", "counter", i, i));
+                segment = writer.directory().resolve("commands-00000000." + extension(mode));
+                int whole = (int) Files.size(segment);
+                writer.append(command("INCR", "counter", 5, 5));
+                byte[] all = Files.readAllBytes(segment);
+                byte[] fifth = Arrays.copyOfRange(all, whole, all.length);
+                cut = Arrays.copyOf(all, whole);
+                byte[] zeroed = fifth.clone();
+                Arrays.fill(zeroed, 32, zeroed.length, (byte) 0); // its head is intact, its payload is not
+                tears = new byte[][]{{1, 2, 3}, Arrays.copyOf(fifth, fifth.length / 2), zeroed, new byte[64]};
+            }
+            Path marker = path.resolve("51").resolve(".clean");
+            for (byte[] tear : tears) {
+                Files.deleteIfExists(marker); // it died, it did not close
+                Files.write(segment, concat(cut, tear));
+                try (EncryptedSpool reader = spool(path, 51, mode)) {
+                    reader.prepare();
+                    assertEquals(4, reader.durableEndOffset(), mode + ", tear of " + tear.length + " bytes");
+                    assertEquals(cut.length, Files.size(segment), mode + ": cut back to the last whole record");
+                    assertEquals(List.of(1L, 2L, 3L, 4L), ends(reader.commandsAfter(0)), mode.toString());
+                }
+            }
+        }
+    }
+
+    @Test
+    void prepareCutsAtAHoleOfRecordsThatNeverReachedTheDisk(@TempDir Path directory) throws Exception {
+        for (SpoolEncryption mode : MODES) {
+            Path path = forMode(directory, mode);
+            Path segment;
+            int contiguous;
+            try (EncryptedSpool writer = spool(path, 52, mode)) {
+                writer.fsyncPolicy(0, 1024);
+                writer.prepare();
+                for (int i = 1; i <= 3; i++)
+                    writer.append(command("INCR", "counter", i, i));
+                segment = writer.directory().resolve("commands-00000000." + extension(mode));
+                contiguous = (int) Files.size(segment);
+                // Whole records, each one byte behind a hole: the fifth byte of the stream reached
+                // the disk, the fourth did not.
+                writer.append(command("INCR", "counter", 5, 5));
+                writer.append(command("INCR", "counter", 6, 6));
+            }
+            Files.deleteIfExists(path.resolve("52").resolve(".clean"));
+            try (EncryptedSpool reader = spool(path, 52, mode)) {
+                reader.prepare();
+                assertEquals(3, reader.durableEndOffset(), mode.toString());
+                assertEquals(contiguous, Files.size(segment), mode + ": everything behind the hole is cut");
+                assertEquals(List.of(1L, 2L, 3L), ends(reader.commandsAfter(0)), mode.toString());
+            }
+        }
+    }
+
+    @Test
+    void prepareAcceptsAWholeSegmentBehindAnUncleanEnd(@TempDir Path directory) throws Exception {
+        for (SpoolEncryption mode : MODES) {
+            Path path = forMode(directory, mode);
+            int size;
+            try (EncryptedSpool writer = spool(path, 53, mode)) {
+                writer.fsyncPolicy(0, 1024);
+                writer.prepare();
+                // A frame starts one byte behind the offset of the last byte read before it.
+                writer.append(command("INCR", "counter", 1, 10));
+                writer.append(command("INCR", "counter", 11, 20));
+                writer.append(command("INCR", "counter", 21, 27));
+                size = (int) Files.size(writer.directory().resolve("commands-00000000." + extension(mode)));
+            }
+            Files.deleteIfExists(path.resolve("53").resolve(".clean"));
+            try (EncryptedSpool reader = spool(path, 53, mode)) {
+                reader.prepare();
+                assertEquals(27, reader.durableEndOffset(), mode.toString());
+                assertEquals(size, Files.size(path.resolve("53").resolve("commands-00000000." + extension(mode))),
+                        mode + ": nothing is cut");
+                assertEquals(List.of(10L, 20L, 27L), ends(reader.commandsAfter(0)), mode.toString());
+            }
+        }
+    }
+
+    @Test
+    void aCleanCloseSparesTheNextStartTheTailCheck(@TempDir Path path) throws Exception {
+        Path segment;
+        try (EncryptedSpool writer = plain(path, 54)) {
+            writer.fsyncPolicy(0, 1024);
+            writer.prepare();
+            for (int i = 1; i <= 5; i++)
+                writer.append(command("INCR", "counter", i, i));
+            segment = writer.directory().resolve("commands-00000000.pseg");
+        }
+        Path marker = path.resolve("54").resolve(".clean");
+        assertEquals("5", Files.readString(marker, StandardCharsets.US_ASCII), "the marker says how far is on disk");
+        // The marker stands for the segment: the next start must not so much as open it.
+        org.junit.jupiter.api.Assumptions.assumeTrue(segment.toFile().setReadable(false, false),
+                "file permissions apply");
+        try {
+            try (EncryptedSpool reader = plain(path, 54)) {
+                reader.prepare();
+                assertEquals(5, reader.durableEndOffset());
+                assertFalse(Files.exists(marker), "gone before anything is appended");
+            }
+        } finally {
+            assertTrue(segment.toFile().setReadable(true, false));
+        }
+    }
+
+    @Test
+    void closeFlushesAndLeavesTheDurableEndBehind(@TempDir Path path) throws Exception {
+        try (EncryptedSpool writer = plain(path, 55, 1024 * 1024)) {
+            writer.fsyncPolicy(Integer.MAX_VALUE, Long.MAX_VALUE); // nothing is flushed while it runs
+            writer.prepare();
+            for (int i = 1; i <= 5; i++)
+                writer.append(command("INCR", "counter", i, i));
+            assertEquals(-1, writer.durableEndOffset());
+        }
+        assertEquals("5", Files.readString(path.resolve("55").resolve(".clean"), StandardCharsets.US_ASCII));
+        try (EncryptedSpool reader = plain(path, 55, 1024 * 1024)) {
+            reader.prepare();
+            assertEquals(5, reader.durableEndOffset());
+            assertEquals(List.of(1L, 2L, 3L, 4L, 5L), ends(reader.commandsAfter(0)));
+        }
+    }
+
+    @Test
+    void aSpoolThatAppendedNothingLeavesNoDurableEnd(@TempDir Path path) throws Exception {
+        try (EncryptedSpool writer = plain(path, 56)) {
+            writer.prepare();
+        }
+        assertEquals("-1", Files.readString(path.resolve("56").resolve(".clean"), StandardCharsets.US_ASCII));
+        try (EncryptedSpool reader = plain(path, 56)) {
+            reader.prepare();
+            assertEquals(-1, reader.durableEndOffset());
+        }
+    }
+
+    @Test
+    void prepareCreatesADataDirectoryGivenAsARelativePath() throws Exception {
+        // Its first level does not exist yet and is named in the working directory, which cannot be
+        // pinned from here; the levels behind it are.
+        Path dataDirectory = Path.of("spool-relative-" + System.nanoTime());
+        try (EncryptedSpool spool = new EncryptedSpool(dataDirectory, 57, null, KEY, SpoolEncryption.NONE,
+                TWO_RECORD_SEGMENT_BYTES, LIMIT_BYTES)) {
+            spool.prepare();
+            assertTrue(Files.isDirectory(dataDirectory.resolve("57")));
+            spool.append(command("INCR", "counter", 1, 1));
+            assertEquals(List.of(1L), ends(spool.commandsAfter(0)));
+        } finally {
+            deleteRecursively(dataDirectory);
         }
     }
 
@@ -280,5 +653,98 @@ class EncryptedSpoolTest {
     private static ReplicationCommand command(String name, String key, long start, long end) {
         return new ReplicationCommand(name, List.of(name.getBytes(StandardCharsets.US_ASCII),
                 key.getBytes(StandardCharsets.US_ASCII)), start, end);
+    }
+
+    private static ReplicationCommand command(String name, String key, long start, long end, byte[] value) {
+        return new ReplicationCommand(name, List.of(name.getBytes(StandardCharsets.US_ASCII),
+                key.getBytes(StandardCharsets.US_ASCII), value), start, end);
+    }
+
+    /**
+     * A SET whose value is sized so that a {@link #TWO_RECORD_SEGMENT_BYTES} segment holds exactly two
+     * records, plaintext or sealed.
+     */
+    private static ReplicationCommand sized(long start, long end) {
+        return command("SET", "key", start, end, "x".repeat(380).getBytes(StandardCharsets.US_ASCII));
+    }
+
+    private static EncryptedSpool plain(Path parent, long taskId) {
+        return plain(parent, taskId, TWO_RECORD_SEGMENT_BYTES);
+    }
+
+    private static EncryptedSpool plain(Path parent, long taskId, long segmentBytes) {
+        return spool(parent, taskId, SpoolEncryption.NONE, segmentBytes);
+    }
+
+    private static EncryptedSpool spool(Path parent, long taskId, SpoolEncryption mode) {
+        return spool(parent, taskId, mode, TWO_RECORD_SEGMENT_BYTES);
+    }
+
+    private static EncryptedSpool spool(Path parent, long taskId, SpoolEncryption mode, long segmentBytes) {
+        return new EncryptedSpool(parent, taskId, null, KEY, mode, segmentBytes, LIMIT_BYTES);
+    }
+
+    private static Path forMode(Path directory, SpoolEncryption mode) throws IOException {
+        return Files.createDirectories(directory.resolve(mode.name()));
+    }
+
+    private static String extension(SpoolEncryption mode) {
+        return mode == SpoolEncryption.NONE ? "pseg" : "seg";
+    }
+
+    /** The names of the segment files of a spool directory, in order. */
+    private static List<String> segments(Path directory) throws IOException {
+        try (var files = Files.list(directory)) {
+            return files.map(file -> file.getFileName().toString())
+                    .filter(name -> name.startsWith("commands-")).sorted().toList();
+        }
+    }
+
+    /** What a segment added to {@code bytes()}: its size without the magic a plain one starts with. */
+    private static long recordBytes(Path directory, String file) throws IOException {
+        long size = Files.size(directory.resolve(file));
+        return file.endsWith(".pseg") ? size - 4 : size;
+    }
+
+    private static void deleteRecursively(Path root) throws IOException {
+        if (!Files.exists(root))
+            return;
+        try (var paths = Files.walk(root)) {
+            for (Path path : paths.sorted(java.util.Comparator.reverseOrder()).toList())
+                Files.delete(path);
+        }
+    }
+
+    private static List<Long> ends(List<ReplicationCommand> commands) {
+        return commands.stream().map(ReplicationCommand::endOffset).toList();
+    }
+
+    private static byte[] concat(byte[]... parts) throws IOException {
+        var all = new java.io.ByteArrayOutputStream();
+        for (byte[] part : parts)
+            all.writeBytes(part);
+        return all.toByteArray();
+    }
+
+    /** The durable end is published by the timer thread: waited for, not assumed. */
+    private static void awaitDurable(EncryptedSpool spool, long expected) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (spool.durableEndOffset() < expected && System.nanoTime() < deadline)
+            Thread.sleep(5);
+        assertEquals(expected, spool.durableEndOffset(), "the durable end behind the flush");
+    }
+
+    /** The prune throttle's clock: it stands still until the test moves it. */
+    private static final class Clock implements LongSupplier {
+        private long now = System.nanoTime();
+
+        @Override
+        public long getAsLong() {
+            return now;
+        }
+
+        void tick() {
+            now += TimeUnit.SECONDS.toNanos(1);
+        }
     }
 }

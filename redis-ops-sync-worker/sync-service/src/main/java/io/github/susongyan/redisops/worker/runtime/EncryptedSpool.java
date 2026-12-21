@@ -4,27 +4,31 @@ import io.github.susongyan.redisops.worker.protocol.RdbTransferReader;
 import io.github.susongyan.redisops.worker.protocol.ReplicationCommand;
 import io.github.susongyan.redisops.worker.protocol.RespCodec;
 import io.github.susongyan.redisops.worker.protocol.RespProtocolException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import javax.crypto.Cipher;
 import javax.crypto.CipherInputStream;
 import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-
 import java.io.*;
 import java.security.GeneralSecurityException;
 import java.nio.charset.StandardCharsets;
+import java.nio.channels.ClosedChannelException;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.channels.OverlappingFileLockException;
 import java.nio.file.*;
 import java.security.SecureRandom;
 import java.util.*;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.function.LongConsumer;
+import java.util.function.LongSupplier;
 
 public final class EncryptedSpool implements AutoCloseable {
-    private static final Logger log = LoggerFactory.getLogger(EncryptedSpool.class);
     // SunJCE's AES/GCM Cipher.update() buffers all input and emits nothing until doFinal, and its
     // internal buffer is copied on every append — Cipher{Input,Output}Stream over GCM therefore
     // degrades quadratically (20MB ≈ 55s, 237MB ≈ hours). The RDB stream is framed instead: each
@@ -42,6 +46,25 @@ public final class EncryptedSpool implements AutoCloseable {
     private static final String RDB_PLAIN_FILE = "full.rdb.plain";
     /** Directory name prefix of the epoch layout: {@code <taskId>/epoch-<fullSyncEpoch>/} (ADR-047). */
     static final String EPOCH_DIRECTORY_PREFIX = "epoch-";
+    /** Left behind by a close behind a complete flush: the next start then needs no tail check (ADR-048 §3). */
+    private static final String CLEAN_CLOSE_MARKER = ".clean";
+    /** [startOffset][endOffset][crc32][respLen] ahead of the RESP bytes of a plain record. */
+    private static final int PLAIN_HEADER_BYTES = 28;
+    private static final int TAG_BYTES = 16;
+    private static final int READ_BUFFER_BYTES = 256 * 1024;
+    public static final long DEFAULT_FSYNC_INTERVAL_MILLIS = 200;
+    public static final long DEFAULT_FSYNC_BATCH_BYTES = 1024 * 1024;
+    private static final long PRUNE_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(1);
+    /**
+     * One thread for every spool of the process: a record nobody appends behind is made durable by the
+     * timer alone, so each spool's trailing records must not wait for an append to be flushed.
+     */
+    private static final ScheduledExecutorService FSYNC_TIMER = Executors.newSingleThreadScheduledExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "sync-spool-fsync");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private static final Logger log = LoggerFactory.getLogger(EncryptedSpool.class);
 
     private Path directory;
     /** The full sync epoch the spool belongs to; null is the pre-epoch (legacy) layout. */
@@ -66,6 +89,24 @@ public final class EncryptedSpool implements AutoCloseable {
     private long bytes;
     private FileChannel lockChannel;
     private FileLock directoryLock;
+    /** When an appended record is made durable (ADR-048 §2): 0 = with every record. */
+    private long fsyncIntervalMillis = DEFAULT_FSYNC_INTERVAL_MILLIS;
+    private long fsyncBatchBytes = DEFAULT_FSYNC_BATCH_BYTES;
+    private ScheduledFuture<?> fsyncTimer;
+    /** End offset of the last record appended, and of the last one known to be on disk: -1 until one is. */
+    private long appendedEndOffset = -1;
+    private volatile long durableEndOffset = -1;
+    /** Bytes appended and bytes of those fdatasync-ed so far, over every segment of this process. */
+    private long appendedBytes;
+    private long syncedBytes;
+    /** The end offset of the last record of every segment this process closed, and what it added to {@link #bytes}. */
+    private final Map<Integer, SegmentTail> segmentTails = new HashMap<>();
+    private long activeTailEnd = -1;
+    private long activeRecordBytes;
+    private long pruneNotBefore = Long.MIN_VALUE;
+    /** The clock of the prune throttle; replaced by the tests. */
+    LongSupplier nanoTime = System::nanoTime;
+    private volatile long flushFailureLoggedNanos = Long.MIN_VALUE;
 
     public EncryptedSpool(Path dataDirectory, long taskId, byte[] key, long segmentBytes, long limitBytes) {
         this(dataDirectory, taskId, null, key, SpoolEncryption.AES_GCM, segmentBytes, limitBytes);
@@ -125,7 +166,7 @@ public final class EncryptedSpool implements AutoCloseable {
     public void prepare() throws IOException {
         if (fullSyncEpoch != null)
             directory = resolveEpochDirectory();
-        Files.createDirectories(directory);
+        createDirectoriesPinned(directory);
         lockChannel = FileChannel.open(directory.resolve(".owner.lock"),
                 StandardOpenOption.CREATE, StandardOpenOption.WRITE);
         try {
@@ -139,10 +180,22 @@ public final class EncryptedSpool implements AutoCloseable {
             throw new SpoolLockedException("sync spool is already owned by another process");
         }
         wipeFreshEpochDirectory();
+        Path marker = directory.resolve(CLEAN_CLOSE_MARKER);
+        if (Files.exists(marker)) {
+            durableEndOffset = cleanCloseEnd(marker);
+            // Gone before anything is appended: left in place it would vouch for the tail this run leaves.
+            Files.deleteIfExists(marker);
+            fsyncDirectory();
+        } else {
+            durableEndOffset = truncateTornTail();
+        }
         bytes = directoryBytes();
         if (bytes > limitBytes)
             throw new IllegalStateException("sync spool already exceeds configured limit");
         segment = existingSegments().stream().mapToInt(this::segmentNumber).max().orElse(-1) + 1;
+        if (fsyncIntervalMillis > 0)
+            fsyncTimer = FSYNC_TIMER.scheduleWithFixedDelay(this::flushOnTimer, fsyncIntervalMillis,
+                    fsyncIntervalMillis, TimeUnit.MILLISECONDS);
     }
 
     /**
@@ -218,18 +271,6 @@ public final class EncryptedSpool implements AutoCloseable {
             fsyncDirectory();
     }
 
-    /**
-     * Best effort: makes the directory's recent creations, renames and deletions survive a crash of
-     * the machine. A filesystem that refuses it only gets a warning.
-     */
-    private void fsyncDirectory() {
-        try (FileChannel channel = FileChannel.open(directory, StandardOpenOption.READ)) {
-            channel.force(true);
-        } catch (IOException error) {
-            log.warn("cannot fsync spool directory {}: {}", directory, error.getMessage());
-        }
-    }
-
     public long writeRdb(InputStream source, long length, String eofMarker) throws IOException {
         return writeRdb(source, length, eofMarker, ignored -> {
         });
@@ -261,6 +302,9 @@ public final class EncryptedSpool implements AutoCloseable {
             file.getChannel().force(true);
         }
         Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        // The rename is the commit of the full sync: behind it the RDB stands in for everything the
+        // source streamed, so its name has to survive a power loss as surely as its bytes (ADR-048 §4).
+        fsyncDirectory();
         bytes = directoryBytes();
         ensureLimit();
         return plainBytes;
@@ -319,8 +363,14 @@ public final class EncryptedSpool implements AutoCloseable {
         try (OutputStream output = Files.newOutputStream(temporary)) {
             metadata.store(output, "Redis Ops sync spool metadata");
         }
+        // The metadata is the commit record of the RDB behind it (ADR-048 §4): it goes to disk only
+        // behind the RDB, and its own bytes are pinned before its name is.
+        try (FileChannel channel = FileChannel.open(temporary, StandardOpenOption.WRITE)) {
+            channel.force(true);
+        }
         Files.move(temporary, directory.resolve("full.meta"), StandardCopyOption.REPLACE_EXISTING,
                 StandardCopyOption.ATOMIC_MOVE);
+        fsyncDirectory();
         bytes = directoryBytes();
     }
 
@@ -343,7 +393,56 @@ public final class EncryptedSpool implements AutoCloseable {
         }
     }
 
-    public synchronized void append(ReplicationCommand command) throws IOException {
+    /**
+     * Appends one record and returns as soon as it is in the file. The record is on disk - and may be
+     * acknowledged to the source - no earlier than the next flush (ADR-048 §2): by the timer every
+     * {@code fsync interval}, by the batch rule once {@code fsync batch bytes} are appended without
+     * one, or with every record when the interval is 0.
+     */
+    public void append(ReplicationCommand command) throws IOException {
+        byte[] record = encode(command);
+        long recordBytes = Integer.BYTES + record.length
+                + (encryption == SpoolEncryption.NONE ? 0 : IV_BYTES + TAG_BYTES);
+        boolean beyondBatch;
+        synchronized (this) {
+            if (commandOutput == null || segmentSize > 0 && segmentSize + recordBytes > segmentBytes)
+                rotate();
+            if (encryption == SpoolEncryption.NONE) {
+                commandOutput.writeInt(record.length);
+                commandOutput.write(record);
+            } else {
+                byte[] iv = randomIv();
+                byte[] encrypted;
+                try {
+                    Cipher cipher = cipher(Cipher.ENCRYPT_MODE, iv, aad("command:" + activeSegment));
+                    encrypted = cipher.doFinal(record);
+                } catch (Exception error) {
+                    throw new IOException("cannot encrypt sync spool record", error);
+                }
+                commandOutput.writeInt(IV_BYTES + encrypted.length);
+                commandOutput.write(iv);
+                commandOutput.write(encrypted);
+            }
+            // The file ends on a record boundary from here: a replay captures its size under this lock.
+            commandOutput.flush();
+            segmentSize += recordBytes;
+            bytes += recordBytes;
+            appendedBytes += recordBytes;
+            appendedEndOffset = command.endOffset();
+            activeTailEnd = command.endOffset();
+            activeRecordBytes += recordBytes;
+            if (fsyncIntervalMillis == 0)
+                forceActiveLocked();
+            ensureLimit();
+            // Read under the lock: the timer's flush moves syncedBytes from its own thread.
+            beyondBatch = fsyncIntervalMillis > 0 && appendedBytes - syncedBytes >= fsyncBatchBytes;
+        }
+        if (beyondBatch)
+            flushDurable();
+    }
+
+    /** The sealed unit of a record, [startOffset][endOffset][crc32][respLen][RESP]. */
+    private byte[] encode(ReplicationCommand command) throws IOException {
         ByteArrayOutputStream plain = new ByteArrayOutputStream();
         try (DataOutputStream data = new DataOutputStream(plain)) {
             data.writeLong(command.startOffset());
@@ -358,31 +457,31 @@ public final class EncryptedSpool implements AutoCloseable {
             data.writeInt(encoded.length);
             data.write(encoded);
         }
-        long recordBytes = Integer.BYTES + plain.size()
-                + (encryption == SpoolEncryption.NONE ? 0 : IV_BYTES + 16L);
-        if (commandOutput == null || segmentSize > 0 && segmentSize + recordBytes > segmentBytes)
-            rotate();
-        if (encryption == SpoolEncryption.NONE) {
-            commandOutput.writeInt(plain.size());
-            commandOutput.write(plain.toByteArray());
-        } else {
-            byte[] iv = randomIv();
-            byte[] encrypted;
-            try {
-                Cipher cipher = cipher(Cipher.ENCRYPT_MODE, iv, aad("command:" + activeSegment));
-                encrypted = cipher.doFinal(plain.toByteArray());
-            } catch (Exception error) {
-                throw new IOException("cannot encrypt sync spool record", error);
-            }
-            commandOutput.writeInt(IV_BYTES + encrypted.length);
-            commandOutput.write(iv);
-            commandOutput.write(encrypted);
-        }
-        commandOutput.flush();
-        commandFile.getChannel().force(false);
-        segmentSize += recordBytes;
-        bytes += recordBytes;
-        ensureLimit();
+        return plain.toByteArray();
+    }
+
+    /**
+     * When an appended record is made durable (ADR-048 §2): fdatasync runs on the shared timer every
+     * {@code intervalMillis}, from the append path once {@code batchBytes} are appended without one,
+     * and before close. {@code intervalMillis == 0} fdatasyncs every record before append returns.
+     * Set before {@link #prepare()}: the timer is armed there.
+     */
+    public void fsyncPolicy(long intervalMillis, long batchBytes) {
+        if (intervalMillis < 0)
+            throw new IllegalArgumentException("fsync interval cannot be negative");
+        if (batchBytes < 1)
+            throw new IllegalArgumentException("fsync batch bytes must be positive");
+        this.fsyncIntervalMillis = intervalMillis;
+        this.fsyncBatchBytes = batchBytes;
+    }
+
+    /**
+     * The end offset of the last record on disk: of this run's last flush, or of what the previous
+     * owner of the directory left behind. -1 until one is known. An acknowledgement to the source
+     * never passes it.
+     */
+    public long durableEndOffset() {
+        return durableEndOffset;
     }
 
     public List<ReplicationCommand> commandsAfter(long appliedOffset) throws IOException {
@@ -407,6 +506,10 @@ public final class EncryptedSpool implements AutoCloseable {
         forEachCommandAfter(appliedOffset, limitBytes, consumer);
     }
 
+    /**
+     * Streams the records behind the cursor. A record behind it is skipped on its offsets alone: no
+     * CRC, no RESP decoding, and in a plain segment no payload read at all - it was going to be dropped.
+     */
     public void forEachCommandAfter(long appliedOffset, long maxRecordBytes, CommandConsumer consumer)
             throws IOException {
         record Segment(Path path, long size) {
@@ -416,11 +519,19 @@ public final class EncryptedSpool implements AutoCloseable {
             for (Path path : existingSegments())
                 snapshot.add(new Segment(path, Files.size(path)));
         }
+        Scan replay = new Scan() {
+            @Override
+            public Action offsets(long recordOffset, int length, long startOffset, long endOffset) {
+                return endOffset > appliedOffset ? Action.DELIVER : Action.SKIP;
+            }
+
+            @Override
+            public void command(ReplicationCommand command) throws IOException {
+                consumer.accept(command);
+            }
+        };
         for (Segment segment : snapshot)
-            readSegment(segment.path(), segment.size(), maxRecordBytes, command -> {
-                if (command.endOffset() > appliedOffset)
-                    consumer.accept(command);
-            });
+            walk(segment.path(), segment.size(), maxRecordBytes, replay);
     }
 
     public synchronized void discardFullRdb() throws IOException {
@@ -432,16 +543,75 @@ public final class EncryptedSpool implements AutoCloseable {
         bytes = directoryBytes();
     }
 
-    public synchronized void pruneCommandsThrough(long appliedOffset) throws IOException {
-        for (Path path : existingSegments()) {
-            if (segmentNumber(path) == activeSegment)
-                continue;
-            long[] lastOffset = {-1};
-            readSegment(path, Files.size(path), limitBytes, command -> lastOffset[0] = command.endOffset());
-            if (lastOffset[0] <= appliedOffset)
-                Files.deleteIfExists(path);
+    /**
+     * Deletes every closed segment whose last record is not behind the cursor. A segment this process
+     * closed is known from memory and costs a comparison; one left by an earlier run is read once -
+     * its headers only - outside the append lock, so the reader goes on appending meanwhile. At most
+     * one pass a second: the space of a segment comes back with the next batch all the same.
+     */
+    public void pruneCommandsThrough(long appliedOffset) throws IOException {
+        record Doomed(Path path, SegmentTail tail) {
         }
-        bytes = directoryBytes();
+        long now = nanoTime.getAsLong();
+        List<Path> inherited = new ArrayList<>();
+        List<Doomed> doomed = new ArrayList<>();
+        synchronized (this) {
+            if (now < pruneNotBefore)
+                return;
+            pruneNotBefore = now + PRUNE_INTERVAL_NANOS;
+            for (Path path : existingSegments()) {
+                int number = segmentNumber(path);
+                if (number == activeSegment)
+                    continue;
+                SegmentTail tail = segmentTails.get(number);
+                if (tail == null)
+                    inherited.add(path);
+                else if (tail.endOffset() <= appliedOffset)
+                    doomed.add(new Doomed(path, tail));
+            }
+        }
+        for (Path path : inherited) {
+            long endOffset = lastRecordOffset(path);
+            SegmentTail tail = new SegmentTail(endOffset, Files.size(path));
+            if (endOffset <= appliedOffset)
+                deleteSegment(path, tail);
+            else
+                synchronized (this) {
+                    segmentTails.putIfAbsent(segmentNumber(path), tail);
+                }
+        }
+        for (Doomed segment : doomed)
+            deleteSegment(segment.path(), segment.tail());
+    }
+
+    /**
+     * The end offset of the last record of a segment this process did not close. Checks the framing
+     * of every record, and the authentication of an encrypted one, so a segment that cannot be
+     * replayed is not deleted either.
+     */
+    private long lastRecordOffset(Path path) throws IOException {
+        long[] last = {-1};
+        walk(path, Files.size(path), limitBytes, new Scan() {
+            @Override
+            public Action offsets(long recordOffset, int length, long startOffset, long endOffset) {
+                last[0] = endOffset;
+                return Action.SKIP;
+            }
+        });
+        return last[0];
+    }
+
+    /**
+     * Takes a deleted segment off the books only as its file is really gone. What is taken off is what
+     * went on when it was written or first read: the 4 bytes of a plain segment's magic never counted.
+     */
+    private void deleteSegment(Path path, SegmentTail tail) throws IOException {
+        if (!Files.deleteIfExists(path))
+            return;
+        synchronized (this) {
+            segmentTails.remove(segmentNumber(path), tail);
+            bytes -= tail.accountedBytes();
+        }
     }
 
     public synchronized long bytes() {
@@ -453,19 +623,103 @@ public final class EncryptedSpool implements AutoCloseable {
     }
 
     @Override
-    public synchronized void close() {
-        if (commandOutput != null) {
-            try {
-                commandOutput.close();
-            } catch (IOException ignored) {
-                // Best effort during shutdown.
-            }
-            commandOutput = null;
-            commandFile = null;
+    public void close() {
+        ScheduledFuture<?> timer;
+        synchronized (this) {
+            timer = fsyncTimer;
+            fsyncTimer = null;
         }
-        if (key != null)
-            Arrays.fill(key, (byte) 0);
-        closeLock();
+        if (timer != null)
+            timer.cancel(false);
+        synchronized (this) {
+            boolean durable = true;
+            if (commandOutput != null) {
+                // The last flush is best effort: nothing acknowledged is at stake, and a start that
+                // finds no clean-close marker checks the tail instead.
+                try {
+                    forceActiveLocked();
+                } catch (IOException error) {
+                    durable = false;
+                    log.warn("Sync spool task {}: the last flush before close failed: {}", taskId,
+                            error.toString());
+                }
+                try {
+                    commandOutput.close();
+                } catch (IOException ignored) {
+                    // Best effort during shutdown.
+                }
+                commandOutput = null;
+                commandFile = null;
+            }
+            if (key != null)
+                Arrays.fill(key, (byte) 0);
+            if (durable && directoryLock != null)
+                markCleanLocked();
+            closeLock();
+        }
+    }
+
+    /**
+     * The marker the next start of this directory goes by: what this one leaves behind is on disk and
+     * whole, so its tail needs no check. It says how far that is, the durable end, which the next
+     * owner acknowledges up to before it has flushed anything of its own. Its own bytes and its
+     * directory entry are pinned with it, or the marker could survive what it vouches for.
+     */
+    private void markCleanLocked() {
+        Path marker = directory.resolve(CLEAN_CLOSE_MARKER);
+        try {
+            Files.write(marker, Long.toString(durableEndOffset).getBytes(StandardCharsets.US_ASCII),
+                    StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING);
+            try (FileChannel channel = FileChannel.open(marker, StandardOpenOption.WRITE)) {
+                channel.force(true);
+            }
+            fsyncDirectory();
+        } catch (IOException error) {
+            // Nothing is wrong with the spool itself; the next start only pays for the tail check.
+            log.warn("Sync spool task {}: the clean-close marker of {} is not written: {}", taskId, directory,
+                    error.toString());
+        }
+    }
+
+    /**
+     * Pins the directory entries as they are now. Best effort: on a failure they may still change, or
+     * come back, after a power loss.
+     */
+    private void fsyncDirectory() {
+        fsyncDirectory(directory);
+    }
+
+    private void fsyncDirectory(Path pinned) {
+        try (FileChannel channel = FileChannel.open(pinned, StandardOpenOption.READ)) {
+            channel.force(true);
+        } catch (IOException error) {
+            log.warn("Sync spool task {}: the directory entries of {} are not pinned: {}", taskId, pinned,
+                    error.toString());
+        }
+    }
+
+    /**
+     * Creates the directories of {@code path} that are missing and pins each new one's entry with its
+     * parent's: the files in a directory are worth no more than the directory's own name after a
+     * power loss.
+     */
+    private void createDirectoriesPinned(Path path) throws IOException {
+        Deque<Path> missing = new ArrayDeque<>();
+        for (Path current = path; current != null && !Files.isDirectory(current); current = current
+                .getParent())
+            missing.addFirst(current);
+        for (Path created : missing) {
+            try {
+                Files.createDirectory(created);
+            } catch (FileAlreadyExistsException raced) {
+                // Created meanwhile: by another spool of this worker, for which it is a parent.
+                if (!Files.isDirectory(created))
+                    throw raced;
+            }
+            // The first level of a relative path is named in the working directory: nothing to pin.
+            if (created.getParent() != null)
+                fsyncDirectory(created.getParent());
+        }
     }
 
     private ReplicationCommand decodeCommand(byte[] plain) throws IOException {
@@ -477,70 +731,207 @@ public final class EncryptedSpool implements AutoCloseable {
             if (length < 0 || length > plain.length)
                 throw new RespProtocolException("invalid command spool payload");
             byte[] wire = data.readNBytes(length);
-            java.util.zip.CRC32 crc = new java.util.zip.CRC32();
-            crc.update(wire);
-            if (crc.getValue() != expectedCrc)
-                throw new RespProtocolException("sync spool record CRC mismatch");
-            var value = new RespCodec(new ByteArrayInputStream(wire), OutputStream.nullOutputStream()).read();
-            if (!(value instanceof io.github.susongyan.redisops.worker.protocol.RespValue.Array array))
-                throw new RespProtocolException("spooled command is not an array");
-            List<byte[]> arguments = new ArrayList<>();
-            for (var item : array.values()) {
-                if (!(item instanceof io.github.susongyan.redisops.worker.protocol.RespValue.Bulk bulk))
-                    throw new RespProtocolException("spooled command argument is not bulk");
-                arguments.add(bulk.value());
-            }
-            String name = new String(arguments.get(0), StandardCharsets.US_ASCII);
-            return new ReplicationCommand(name, arguments, start, end);
+            return decodeCommand(start, end, expectedCrc, wire);
         }
     }
 
+    /** The payload of a plain record straight off the segment: [crc32][respLen][RESP]. */
+    private ReplicationCommand decodeCommand(long startOffset, long endOffset, DataInputStream input, int payload)
+            throws IOException {
+        long expectedCrc = input.readLong();
+        int length = input.readInt();
+        if (length < 0 || length > payload - 12)
+            throw new RespProtocolException("invalid command spool payload");
+        byte[] wire = new byte[length];
+        input.readFully(wire);
+        skipFully(input, payload - 12 - length);
+        return decodeCommand(startOffset, endOffset, expectedCrc, wire);
+    }
+
+    private ReplicationCommand decodeCommand(long start, long end, long expectedCrc, byte[] wire)
+            throws IOException {
+        java.util.zip.CRC32 crc = new java.util.zip.CRC32();
+        crc.update(wire);
+        if (crc.getValue() != expectedCrc)
+            throw new RespProtocolException("sync spool record CRC mismatch");
+        var value = new RespCodec(new ByteArrayInputStream(wire), OutputStream.nullOutputStream()).read();
+        if (!(value instanceof io.github.susongyan.redisops.worker.protocol.RespValue.Array array))
+            throw new RespProtocolException("spooled command is not an array");
+        List<byte[]> arguments = new ArrayList<>();
+        for (var item : array.values()) {
+            if (!(item instanceof io.github.susongyan.redisops.worker.protocol.RespValue.Bulk bulk))
+                throw new RespProtocolException("spooled command argument is not bulk");
+            arguments.add(bulk.value());
+        }
+        String name = new String(arguments.get(0), StandardCharsets.US_ASCII);
+        return new ReplicationCommand(name, arguments, start, end);
+    }
+
     private void rotate() throws IOException {
-        if (commandOutput != null)
+        if (commandOutput != null) {
+            // A segment is left behind only whole and on disk: only the last one on disk can then ever
+            // be cut, and a replay may trust every other as it reads it (ADR-048 §3).
+            forceActiveLocked();
             commandOutput.close();
+            segmentTails.put(activeSegment, new SegmentTail(activeTailEnd, activeRecordBytes));
+        }
         activeSegment = segment++;
+        activeTailEnd = -1;
+        activeRecordBytes = 0;
         boolean plain = encryption == SpoolEncryption.NONE;
         Path path = segmentPath(activeSegment);
         commandFile = new FileOutputStream(path.toFile(), true);
         commandOutput = new DataOutputStream(new BufferedOutputStream(commandFile, 64 * 1024));
-        // Plain segments carry the magic at the file head so reads self-identify the record format;
-        // a rotated segment is always a fresh file, so the header is written exactly once.
-        if (plain && Files.size(path) == 0) {
-            commandOutput.write(RDB_MAGIC_PLAIN);
-            segmentSize = RDB_MAGIC_PLAIN.length;
+        if (Files.size(path) == 0) {
+            // Plain segments carry the magic at the file head so reads self-identify the record
+            // format; a rotated segment is always a fresh file, so the header is written exactly once.
+            if (plain) {
+                commandOutput.write(RDB_MAGIC_PLAIN);
+                segmentSize = RDB_MAGIC_PLAIN.length;
+            } else {
+                segmentSize = 0;
+            }
+            // The new file's name goes to disk before any record in it is vouched for, in either
+            // format: a record is only ever forced as data, never as a directory entry.
+            commandOutput.flush();
+            fsyncDirectory();
         } else {
             segmentSize = Files.size(path);
         }
     }
 
-    private void readSegment(Path path, long remaining, long maxRecordBytes, CommandConsumer consumer)
-            throws IOException {
-        boolean plainSegment = path.getFileName().toString().endsWith(".pseg");
-        try (DataInputStream input = new DataInputStream(Files.newInputStream(path))) {
+    /** fdatasync of the active segment as far as it is appended; its caller holds the append lock. */
+    private void forceActiveLocked() throws IOException {
+        commandOutput.flush();
+        commandFile.getChannel().force(false);
+        syncedBytes = appendedBytes;
+        durableEndOffset = appendedEndOffset;
+    }
+
+    /**
+     * fdatasync of what has been appended so far, then the durable end is published. Appends go on
+     * meanwhile; a segment rotated or closed under the force is retried on the one now active. What
+     * arrives behind the capture waits for the next flush: one pass is one force, so a reader that
+     * never stops cannot keep the shared timer on a single spool. Never called with the append lock
+     * held: the disk's latency is not the applier's or the reader's.
+     */
+    private void flushDurable() throws IOException {
+        while (true) {
+            FileChannel channel;
+            long targetBytes;
+            long targetOffset;
+            synchronized (this) {
+                if (commandFile == null || appendedBytes == syncedBytes)
+                    return;
+                channel = commandFile.getChannel();
+                targetBytes = appendedBytes;
+                targetOffset = appendedEndOffset;
+            }
+            try {
+                channel.force(false);
+            } catch (ClosedChannelException rotated) {
+                continue;
+            }
+            synchronized (this) {
+                if (targetBytes > syncedBytes) {
+                    syncedBytes = targetBytes;
+                    durableEndOffset = targetOffset;
+                }
+            }
+            return;
+        }
+    }
+
+    /**
+     * The timer's flush: a failed one is logged and the next tick tries again; the acknowledgements wait where the disk
+     * is.
+     */
+    private void flushOnTimer() {
+        try {
+            flushDurable();
+        } catch (ClosedChannelException closed) {
+            // A close or a rotation under the force: the next tick, or the close, flushes what is left.
+        } catch (IOException error) {
+            long now = System.nanoTime();
+            if (now - flushFailureLoggedNanos >= TimeUnit.SECONDS.toNanos(10)) {
+                flushFailureLoggedNanos = now;
+                log.error(
+                        "Sync spool task {}: appended records could not be made durable, the source is acknowledged no further than {} until they are: {}",
+                        taskId, durableEndOffset, error.toString());
+            }
+        }
+    }
+
+    /** What a traversal does with a record once its offsets are read. */
+    private enum Action {
+        /** Build the command and hand it to the scan. */
+        DELIVER,
+        /** Read past it; nothing of it is checked. */
+        SKIP,
+        /** Read its payload and check it is whole, without building the command. */
+        CHECK,
+        /** Stop in front of it. */
+        STOP
+    }
+
+    private interface Scan {
+        /** Asked before the payload is touched - of an encrypted record, behind its decryption. */
+        Action offsets(long recordOffset, int length, long startOffset, long endOffset) throws IOException;
+
+        /** The command of a record answered with DELIVER. */
+        default void command(ReplicationCommand command) throws IOException {
+        }
+
+        /** A record answered with CHECK that is whole: its CRC was right, or it authenticated. */
+        default void verified(long recordOffset, int length, long endOffset) throws IOException {
+        }
+    }
+
+    /**
+     * Reads the records of one segment as far as {@code size}, the boundary its caller captured, and
+     * asks the scan about each one before its payload is touched. Returns the offset behind the last
+     * record read, or the one the scan stopped at.
+     */
+    private long walk(Path path, long size, long maxRecordBytes, Scan scan) throws IOException {
+        boolean plainSegment = isPlainSegment(path);
+        long position = 0;
+        try (DataInputStream input = new DataInputStream(
+                new BufferedInputStream(Files.newInputStream(path), READ_BUFFER_BYTES))) {
             if (plainSegment) {
                 byte[] magic = input.readNBytes(RDB_MAGIC_PLAIN.length);
                 if (!Arrays.equals(magic, RDB_MAGIC_PLAIN))
                     throw new RespProtocolException("invalid plaintext spool segment header");
-                remaining -= RDB_MAGIC_PLAIN.length;
+                position = RDB_MAGIC_PLAIN.length;
             }
             int fileSegment = segmentNumber(path);
-            while (remaining > 0) {
+            while (position < size) {
+                long remaining = size - position;
                 if (remaining < Integer.BYTES)
                     throw new EOFException("truncated spool record header");
+                long recordOffset = position;
                 int length = input.readInt();
                 remaining -= Integer.BYTES;
                 if (plainSegment) {
-                    if (length < 1 || length > limitBytes || length > maxRecordBytes
+                    if (length < PLAIN_HEADER_BYTES || length > limitBytes || length > maxRecordBytes
                             || length > commandRecordReadLimit || length > remaining)
                         throw new RespProtocolException("invalid plaintext spool record length");
-                    byte[] plainRecord = input.readNBytes(length);
-                    if (plainRecord.length != length)
-                        throw new EOFException("truncated plaintext spool record");
-                    consumer.accept(decodeCommand(plainRecord));
-                    remaining -= length;
+                    long startOffset = input.readLong();
+                    long endOffset = input.readLong();
+                    int payload = length - 2 * Long.BYTES;
+                    Action action = scan.offsets(recordOffset, length, startOffset, endOffset);
+                    if (action == Action.STOP)
+                        return recordOffset;
+                    if (action == Action.SKIP)
+                        skipFully(input, payload);
+                    else if (action == Action.CHECK) {
+                        verifyPayload(input, payload);
+                        scan.verified(recordOffset, length, endOffset);
+                    } else
+                        scan.command(decodeCommand(startOffset, endOffset, input, payload));
+                    position = recordOffset + Integer.BYTES + length;
                     continue;
                 }
-                if (length < IV_BYTES + 16 || length > limitBytes || length > maxRecordBytes
+                if (length < IV_BYTES + TAG_BYTES || length > limitBytes || length > maxRecordBytes
                         || length > commandRecordReadLimit || length > remaining)
                     throw new RespProtocolException("invalid encrypted spool record length");
                 byte[] iv = input.readNBytes(IV_BYTES);
@@ -549,14 +940,152 @@ public final class EncryptedSpool implements AutoCloseable {
                     throw new EOFException("truncated encrypted spool record");
                 byte[] plain;
                 try {
-                    plain = cipher(Cipher.DECRYPT_MODE, iv, aad("command:" + fileSegment))
-                            .doFinal(encrypted);
+                    plain = cipher(Cipher.DECRYPT_MODE, iv, aad("command:" + fileSegment)).doFinal(encrypted);
                 } catch (Exception error) {
-                    throw new IOException("sync spool authentication failed", error);
+                    throw new SpoolAuthenticationException("sync spool authentication failed", error);
                 }
-                consumer.accept(decodeCommand(plain));
-                remaining -= length;
+                if (plain.length < 2 * Long.BYTES)
+                    throw new RespProtocolException("invalid command spool payload");
+                long startOffset = readOffset(plain, 0);
+                long endOffset = readOffset(plain, 8);
+                Action action = scan.offsets(recordOffset, length, startOffset, endOffset);
+                if (action == Action.STOP)
+                    return recordOffset;
+                // The record authenticated as a whole: nothing else is left to check of it.
+                if (action == Action.CHECK)
+                    scan.verified(recordOffset, length, endOffset);
+                else if (action == Action.DELIVER)
+                    scan.command(decodeCommand(plain));
+                position = recordOffset + Integer.BYTES + length;
             }
+        }
+        return position;
+    }
+
+    /** The payload of a plain record read whole, its CRC checked and nothing built from it. */
+    private static void verifyPayload(DataInputStream input, int payload) throws IOException {
+        long expectedCrc = input.readLong();
+        int length = input.readInt();
+        if (length < 0 || length > payload - 12)
+            throw new RespProtocolException("invalid command spool payload");
+        java.util.zip.CRC32 crc = new java.util.zip.CRC32();
+        byte[] buffer = new byte[(int) Math.min(length, READ_BUFFER_BYTES)];
+        int outstanding = length;
+        while (outstanding > 0) {
+            int count = input.read(buffer, 0, Math.min(outstanding, buffer.length));
+            if (count < 0)
+                throw new EOFException("truncated plaintext spool record");
+            crc.update(buffer, 0, count);
+            outstanding -= count;
+        }
+        if (crc.getValue() != expectedCrc)
+            throw new RespProtocolException("sync spool record CRC mismatch");
+        skipFully(input, payload - 12 - length);
+    }
+
+    /** The durable end the previous owner of this directory left behind: what its marker says. */
+    private long cleanCloseEnd(Path marker) {
+        try {
+            return Long.parseLong(Files.readString(marker, StandardCharsets.US_ASCII).trim());
+        } catch (IOException | NumberFormatException error) {
+            log.warn("Sync spool task {}: the clean-close marker of {} is unreadable: {}", taskId, directory,
+                    error.toString());
+            return -1;
+        }
+    }
+
+    /**
+     * Checks the last segment and cuts it back to the last record that is whole and goes on where the
+     * one before it ended. Returns the end offset of that record, or -1 if there is none. Behind its
+     * last fdatasync the previous owner of this directory left whatever the page cache still held when
+     * it died (ADR-048 §3): a record cut in half, or - after a power loss - records that never reached
+     * the disk between two that did. Every other segment was closed whole and on disk. A closed spool
+     * leaves the marker instead and is not read here. What is cut off is asked from the source again
+     * behind the next PSYNC; nothing goes that was ever acknowledged.
+     */
+    private long truncateTornTail() throws IOException {
+        List<Path> segments = existingSegments();
+        if (segments.isEmpty())
+            return -1;
+        Path last = segments.get(segments.size() - 1);
+        boolean plainSegment = isPlainSegment(last);
+        // Encrypted segments this run has no key for are neither replayed nor vouched for here.
+        if (!plainSegment && key == null)
+            return -1;
+        long size = Files.size(last);
+        long[] whole = {plainSegment ? RDB_MAGIC_PLAIN.length : 0L};
+        // Offsets of consecutive records go on where the one before ended: a frame starts one byte
+        // behind the offset of the last byte read before it.
+        Long[] previousEnd = {null};
+        long cut;
+        try {
+            cut = walk(last, size, limitBytes, new Scan() {
+                @Override
+                public Action offsets(long recordOffset, int length, long startOffset, long endOffset) {
+                    if (previousEnd[0] != null && startOffset > previousEnd[0] + 1)
+                        // A hole: what lies in it never reached the disk, and nothing behind it is
+                        // known to be whole either.
+                        return Action.STOP;
+                    return Action.CHECK;
+                }
+
+                @Override
+                public void verified(long recordOffset, int length, long endOffset) {
+                    previousEnd[0] = endOffset;
+                    whole[0] = recordOffset + Integer.BYTES + length;
+                }
+            });
+        } catch (EOFException | RespProtocolException | SpoolAuthenticationException torn) {
+            cut = whole[0];
+        }
+        if (cut < size) {
+            try (FileChannel channel = FileChannel.open(last, StandardOpenOption.WRITE)) {
+                channel.truncate(cut);
+            }
+            log.warn(
+                    "Sync spool task {}: segment {} ended {} bytes past its last whole record and was cut back to {} bytes",
+                    taskId, last.getFileName(), size - cut, cut);
+        }
+        // What was just read may be the page cache's, not the disk's: a process can die without a
+        // reboot. Behind this the end published is on disk whichever way the last owner went.
+        try (FileChannel channel = FileChannel.open(last, StandardOpenOption.WRITE)) {
+            channel.force(false);
+        }
+        return previousEnd[0] == null ? -1 : previousEnd[0];
+    }
+
+    private static boolean isPlainSegment(Path path) {
+        return path.getFileName().toString().endsWith(".pseg");
+    }
+
+    private static long readOffset(byte[] record, int at) {
+        long value = 0;
+        for (int index = 0; index < Long.BYTES; index++)
+            value = (value << 8) | record[at + index] & 0xFFL;
+        return value;
+    }
+
+    /** DataInputStream.skipBytes takes an int; the payload behind a record may be larger. */
+    private static void skipFully(DataInputStream input, long bytes) throws IOException {
+        while (bytes > 0) {
+            long skipped = input.skip(bytes);
+            if (skipped > 0)
+                bytes -= skipped;
+            else if (input.read() < 0)
+                throw new EOFException("truncated plaintext spool record");
+            else
+                bytes--;
+        }
+    }
+
+    /** The end offset of the last record of a closed segment, and what the segment added to {@link #bytes}. */
+    private record SegmentTail(long endOffset, long accountedBytes) {
+    }
+
+    /** An encrypted record that did not authenticate: a torn one, or sealed with another key. */
+    private static final class SpoolAuthenticationException extends IOException {
+        SpoolAuthenticationException(String message, Throwable cause) {
+            super(message, cause);
         }
     }
 

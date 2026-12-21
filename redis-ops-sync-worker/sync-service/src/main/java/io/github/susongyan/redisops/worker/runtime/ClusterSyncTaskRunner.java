@@ -51,6 +51,9 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
     private final ObjectMapper json;
     private final Path dataDirectory;
     private final long segmentBytes;
+    /** When a channel's spool makes an appended record durable (ADR-048 §2); the factory sets it before prepare(). */
+    private long fsyncIntervalMillis = EncryptedSpool.DEFAULT_FSYNC_INTERVAL_MILLIS;
+    private long fsyncBatchBytes = EncryptedSpool.DEFAULT_FSYNC_BATCH_BYTES;
     private final Duration connectTimeout;
     private final Duration fullApplySocketTimeout;
     private final int fullConcurrency;
@@ -284,6 +287,21 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
     @Override
     public void updateLimits(WorkerSyncTask task) {
         limits = task;
+    }
+
+    /**
+     * When the spool of every channel makes an appended record durable (ADR-048 §2): fdatasync every
+     * {@code intervalMillis}, or once {@code batchBytes} are appended without one; an interval of 0
+     * makes every record durable before its append returns. To be called before {@link #prepare()};
+     * the defaults are the spool's.
+     */
+    public void configureSpoolFsync(long intervalMillis, long batchBytes) {
+        if (intervalMillis < 0)
+            throw new IllegalArgumentException("fsync interval cannot be negative");
+        if (batchBytes < 1)
+            throw new IllegalArgumentException("fsync batch bytes must be positive");
+        this.fsyncIntervalMillis = intervalMillis;
+        this.fsyncBatchBytes = batchBytes;
     }
 
     /**
@@ -575,6 +593,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             this.spool = new EncryptedSpool(dataDirectory, task.id(), spec.channel(),
                     task.fullSyncEpoch(), recovery, spoolKeys.taskKey(task.id()), spoolKeys.encryption(),
                     segmentBytes, spoolLimit);
+            this.spool.fsyncPolicy(fsyncIntervalMillis, fsyncBatchBytes);
             if (transactionBatcher != null)
                 this.spool.limitCommandRecordReads(32L * 1024 * 1024);
             this.fullProgress = new FullSyncProgressTracker(task.id(), task.fullSyncEpoch(), spec.channel(),
@@ -650,7 +669,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                     applyLive();
                     return;
                 }
-                source = new SourceReplicationSession(sourceProfile, sourceEndpoint, connectTimeout);
+                source = openSource();
                 ReplicationReply reply = source.start(sourceProfile, null, -1);
                 if (!(reply instanceof ReplicationReply.FullResync full))
                     throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC",
@@ -1095,13 +1114,24 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             }
         }
 
+        /**
+         * A link to the source: it acknowledges no record that is neither on disk in the spool nor
+         * applied on the target (ADR-048 §2).
+         */
+        private SourceReplicationSession openSource() throws IOException {
+            SourceReplicationSession session = new SourceReplicationSession(sourceProfile, sourceEndpoint,
+                    connectTimeout);
+            session.acknowledgeUpTo(spool, applied::get);
+            return session;
+        }
+
         private void connectPartial(long offset, boolean startReader) throws IOException {
             reconnectEndpoint();
             // The link may have moved to another node: the watermark's connection follows on its
             // next reading.
             if (watermark != null)
                 watermark.reset();
-            source = new SourceReplicationSession(sourceProfile, sourceEndpoint, connectTimeout);
+            source = openSource();
             try {
                 ReplicationReply reply = source.startContinuation(replicationId, offset);
                 if (reply instanceof ReplicationReply.FullResync full) {

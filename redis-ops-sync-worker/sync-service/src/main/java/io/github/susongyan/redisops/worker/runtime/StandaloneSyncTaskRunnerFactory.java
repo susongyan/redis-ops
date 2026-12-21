@@ -19,6 +19,8 @@ public class StandaloneSyncTaskRunnerFactory implements SyncTaskRunnerFactory {
     private final ObjectMapper json;
     private final Path dataDirectory;
     private final long segmentBytes;
+    private final long fsyncIntervalMillis;
+    private final long fsyncBatchBytes;
     private final Duration connectTimeout;
     private final Duration fullApplySocketTimeout;
     private final int fullApplyConcurrency;
@@ -37,6 +39,8 @@ public class StandaloneSyncTaskRunnerFactory implements SyncTaskRunnerFactory {
             ObjectMapper json, io.micrometer.core.instrument.MeterRegistry meters,
             @Value("${sync.engine.data-dir:./data/sync}") Path dataDirectory,
             @Value("${sync.engine.segment-bytes:268435456}") long segmentBytes,
+            @Value("${sync.engine.fsync-interval-ms:200}") long fsyncIntervalMillis,
+            @Value("${sync.engine.fsync-batch-bytes:1048576}") long fsyncBatchBytes,
             @Value("${sync.engine.connect-timeout-ms:10000}") long connectTimeoutMillis,
             @Value("${sync.engine.full-apply-socket-timeout-ms:300000}") long fullApplySocketTimeoutMillis,
             @Value("${sync.engine.full-apply-concurrency:4}") int fullApplyConcurrency,
@@ -66,6 +70,10 @@ public class StandaloneSyncTaskRunnerFactory implements SyncTaskRunnerFactory {
             throw new IllegalArgumentException("lease safety margin cannot be negative");
         if (metricIntervalMillis < 1)
             throw new IllegalArgumentException("metric interval must be positive");
+        if (fsyncIntervalMillis < 0)
+            throw new IllegalArgumentException("fsync interval cannot be negative");
+        if (fsyncBatchBytes < 1)
+            throw new IllegalArgumentException("fsync batch bytes must be positive");
         this.profiles = profiles;
         this.sync = sync;
         this.reporter = reporter;
@@ -74,6 +82,8 @@ public class StandaloneSyncTaskRunnerFactory implements SyncTaskRunnerFactory {
         this.json = json;
         this.dataDirectory = dataDirectory;
         this.segmentBytes = segmentBytes;
+        this.fsyncIntervalMillis = fsyncIntervalMillis;
+        this.fsyncBatchBytes = fsyncBatchBytes;
         this.connectTimeout = Duration.ofMillis(connectTimeoutMillis);
         this.fullApplySocketTimeout = Duration.ofMillis(fullApplySocketTimeoutMillis);
         this.fullApplyConcurrency = fullApplyConcurrency;
@@ -109,18 +119,24 @@ public class StandaloneSyncTaskRunnerFactory implements SyncTaskRunnerFactory {
                 requireMultiKeyVersion(source, task.sourceDb(), task.id(), policy);
                 requireMultiKeyVersion(target, task.targetDb(), task.id(), policy);
             }
-            if (source.mode() == WorkerClusterMode.CLUSTER || target.mode() == WorkerClusterMode.CLUSTER)
-                return new ClusterSyncTaskRunner(task, recovery, profiles, sync, reporter, spoolKeys, endpoints, json,
-                        dataDirectory, segmentBytes, connectTimeout, fullApplySocketTimeout, fullApplyConcurrency,
-                        fullApplyQueueCapacity, fullApplyPipelineSize, incrementalApplyPipelineSize,
-                        fullApplyTransactionMaxBytes, fullApplyQueueMaxBytes, leaseSafetyMargin, metricInterval,
-                        splitSettings, meters);
+            if (source.mode() == WorkerClusterMode.CLUSTER || target.mode() == WorkerClusterMode.CLUSTER) {
+                ClusterSyncTaskRunner runner = new ClusterSyncTaskRunner(task, recovery, profiles, sync, reporter,
+                        spoolKeys, endpoints, json, dataDirectory, segmentBytes, connectTimeout,
+                        fullApplySocketTimeout, fullApplyConcurrency, fullApplyQueueCapacity, fullApplyPipelineSize,
+                        incrementalApplyPipelineSize, fullApplyTransactionMaxBytes, fullApplyQueueMaxBytes,
+                        leaseSafetyMargin, metricInterval, splitSettings, meters);
+                // Before prepare(): the policy has to be in place when the first record is appended (ADR-048 §2).
+                runner.configureSpoolFsync(fsyncIntervalMillis, fsyncBatchBytes);
+                return runner;
+            }
         }
-        return new StandaloneSyncTaskRunner(task, recovery, profiles, sync, reporter, spoolKeys, endpoints, json,
-                dataDirectory, segmentBytes, connectTimeout, fullApplySocketTimeout, fullApplyConcurrency,
-                fullApplyQueueCapacity, fullApplyPipelineSize, incrementalApplyPipelineSize,
-                fullApplyTransactionMaxBytes,
-                fullApplyQueueMaxBytes, leaseSafetyMargin, metricInterval, splitSettings, meters);
+        StandaloneSyncTaskRunner runner = new StandaloneSyncTaskRunner(task, recovery, profiles, sync, reporter,
+                spoolKeys, endpoints, json, dataDirectory, segmentBytes, connectTimeout, fullApplySocketTimeout,
+                fullApplyConcurrency, fullApplyQueueCapacity, fullApplyPipelineSize, incrementalApplyPipelineSize,
+                fullApplyTransactionMaxBytes, fullApplyQueueMaxBytes, leaseSafetyMargin, metricInterval,
+                splitSettings, meters);
+        runner.configureSpoolFsync(fsyncIntervalMillis, fsyncBatchBytes);
+        return runner;
     }
     private void requireMultiKeyVersion(WorkerRedisConnectionProfile profile, int database, long taskId,
             io.github.susongyan.redisops.sync.contract.SyncCommandPolicy policy) {

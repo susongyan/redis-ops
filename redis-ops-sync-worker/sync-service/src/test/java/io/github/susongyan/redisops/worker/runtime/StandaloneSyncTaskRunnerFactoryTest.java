@@ -8,6 +8,7 @@ import java.nio.file.Path;
 import java.time.Instant;
 import java.util.List;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
@@ -106,9 +107,47 @@ class StandaloneSyncTaskRunnerFactoryTest {
                         .create(task(), false));
     }
 
+    @Test
+    void rejectsInvalidFsyncPolicy() {
+        assertThrows(IllegalArgumentException.class,
+                () -> factory(4, 10, 1, 100, -1, 1048576L));
+        assertThrows(IllegalArgumentException.class,
+                () -> factory(4, 10, 1, 100, 200, 0L));
+    }
+
+    @Test
+    void passesTheFsyncPolicyToBothRunners() {
+        for (WorkerClusterMode mode : List.of(WorkerClusterMode.CLUSTER, WorkerClusterMode.STANDALONE)) {
+            SyncTaskRunner runner = factory(
+                    profiles(mode, WorkerClusterMode.STANDALONE), 4, 10, 1, 100, 0, 4096L).create(task(), false);
+            assertEquals(0L, org.springframework.test.util.ReflectionTestUtils.getField(runner,
+                    "fsyncIntervalMillis"));
+            assertEquals(4096L, org.springframework.test.util.ReflectionTestUtils.getField(runner,
+                    "fsyncBatchBytes"));
+        }
+    }
+
     private static StandaloneSyncTaskRunnerFactory factory(int concurrency, int queueCapacity,
             int pipelineSize) {
         return factory(null, concurrency, queueCapacity, pipelineSize, 100);
+    }
+
+    private static StandaloneSyncTaskRunnerFactory factory(int concurrency, int queueCapacity, int pipelineSize,
+            int incrementalPipelineSize, long fsyncIntervalMillis, long fsyncBatchBytes) {
+        return factory(null, concurrency, queueCapacity, pipelineSize, incrementalPipelineSize, fsyncIntervalMillis,
+                fsyncBatchBytes);
+    }
+
+    private static StandaloneSyncTaskRunnerFactory factory(WorkerRedisConnectionProfilePort profiles,
+            int concurrency, int queueCapacity, int pipelineSize, int incrementalPipelineSize,
+            long fsyncIntervalMillis, long fsyncBatchBytes) {
+        return new StandaloneSyncTaskRunnerFactory(profiles, null, null, null,
+                new RedisDataEndpointResolver(1000), new com.fasterxml.jackson.databind.ObjectMapper(),
+                new io.micrometer.core.instrument.simple.SimpleMeterRegistry(),
+                Path.of("data"), 1024, fsyncIntervalMillis, fsyncBatchBytes, 1000, 300000, concurrency,
+                queueCapacity, pipelineSize, incrementalPipelineSize,
+                4 * 1024 * 1024L, 64 * 1024 * 1024L,
+                new SplitKeySettingsConfig(0, 0, 128, 4 * 1024 * 1024L, 0, 0, "FAIL", 5000), 2000, 1000);
     }
 
     private static StandaloneSyncTaskRunnerFactory factory(int concurrency, int queueCapacity, int pipelineSize,
@@ -123,12 +162,7 @@ class StandaloneSyncTaskRunnerFactoryTest {
 
     private static StandaloneSyncTaskRunnerFactory factory(WorkerRedisConnectionProfilePort profiles,
             int concurrency, int queueCapacity, int pipelineSize, int incrementalPipelineSize) {
-        return new StandaloneSyncTaskRunnerFactory(profiles, null, null, null,
-                new RedisDataEndpointResolver(1000), new com.fasterxml.jackson.databind.ObjectMapper(),
-                new io.micrometer.core.instrument.simple.SimpleMeterRegistry(),
-                Path.of("data"), 1024, 1000, 300000, concurrency, queueCapacity, pipelineSize, incrementalPipelineSize,
-                4 * 1024 * 1024L, 64 * 1024 * 1024L,
-                new SplitKeySettingsConfig(0, 0, 128, 4 * 1024 * 1024L, 0, 0, "FAIL", 5000), 2000, 1000);
+        return factory(profiles, concurrency, queueCapacity, pipelineSize, incrementalPipelineSize, 200, 1048576L);
     }
 
     private static WorkerRedisConnectionProfilePort profiles(WorkerClusterMode source, WorkerClusterMode target) {

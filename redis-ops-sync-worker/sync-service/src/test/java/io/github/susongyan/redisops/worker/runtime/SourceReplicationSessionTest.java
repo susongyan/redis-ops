@@ -4,6 +4,7 @@ import io.github.susongyan.redisops.worker.protocol.ReplicationCommand;
 import io.github.susongyan.redisops.worker.protocol.ReplicationReply;
 import io.github.susongyan.redisops.worker.protocol.RdbTransferReader;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -14,12 +15,15 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -322,6 +326,77 @@ class SourceReplicationSessionTest {
         }
     }
 
+    /**
+     * Group commit (ADR-048 §2): the spool is fdatasync-ed by batches, and an acknowledgement to the
+     * source passes no record that is neither on disk in it nor applied on the target - whichever is
+     * further. What is merely read goes unacknowledged; the same end goes out once, then again as a
+     * heartbeat.
+     */
+    @Test
+    void anAcknowledgementPassesNoRecordThatIsNeitherOnDiskNorApplied(@TempDir Path directory) throws Exception {
+        try (ScriptedMaster master = new ScriptedMaster();
+                EncryptedSpool spool = new EncryptedSpool(directory, 1, null, null, SpoolEncryption.NONE,
+                        1024 * 1024, 16L * 1024 * 1024)) {
+            spool.fsyncPolicy(Integer.MAX_VALUE, Long.MAX_VALUE); // durable by the batch rule only
+            spool.prepare();
+            SourceReplicationSession session = connect(master, 4242);
+            long[] clock = {System.nanoTime()};
+            session.nanoTime = () -> clock[0];
+            // Nothing applied yet, as behind a fresh full sync while its RDB is being imported.
+            AtomicLong applied = new AtomicLong(-1);
+            session.acknowledgeUpTo(spool, applied::get);
+            try {
+                long first = stream(master, session, spool);
+                long perRecord = Files.size(spool.directory().resolve("commands-00000000.pseg")) - 4;
+                spool.fsyncPolicy(Integer.MAX_VALUE, 4 * perRecord); // every fourth record is a batch
+                session.acknowledge(first);
+                assertEquals("REPLCONF ACK 4242", master.nextCommand(2000),
+                        "nothing is on disk or applied: only the base of the stream goes out");
+                long second = stream(master, session, spool);
+                session.acknowledge(second);
+                assertNull(master.nextCommand(200), "a record that was read is not thereby acknowledged");
+                applied.set(second);
+                session.acknowledge(second);
+                assertEquals("REPLCONF ACK " + second, master.nextCommand(2000),
+                        "the target's progress is what may go out while the disk is behind");
+                session.acknowledge(stream(master, session, spool));
+                assertNull(master.nextCommand(200));
+                // The idle link is acknowledged no further either, or the source would drop it.
+                assertThrows(SocketTimeoutException.class, session::readCommand);
+                assertEquals("REPLCONF ACK " + second, master.nextCommand(2000));
+                assertNull(master.nextCommand(200));
+
+                long fourth = stream(master, session, spool);
+                session.acknowledge(fourth);
+                assertEquals("REPLCONF ACK " + fourth, master.nextCommand(2000), "the batch is on disk");
+                long fifth = stream(master, session, spool);
+                session.acknowledge(fifth);
+                assertNull(master.nextCommand(200), "the fifth is in the page cache only");
+                applied.set(fifth - 1);
+                session.acknowledge(fifth);
+                assertEquals("REPLCONF ACK " + (fifth - 1), master.nextCommand(2000),
+                        "the target's progress is acknowledged although the disk is behind it");
+                // Nothing new: unsent within the heartbeat, sent again past it.
+                session.acknowledge(fifth + 1);
+                assertNull(master.nextCommand(200));
+                clock[0] += TimeUnit.MILLISECONDS.toNanos(1100);
+                session.acknowledge(fifth + 1);
+                assertEquals("REPLCONF ACK " + (fifth - 1), master.nextCommand(2000));
+            } finally {
+                session.close();
+            }
+        }
+    }
+
+    /** One command off the link into the spool, as the runner does; its end offset. */
+    private static long stream(ScriptedMaster master, SourceReplicationSession session, EncryptedSpool spool)
+            throws IOException {
+        master.sendCommand("SET", "k", "v");
+        ReplicationCommand command = session.readCommand();
+        spool.append(command);
+        return command.endOffset();
+    }
+
     private static byte[] concat(byte[]... parts) {
         ByteArrayOutputStream all = new ByteArrayOutputStream();
         for (byte[] part : parts)
@@ -402,6 +477,11 @@ class SourceReplicationSessionTest {
 
         List<String> commandsSoFar() {
             return new ArrayList<>(received);
+        }
+
+        /** The next command off the link, or null if none came within the time. */
+        String nextCommand(long timeoutMillis) throws InterruptedException {
+            return received.poll(timeoutMillis, TimeUnit.MILLISECONDS);
         }
 
         /** Everything the replica sent after the handshake; waits up to 2s for the first one. */
