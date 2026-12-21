@@ -77,4 +77,28 @@ class SyncCommandCapabilitiesHttpTest {
             assertEquals(2, checked);
         }
     }
+
+    @Test
+    void httpCapabilitiesExposeAdr044AdditionsAcrossTopologies() throws Exception {
+        var mvc = MockMvcBuilders.standaloneSetup(new SyncController(null, null)).build();
+        var json = new ObjectMapper();
+        for (String mode : Set.of("STANDALONE", "CLUSTER")) {
+            var result = mvc.perform(get("/api/v1/sync-command-capabilities")
+                    .param("targetMode", mode).param("policyVersion", "v3"))
+                    .andExpect(status().isOk()).andReturn();
+            var byName = new java.util.HashMap<String, com.fasterxml.jackson.databind.JsonNode>();
+            for (var command : json.readTree(result.getResponse().getContentAsString()).path("data").path("commands"))
+                byName.put(command.path("command").asText(), command);
+            assertEquals("SUPPORTED", byName.get("XCLAIM").path("category").asText());
+            assertEquals("SUPPORTED", byName.get("SETRANGE").path("category").asText());
+            assertEquals("SUPPORTED", byName.get("HPEXPIREAT").path("category").asText());
+            assertEquals("CONDITIONAL", byName.get("ZRANGESTORE").path("category").asText());
+            assertEquals("CONDITIONAL", byName.get("GEORADIUS").path("category").asText());
+            assertEquals("CONDITIONAL", byName.get("FUNCTION LOAD").path("category").asText());
+            assertEquals("CLUSTER".equals(mode) ? "IGNORED" : "CONDITIONAL",
+                    byName.get("PUBLISH").path("category").asText());
+            assertEquals("HARD_BLOCKED", byName.get("MOVE").path("category").asText());
+            assertEquals("HARD_BLOCKED", byName.get("SFLUSH").path("category").asText());
+        }
+    }
 }
