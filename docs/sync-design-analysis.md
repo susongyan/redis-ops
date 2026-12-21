@@ -77,7 +77,7 @@ PSYNC ? -1 → FULLRESYNC ─▶ RDB 边收边写加密 spool ─▶ ACK ─▶ 
 | **MySQL 租约 + fencing_generation** | claim 原子 UPDATE，每次 claim 代数 +1（`WorkerSyncMapper.java:45-59`） | 双 worker 同时认为自己是 owner |
 | **进程内 LeaseGuard** | 单调时钟，deadline = 租期 − 2000ms 安全边际，revoke 后不可复活 | 长 GC/JVM 暂停后的僵尸写 |
 | **Redis fence 键** | `v1\|epoch\|generation\|runtimeId\|workerId`，写事务前 WATCH 校验四元组属主 | 旧 worker 在租约丢失后继续写目标 |
-| **两键 fence + cursor（ADR-040）** | 每个任务（集群：每通道）在目标锚点只有 fence 与 cursor 两把键。fence 每次 runtime 启动发布一次；之后每批 `WATCH fence cursor` → 读校验 → `MULTI` 业务命令 + `SET cursor` → `EXEC`，3 次往返。写结果不确定（IO 异常）时重连、重读 cursor 后**重放一批**；命令被拒即 `BLOCKED_TARGET_COMMAND_REJECTED`，fence/cursor 值无法解析即 `BLOCKED_RESERVED_NAMESPACE`。基准版本是先写 `pending-batch-v2` 标记 → 执行 → 确认覆盖，读到 pending 即 BLOCKED_TARGET_BATCH_UNCONFIRMED 拒绝重放 | 旧 worker 的迟到写被 `WATCH` 拦下；"命令可能已执行"的歧义改用 fence 内的幂等重放（≤1 批）解决，不再需要 pending 标记与人工介入 |
+| **两键 fence + cursor（ADR-040）** | 每个任务（集群：每通道）在目标锚点只有 fence 与 cursor 两把键。fence 每次 runtime 启动发布一次，被目标以瞬时类错误（`CLUSTERDOWN`、`LOADING` 等）拒绝时按 1/2/4/8 秒退避、重开会话重试共 5 次（事件 `TARGET_FENCE_REFUSED`），仍被拒即 `BLOCKED_TARGET_UNREACHABLE` 并保留键，永久类拒绝照旧 FAILED；之后每批 `WATCH fence cursor` → 读校验 → `MULTI` 业务命令 + `SET cursor` → `EXEC`，3 次往返。写结果不确定（IO 异常）时重连、重读 cursor 后**重放一批**；命令被拒即 `BLOCKED_TARGET_COMMAND_REJECTED`，fence/cursor 值无法解析即 `BLOCKED_RESERVED_NAMESPACE`。基准版本是先写 `pending-batch-v2` 标记 → 执行 → 确认覆盖，读到 pending 即 BLOCKED_TARGET_BATCH_UNCONFIRMED 拒绝重放 | 旧 worker 的迟到写被 `WATCH` 拦下；"命令可能已执行"的歧义改用 fence 内的幂等重放（≤1 批）解决，不再需要 pending 标记与人工介入 |
 
 epoch（fullSyncEpoch）隔离不同轮全量；generation 隔离同任务不同接管者。旧 worker 的迟到写会因 fence 属主不符在 EXEC 前被拦下（WATCH 失败 → FencingException → LEASE_LOST 路径）。
 

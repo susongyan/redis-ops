@@ -1208,9 +1208,11 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
 
     /**
      * Publishes the fence once per runtime (ADR-040 §2); a lost reply costs one more attempt on a
-     * rebuilt session. A publication that cannot succeed ends the runner through {@link #fail}
-     * before it is thrown, so the task itself carries the outcome — BLOCKED with its reason, or
-     * LEASE_LOST for a fence that already belongs to a newer generation. Throwing it raw left a
+     * rebuilt session, and a refusal that clears by itself is waited out
+     * ({@link FencePublicationRetry}). A publication that cannot succeed ends the runner through
+     * {@link #fail} before it is thrown, so the task itself carries the outcome — BLOCKED with its
+     * reason, FAILED for a refusal nobody can wait out, or LEASE_LOST for a fence that already
+     * belongs to a newer generation. Throwing it raw left a
      * takeover's task at its running status with the runtime released, and the recovery scan
      * claimed it again every cycle to meet the same refusal.
      */
@@ -1218,13 +1220,9 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         try {
             leaseGuard.assertValid();
             phase = "FENCE_PUBLISHING";
-            TargetCommandSession.FencePublication publication;
-            try {
-                publication = target.publishFence(targetFence, leaseGuard);
-            } catch (IOException error) {
-                reopenTarget();
-                publication = target.publishFence(targetFence, leaseGuard);
-            }
+            TargetCommandSession.FencePublication publication = new FencePublicationRetry(
+                    () -> target.publishFence(targetFence, leaseGuard), this::reopenTarget, leaseGuard,
+                    this::targetEvent).publish();
             checkpointAtFence = publication.checkpoint();
             String action = spoolFallback ? "RECOVERING_PSYNC" : recoveryAction;
             sync.updateRuntimeObservation(new WorkerRuntimeObservation(originalTask.id(), targetFence.workerId(),
@@ -1236,6 +1234,9 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         } catch (IOException error) {
             throw fencePublicationFailed(new SyncBlockedException("BLOCKED_TARGET_UNREACHABLE",
                     "target Redis cannot be reached to publish the fence: " + safe(error)));
+        } catch (RedisErrorException refused) {
+            // Permanent class (ADR-040 §6 table): nothing to wait for, the task fails as before.
+            throw fencePublicationFailed(refused);
         } catch (SyncBlockedException | TargetCommandSession.FencingException
                 | LeaseGuard.LeaseLostException error) {
             throw fencePublicationFailed(error);

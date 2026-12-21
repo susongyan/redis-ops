@@ -1,8 +1,9 @@
 # ADR-040：目标侧两键模型与不确定批次的重放语义
 
 - 状态：Accepted（已实施，按五个提交落地：文档与错误分类表 → 会话原语与单机路径 → 集群路径 →
-  空批次合并写 cursor 与接管终局 → 能力版本 3 与设计文档）
-- 日期：2026-12-03
+  空批次合并写 cursor 与接管终局 → 能力版本 3 与设计文档；2026-12-04 修订第 2 节：fence 发布被
+  目标以瞬时类错误拒绝时退避重试、重试用尽阻塞而非失败）
+- 日期：2026-12-03（修订 2026-12-04）
 - 决策者：susongyan
 - 关联契约：ADR-002（目标 fence 的排斥边界，本文修订）、ADR-004（失败关闭，保持）、
   ADR-013（目标 fence 与 checkpoint 为数据写入的最终事实，保持）、ADR-025 / ADR-026
@@ -70,6 +71,28 @@ pending 标记的作用是：批次结果不确定（进程在 apply 和 confirm
 均 `FencingException`。cursor 在同一 WATCH 窗口内读出，直接作为恢复入口的 checkpoint，不再
 单独 GET。fence 或 cursor 键里的值无法解析（含旧版 pending 值）按
 `BLOCKED_RESERVED_NAMESPACE` 阻塞。
+
+发布过程本身失败（2026-12-04 修订）——这条路径在第 5、6 节之外，此前只有 IO 异常的规则：
+
+- IO 异常：关闭会话、重开一次（第二次读到的是第一次留下的状态）；仍不可达 → 任务转 BLOCKED，
+  原因码 `BLOCKED_TARGET_UNREACHABLE`，保留键。
+- 目标对 worker 自己的命令回了错误回复（`WATCH` / `GET` / `SET fence`），按第 6 节同一张分类表：
+  - 瞬时类（`CLUSTERDOWN`、`LOADING`、`OOM`、`READONLY`、`MOVED`/`ASK` 等）：被拒的命令没有
+    执行——`WATCH`/`GET` 只读，`MULTI` 里 `SET fence` 被拒则整个事务一条都不生效——重试不产生
+    任何写入，也不碰保留键。等 1 秒、2 秒、4 秒、8 秒后在新会话上重试（集群目标先重开会话、
+    重拉拓扑），共 5 次尝试、约 15 秒；每次记任务事件 `TARGET_FENCE_REFUSED attempt=N
+    error=<错误类>`，不带原文。5 次仍被拒 → 任务转 BLOCKED，原因码 `BLOCKED_TARGET_UNREACHABLE`，
+    保留键；之后恢复 = 从 cursor 重放。
+  - 永久类（含未分类）：没有可等的东西，照旧 FAILED 并清理保留键。
+- 重试期间租约失效照旧 `LeaseLostException` → runner 自毁（LEASE_LOST）。
+
+起因是 2026-12-04 经平台的端到端验证：目标集群一个 master 被 kill 后带 RDB 重启，重新加入后约
+2 秒内集群仍是 `cluster_state:fail`，此时点恢复，fence 发布的 `WATCH` 被回 `CLUSTERDOWN`。
+旧实现只对 IO 异常阻塞，错误回复原样抛进 `channelFailed()` 的默认分支——任务 FAILED 并清理
+保留键；清理此刻同样连不上目标（`reserved keys were left on the target: cleanup failed`），
+残留的 4 把键要到下一次同目标的预检查才被清掉。单机 runner 的错误回复则不在
+`publishTargetFence` 的捕获之列：原样抛出而不经 `fail()`，接管时任务状态不变、runtime 被释放，
+恢复扫描每 2 秒重捡一次（与第 2 节"接管终局"修订前相同的循环）。
 
 ### 3. 增量批次：按目标节点分组，每节点一次 pipeline，锚点一次写入
 
@@ -264,6 +287,14 @@ cursor 住在目标上，清库即失去恢复事实，不能靠重放补救。
 - `SourceHeartbeat`：两种 runner 共用的源端心跳——1 秒节流、失败后重解析端点重试一次、瞬时类与
   IO 异常推迟到下个周期并计数（第 6 节末段）；`ClusterSyncTaskRunner` / `StandaloneSyncTaskRunner`
   的手写心跳逻辑并入其中。
+- `FencePublicationRetry`（第 2 节 2026-12-04 修订）：两种 runner 的 fence 发布共用的重试壳——
+  丢失回复重开目标后只再试一次；瞬时类拒绝记事件 `TARGET_FENCE_REFUSED attempt=N error=<错误类>`、
+  按 1/2/4/8 秒退避（`TargetBatchApplier.pause`，在租约内等待，租约失效即 `LeaseLostException`）、
+  重开目标会话（集群 `ClusterTargetRouter.reopen`，单机重建 `TargetCommandSession`；等待期间重开失败
+  不作数，由下一次尝试判定）后重试，共 5 次，仍被拒抛 `SyncBlockedException(BLOCKED_TARGET_UNREACHABLE)`；
+  永久类拒绝原样抛出。预算约 15 秒，在 30 秒租约减 2 秒安全余量之内：集群通道的发布在通道线程上、
+  租约由 manager 续期；单机接管 runner 的发布在 `leaseAcquired` 内同步完成，此时 runner 尚未登记到
+  `active`、没有续期，靠这个预算保证不越过租约。
 - `SyncCapabilitiesInfoContributor`：`batchConfirmationVersion = 3`。
 - 增量批大小（第 3 节）：`WorkerSyncTask` 多一列 `incremental_apply_pipeline_size`；
   `StandaloneSyncTaskRunnerFactory` 读 `sync.engine.incremental-apply-pipeline-size`（1–10000），
@@ -317,6 +348,17 @@ cursor 住在目标上，清库即失去恢复事实，不能靠重放补救。
   推 8 → 下一波 5 批、推 0 → worker 默认一批）。
   集成用例 `ClusterSyncTaskRunnerIntegrationTest` / `ClusterSourceFailureIntegrationTest` 的一次性
   实例端口由 `SYNC_IT_CLUSTER_*` 环境变量给出。
+- fence 发布被拒（2026-12-04 修订）：`FencePublicationRetryTest`（单元：瞬时类按 1/2/4/8 秒退避、
+  每次重开新会话、事件文本；全程被拒 → `BLOCKED_TARGET_UNREACHABLE`；永久类不重试；丢失回复只补
+  一次；等待期间重开失败不作数；租约吊销 → `LeaseLostException`）；`FencePublicationRedisTest`
+  （单机真实 Redis，目标经 `TargetRejectingProxy` 对 `WATCH` 回 `CLUSTERDOWN`：两次被拒 → 等待后
+  TAKEOVER_CLAIMED、事件 attempt=1/2、不 BLOCKED 不 FAILED、不重放已提交的 INCR；全程被拒 → 约 15 秒后
+  BLOCKED 带原因码、4 条事件、fence / ckpt 键保留、无 purge，目标恢复后下一次接管从 cursor 续上；
+  `-ERR` → 一次即 FAILED 并 purge）；`ClusterSyncTaskRunnerIntegrationTest
+  .fenceRefusedWithClusterDownIsWaitedOutOnRecovery` 与 `.fenceRefusedThroughTheBudgetBlocksAndKeepsTheChannelKeys`
+  （集群锚点 master 前的代理拒 `WATCH`：前者等待后通道从 cursor 续上，后者即 2026-12-04 端到端跑出的
+  缺陷——BLOCKED 而非 FAILED、三份 fence 与 cursor 键保留、目标恢复后续上）。`TargetRejectingProxy`：
+  按连接逐条转发 RESP 数组、对指定条数的 `WATCH` 直接回错误行的测试代理。
 - 验证：`mvn clean verify`（含 spotless）。本机 Redis 5.0.7 上 `TargetBatchThroughputRedisTest`
   （`SYNC_BATCH_BENCHMARK_REDIS`）：v3 `apply` 与手写的"只有成功事务"路径持平（100 批
   17–31 ms，ratio 0.65–1.0），即每批约 3 次往返、不再有 pending 的额外往返。

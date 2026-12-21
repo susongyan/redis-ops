@@ -179,7 +179,11 @@ final class TargetBatchApplier {
                 "target Redis could not be reached and the batch outcome stays unconfirmed");
     }
 
-    private static void pause(Duration duration, LeaseGuard leaseGuard) {
+    /**
+     * Waits, but not past the lease: an expired or revoked lease ends the wait with
+     * {@link LeaseGuard.LeaseLostException}.
+     */
+    static void pause(Duration duration, LeaseGuard leaseGuard) {
         leaseGuard.assertValid();
         LockSupport.parkNanos(duration.toNanos());
         leaseGuard.assertValid();

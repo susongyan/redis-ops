@@ -7,6 +7,7 @@ import io.github.susongyan.redisops.worker.domain.WorkerSyncRuntime;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncTask;
 import io.github.susongyan.redisops.worker.persistence.WorkerSyncExecutionPort;
 import io.github.susongyan.redisops.worker.protocol.RedisSlot;
+import io.github.susongyan.redisops.worker.runtime.RedisDataEndpointResolver.ClusterMaster;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisURI;
 import io.lettuce.core.cluster.RedisClusterClient;
@@ -16,9 +17,19 @@ import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockito.invocation.Invocation;
 
+import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
@@ -29,10 +40,15 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockingDetails;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 
 /**
@@ -435,6 +451,168 @@ class ClusterSyncTaskRunnerIntegrationTest {
     }
 
     /**
+     * ADR-040 §2 on a Cluster target: a recovery whose fence publication the target answers with
+     * CLUSTERDOWN — the two seconds a master needs after rejoining — is waited out on reopened
+     * sessions and the channels continue from their cursors. The proxy sits in front of the master
+     * serving the first channel's anchor slot and refuses its first two WATCH calls; nothing else
+     * is refused, so the other channels never notice.
+     */
+    @Test
+    void fenceRefusedWithClusterDownIsWaitedOutOnRecovery() throws Exception {
+        createReplicationBacklogs(SOURCE_PORTS);
+        flushMasters(SOURCE_PORTS);
+        flushMasters(TARGET_PORTS);
+        RedisClusterClient sourceClient = clusterClient(SOURCE_PORTS);
+        RedisClusterClient targetClient = clusterClient(TARGET_PORTS);
+        WorkerRedisConnectionProfilePort profiles = clusterProfiles();
+        RedisDataEndpointResolver direct = new RedisDataEndpointResolver(5000);
+        try (var source = sourceClient.connect(); var target = targetClient.connect()) {
+            var sourceCommands = source.sync();
+            var targetCommands = target.sync();
+            sourceCommands.set("{fence}:full", "copied");
+            WorkerSyncTask task = task(198, 1, 2, "epoch-cluster-fence-refused");
+            WorkerSyncExecutionPort sync = mock(WorkerSyncExecutionPort.class);
+            SyncRunnerStateReporter reporter = mock(SyncRunnerStateReporter.class);
+            int anchorSlot = firstAnchorSlot(direct, profiles.get(1));
+            RedisEndpoint anchorNode = masterOf(direct, profiles.get(2), anchorSlot);
+            try (TargetRejectingProxy proxy = new TargetRejectingProxy(anchorNode.port())) {
+                ClusterSyncTaskRunner runner = runner(task, false, profiles, keyRing(), sync, reporter, direct);
+                try {
+                    runner.prepare();
+                    runner.leaseAcquired(runtime(task.id(), 1));
+                    runner.start();
+                    await(() -> "copied".equals(targetCommands.get("{fence}:full")), runner);
+                    sourceCommands.incr("{fence}:counter");
+                    await(() -> "1".equals(targetCommands.get("{fence}:counter"))
+                            && "CAUGHT_UP".equals(runner.phase()), runner);
+                    runner.pause();
+                } finally {
+                    runner.close();
+                }
+
+                proxy.rejectNextWatches(2, "-CLUSTERDOWN The cluster is down\r\n");
+                ClusterSyncTaskRunner recovered = runner(task, true, profiles, keyRing(), sync, reporter,
+                        throughProxy(direct, proxy, task.targetClusterId(), anchorSlot));
+                try {
+                    recovered.prepare();
+                    recovered.leaseAcquired(runtime(task.id(), 2));
+                    recovered.resume();
+                    await(() -> "CAUGHT_UP".equals(recovered.phase()), recovered);
+                    assertEquals(2, proxy.rejectedWatches());
+                    verify(sync).appendTaskEvent(eq(task.id()), eq("sync:worker"),
+                            contains("TARGET_FENCE_REFUSED attempt=1 error=CLUSTERDOWN"));
+                    verify(sync).appendTaskEvent(eq(task.id()), eq("sync:worker"),
+                            contains("TARGET_FENCE_REFUSED attempt=2 error=CLUSTERDOWN"));
+                    verify(sync, never()).appendTaskEvent(eq(task.id()), anyString(),
+                            contains("TARGET_FENCE_REFUSED attempt=3"));
+                    verify(reporter, never()).transition(eq(task.id()), eq(SyncContractStatus.BLOCKED), any(),
+                            any(), any(), any());
+                    verify(reporter, never()).transition(eq(task.id()), eq(SyncContractStatus.FAILED), any(),
+                            any(), any(), any());
+                    verify(reporter, never()).purgeTargetIfTerminal(anyLong());
+                    sourceCommands.incr("{fence}:counter");
+                    await(() -> "2".equals(targetCommands.get("{fence}:counter")), recovered);
+                } finally {
+                    recovered.close();
+                }
+            }
+        } finally {
+            sourceClient.shutdown();
+            targetClient.shutdown();
+        }
+    }
+
+    /**
+     * The defect of the 2026-12-04 end-to-end run: a resume while the target Cluster was still
+     * {@code cluster_state:fail}. Refused through the whole budget, the channel now blocks with
+     * {@code BLOCKED_TARGET_UNREACHABLE} and the task keeps its keys — the raw error reply used to
+     * end in FAILED and a purge — and the next resume, with the target answering, continues from
+     * the cursors.
+     */
+    @Test
+    void fenceRefusedThroughTheBudgetBlocksAndKeepsTheChannelKeys() throws Exception {
+        createReplicationBacklogs(SOURCE_PORTS);
+        flushMasters(SOURCE_PORTS);
+        flushMasters(TARGET_PORTS);
+        RedisClusterClient sourceClient = clusterClient(SOURCE_PORTS);
+        RedisClusterClient targetClient = clusterClient(TARGET_PORTS);
+        WorkerRedisConnectionProfilePort profiles = clusterProfiles();
+        RedisDataEndpointResolver direct = new RedisDataEndpointResolver(5000);
+        try (var source = sourceClient.connect(); var target = targetClient.connect()) {
+            var sourceCommands = source.sync();
+            var targetCommands = target.sync();
+            sourceCommands.set("{fence}:full", "copied");
+            WorkerSyncTask task = task(199, 1, 2, "epoch-cluster-fence-blocked");
+            WorkerSyncExecutionPort sync = mock(WorkerSyncExecutionPort.class);
+            SyncRunnerStateReporter reporter = mock(SyncRunnerStateReporter.class);
+            int anchorSlot = firstAnchorSlot(direct, profiles.get(1));
+            RedisEndpoint anchorNode = masterOf(direct, profiles.get(2), anchorSlot);
+            try (TargetRejectingProxy proxy = new TargetRejectingProxy(anchorNode.port())) {
+                RedisDataEndpointResolver throughProxy = throughProxy(direct, proxy, task.targetClusterId(),
+                        anchorSlot);
+                ClusterSyncTaskRunner runner = runner(task, false, profiles, keyRing(), sync, reporter, direct);
+                try {
+                    runner.prepare();
+                    runner.leaseAcquired(runtime(task.id(), 1));
+                    runner.start();
+                    await(() -> "copied".equals(targetCommands.get("{fence}:full")), runner);
+                    sourceCommands.incr("{fence}:counter");
+                    await(() -> "1".equals(targetCommands.get("{fence}:counter"))
+                            && "CAUGHT_UP".equals(runner.phase()), runner);
+                    runner.pause();
+                } finally {
+                    runner.close();
+                }
+
+                proxy.rejectEveryWatch("-CLUSTERDOWN The cluster is down\r\n");
+                ClusterSyncTaskRunner recovered = runner(task, true, profiles, keyRing(), sync, reporter,
+                        throughProxy);
+                try {
+                    recovered.prepare();
+                    recovered.leaseAcquired(runtime(task.id(), 2));
+                    recovered.resume();
+                    awaitPhase(recovered, "BLOCKED");
+                    assertEquals(FencePublicationRetry.MAX_REFUSED_RETRIES + 1, proxy.rejectedWatches());
+                    for (int attempt = 1; attempt <= FencePublicationRetry.MAX_REFUSED_RETRIES; attempt++)
+                        verify(sync).appendTaskEvent(eq(task.id()), eq("sync:worker"),
+                                contains("TARGET_FENCE_REFUSED attempt=" + attempt + " error=CLUSTERDOWN"));
+                    verify(sync, never()).appendTaskEvent(eq(task.id()), anyString(),
+                            contains("TARGET_FENCE_REFUSED attempt=5"));
+                    verify(reporter).transition(eq(task.id()), eq(SyncContractStatus.BLOCKED), isNull(),
+                            eq("BLOCKED_TARGET_UNREACHABLE"), anyString(), anyString());
+                    verify(reporter, never()).transition(eq(task.id()), eq(SyncContractStatus.FAILED), any(),
+                            any(), any(), any());
+                    verify(reporter, never()).purgeTargetIfTerminal(anyLong());
+                    assertEquals(3, reservedKeyCount("__redis_ops_sync_fence__*"), "one fence per channel");
+                    assertEquals(3, reservedKeyCount("__redis_ops_sync_cursor__*"), "one cursor per channel");
+                    assertTrue(recovered.lastFailure().contains("CLUSTERDOWN"), recovered.lastFailure());
+                } finally {
+                    recovered.close();
+                }
+
+                proxy.stopRejecting();
+                ClusterSyncTaskRunner resumed = runner(task, true, profiles, keyRing(), sync, reporter,
+                        throughProxy);
+                try {
+                    resumed.prepare();
+                    resumed.leaseAcquired(runtime(task.id(), 2));
+                    resumed.resume();
+                    await(() -> "CAUGHT_UP".equals(resumed.phase()), resumed);
+                    assertEquals("1", targetCommands.get("{fence}:counter"), "resume replays from the cursor");
+                    sourceCommands.incr("{fence}:counter");
+                    await(() -> "2".equals(targetCommands.get("{fence}:counter")), resumed);
+                    assertEquals(FencePublicationRetry.MAX_REFUSED_RETRIES + 1, proxy.rejectedWatches());
+                } finally {
+                    resumed.close();
+                }
+            }
+        } finally {
+            sourceClient.shutdown();
+            targetClient.shutdown();
+        }
+    }
+
+    /**
      * Pauses the channels, queues forty INCRs on the hash tag's source master, waits until that channel
      * has received them, resumes and returns the WATCH calls the anchor node counted in between: the
      * read-check of every batch the applier needed for the burst.
@@ -527,12 +705,87 @@ class ClusterSyncTaskRunnerIntegrationTest {
     private ClusterSyncTaskRunner runner(WorkerSyncTask task, boolean recovery,
             WorkerRedisConnectionProfilePort profiles, String keyRing, WorkerSyncExecutionPort sync,
             SplitKeySettings split) {
-        return new ClusterSyncTaskRunner(task, recovery, profiles, sync,
-                mock(SyncRunnerStateReporter.class), new SpoolKeyProvider(keyRing),
-                new RedisDataEndpointResolver(5000), new ObjectMapper(),
+        return runner(task, recovery, profiles, keyRing, sync, mock(SyncRunnerStateReporter.class),
+                new RedisDataEndpointResolver(5000), split);
+    }
+
+    private ClusterSyncTaskRunner runner(WorkerSyncTask task, boolean recovery,
+            WorkerRedisConnectionProfilePort profiles, String keyRing, WorkerSyncExecutionPort sync,
+            SyncRunnerStateReporter reporter, RedisDataEndpointResolver resolver) {
+        return runner(task, recovery, profiles, keyRing, sync, reporter, resolver,
+                new SplitKeySettings(0, 64 * 1024, 128, 0, false));
+    }
+
+    private ClusterSyncTaskRunner runner(WorkerSyncTask task, boolean recovery,
+            WorkerRedisConnectionProfilePort profiles, String keyRing, WorkerSyncExecutionPort sync,
+            SyncRunnerStateReporter reporter, RedisDataEndpointResolver resolver, SplitKeySettings split) {
+        return new ClusterSyncTaskRunner(task, recovery, profiles, sync, reporter,
+                new SpoolKeyProvider(keyRing), resolver, new ObjectMapper(),
                 dataDirectory, 1024 * 1024, Duration.ofSeconds(5), Duration.ofSeconds(10), 4, 32, 8, 100,
-                4 * 1024 * 1024L, 64 * 1024 * 1024L, Duration.ofSeconds(2), Duration.ofMillis(200),
-                split, new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
+                4 * 1024 * 1024L, 64 * 1024 * 1024L, Duration.ofSeconds(2), Duration.ofMillis(200), split,
+                new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
+    }
+
+    /**
+     * The real topology, except that the target master serving {@code slot} is reached through the
+     * proxy; the source is resolved as before.
+     */
+    private static RedisDataEndpointResolver throughProxy(RedisDataEndpointResolver direct,
+            TargetRejectingProxy proxy, long targetClusterId, int slot) {
+        return new RedisDataEndpointResolver(5000) {
+            @Override
+            public List<ClusterMaster> resolveClusterMasters(WorkerRedisConnectionProfile profile)
+                    throws IOException {
+                List<ClusterMaster> masters = direct.resolveClusterMasters(profile);
+                if (profile.clusterId() != targetClusterId)
+                    return masters;
+                List<ClusterMaster> rerouted = new ArrayList<>(masters.size());
+                for (ClusterMaster master : masters)
+                    rerouted.add(master.slotStart() <= slot && slot <= master.slotEnd()
+                            ? new ClusterMaster(new RedisEndpoint(master.endpoint().host(), proxy.port()),
+                                    master.nodeId(), master.slotStart(), master.slotEnd())
+                            : master);
+                return rerouted;
+            }
+        };
+    }
+
+    /** The lowest slot of the first source master: the anchor slot of its channel. */
+    private static int firstAnchorSlot(RedisDataEndpointResolver resolver, WorkerRedisConnectionProfile source)
+            throws IOException {
+        return resolver.resolveClusterMasters(source).stream().mapToInt(ClusterMaster::slotStart).min()
+                .orElseThrow();
+    }
+
+    /** The target master serving {@code slot}. */
+    private static RedisEndpoint masterOf(RedisDataEndpointResolver resolver, WorkerRedisConnectionProfile target,
+            int slot) throws IOException {
+        return resolver.resolveClusterMasters(target).stream()
+                .filter(range -> range.slotStart() <= slot && slot <= range.slotEnd())
+                .map(ClusterMaster::endpoint).findFirst().orElseThrow();
+    }
+
+    /** Keys matching {@code pattern} over every target master; the cluster client cannot target one node. */
+    private static int reservedKeyCount(String pattern) {
+        int count = 0;
+        for (int port : TARGET_PORTS)
+            count += nodeKeys(port, pattern).size();
+        return count;
+    }
+
+    /** Waits for one phase; a FAILED runner, or a BLOCKED one on the way to another phase, ends the wait. */
+    private static void awaitPhase(ClusterSyncTaskRunner runner, String phase) throws Exception {
+        long deadline = System.nanoTime() + Duration.ofSeconds(40).toNanos();
+        while (!phase.equals(runner.phase())) {
+            if ("FAILED".equals(runner.phase())
+                    || "BLOCKED".equals(runner.phase()) && !"BLOCKED".equals(phase))
+                fail("Cluster runner entered " + runner.phase() + " instead of " + phase + ": "
+                        + runner.lastFailure());
+            if (System.nanoTime() >= deadline)
+                fail("timed out waiting for phase " + phase + "; phase=" + runner.phase() + ": "
+                        + runner.lastFailure());
+            Thread.sleep(50);
+        }
     }
 
     private static WorkerRedisConnectionProfilePort clusterProfiles() {
@@ -604,6 +857,42 @@ class ClusterSyncTaskRunnerIntegrationTest {
                 client.shutdown();
             }
         }
+    }
+
+    /**
+     * A master that never had a replica counts no replication offset: its first full sync starts at
+     * 0, and the channels whose shards stay untouched (a Cluster test writes to one slot) are still
+     * at 0 when a recovery resumes them — yet Redis never continues a PSYNC at 0 (the backlog's
+     * first byte is offset 1), so such a channel is BLOCKED_REQUIRES_FULL_RESYNC before these tests
+     * reach the fence publication at all. One handshake per node, closed right after the FULLRESYNC
+     * header (the RDB is never read), makes the node create its backlog; the FLUSH every test
+     * starts with is then counted, and every channel recovers from a non-zero offset.
+     */
+    private static void createReplicationBacklogs(List<Integer> ports) throws IOException {
+        for (int port : ports) {
+            try (Socket socket = new Socket(InetAddress.getLoopbackAddress(), port)) {
+                OutputStream out = socket.getOutputStream();
+                InputStream in = new BufferedInputStream(socket.getInputStream());
+                // One command per round trip: PSYNC is refused while REPLCONF's reply is still pending.
+                out.write("*3\r\n$8\r\nREPLCONF\r\n$14\r\nlistening-port\r\n$1\r\n0\r\n"
+                        .getBytes(StandardCharsets.US_ASCII));
+                out.flush();
+                assertTrue(readLine(in).startsWith("+OK"), "REPLCONF on " + port);
+                out.write("*3\r\n$5\r\nPSYNC\r\n$1\r\n?\r\n$2\r\n-1\r\n".getBytes(StandardCharsets.US_ASCII));
+                out.flush();
+                assertTrue(readLine(in).startsWith("+FULLRESYNC"), "PSYNC on " + port);
+            }
+        }
+    }
+
+    private static String readLine(InputStream in) throws IOException {
+        ByteArrayOutputStream line = new ByteArrayOutputStream();
+        for (int b = in.read(); b != '\n'; b = in.read()) {
+            if (b < 0)
+                throw new EOFException("replication header ended");
+            line.write(b);
+        }
+        return line.toString(StandardCharsets.US_ASCII).trim();
     }
 
     private static void flushStandalone(int port) {

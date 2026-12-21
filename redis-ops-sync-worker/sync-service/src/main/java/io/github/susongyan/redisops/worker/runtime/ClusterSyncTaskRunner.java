@@ -655,33 +655,37 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         /**
          * The fence and the cursor it is published against come back in one window (ADR-040 §2);
          * the cursor is the recovery entry point, no second read follows. A lost reply costs one
-         * more attempt on a fresh session: the second attempt reads whatever the first left.
+         * more attempt on a fresh session, and a refusal that clears by itself (CLUSTERDOWN while
+         * the target Cluster regroups) is waited out, both with {@link FencePublicationRetry}.
          */
         private TargetCommandSession.FencePublication publishFence() {
             leaseGuard.assertValid();
             try {
-                if (routedTarget != null) {
-                    try {
-                        return routedTarget.publishFences(spec.slots(), channelFence, leaseGuard);
-                    } catch (IOException error) {
-                        routedTarget.reopen();
-                        return routedTarget.publishFences(spec.slots(), channelFence, leaseGuard);
-                    }
-                }
-                try {
-                    return singleTarget.publishFence(channelFence, leaseGuard);
-                } catch (IOException error) {
-                    closeQuietly(singleTarget);
-                    singleTarget = new TargetCommandSession(targetProfile, endpoints.resolvePrimary(targetProfile),
-                            task.targetDb(), task.id(), connectTimeout, fullApplySocketTimeout, spec.channel());
-                    return singleTarget.publishFence(channelFence, leaseGuard);
-                }
+                return new FencePublicationRetry(this::publishFenceOnce, this::reopenTarget, leaseGuard,
+                        this::targetEvent).publish();
             } catch (IOException error) {
-                // Unreachable after the retry: block and keep the keys (ADR-040 §6), so a resume
+                // Unreachable after the retry: block and keep the keys (ADR-040 §2), so a resume
                 // continues from the cursor instead of a failed task's fresh full sync.
                 throw new SyncBlockedException("BLOCKED_TARGET_UNREACHABLE",
                         "target Redis cannot be reached to publish the fence: " + safe(error));
             }
+        }
+
+        private TargetCommandSession.FencePublication publishFenceOnce() throws IOException {
+            if (routedTarget != null)
+                return routedTarget.publishFences(spec.slots(), channelFence, leaseGuard);
+            return singleTarget.publishFence(channelFence, leaseGuard);
+        }
+
+        /** A Cluster target re-pulls its topology here, so a retry after MOVED / ASK routes to the new owner. */
+        private void reopenTarget() throws IOException {
+            if (routedTarget != null) {
+                routedTarget.reopen();
+                return;
+            }
+            closeQuietly(singleTarget);
+            singleTarget = new TargetCommandSession(targetProfile, endpoints.resolvePrimary(targetProfile),
+                    task.targetDb(), task.id(), connectTimeout, fullApplySocketTimeout, spec.channel());
         }
 
         /** Target-protocol events of this channel (resends, refused commands); the actor is the fence owner. */
