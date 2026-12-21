@@ -3,6 +3,7 @@ package io.github.susongyan.redisops.platform.api.relation;
 import io.github.susongyan.redisops.platform.api.*;
 import io.github.susongyan.redisops.platform.application.IdempotencyService;
 import io.github.susongyan.redisops.platform.application.relation.ClusterRelationService;
+import io.github.susongyan.redisops.platform.application.relation.DomainTopologyService;
 import io.github.susongyan.redisops.platform.application.relation.RelationFailoverService;
 import io.github.susongyan.redisops.platform.application.sync.SyncService;
 import io.github.susongyan.redisops.platform.domain.relation.*;
@@ -20,12 +21,14 @@ public class ClusterRelationController {
     private final ClusterRelationService relations;
     private final RelationFailoverService failoverService;
     private final SyncService sync;
+    private final DomainTopologyService domainTopology;
     private final IdempotencyService idempotency;
     public ClusterRelationController(ClusterRelationService relations, RelationFailoverService failoverService,
-            SyncService sync, IdempotencyService idempotency) {
+            SyncService sync, DomainTopologyService domainTopology, IdempotencyService idempotency) {
         this.relations = relations;
         this.failoverService = failoverService;
         this.sync = sync;
+        this.domainTopology = domainTopology;
         this.idempotency = idempotency;
     }
     @PostMapping
@@ -46,6 +49,11 @@ public class ClusterRelationController {
     ApiResponse<RelationDetail> get(@PathVariable long id, HttpServletRequest r) {
         return wrap(new RelationDetail(relations.get(id), sync.list(id), sync.switchovers(id),
                 failoverService.listByRelation(id)), r);
+    }
+    /** 域名指向检查(眼睛,提示级):按需同步解析 service_domain,判定当前流量落点与指针一致性。不入账。 */
+    @GetMapping("/{id}/domain-check")
+    ApiResponse<DomainCheckResult> domainCheck(@PathVariable long id, HttpServletRequest r) {
+        return wrap(domainTopology.check(id), r);
     }
     @PutMapping("/{id}")
     ApiResponse<ClusterRelation> update(@PathVariable long id, @RequestHeader("If-Match") long version,
