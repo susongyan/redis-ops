@@ -40,21 +40,39 @@ public class NativeSyncCoordinator {
                 "precheck " + report.status(), "sync:" + instanceId);
     }
     public void start(long taskId) {
-        WorkerSyncTask task = service.get(taskId);
+        startFresh(service.get(taskId));
+    }
+    /**
+     * Brings a STARTING task up as a fresh full sync: the path of its START job and, once that job
+     * is gone, of the recovery scan that picks the task up.
+     */
+    private void startFresh(WorkerSyncTask task) {
+        long taskId = task.id();
         if (task.status() != SyncContractStatus.STARTING)
             throw new IllegalStateException("sync task must be STARTING");
         try {
-            var previousRuntime = service.runtime(taskId);
-            if (previousRuntime.isPresent() && previousRuntime.get().fencingGeneration() > 0) {
-                recover(task);
+            // The runner of this very start is still being brought up here (redelivered job).
+            if (runners.resumableInPlace(taskId))
                 return;
-            }
+            // The task ran before and ended BLOCKED/FAILED. Every platform start carries a new full
+            // sync epoch that supersedes that attempt, and its runner is torn down but stays managed
+            // and keeps renewing the runtime lease: left in place, prepare() silently no-ops on the
+            // same-owner entry and the task never leaves STARTING. Recovery is no way back either -
+            // the target fence of the old attempt rejects the new epoch - so drop the zombie and
+            // begin a fresh full sync, exactly like restartFull().
+            runners.discardTornDown(taskId, "superseded by a new start");
             runners.prepare(task, instanceId, leaseSeconds, false);
             resetTarget(task);
             // Publish before starting channels: a runner may report its phase synchronously.
             service.engineTransition(taskId, task.version(), SyncContractStatus.FULL_SYNCING, null, null, null,
                     "target reset completed; starting replication runner", "sync:" + instanceId);
             runners.start(taskId);
+        } catch (SyncRuntimeLeasedException leased) {
+            // Another live instance holds the runtime lease: it parked it on shutdown moments ago,
+            // or is still dropping a torn-down runner. The task stays STARTING and the START job
+            // retries; failing it here turned a wait of a few seconds into a manual restart.
+            runners.abort(taskId, leased);
+            throw leased;
         } catch (RuntimeException error) {
             runners.abort(taskId, error);
             failIfPossible(taskId, error, "sync runner failed");
@@ -96,6 +114,11 @@ public class NativeSyncCoordinator {
                     "full resync restart; fresh fullSyncEpoch published, starting replication runner",
                     "sync:" + instanceId);
             runners.start(taskId);
+        } catch (SyncRuntimeLeasedException leased) {
+            // Routed here while another live instance still holds the runtime lease. The task stays
+            // RESUMING and the job retries; failing it would turn a short wait into a manual restart.
+            runners.abort(taskId, leased);
+            throw leased;
         } catch (RuntimeException error) {
             runners.abort(taskId, error);
             failIfPossible(taskId, error, "sync runner failed");
@@ -103,6 +126,14 @@ public class NativeSyncCoordinator {
         }
     }
     public void recover(WorkerSyncTask task) {
+        if (task.status() == SyncContractStatus.STARTING) {
+            // Only reachable once the START job is gone (the recovery scan leaves a STARTING task
+            // alone while that job is alive): the job claimed the runtime and then died. Nothing
+            // was replicated, so like the job this must be a fresh full sync - a resume has no
+            // checkpoint to continue from and only ends up BLOCKED_REQUIRES_FULL_RESYNC.
+            startFresh(service.get(task.id()));
+            return;
+        }
         if (runners.isManaged(task.id()))
             return;
         try {

@@ -32,7 +32,7 @@ class WorkerMyBatisSyncRepositoryTest {
                         "workerIp", "10.0.0.12"))
                 .getSql();
         assertThat(sql).contains("worker_ip=?", "worker_ip_runtime_id=?", "fencing_generation=fencing_generation+1",
-                "lease_until<CURRENT_TIMESTAMP(3)");
+                "lease_until<CURRENT_TIMESTAMP(3)", "phase IN ('BLOCKED','FAILED','SHUTDOWN')");
     }
     @Test
     void recoveryQueryKeepsSqlTokenBoundariesAndUnambiguousTaskColumns() {
@@ -42,7 +42,11 @@ class WorkerMyBatisSyncRepositoryTest {
                 .getBoundSql(java.util.Map.of("limit", 10)).getSql();
         assertThat(sql).startsWith("SELECT id,").contains("finished_at FROM sync_task capability_task WHERE id IN (")
                 .contains(WorkerPolicySql.SUPPORTED)
-                .contains("lease_until<CURRENT_TIMESTAMP(3)").contains("LIMIT ?");
+                .contains("lease_until<CURRENT_TIMESTAMP(3)").contains("LIMIT ?")
+                // A STARTING task belongs to its START job; only a task whose job is gone is adoptable.
+                .contains("(capability_task.status<>'STARTING' OR NOT EXISTS (SELECT 1 FROM async_job start_job ")
+                .contains("start_job.job_type='SYNC_START' AND start_job.biz_id=capability_task.id ")
+                .contains("start_job.status IN ('PENDING','RETRY','RUNNING')))");
     }
 
     private final WorkerSyncMapper mapper = mock(WorkerSyncMapper.class);

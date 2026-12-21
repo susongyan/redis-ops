@@ -162,23 +162,159 @@ class NativeSyncCoordinatorTest {
     }
 
     @Test
-    void retriesCrashedStartAsRecoveryWithoutFlushingTargetAgain() {
+    void startDropsATornDownZombieBeforeTheFreshFullSync() {
         WorkerSyncStatePort service = mock(WorkerSyncStatePort.class);
         SyncPrecheckExecutor prechecks = mock(SyncPrecheckExecutor.class);
         TargetResetter resetter = mock(TargetResetter.class);
         NativeSyncRunnerManager runners = mock(NativeSyncRunnerManager.class);
         WorkerSyncTask task = task();
-        Instant now = Instant.now();
         when(service.get(1)).thenReturn(task);
-        when(service.runtime(1)).thenReturn(Optional.of(new WorkerSyncRuntime(1, "old-runtime", "old-worker",
-                now.minusSeconds(1), 1, "FULL_SYNCING", now.minusSeconds(10), 0, 1L, now.minusSeconds(10),
-                0, null, null, now.minusSeconds(20), now)));
+        // The task ended BLOCKED/FAILED and was restarted through precheck + start on the instance
+        // that still manages its torn-down runner (it keeps renewing the runtime lease).
+        when(service.runtime(1)).thenReturn(Optional.of(previousRuntime("BLOCKED")));
         var coordinator = new NativeSyncCoordinator(service, prechecks, resetter, runners, "test", 30);
 
         coordinator.start(1);
 
-        verify(runners).prepareRecovery(eq(task), anyString(), eq(30L));
+        // Recovery would be rejected by the target fence of the old attempt: every start carries a
+        // new full sync epoch. The zombie goes first, then the fresh full sync restartFull() does.
+        InOrder order = inOrder(runners, resetter, service);
+        order.verify(runners).discardTornDown(eq(1L), anyString());
+        order.verify(runners).prepare(eq(task), anyString(), eq(30L), eq(false));
+        order.verify(resetter).flush(22, 0);
+        order.verify(service).engineTransition(eq(1L), eq(0L), eq(SyncContractStatus.FULL_SYNCING), isNull(),
+                isNull(), isNull(), anyString(), anyString());
+        order.verify(runners).start(1);
+        verify(runners, never()).prepareRecovery(any(), anyString(), anyLong());
+        verify(service, never()).engineTransition(eq(1L), anyLong(), eq(SyncContractStatus.RESUMING), any(),
+                any(), any(), anyString(), anyString());
+    }
+
+    @Test
+    void startLeavesTheRunnerOfThisAttemptAlone() {
+        WorkerSyncStatePort service = mock(WorkerSyncStatePort.class);
+        TargetResetter resetter = mock(TargetResetter.class);
+        NativeSyncRunnerManager runners = mock(NativeSyncRunnerManager.class);
+        when(service.get(1)).thenReturn(task());
+        // Redelivered while the first delivery is still bringing the runner up (e.g. flushing).
+        when(runners.resumableInPlace(1)).thenReturn(true);
+        var coordinator = new NativeSyncCoordinator(service, mock(SyncPrecheckExecutor.class), resetter, runners,
+                "test", 30);
+
+        coordinator.start(1);
+
+        verify(runners, never()).discardTornDown(anyLong(), anyString());
+        verify(runners, never()).prepare(any(), anyString(), anyLong(), anyBoolean());
+        verify(runners, never()).start(anyLong());
         verifyNoInteractions(resetter);
+        verify(service, never()).engineTransition(anyLong(), anyLong(), any(), any(), any(), any(), anyString(),
+                anyString());
+    }
+
+    @Test
+    void retriesACrashedStartAsAFreshFullSyncInsteadOfRecovery() {
+        WorkerSyncStatePort service = mock(WorkerSyncStatePort.class);
+        SyncPrecheckExecutor prechecks = mock(SyncPrecheckExecutor.class);
+        TargetResetter resetter = mock(TargetResetter.class);
+        NativeSyncRunnerManager runners = mock(NativeSyncRunnerManager.class);
+        WorkerSyncTask task = task();
+        when(service.get(1)).thenReturn(task);
+        // The earlier delivery claimed the runtime before it died. Nothing was replicated (a
+        // STARTING task never reached its channels), so recovery would only end up BLOCKED.
+        when(service.runtime(1)).thenReturn(Optional.of(previousRuntime("CLAIMED")));
+        var coordinator = new NativeSyncCoordinator(service, prechecks, resetter, runners, "test", 30);
+
+        coordinator.start(1);
+
+        verify(runners, never()).prepareRecovery(any(), anyString(), anyLong());
+        InOrder order = inOrder(runners, resetter, service);
+        order.verify(runners).prepare(eq(task), anyString(), eq(30L), eq(false));
+        order.verify(resetter).flush(22, 0);
+        order.verify(service).engineTransition(eq(1L), eq(0L), eq(SyncContractStatus.FULL_SYNCING), isNull(),
+                isNull(), isNull(), anyString(), anyString());
+        order.verify(runners).start(1);
+    }
+
+    @Test
+    void startKeepsTheTaskWhileAnotherInstanceHoldsTheRuntimeLease() {
+        WorkerSyncStatePort service = mock(WorkerSyncStatePort.class);
+        TargetResetter resetter = mock(TargetResetter.class);
+        NativeSyncRunnerManager runners = mock(NativeSyncRunnerManager.class);
+        WorkerSyncTask task = task();
+        when(service.get(1)).thenReturn(task);
+        // The previous holder parked its lease on shutdown a moment ago (or is still dropping a
+        // torn-down runner): the claim fails now and succeeds on a later delivery of the job.
+        doThrow(new SyncRuntimeLeasedException()).when(runners).prepare(eq(task), anyString(), eq(30L), eq(false));
+        var coordinator = new NativeSyncCoordinator(service, mock(SyncPrecheckExecutor.class), resetter, runners,
+                "test", 30);
+
+        assertThrows(SyncRuntimeLeasedException.class, () -> coordinator.start(1));
+
+        // Failing the task here turned a wait of a few seconds into a manual restart.
+        verify(service, never()).canTransitionTo(anyLong(), any());
+        verify(service, never()).engineTransition(anyLong(), anyLong(), any(), any(), any(), any(), anyString(),
+                anyString());
+        verify(runners, never()).start(anyLong());
+        verifyNoInteractions(resetter);
+    }
+
+    @Test
+    void recoverStartsAFreshFullSyncOnceTheStartJobIsGone() {
+        WorkerSyncStatePort service = mock(WorkerSyncStatePort.class);
+        SyncPrecheckExecutor prechecks = mock(SyncPrecheckExecutor.class);
+        TargetResetter resetter = mock(TargetResetter.class);
+        NativeSyncRunnerManager runners = mock(NativeSyncRunnerManager.class);
+        WorkerSyncTask task = task();
+        when(service.get(1)).thenReturn(task);
+        // The START job claimed the runtime and then died. Nothing was replicated, so resuming has
+        // no checkpoint to continue from and only ends up BLOCKED_REQUIRES_FULL_RESYNC.
+        var coordinator = new NativeSyncCoordinator(service, prechecks, resetter, runners, "test", 30);
+
+        coordinator.recover(task);
+
+        verify(runners, never()).prepareRecovery(any(), anyString(), anyLong());
+        InOrder order = inOrder(runners, resetter, service);
+        order.verify(runners).prepare(eq(task), anyString(), eq(30L), eq(false));
+        order.verify(resetter).flush(22, 0);
+        order.verify(service).engineTransition(eq(1L), eq(0L), eq(SyncContractStatus.FULL_SYNCING), isNull(),
+                isNull(), isNull(), anyString(), anyString());
+        order.verify(runners).start(1);
+        verify(service, never()).engineTransition(eq(1L), anyLong(), eq(SyncContractStatus.RESUMING), any(),
+                any(), any(), anyString(), anyString());
+        verify(service, never()).appendEngineEvent(eq(1L), contains("LEASE_EXPIRED"), anyString());
+    }
+
+    @Test
+    void recoverKeepsAStartingTaskWhileAnotherInstanceHoldsTheRuntimeLease() {
+        WorkerSyncStatePort service = mock(WorkerSyncStatePort.class);
+        NativeSyncRunnerManager runners = mock(NativeSyncRunnerManager.class);
+        when(service.get(1)).thenReturn(task());
+        // Lost race: the START job's own retry re-claimed the lease before this scan did.
+        doThrow(new SyncRuntimeLeasedException()).when(runners).prepare(any(), anyString(), anyLong(), eq(false));
+        var coordinator = new NativeSyncCoordinator(service, mock(SyncPrecheckExecutor.class),
+                mock(TargetResetter.class), runners, "test", 30);
+
+        assertThrows(SyncRuntimeLeasedException.class, () -> coordinator.recover(task()));
+
+        verify(service, never()).canTransitionTo(anyLong(), any());
+        verify(service, never()).engineTransition(anyLong(), anyLong(), any(), any(), any(), any(), anyString(),
+                anyString());
+    }
+
+    @Test
+    void restartFullKeepsTheTaskWhileAnotherInstanceHoldsTheRuntimeLease() {
+        WorkerSyncStatePort service = mock(WorkerSyncStatePort.class);
+        NativeSyncRunnerManager runners = mock(NativeSyncRunnerManager.class);
+        when(service.get(1)).thenReturn(task(SyncContractStatus.RESUMING, 0));
+        doThrow(new SyncRuntimeLeasedException()).when(runners).prepare(any(), anyString(), anyLong(), eq(false));
+        var coordinator = new NativeSyncCoordinator(service, mock(SyncPrecheckExecutor.class),
+                mock(TargetResetter.class), runners, "test", 30);
+
+        assertThrows(SyncRuntimeLeasedException.class, () -> coordinator.restartFull(1));
+
+        verify(service, never()).canTransitionTo(anyLong(), any());
+        verify(service, never()).engineTransition(anyLong(), anyLong(), any(), any(), any(), any(), anyString(),
+                anyString());
     }
 
     @Test
@@ -299,6 +435,12 @@ class NativeSyncCoordinatorTest {
         verify(runners, never()).start(anyLong());
         verify(service).engineTransition(eq(1L), eq(0L), eq(SyncContractStatus.FAILED), isNull(), isNull(),
                 eq("not ready"), anyString(), anyString());
+    }
+
+    private static WorkerSyncRuntime previousRuntime(String phase) {
+        Instant now = Instant.now();
+        return new WorkerSyncRuntime(1, "old-runtime", "old-worker", now.plusSeconds(20), 3, phase,
+                now.minusSeconds(1), 0, 1L, now.minusSeconds(10), 0, null, null, now.minusSeconds(20), now);
     }
 
     private static WorkerSyncTask task() {

@@ -155,6 +155,24 @@ class NativeSyncRunnerManagerTest {
     }
 
     @Test
+    void reportsARuntimeLeasedElsewhereAsSuchAndFreesTheSlot() {
+        WorkerSyncStatePort sync = mock(WorkerSyncStatePort.class);
+        when(sync.claimRuntime(anyLong(), anyString(), anyString(), anyLong())).thenReturn(false);
+        FakeRunner runner = new FakeRunner();
+        NativeSyncRunnerManager manager = new NativeSyncRunnerManager(sync, (task, recovery) -> runner, 1);
+
+        SyncRuntimeLeasedException error = assertThrows(SyncRuntimeLeasedException.class,
+                () -> manager.prepare(task(1), "worker-1", 30, false));
+
+        assertEquals("sync runtime is already leased", error.getMessage());
+        // Nothing was claimed, so the lease of its real holder is left untouched.
+        assertTrue(runner.closed.get());
+        assertEquals(0, manager.activeCount());
+        verify(sync, never()).releaseRuntime(anyLong(), anyString(), anyString(), any());
+        verify(sync, never()).parkRuntime(anyLong(), anyString(), anyString(), any());
+    }
+
+    @Test
     void shutdownParksTheLeaseInsteadOfReleasingIt() {
         WorkerSyncStatePort sync = mock(WorkerSyncStatePort.class);
         stubRuntimeClaim(sync);
@@ -223,6 +241,39 @@ class NativeSyncRunnerManagerTest {
         verify(sync, times(2)).claimRuntime(eq(1L), anyString(), eq("worker-1"), eq(30L));
         verify(sync).releaseRuntime(1L, "worker-1", "BLOCKED", "rebuilding torn-down runner for resume");
         assertEquals(1, manager.activeCount());
+        manager.cancel(1);
+    }
+
+    @Test
+    void discardTornDownReleasesOnlyRunnersThatCannotContinueInPlace() {
+        WorkerSyncStatePort sync = mock(WorkerSyncStatePort.class);
+        stubRuntimeClaim(sync);
+        when(sync.renewRuntime(anyLong(), anyString(), anyLong(), anyString(), anyLong())).thenReturn(true);
+        FakeRunner runner = new FakeRunner();
+        NativeSyncRunnerManager manager = new NativeSyncRunnerManager(sync, (task, recovery) -> runner, 1);
+
+        manager.prepare(task(1), "worker-1", 30, false);
+
+        assertTrue(manager.resumableInPlace(1));
+        assertFalse(manager.resumableInPlace(2));
+        // A working runner is left alone: the task is still being synchronized.
+        manager.discardTornDown(1, "superseded by a new start");
+        assertEquals(1, manager.activeCount());
+        assertFalse(runner.closed.get());
+
+        // channelFailed(): the runner reports FAILED but stays managed so the resume finds it.
+        runner.phase = "FAILED";
+        assertFalse(manager.resumableInPlace(1));
+        manager.discardTornDown(1, "superseded by a new start");
+
+        // The stale entry is closed and its lease and slot go back to the pool...
+        assertTrue(runner.closed.get());
+        assertEquals(0, manager.activeCount());
+        verify(sync).releaseRuntime(1L, "worker-1", "FAILED", "superseded by a new start");
+        // ...so the start that supersedes it can prepare a fresh runner on the same instance.
+        manager.prepare(task(1), "worker-1", 30, false);
+        assertEquals(1, manager.activeCount());
+        verify(sync, times(2)).claimRuntime(eq(1L), anyString(), eq("worker-1"), eq(30L));
         manager.cancel(1);
     }
 

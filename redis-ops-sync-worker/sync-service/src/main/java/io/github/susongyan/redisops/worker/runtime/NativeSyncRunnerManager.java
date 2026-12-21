@@ -87,7 +87,7 @@ public class NativeSyncRunnerManager {
             runner.prepare();
             String runtimeId = java.util.UUID.randomUUID().toString();
             if (!sync.claimRuntime(task.id(), runtimeId, owner, leaseSeconds))
-                throw new IllegalStateException("sync runtime is already leased");
+                throw new SyncRuntimeLeasedException();
             claimed = true;
             var runtime = sync.runtime(task.id())
                     .orElseThrow(() -> new IllegalStateException("claimed sync runtime is missing"));
@@ -126,21 +126,10 @@ public class NativeSyncRunnerManager {
     }
 
     public void resume(WorkerSyncTask task, String owner, long leaseSeconds) {
-        ManagedRunner managed = active.get(task.id());
-        if (managed == null) {
+        discardTornDown(task.id(), "rebuilding torn-down runner for resume");
+        if (!isManaged(task.id()))
             prepare(task, owner, leaseSeconds, true);
-            managed = required(task.id());
-        } else if (!managed.runner().resumableInPlace()) {
-            // A blocked/failed runner stays managed so the resume finds it, but its workers are
-            // already terminated and its stop flags are never reset - resubmitting into it either
-            // throws RejectedExecutionException (cluster) or resumes as a silent no-op
-            // (standalone), and both fail the task. Discard it and rebuild through the same
-            // recovery path lease takeover uses: checkpoint plus spool replay on a fresh runner.
-            remove(managed, "BLOCKED", "rebuilding torn-down runner for resume", false);
-            prepare(task, owner, leaseSeconds, true);
-            managed = required(task.id());
-        }
-        resumePrepared(managed);
+        resumePrepared(required(task.id()));
     }
 
     public void prepareRecovery(WorkerSyncTask task, String owner, long leaseSeconds) {
@@ -199,28 +188,45 @@ public class NativeSyncRunnerManager {
         return active.containsKey(taskId);
     }
 
+    /** True when this instance still manages the task with a runner that can continue in place. */
+    public boolean resumableInPlace(long taskId) {
+        ManagedRunner managed = active.get(taskId);
+        return managed != null && managed.runner().resumableInPlace();
+    }
+
+    /**
+     * Drops the managed entry of a runner that can no longer continue in place (BLOCKED/FAILED/…)
+     * and releases its runtime lease and slot; a working runner is left alone.
+     *
+     * A blocked/failed runner stays managed so the resume finds it, but its workers are already
+     * terminated and its stop flags are never reset - resubmitting into it either throws
+     * RejectedExecutionException (cluster) or resumes as a silent no-op (standalone), and both
+     * fail the task. What continues the task is a fresh runner, so discard this one and rebuild
+     * through the recovery path lease takeover uses: checkpoint plus spool replay.
+     */
+    public void discardTornDown(long taskId, String reason) {
+        ManagedRunner managed = active.get(taskId);
+        if (managed != null && !managed.runner().resumableInPlace())
+            remove(managed, managed.runner().phase(), reason, false);
+    }
+
     public int activeCount() {
         return active.size();
     }
 
     public void renewLeases() {
         for (ManagedRunner managed : new ArrayList<>(active.values())) {
-            try {
-                if (renew(managed))
-                    continue;
+            if (!renew(managed)) {
+                // The control tables keep no trace of this: the lease has expired or another
+                // instance claimed it, so this runner is not the lease owner in any row any more.
+                log.warn("sync task {} runner dropped: its runtime lease is no longer held by this instance",
+                        managed.taskId());
                 try {
                     managed.runner().revokeLease();
                     managed.runner().cancel();
                 } finally {
                     remove(managed, "LEASE_LOST", "runtime lease renewal failed", true);
                 }
-            } catch (RuntimeException error) {
-                // The outcome is unknown (database unreachable, reply lost), not a lost lease: the
-                // runner keeps its current LeaseGuard deadline and stops on its own when that
-                // elapses, and the next tick retries. Letting this escape would suppress every
-                // later execution of the scheduled task and strand all tasks on this worker while
-                // the process heartbeat keeps reporting it online.
-                log.warn("lease renewal outcome unknown for task {}: {}", managed.taskId(), safe(error));
             }
         }
     }

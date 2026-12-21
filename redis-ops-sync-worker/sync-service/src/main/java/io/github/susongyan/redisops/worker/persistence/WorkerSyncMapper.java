@@ -54,6 +54,15 @@ public interface WorkerSyncMapper {
             // is NULL for many live tasks and must stay adoptable — bare <> would evaluate to
             // NULL for those rows and silently drop them from the candidate set.
             + "AND (desired_action IS NULL OR desired_action<>'RESTART_FULL') "
+            // A STARTING task belongs to its START job, which begins a fresh full sync on the
+            // assigned instance. Resuming it here instead has no checkpoint to continue from, so
+            // the takeover ends BLOCKED_REQUIRES_FULL_RESYNC before the job even runs - the usual
+            // outcome of a start issued while the previous holder's lease is still parked. Once
+            // the job is gone (lost with its worker, or out of retries) the task is adoptable
+            // again and recover() starts it over.
+            + "AND (capability_task.status<>'STARTING' OR NOT EXISTS (SELECT 1 FROM async_job start_job "
+            + "WHERE start_job.job_type='SYNC_START' AND start_job.biz_id=capability_task.id "
+            + "AND start_job.status IN ('PENDING','RETRY','RUNNING'))) "
             + "AND " + WorkerPolicySql.SUPPORTED
             + " ORDER BY (SELECT lease_until FROM sync_runtime WHERE task_id=capability_task.id),id LIMIT #{limit}")
     List<WorkerSyncTask> findExpiredRecoverableTasks(@Param("limit") int limit);
@@ -68,6 +77,13 @@ public interface WorkerSyncMapper {
     @Insert("INSERT IGNORE INTO sync_runtime(task_id,runtime_id,phase) VALUES(#{taskId},#{runtimeId},'IDLE')")
     void ensureRuntime(@Param("taskId") long taskId, @Param("runtimeId") String runtimeId);
 
+    // Three phases under a live lease have no worker behind them: BLOCKED/FAILED belong to a
+    // torn-down runner that is still managed and keeps renewing the lease until its instance goes
+    // away, SHUTDOWN to a runner parked by its instance's shutdown and never renewed again. A new
+    // attempt (the platform start that supersedes it, typically right after a worker restart) may
+    // claim the runtime at once instead of waiting for the lease to expire: from that moment on
+    // the task was adoptable by every worker's recovery scan. The old holder, if any, drops out on
+    // its next renewal, which no longer matches the lease owner.
     @Update("""
             UPDATE sync_runtime SET runtime_id=#{runtimeId},worker_ip=#{workerIp},worker_ip_runtime_id=#{runtimeId},
               takeover_count=takeover_count+IF(lease_owner IS NOT NULL AND lease_owner<>#{owner},1,0),
@@ -76,7 +92,8 @@ public interface WorkerSyncMapper {
               lease_until=DATE_ADD(CURRENT_TIMESTAMP(3),INTERVAL #{leaseSeconds} SECOND),
               fencing_generation=fencing_generation+1,heartbeat_at=CURRENT_TIMESTAMP(3),
               started_at=COALESCE(started_at,CURRENT_TIMESTAMP(3))
-            WHERE task_id=#{taskId} AND (lease_owner=#{owner} OR lease_until IS NULL OR lease_until<CURRENT_TIMESTAMP(3))
+            WHERE task_id=#{taskId} AND (lease_owner=#{owner} OR lease_until IS NULL OR lease_until<CURRENT_TIMESTAMP(3)
+              OR phase IN ('BLOCKED','FAILED','SHUTDOWN'))
               AND EXISTS (SELECT 1 FROM sync_task capability_task WHERE capability_task.id=sync_runtime.task_id AND
             """
             + WorkerPolicySql.SUPPORTED + ")")
