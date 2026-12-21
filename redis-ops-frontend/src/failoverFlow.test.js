@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {activeSideMeta,dialogStep,failoverStateMeta,forwardTasks,isOpenFailover,openFailover,parsePrecheck,switchTypeFor,switchTypeLabel,worstRpo} from './failoverFlow.js'
+import {activeSideMeta,dialogStep,domainVerdictMeta,failoverStateMeta,forwardTasks,isOpenFailover,openFailover,parsePrecheck,switchTypeFor,switchTypeLabel,verdictClusterId,worstRpo} from './failoverFlow.js'
 
 test('active side and failover state metadata map known values and degrade gracefully',()=>{
   assert.equal(activeSideMeta('PRIMARY').color,'green')
@@ -74,4 +74,23 @@ test('dialogStep walks 0 -> 1 -> 2 with the ticket lifecycle',()=>{
   // 闭环工单不驱动面板
   assert.equal(dialogStep({state:'DONE'}),0)
   assert.equal(dialogStep({state:'ABORTED'}),0)
+})
+
+test('domain verdict metadata maps known values and degrades gracefully',()=>{
+  assert.equal(domainVerdictMeta('PRIMARY').color,'green')
+  assert.equal(domainVerdictMeta('STANDBY').label,'域名指向备集群')
+  assert.equal(domainVerdictMeta('MIXED').color,'red')
+  assert.equal(domainVerdictMeta('UNRECOGNIZED').label,'未识别（疑似 VIP/代理）')
+  assert.equal(domainVerdictMeta('RESOLVE_FAILED').color,'red')
+  assert.equal(domainVerdictMeta('NO_DOMAIN').label,'未配置服务域名')
+  assert.equal(domainVerdictMeta(undefined).label,'—')
+})
+
+test('verdictClusterId resolves the pointed side and refuses to conclude otherwise',()=>{
+  assert.equal(verdictClusterId({verdict:'PRIMARY'},11,22),11)
+  assert.equal(verdictClusterId({verdict:'STANDBY'},11,22),22)
+  // MIXED/UNRECOGNIZED/RESOLVE_FAILED/NO_DOMAIN/空 一律不下结论
+  for(const v of ['MIXED','UNRECOGNIZED','RESOLVE_FAILED','NO_DOMAIN'])
+    assert.equal(verdictClusterId({verdict:v},11,22),null)
+  assert.equal(verdictClusterId(null,11,22),null)
 })

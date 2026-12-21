@@ -62,6 +62,7 @@ export const api={
   ,audits:(params={})=>request(`/api/v1/audits?${new URLSearchParams(Object.entries(params).filter(([,v])=>v!==undefined&&v!==''))}`)
   ,relations:()=>request('/api/v1/cluster-relations')
   ,relation:id=>request(`/api/v1/cluster-relations/${id}`)
+  ,domainCheck:id=>request(`/api/v1/cluster-relations/${id}/domain-check`)
   ,createRelation:data=>request('/api/v1/cluster-relations',{method:'POST',headers:{'Idempotency-Key':idempotencyKey()},body:JSON.stringify(data)})
   ,updateRelation:(id,version,data)=>request(`/api/v1/cluster-relations/${id}`,{method:'PUT',headers:{'If-Match':String(version)},body:JSON.stringify(data)})
   ,deleteRelation:(id,version)=>request(`/api/v1/cluster-relations/${id}`,{method:'DELETE',headers:{'If-Match':String(version),'Idempotency-Key':idempotencyKey()}})

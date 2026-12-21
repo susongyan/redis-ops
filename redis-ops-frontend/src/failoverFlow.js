@@ -71,6 +71,27 @@ export function parsePrecheck(json) {
   }
 }
 
+// 域名指向检查(提示级,不入账):后端按需同步解析 service_domain 与两侧节点求交的判定,这里只做展示映射
+export const DOMAIN_VERDICT_META = {
+  PRIMARY: {color:'green', label:'域名指向主集群'},
+  STANDBY: {color:'orange', label:'域名指向备集群'},
+  MIXED: {color:'red', label:'域名混指主备两侧'},
+  UNRECOGNIZED: {color:'default', label:'未识别（疑似 VIP/代理）'},
+  RESOLVE_FAILED: {color:'red', label:'域名解析失败'},
+  NO_DOMAIN: {color:'default', label:'未配置服务域名'}
+}
+
+export function domainVerdictMeta(verdict) {
+  return DOMAIN_VERDICT_META[verdict] || {color:'default', label: verdict || '—'}
+}
+
+// 指向判到哪一侧的承载集群(PRIMARY/STANDBY → 对应 clusterId),其余判定不下结论返回 null
+export function verdictClusterId(check, primaryId, standbyId) {
+  if (check?.verdict === 'PRIMARY') return primaryId
+  if (check?.verdict === 'STANDBY') return standbyId
+  return null
+}
+
 // 对话框当前步骤:0 发起 / 1 停写追平+拉保险丝 / 2 切流量+落账(紧急切换发起后直落 2)。
 // 只认未结工单——闭环(DONE/ABORTED)工单不驱动面板,回到发起态。
 export function dialogStep(ticket) {
