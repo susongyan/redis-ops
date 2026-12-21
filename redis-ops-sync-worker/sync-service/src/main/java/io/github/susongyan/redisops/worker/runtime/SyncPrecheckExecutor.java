@@ -99,19 +99,19 @@ public class SyncPrecheckExecutor {
     private String active(long id) {
         WorkerClusterView cluster = clusters.get(id);
         if (!cluster.active())
-            throw new IllegalStateException("cluster is not ACTIVE");
-        return cluster.mode() + " " + cluster.redisVersion();
+            throw new IllegalStateException(cluster.label() + " is not ACTIVE");
+        return cluster.label() + " " + cluster.mode() + " " + cluster.redisVersion();
     }
     private String discover(long id) {
         WorkerClusterView cluster = clusters.get(id);
         try (WorkerRedisConnectionProfile ignored = profiles.get(id)) {
-            return topology.discover(cluster).size() + " nodes";
+            return cluster.label() + ": " + topology.discover(cluster).size() + " nodes";
         }
     }
     private String distinct(WorkerSyncTask task) {
         if (task.sourceClusterId() == task.targetClusterId())
             throw new IllegalStateException("source and target clusters must differ");
-        return task.sourceClusterId() + " -> " + task.targetClusterId();
+        return clusters.get(task.sourceClusterId()).label() + " -> " + clusters.get(task.targetClusterId()).label();
     }
     /** VERSION_COMPATIBILITY; the live version pair also feeds DOWNGRADE_RISK and SOURCE_KEY_SAMPLE. */
     private VersionVerdict versionCheck(List<Map<String, Object>> checks, WorkerSyncTask task) {
@@ -359,7 +359,7 @@ public class SyncPrecheckExecutor {
      * parsed. DELETE is limited to keys matching __redis_ops_sync_* with an attributed, dead owner.
      */
     private String reconcileReservedKeys(WorkerSyncTask task, List<TargetCommandSession> sessions) throws Exception {
-        Map<Long, Boolean> alive = new HashMap<>();
+        Map<Long, Optional<WorkerSyncTask>> alive = new HashMap<>();
         List<String> conflicts = new ArrayList<>();
         int inspected = 0;
         int cleaned = 0;
@@ -376,9 +376,9 @@ public class SyncPrecheckExecutor {
                     conflicts.add("unattributed reserved key(s) on node " + inspected);
                     continue;
                 }
-                Boolean ownerAlive = alive.computeIfAbsent(owner, this::ownerAlive);
-                if (ownerAlive) {
-                    conflicts.add("task " + owner);
+                Optional<WorkerSyncTask> liveOwner = alive.computeIfAbsent(owner, this::liveOwner);
+                if (liveOwner.isPresent()) {
+                    conflicts.add("task " + owner + " (" + liveOwner.get().taskNo() + ")");
                     continue;
                 }
                 cleaned += target.deleteKeys(entry.getValue());
@@ -396,12 +396,12 @@ public class SyncPrecheckExecutor {
                         + inspected + " target node(s)";
     }
 
-    /** True when the owning task still exists and is not terminal; a purged task row counts as dead. */
-    private boolean ownerAlive(long taskId) {
-        return state.findTasks(List.of(taskId)).stream().anyMatch(found -> switch (found.status()) {
+    /** The owning task while it still exists and is not terminal; a purged task row counts as dead. */
+    private Optional<WorkerSyncTask> liveOwner(long taskId) {
+        return state.findTasks(List.of(taskId)).stream().filter(found -> switch (found.status()) {
             case FAILED, FINISHED, CANCELLED -> false;
             default -> true;
-        });
+        }).findFirst();
     }
     private String spoolStorage() throws Exception {
         Files.createDirectories(dataDirectory);

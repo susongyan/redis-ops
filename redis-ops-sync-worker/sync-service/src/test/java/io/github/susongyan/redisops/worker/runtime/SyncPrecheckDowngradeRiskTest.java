@@ -41,10 +41,10 @@ class SyncPrecheckDowngradeRiskTest {
     /** Standalone source and target of the given versions, the downgrade switch on. */
     private SyncPrecheckExecutor fixture(String sourceVersion, String targetVersion) throws Exception {
         when(clusters.get(1L)).thenReturn(
-                new WorkerClusterView(1, WorkerClusterMode.STANDALONE, sourceVersion, "source",
+                new WorkerClusterView(1, "source", WorkerClusterMode.STANDALONE, sourceVersion, "source",
                         WorkerClusterStatus.ACTIVE));
         when(clusters.get(2L)).thenReturn(
-                new WorkerClusterView(2, WorkerClusterMode.STANDALONE, targetVersion, "target",
+                new WorkerClusterView(2, "target", WorkerClusterMode.STANDALONE, targetVersion, "target",
                         WorkerClusterStatus.ACTIVE));
         doAnswer(call -> ((WorkerRedisConnectionProfile) call.getArgument(0)).clusterId() == 1 ? source : target)
                 .when(endpoints).resolvePrimary(any());

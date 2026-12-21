@@ -43,8 +43,8 @@ class TargetResetterRedisTest {
             assertNotNull(sync.get("adr046:preexisting:0"));
 
             WorkerAssetReadPort clusters = mock(WorkerAssetReadPort.class);
-            when(clusters.get(99L)).thenReturn(new WorkerClusterView(99L, WorkerClusterMode.CLUSTER, "7.0.10",
-                    "undiscovered-target", WorkerClusterStatus.ACTIVE));
+            when(clusters.get(99L)).thenReturn(new WorkerClusterView(99L, "undiscovered-target",
+                    WorkerClusterMode.CLUSTER, "7.0.10", "undiscovered-target", WorkerClusterStatus.ACTIVE));
             // Give only ONE seed endpoint: TargetResetter must discover all live masters via CLUSTER SLOTS.
             WorkerRedisConnectionProfilePort profiles = id -> new WorkerRedisConnectionProfile(id,
                     WorkerClusterMode.CLUSTER, List.of("127.0.0.1:" + ports.get(0)), null, null, "NONE", null);

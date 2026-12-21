@@ -187,10 +187,10 @@ class SyncPrecheckSamplingRedisTest {
             source.sync().pttl("adr044:k");
             source.sync().info("server");
 
-            Mockito.when(assets.get(1L)).thenReturn(new WorkerClusterView(1, WorkerClusterMode.STANDALONE, "7.0.10",
-                    "source", WorkerClusterStatus.ACTIVE));
-            Mockito.when(assets.get(2L)).thenReturn(new WorkerClusterView(2, WorkerClusterMode.STANDALONE, "7.0.10",
-                    "target", WorkerClusterStatus.ACTIVE));
+            Mockito.when(assets.get(1L)).thenReturn(new WorkerClusterView(1, "source", WorkerClusterMode.STANDALONE,
+                    "7.0.10", "source", WorkerClusterStatus.ACTIVE));
+            Mockito.when(assets.get(2L)).thenReturn(new WorkerClusterView(2, "target", WorkerClusterMode.STANDALONE,
+                    "7.0.10", "target", WorkerClusterStatus.ACTIVE));
             var exec = executor(8192, 65536);
             var history = exec.sourceCommands(task());
             assertFalse(history.commandMetadataFallback(), "live COMMAND should succeed on scratch Redis");

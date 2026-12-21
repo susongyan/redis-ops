@@ -38,7 +38,7 @@ class TargetResetterTest {
     void clusterFlushResolvesLiveMastersDeduplicatesMultiRangeMastersAndUsesDbZero() throws Exception {
         WorkerAssetReadPort clusters = mock(WorkerAssetReadPort.class);
         RedisDataEndpointResolver endpoints = mock(RedisDataEndpointResolver.class);
-        when(clusters.get(22L)).thenReturn(new WorkerClusterView(22L, WorkerClusterMode.CLUSTER, "7.0.10",
+        when(clusters.get(22L)).thenReturn(new WorkerClusterView(22L, "target", WorkerClusterMode.CLUSTER, "7.0.10",
                 "target", WorkerClusterStatus.ACTIVE));
         WorkerRedisConnectionProfilePort profiles = id -> new WorkerRedisConnectionProfile(id,
                 WorkerClusterMode.CLUSTER, List.of("10.0.0.1:7001"), null, null, "NONE", null);
@@ -61,7 +61,7 @@ class TargetResetterTest {
     void clusterFlushFailsClosedWhenLiveResolutionIsEmptyOrThrows() throws Exception {
         WorkerAssetReadPort clusters = mock(WorkerAssetReadPort.class);
         RedisDataEndpointResolver endpoints = mock(RedisDataEndpointResolver.class);
-        when(clusters.get(22L)).thenReturn(new WorkerClusterView(22L, WorkerClusterMode.CLUSTER, "7.0.10",
+        when(clusters.get(22L)).thenReturn(new WorkerClusterView(22L, "target", WorkerClusterMode.CLUSTER, "7.0.10",
                 "target", WorkerClusterStatus.ACTIVE));
         WorkerRedisConnectionProfilePort profiles = id -> new WorkerRedisConnectionProfile(id,
                 WorkerClusterMode.CLUSTER, List.of("10.0.0.1:7001"), null, null, "NONE", null);
@@ -81,10 +81,10 @@ class TargetResetterTest {
     void sentinelAndStandaloneFlushResolveLivePrimaryAndFailClosedOnMissingSeeds() throws Exception {
         WorkerAssetReadPort clusters = mock(WorkerAssetReadPort.class);
         RedisDataEndpointResolver endpoints = mock(RedisDataEndpointResolver.class);
-        when(clusters.get(30L)).thenReturn(new WorkerClusterView(30L, WorkerClusterMode.SENTINEL, "7.0.10",
-                "sentinel-target", WorkerClusterStatus.ACTIVE));
-        when(clusters.get(31L)).thenReturn(new WorkerClusterView(31L, WorkerClusterMode.STANDALONE, "7.0.10",
-                "standalone-target", WorkerClusterStatus.ACTIVE));
+        when(clusters.get(30L)).thenReturn(new WorkerClusterView(30L, "sentinel-target", WorkerClusterMode.SENTINEL,
+                "7.0.10", "sentinel-target", WorkerClusterStatus.ACTIVE));
+        when(clusters.get(31L)).thenReturn(new WorkerClusterView(31L, "standalone-target", WorkerClusterMode.STANDALONE,
+                "7.0.10", "standalone-target", WorkerClusterStatus.ACTIVE));
         when(endpoints.resolvePrimary(any())).thenReturn(new RedisEndpoint("10.0.0.9", 6379));
 
         List<String> flushed = new ArrayList<>();

@@ -12,7 +12,7 @@ import java.util.List;
 @Mapper
 interface WorkerAssetMapper {
     @Select("""
-            SELECT id,mode,redis_version AS redisVersion,endpoint,status
+            SELECT id,name,mode,redis_version AS redisVersion,endpoint,status
             FROM redis_cluster WHERE id=#{clusterId} AND deleted_at IS NULL
             """)
     WorkerClusterView findCluster(@Param("clusterId") long clusterId);

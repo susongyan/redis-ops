@@ -75,7 +75,7 @@ class WorkerRedisConnectionProfileProviderTest {
     }
 
     private static WorkerClusterView cluster() {
-        return new WorkerClusterView(7, WorkerClusterMode.STANDALONE, "7.2", "redis:6379",
+        return new WorkerClusterView(7, "redis:6379", WorkerClusterMode.STANDALONE, "7.2", "redis:6379",
                 WorkerClusterStatus.ACTIVE);
     }
 

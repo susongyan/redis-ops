@@ -35,10 +35,10 @@ class SyncPrecheckCommandHistoryTest {
 
     private SyncPrecheckExecutor executor(WorkerClusterMode targetMode) {
         when(clusters.get(1L)).thenReturn(
-                new WorkerClusterView(1, WorkerClusterMode.STANDALONE, "7.0.10", "source",
+                new WorkerClusterView(1, "source", WorkerClusterMode.STANDALONE, "7.0.10", "source",
                         WorkerClusterStatus.ACTIVE));
         when(clusters.get(2L)).thenReturn(
-                new WorkerClusterView(2, targetMode, "7.0.10", "target", WorkerClusterStatus.ACTIVE));
+                new WorkerClusterView(2, "target", targetMode, "7.0.10", "target", WorkerClusterStatus.ACTIVE));
         return new SyncPrecheckExecutor(clusters, id -> new WorkerRedisConnectionProfile(id,
                 WorkerClusterMode.STANDALONE, List.of("127.0.0.1:1"), null, null, "NONE", null),
                 mock(WorkerTopologyPort.class), null, mock(WorkerSyncExecutionPort.class), new ObjectMapper(),
