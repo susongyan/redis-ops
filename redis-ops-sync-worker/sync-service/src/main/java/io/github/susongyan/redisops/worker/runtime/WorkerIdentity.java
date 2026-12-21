@@ -8,9 +8,11 @@ import org.springframework.stereotype.Component;
  * Stable worker identity used for task assignment and registry heartbeat. Unlike the
  * process-unique lease owner in {@link NativeSyncCoordinator}, the instance name here is
  * the raw {@code sync.engine.instance-id} value and survives restarts, so an assignment
- * recorded on a task still points at this worker after a redeploy. The HTTP port is
- * auto-derived from {@code server.port} so several local instances (distinct ports) need
- * no extra configuration to register distinctly.
+ * recorded on a task still points at this worker after a redeploy. The registered port is
+ * the actuator port — {@code management.server.port} when it splits from
+ * {@code server.port}, else the shared {@code server.port} — because the platform's only
+ * HTTP use of a worker is actuator reads (machine load); task control flows through the
+ * MySQL control tables and never this port.
  */
 @Component
 public class WorkerIdentity {
@@ -20,10 +22,11 @@ public class WorkerIdentity {
 
     public WorkerIdentity(@Value("${sync.engine.instance-id:${HOSTNAME:local-sync}}") String instanceId,
             @Value("${sync.engine.worker-ip:}") String workerIp,
-            @Value("${server.port:8080}") int workerPort) {
+            @Value("${server.port:8080}") int serverPort,
+            @Value("${management.server.port:-1}") int managementPort) {
         this.instanceName = instanceId == null || instanceId.isBlank() ? "local-sync" : instanceId.trim();
         this.workerIp = WorkerMyBatisSyncRepository.resolveIp(workerIp);
-        this.workerPort = workerPort;
+        this.workerPort = managementPort > 0 ? managementPort : serverPort;
     }
 
     public String instanceName() {

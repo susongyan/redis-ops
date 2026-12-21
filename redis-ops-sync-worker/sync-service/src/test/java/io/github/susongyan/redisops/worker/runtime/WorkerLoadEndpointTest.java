@@ -13,7 +13,7 @@ class WorkerLoadEndpointTest {
         Files.createDirectories(tempDir.resolve("7/master-1-6379"));
         Files.write(tempDir.resolve("7/master-1-6379/commands-00000000.pseg"), new byte[128]);
         Files.write(tempDir.resolve("7/stray.tmp"), new byte[64]);
-        WorkerLoadEndpoint endpoint = new WorkerLoadEndpoint(new WorkerIdentity("worker-1", "", 8081),
+        WorkerLoadEndpoint endpoint = new WorkerLoadEndpoint(new WorkerIdentity("worker-1", "", 8081, -1),
                 tempDir.toString());
 
         Map<String, Object> load = endpoint.load();
@@ -38,7 +38,7 @@ class WorkerLoadEndpointTest {
         java.nio.file.Path missing = java.nio.file.Path.of("no-such-data-dir");
         assertFalse(Files.exists(missing));
 
-        Map<String, Object> load = new WorkerLoadEndpoint(new WorkerIdentity("worker-1", "", 8081),
+        Map<String, Object> load = new WorkerLoadEndpoint(new WorkerIdentity("worker-1", "", 8081, -1),
                 missing.toString()).load();
 
         assertEquals(0L, load.get("spoolDirBytes"));

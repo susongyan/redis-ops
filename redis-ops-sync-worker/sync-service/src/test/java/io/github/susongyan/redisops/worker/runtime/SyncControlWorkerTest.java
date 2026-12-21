@@ -10,7 +10,7 @@ import static org.mockito.Mockito.*;
 
 class SyncControlWorkerTest {
     private static WorkerIdentity identity(String name) {
-        return new WorkerIdentity(name, "", 8081);
+        return new WorkerIdentity(name, "", 8081, -1);
     }
 
     @Test

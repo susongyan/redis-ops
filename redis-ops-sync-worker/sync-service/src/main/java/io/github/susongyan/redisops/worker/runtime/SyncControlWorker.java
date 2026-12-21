@@ -1,5 +1,7 @@
 package io.github.susongyan.redisops.worker.runtime;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
@@ -11,6 +13,7 @@ import java.util.UUID;
 @Component
 @ConditionalOnProperty(name = "sync.engine.enabled", havingValue = "true", matchIfMissing = true)
 public class SyncControlWorker {
+    private static final Logger log = LoggerFactory.getLogger(SyncControlWorker.class);
     private static final List<String> TYPES = List.of("SYNC_PRECHECK", "SYNC_START", "SYNC_PAUSE", "SYNC_RESUME",
             "SYNC_RESTART_FULL", "SYNC_FINISH", "SYNC_CANCEL", "SYNC_RATE_LIMIT");
     private final WorkerControlJobPort jobs;
@@ -62,6 +65,11 @@ public class SyncControlWorker {
             }
             jobs.complete(job.id(), lease);
         } catch (RuntimeException error) {
+            // The failure reason also lands in the async_job row via retryOrFail, but the worker
+            // runtime package is otherwise log-silent — this line is the only ELK trace for
+            // control-action failures (start/resume/finish/cancel/...), so keep it ERROR + stack.
+            log.error("sync control job {} for task {} failed; retryOrFail jobId={}", job.type(), job.taskId(),
+                    job.id(), error);
             jobs.retryOrFail(job.id(), lease, safe(error));
         }
     }

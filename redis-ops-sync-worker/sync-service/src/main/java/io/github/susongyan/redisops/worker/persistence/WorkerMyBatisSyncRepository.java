@@ -2,6 +2,8 @@ package io.github.susongyan.redisops.worker.persistence;
 
 import io.github.susongyan.redisops.sync.contract.SyncContractStatus;
 import io.github.susongyan.redisops.worker.domain.*;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -11,6 +13,7 @@ import java.util.Optional;
 /** Worker-owned persistence adapter for the shared synchronization control schema. */
 @Repository
 public class WorkerMyBatisSyncRepository implements WorkerSyncStatePort, WorkerSyncExecutionPort {
+    private static final Logger log = LoggerFactory.getLogger(WorkerMyBatisSyncRepository.class);
     private final WorkerSyncMapper mapper;
     private final String workerIp;
 
@@ -25,10 +28,17 @@ public class WorkerMyBatisSyncRepository implements WorkerSyncStatePort, WorkerS
         if (host.isEmpty()) {
             try {
                 var address = java.net.InetAddress.getLocalHost();
-                return usable(address) ? address.getHostAddress() : null;
+                if (usable(address))
+                    return address.getHostAddress();
             } catch (java.net.UnknownHostException ignored) {
-                return null;
             }
+            String scanned = firstInterfaceAddress();
+            if (scanned != null)
+                return scanned;
+            log.error("worker ip auto-detection failed: hostname resolution is unusable and no usable "
+                    + "network-interface address was found; heartbeat registers without worker_ip and machine-load "
+                    + "fetches will fail — set sync.engine.worker-ip to a literal address");
+            return null;
         }
         // Only literal addresses: never resolve an arbitrary configured hostname through DNS.
         if (!host.matches("(?:[0-9]{1,3}\\.){3}[0-9]{1,3}") && !host.matches("[0-9a-fA-F]*:[0-9a-fA-F:]+"))
@@ -46,6 +56,28 @@ public class WorkerMyBatisSyncRepository implements WorkerSyncStatePort, WorkerS
     private static boolean usable(java.net.InetAddress address) {
         return !address.isLoopbackAddress() && !address.isAnyLocalAddress()
                 && !address.isMulticastAddress() && !address.isLinkLocalAddress();
+    }
+
+    /**
+     * getLocalHost() resolves the hostname, which many images map to a loopback entry (Debian's
+     * 127.0.1.1) — a pod's real address lives on its first up interface, so scan those. IPv4 only:
+     * consumers build plain {@code http://ip:port} URIs, which a bare IPv6 literal would break.
+     */
+    private static String firstInterfaceAddress() {
+        try {
+            for (var nics = java.net.NetworkInterface.getNetworkInterfaces(); nics.hasMoreElements();) {
+                java.net.NetworkInterface nic = nics.nextElement();
+                if (!nic.isUp() || nic.isLoopback() || nic.isPointToPoint())
+                    continue;
+                for (var addresses = nic.getInetAddresses(); addresses.hasMoreElements();) {
+                    java.net.InetAddress address = addresses.nextElement();
+                    if (address instanceof java.net.Inet4Address && usable(address))
+                        return address.getHostAddress();
+                }
+            }
+        } catch (java.net.SocketException ignored) {
+        }
+        return null;
     }
 
     @Override
