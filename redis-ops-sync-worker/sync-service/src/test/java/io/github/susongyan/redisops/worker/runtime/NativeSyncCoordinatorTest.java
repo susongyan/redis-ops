@@ -202,6 +202,24 @@ class NativeSyncCoordinatorTest {
     }
 
     @Test
+    void resumeReportsFullSyncingWhileAChannelHasNotFinishedItsFullSync() {
+        WorkerSyncStatePort service = mock(WorkerSyncStatePort.class);
+        NativeSyncRunnerManager runners = mock(NativeSyncRunnerManager.class);
+        WorkerSyncTask task = task(SyncContractStatus.RESUMING, 0);
+        when(service.get(1)).thenReturn(task);
+        when(service.hasUnfinishedFullProgress(1L, "epoch")).thenReturn(true);
+        var coordinator = new NativeSyncCoordinator(service, mock(SyncPrecheckExecutor.class),
+                mock(TargetResetter.class), runners, mock(SyncReservedKeyJanitor.class), "test", 30);
+
+        coordinator.resume(1);
+
+        // INCR_SYNCING never goes back to FULL_SYNCING (ADR-052): the resume says what it is.
+        verify(service).engineTransition(eq(1L), eq(0L), eq(SyncContractStatus.FULL_SYNCING), isNull(), isNull(),
+                isNull(), anyString(), anyString());
+        verify(runners).resumePrepared(1L);
+    }
+
+    @Test
     void publishesFullSyncStateAfterResetBeforeRunnerCanReportItsPhase() {
         WorkerSyncStatePort service = mock(WorkerSyncStatePort.class);
         SyncPrecheckExecutor prechecks = mock(SyncPrecheckExecutor.class);

@@ -37,6 +37,7 @@ sync:
     lease-renew-interval-ms: 5000
     lease-safety-margin-ms: 2000
     recovery-scan-interval-ms: 2000
+    resume-fresh-full-on-backlog-gap: true # A cursor-less channel the source cannot continue starts its full sync over on resume (ADR-052).
     metric-interval-ms: 1000
     segment-bytes: 268435456
     fsync-interval-ms: 200

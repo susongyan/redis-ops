@@ -640,6 +640,26 @@ class EncryptedSpoolTest {
     }
 
     @Test
+    void rdbBytesIsTheWireLengthOfTheSpooledRdbInEitherMode() throws Exception {
+        // Spans several 64 KiB chunks: the framing overhead is what rdbBytes() must leave out
+        // (ADR-052: a re-applied RDB reports the same length the receive path did).
+        byte[] rdb = new byte[64 * 1024 * 3 + 17];
+        System.arraycopy("REDIS0011".getBytes(StandardCharsets.US_ASCII), 0, rdb, 0, 8);
+        for (SpoolEncryption mode : MODES) {
+            Path parent = forMode(directory, mode);
+            try (EncryptedSpool spool = spool(parent, 140, mode, 1024 * 1024)) {
+                spool.prepare();
+                assertEquals(0, spool.rdbBytes(), mode.name() + ": no RDB yet");
+                assertEquals(rdb.length, spool.writeRdb(new ByteArrayInputStream(rdb), rdb.length, null));
+                assertEquals(rdb.length, spool.rdbBytes(), mode.name());
+                assertArrayEquals(rdb, spool.openRdb().readAllBytes(), mode.name());
+                spool.discardFullRdb();
+                assertEquals(0, spool.rdbBytes(), mode.name() + ": discarded");
+            }
+        }
+    }
+
+    @Test
     void spoolEncryptionParsesConfigValues() {
         assertEquals(SpoolEncryption.NONE, SpoolEncryption.parse(null));
         assertEquals(SpoolEncryption.NONE, SpoolEncryption.parse(" "));

@@ -51,4 +51,13 @@ public interface WorkerSyncStatePort {
     default boolean isPrecheckExpired(long taskId) {
         return false;
     }
+
+    /**
+     * True when at least one channel of the task's full sync in {@code fullSyncEpoch} never reached
+     * {@code COMPLETED} (ADR-052): a resume of such a task redoes that full and belongs in
+     * {@code FULL_SYNCING}, which no later transition from {@code INCR_SYNCING} can reach.
+     */
+    default boolean hasUnfinishedFullProgress(long taskId, String fullSyncEpoch) {
+        return false;
+    }
 }

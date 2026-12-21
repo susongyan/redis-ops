@@ -184,6 +184,14 @@ public class WorkerMyBatisSyncRepository implements WorkerSyncStatePort, WorkerS
         mapper.upsertFullProgress(progress);
     }
     @Override
+    public void deleteFullProgress(long taskId, String fullSyncEpoch, String channelId) {
+        mapper.deleteFullProgress(taskId, fullSyncEpoch, channelId);
+    }
+    @Override
+    public boolean hasUnfinishedFullProgress(long taskId, String fullSyncEpoch) {
+        return fullSyncEpoch != null && mapper.countUnfinishedFullProgress(taskId, fullSyncEpoch) > 0;
+    }
+    @Override
     public void upsertChannel(WorkerSyncChannelCheckpoint checkpoint) {
         mapper.upsertChannel(checkpoint);
     }

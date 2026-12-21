@@ -4,6 +4,7 @@ import io.github.susongyan.redisops.worker.protocol.ReplicationCommand;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -129,6 +130,44 @@ class EncryptedSpoolEpochLayoutTest {
             assertFalse(recovery.legacyLayout());
             assertEquals(List.of(1L, 2L, 3L),
                     recovery.commandsAfter(0).stream().map(ReplicationCommand::endOffset).toList());
+        }
+    }
+
+    @Test
+    void redoInsideTheSameEpochWipesWhatTheClosedSpoolLeft(@TempDir Path path) throws Exception {
+        Path dataDirectory = Files.createDirectories(path.resolve("data"));
+        Path epochDirectory;
+        // The attempt that a resume redoes: its RDB, its metadata, and the commands behind it.
+        try (EncryptedSpool first = spool(dataDirectory, 38, null, "epoch-a", false)) {
+            first.prepare();
+            first.writeRdb(new ByteArrayInputStream(new byte[4096]), 4096, null);
+            first.saveFullMetadata("master-1-6379", 1_000);
+            for (int i = 1; i <= 3; i++)
+                first.append(command("INCR", "counter", i, i));
+            epochDirectory = first.directory();
+            assertEquals(4096, first.rdbBytes());
+        }
+        // A resume that only recovers finds all of it.
+        try (EncryptedSpool recovery = spool(dataDirectory, 38, null, "epoch-a", true)) {
+            recovery.prepare();
+            assertTrue(recovery.fullMetadata().isPresent());
+            assertEquals(4096, recovery.rdbBytes());
+            assertEquals(3, recovery.commandsAfter(0).size());
+        }
+        // The redo on a resume (ADR-052): the old spool is closed, a fresh one takes the same
+        // directory and wipes it under the lock, as the start of the epoch did.
+        try (EncryptedSpool redo = spool(dataDirectory, 38, null, "epoch-a", false)) {
+            redo.prepare();
+            try (var entries = Files.list(epochDirectory)) {
+                assertEquals(List.of(".owner.lock"),
+                        entries.map(entry -> entry.getFileName().toString()).sorted().toList());
+            }
+            assertTrue(redo.fullMetadata().isEmpty());
+            assertEquals(0, redo.rdbBytes());
+            assertTrue(redo.commandsAfter(0).isEmpty());
+            redo.append(command("SET", "key", 1, 3));
+            assertEquals(List.of(3L),
+                    redo.commandsAfter(0).stream().map(ReplicationCommand::endOffset).toList());
         }
     }
 

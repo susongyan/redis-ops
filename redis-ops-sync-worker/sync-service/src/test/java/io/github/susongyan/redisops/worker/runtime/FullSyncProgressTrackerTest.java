@@ -89,4 +89,26 @@ class FullSyncProgressTrackerTest {
         tracker.applied(0, 1, 10);
         tracker.completed();
     }
+
+    @Test
+    void aTrackerThatStartedNoAttemptWritesNothingWhenItFails() {
+        // A runner that takes a task over owns a fresh tracker per channel, also for a channel whose
+        // full sync ended earlier in the epoch: a failure elsewhere must not mark it FAILED (ADR-052).
+        WorkerSyncExecutionPort repository = mock(WorkerSyncExecutionPort.class);
+        FullSyncProgressTracker untouched = new FullSyncProgressTracker(10, "epoch-4", "source-c", 1, repository);
+
+        untouched.failed();
+
+        verifyNoInteractions(repository);
+
+        // An attempt that did start on the tracker is still reported as failed.
+        FullSyncProgressTracker started = new FullSyncProgressTracker(10, "epoch-4", "source-d", 1, repository);
+        started.rdbReceived(500);
+        started.parsed(500, true);
+        started.failed();
+
+        ArgumentCaptor<WorkerSyncFullProgress> captor = ArgumentCaptor.forClass(WorkerSyncFullProgress.class);
+        verify(repository, atLeastOnce()).upsertFullProgress(captor.capture());
+        assertThat(captor.getAllValues()).anyMatch(row -> row.lane() == -1 && row.status().equals("FAILED"));
+    }
 }

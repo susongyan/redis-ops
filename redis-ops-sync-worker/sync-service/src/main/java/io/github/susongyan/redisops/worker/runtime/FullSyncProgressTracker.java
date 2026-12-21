@@ -31,6 +31,13 @@ final class FullSyncProgressTracker {
     private final AtomicLong lastAggregateReport = new AtomicLong();
     private final AtomicLongArray lastLaneReport;
     private final AtomicBoolean completed = new AtomicBoolean();
+    /**
+     * Whether a full sync attempt reported on this tracker at all. A runner that takes a task over
+     * owns a fresh tracker per channel, also for a channel whose full sync ended earlier in the
+     * epoch: a failure elsewhere in that runner must not turn the completed channel's rows into
+     * FAILED (ADR-052).
+     */
+    private volatile boolean attemptStarted;
     private volatile boolean splitting;
     private volatile Long totalBytes;
     private volatile Long totalKeys;
@@ -48,6 +55,7 @@ final class FullSyncProgressTracker {
     }
 
     void startReceiving(long expectedBytes) {
+        attemptStarted = true;
         totalBytes = expectedBytes >= 0 ? expectedBytes : null;
         stage = "RECEIVING_RDB";
         reportAggregate(true);
@@ -59,6 +67,7 @@ final class FullSyncProgressTracker {
     }
 
     void rdbReceived(long bytes) {
+        attemptStarted = true;
         receivedBytes.accumulateAndGet(bytes, Math::max);
         if (totalBytes == null)
             totalBytes = bytes;
@@ -137,7 +146,7 @@ final class FullSyncProgressTracker {
     }
 
     void failed() {
-        if (completed.get())
+        if (completed.get() || !attemptStarted)
             return;
         status = "FAILED";
         for (int lane = 0; lane < laneKeys.length(); lane++)

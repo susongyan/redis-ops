@@ -142,7 +142,7 @@ class ClusterSourceFailureIntegrationTest {
             // The last good reading proves nothing once it is older than three seconds; from then on
             // no sample claims an RPO, and the estimate counts what is left to apply: nothing.
             int mark = fixture.metrics.size();
-            int empty = fixture.awaitMetricIndex(mark, metric -> metric.rpoSeconds() == null);
+            int empty = fixture.awaitMetricIndex(mark, metric -> metric.rpoSeconds() == null && nothingApplied(metric));
             assertTrue(fixture.metrics.subList(empty, fixture.metrics.size()).stream().allMatch(
                     metric -> metric.rpoSeconds() == null && "OFFSET_THROUGHPUT".equals(metric.rpoMethod())),
                     fixture.metrics.subList(empty, fixture.metrics.size()).toString());
@@ -244,7 +244,7 @@ class ClusterSourceFailureIntegrationTest {
 
             await(() -> fixture.proxy.forwardedInfos() > forwarded, "a reading on the reopened session");
             WorkerSyncMetricSnapshot recovered = fixture
-                    .awaitMetric(mark, metric -> metric.rpoSeconds() != null);
+                    .awaitMetric(mark, metric -> metric.rpoSeconds() != null && nothingApplied(metric));
             assertEquals(0L, recovered.rpoSeconds());
             assertEquals("OFFSET_WATERMARK", recovered.rpoMethod());
             assertEquals("HIGH", recovered.confidence());
@@ -390,6 +390,16 @@ class ClusterSourceFailureIntegrationTest {
         caughtUp.invoke(runner);
     }
 
+    /**
+     * A sample taken while nothing was applied in its window. The lag estimates are checked on such
+     * samples only: an idle Redis 5 master still sends its replica a PING every ten seconds, a
+     * skipped PING counts as applied bytes, and the sample whose window caught one has a target
+     * rate to estimate with (a lag of zero, where an idle sample has none).
+     */
+    private static boolean nothingApplied(WorkerSyncMetricSnapshot metric) {
+        return metric.targetBytesPerSecond() == 0;
+    }
+
     /** A standalone source reached through the sabotaging proxy, a Cluster target, one running task. */
     private final class Fixture implements AutoCloseable {
         private final SourceProxy proxy = new SourceProxy(SOURCE_PORT);
@@ -447,7 +457,8 @@ class ClusterSourceFailureIntegrationTest {
             awaitHealthy(() -> "value".equals(target().get("seed:" + taskId))
                     && "CAUGHT_UP".equals(runner.phase()), runner, "the full sync to catch up");
             // Everything the source had propagated is on the target: the reading proves an RPO of zero.
-            WorkerSyncMetricSnapshot caughtUp = awaitMetric(0, metric -> metric.rpoSeconds() != null);
+            WorkerSyncMetricSnapshot caughtUp = awaitMetric(0,
+                    metric -> metric.rpoSeconds() != null && nothingApplied(metric));
             assertEquals(0L, caughtUp.rpoSeconds());
             assertEquals("OFFSET_WATERMARK", caughtUp.rpoMethod());
             assertEquals("HIGH", caughtUp.confidence());

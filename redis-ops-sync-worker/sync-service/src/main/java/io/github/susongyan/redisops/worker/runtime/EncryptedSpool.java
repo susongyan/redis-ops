@@ -336,6 +336,50 @@ public final class EncryptedSpool implements AutoCloseable {
     }
 
     /**
+     * The wire length of the spooled RDB, 0 when there is none: the length a full sync received
+     * in an earlier attempt reports for the attempt that re-applies it from the disk (ADR-052).
+     * It is read off the chunk framing of the file, so it is the number the receive path
+     * reported, whichever format the spool was written in.
+     */
+    public long rdbBytes() throws IOException {
+        Path plainFile = directory.resolve(RDB_PLAIN_FILE);
+        boolean plain = Files.exists(plainFile);
+        Path file = plain ? plainFile : directory.resolve(RDB_ENCRYPTED_FILE);
+        if (!Files.exists(file))
+            return 0;
+        try (FileChannel channel = FileChannel.open(file, StandardOpenOption.READ)) {
+            ByteBuffer buffer = ByteBuffer.allocate(4);
+            if (channel.read(buffer) < 4)
+                throw new EOFException("truncated RDB spool header");
+            byte[] magic = buffer.array();
+            if (!plain && Arrays.equals(magic, RDB_MAGIC))
+                return Files.size(file) - RDB_MAGIC.length - IV_BYTES - TAG_BYTES;
+            if (!Arrays.equals(magic, plain ? RDB_MAGIC_PLAIN : RDB_MAGIC_V2))
+                throw new RespProtocolException("invalid RDB spool header");
+            long wire = 0;
+            while (true) {
+                buffer.clear();
+                int read = 0;
+                while (buffer.hasRemaining()) {
+                    int count = channel.read(buffer);
+                    if (count < 0)
+                        break;
+                    read += count;
+                }
+                if (read < 4)
+                    throw new EOFException("truncated RDB spool: end marker missing");
+                int chunk = buffer.getInt(0);
+                if (chunk == 0)
+                    return wire;
+                if (chunk < (plain ? 1 : TAG_BYTES) || chunk > RDB_CHUNK_PLAIN + (plain ? 0 : TAG_BYTES))
+                    throw new RespProtocolException("invalid RDB spool chunk length");
+                wire += plain ? chunk : chunk - TAG_BYTES;
+                channel.position(channel.position() + (plain ? chunk : IV_BYTES + chunk));
+            }
+        }
+    }
+
+    /**
      * Opens the spooled RDB, detecting the on-disk format from the file itself: a plaintext spool
      * wins when present, otherwise the encrypted one is read (and authenticated) regardless of the
      * configured write mode, so recovery after a mode switch keeps working.

@@ -3,6 +3,7 @@ package io.github.susongyan.redisops.worker.runtime;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.susongyan.redisops.sync.contract.SyncContractStatus;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncChannelCheckpoint;
+import io.github.susongyan.redisops.worker.domain.WorkerSyncFullProgress;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncRuntime;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncTask;
 import io.github.susongyan.redisops.worker.persistence.WorkerSyncExecutionPort;
@@ -34,12 +35,14 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.invocation.Invocation;
 
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -47,6 +50,7 @@ import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
@@ -59,6 +63,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.ArgumentMatchers.startsWith;
 import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockingDetails;
 import static org.mockito.Mockito.never;
@@ -81,6 +86,8 @@ class ClusterSyncTaskRunnerIntegrationTest {
     /** The ADR-049 spill: three times what a channel's inbox holds, at a tenth of the default limit. */
     private static final int SPILLED = 30_000;
     private static final long SPILL_RATE = 5_000;
+    /** The split settings of the runners over an owned sync port: splitting off, as everywhere here. */
+    private static final SplitKeySettings SPLIT = new SplitKeySettings(0, 64 * 1024, 128, 0, false);
 
     @TempDir
     Path dataDirectory;
@@ -1043,6 +1050,172 @@ class ClusterSyncTaskRunnerIntegrationTest {
         } finally {
             sourceClient.shutdown();
             targetClient.shutdown();
+        }
+    }
+
+    /**
+     * ADR-052 on a Cluster source. Three channels stop behind their spooled RDBs (the applier is
+     * paused before the start: RDB and metadata on disk, no cursor). The master of one channel
+     * releases its backlog meanwhile, so it cannot continue the channel's stream: on the resume that
+     * channel starts its full sync over (SOURCE_BACKLOG_GAP) while the other two re-apply their RDB
+     * behind the probe and continue. A second resume finds the first channel's cursor gone and its
+     * spool without an RDB (SPOOL_METADATA_MISSING): it starts over again while the other two
+     * continue from their cursors, and only its progress rows are touched.
+     */
+    @Test
+    void resumesAChannelTheSourceCannotContinueByStartingItsFullSyncOver() throws Exception {
+        flushMasters(SOURCE_PORTS);
+        flushMasters(TARGET_PORTS);
+        releaseReplicationBacklogs(SOURCE_PORTS);
+        RedisClusterClient sourceClient = clusterClient(SOURCE_PORTS);
+        RedisClusterClient targetClient = clusterClient(TARGET_PORTS);
+        try (var source = sourceClient.connect(); var target = targetClient.connect()) {
+            var sourceCommands = source.sync();
+            var targetCommands = target.sync();
+            for (int i = 0; i < 300; i++)
+                sourceCommands.set("cluster-redo:" + i, "value-" + i);
+            WorkerSyncTask task = task(211, 1, 2, "epoch-cluster-redo");
+            WorkerRedisConnectionProfilePort profiles = clusterProfiles();
+            String keyRing = keyRing();
+            var resolver = new RedisDataEndpointResolver(5000);
+            List<ClusterMaster> masters = resolver.resolveClusterMasters(profiles.get(1));
+            ClusterMaster redoMaster = masters.stream().min(Comparator.comparingInt(ClusterMaster::slotStart))
+                    .orElseThrow();
+            int anchorSlot = redoMaster.slotStart();
+            String redoChannel = channelId(redoMaster);
+            List<String> channelIds = masters.stream()
+                    .map(ClusterSyncTaskRunnerIntegrationTest::channelId).sorted().toList();
+            RedisEndpoint anchorNode = masterOf(resolver, profiles.get(2), anchorSlot);
+            RedisClient anchorNodeClient = RedisClient
+                    .create("redis://" + anchorNode.host() + ":" + anchorNode.port());
+            try (var anchor = anchorNodeClient.connect()) {
+                // The first runner: every channel's RDB is spooled, nothing is applied to the target.
+                ClusterSyncTaskRunner first = runner(task, false, profiles, keyRing);
+                try {
+                    first.prepare();
+                    first.leaseAcquired(runtime(task.id(), 1));
+                    first.pause();
+                    first.start();
+                    for (String channel : channelIds)
+                        awaitFile(
+                                dataDirectory.resolve(Long.toString(task.id())).resolve("epoch-" + task.fullSyncEpoch())
+                                        .resolve(channel).resolve("full.meta"));
+                    assertNull(targetCommands.get("cluster-redo:0"));
+                } finally {
+                    first.close();
+                }
+                // The redo channel's master lost its backlog, and the replication id with it: a
+                // write on it is in no backlog at all. The other masters keep theirs, and the
+                // writes on them land in them.
+                releaseReplicationBacklogs(List.of(redoMaster.endpoint().port()));
+                List<String> whileDown = new ArrayList<>();
+                for (ClusterMaster master : masters) {
+                    String key = keyOn(master, "while-down");
+                    whileDown.add(key);
+                    sourceCommands.set(key, "copied");
+                }
+
+                WorkerSyncExecutionPort sync = mock(WorkerSyncExecutionPort.class);
+                ClusterSyncTaskRunner recovered = runner(task, true, profiles, keyRing, sync, SPLIT);
+                try {
+                    recovered.prepare();
+                    recovered.leaseAcquired(runtime(task.id(), 2));
+                    recovered.resume();
+                    await(() -> "value-299".equals(targetCommands.get("cluster-redo:299"))
+                            && whileDown.stream().allMatch(key -> "copied".equals(targetCommands.get(key)))
+                            && "CAUGHT_UP".equals(recovered.phase()), recovered);
+                    for (ClusterMaster master : masters)
+                        sourceCommands.set(keyOn(master, "after-recovery"), "copied");
+                    await(() -> masters.stream().map(master -> keyOn(master, "after-recovery"))
+                            .allMatch(key -> "copied".equals(targetCommands.get(key))), recovered);
+                } finally {
+                    recovered.close();
+                }
+                ArgumentCaptor<String> events = ArgumentCaptor.forClass(String.class);
+                verify(sync, atLeastOnce()).appendTaskEvent(eq(211L), anyString(), events.capture());
+                List<String> starts = events.getAllValues().stream()
+                        .filter(line -> line.startsWith("FULL_RESYNC_STARTED")).toList();
+                assertEquals(1, starts.size(), "one channel starts over: " + starts);
+                assertTrue(starts.get(0).startsWith(
+                        "FULL_RESYNC_STARTED channel=" + redoChannel + " reason=SOURCE_BACKLOG_GAP"),
+                        starts.get(0));
+                java.util.regex.Matcher ids = java.util.regex.Pattern
+                        .compile("fromReplId=(\\S+) toReplId=(\\S+)").matcher(starts.get(0));
+                assertTrue(ids.find(), starts.get(0));
+                assertNotEquals(ids.group(1), ids.group(2),
+                        "the released backlog changed the replication id: " + starts.get(0));
+                // The re-applied attempts drop their rows first too (ADR-052 §3).
+                assertEquals(channelIds, deletedChannels(sync));
+
+                // The second resume: the redo channel's cursor is gone and its spool holds no RDB;
+                // the other two continue from their cursors.
+                String cursorKey = new String(ClusterSlotKeyspace.cursor(task.id(), redoChannel, anchorSlot),
+                        java.nio.charset.StandardCharsets.US_ASCII);
+                assertNotNull(anchor.sync().get(cursorKey), "the redone channel wrote its cursor");
+                anchor.sync().del(cursorKey);
+                clearInvocations(sync);
+                ClusterSyncTaskRunner second = runner(task, true, profiles, keyRing, sync, SPLIT);
+                try {
+                    second.prepare();
+                    second.leaseAcquired(runtime(task.id(), 3));
+                    second.resume();
+                    await(() -> "CAUGHT_UP".equals(second.phase()), second);
+                    for (ClusterMaster master : masters)
+                        sourceCommands.set(keyOn(master, "after-second-resume"), "copied");
+                    await(() -> masters.stream().map(master -> keyOn(master, "after-second-resume"))
+                            .allMatch(key -> "copied".equals(targetCommands.get(key))), second);
+                } finally {
+                    second.close();
+                }
+                assertEquals(List.of(redoChannel), deletedChannels(sync));
+                ArgumentCaptor<WorkerSyncFullProgress> rows = ArgumentCaptor.forClass(WorkerSyncFullProgress.class);
+                verify(sync, atLeastOnce()).upsertFullProgress(rows.capture());
+                assertTrue(rows.getAllValues().stream().map(WorkerSyncFullProgress::channelId).distinct()
+                        .toList().equals(List.of(redoChannel)),
+                        "only the redone channel reports progress: " + rows.getAllValues().stream()
+                                .map(WorkerSyncFullProgress::channelId).distinct().toList());
+                verify(sync, atLeastOnce()).appendTaskEvent(eq(211L), anyString(), startsWith(
+                        "FULL_RESYNC_STARTED channel=" + redoChannel + " reason=SPOOL_METADATA_MISSING"));
+            } finally {
+                anchorNodeClient.shutdown();
+            }
+        } finally {
+            sourceClient.shutdown();
+            targetClient.shutdown();
+        }
+    }
+
+    /** The channel id the runner gives a source master ({@code ClusterSyncTaskRunner#sourceSpecs}). */
+    private static String channelId(ClusterMaster master) {
+        return "master-" + (master.endpoint().host() + "-" + master.endpoint().port())
+                .replaceAll("[^A-Za-z0-9._-]", "_");
+    }
+
+    /** A key with a hash tag whose slot {@code master} serves: a write to it lands on that master. */
+    private static String keyOn(ClusterMaster master, String prefix) {
+        for (int i = 0; i < 10_000; i++) {
+            String key = "{" + prefix + ":" + i + "}:key";
+            int slot = RedisSlot.of(key);
+            if (slot >= master.slotStart() && slot <= master.slotEnd())
+                return key;
+        }
+        throw new IllegalStateException(
+                "no hash tag found for slots " + master.slotStart() + "-" + master.slotEnd());
+    }
+
+    /** The channels whose progress rows the runner dropped, sorted: the channels run concurrently. */
+    private static List<String> deletedChannels(WorkerSyncExecutionPort sync) {
+        return mockingDetails(sync).getInvocations().stream()
+                .filter(invocation -> invocation.getMethod().getName().equals("deleteFullProgress"))
+                .map(invocation -> (String) invocation.getArguments()[2]).sorted().toList();
+    }
+
+    private static void awaitFile(Path file) throws Exception {
+        long deadline = System.nanoTime() + Duration.ofSeconds(20).toNanos();
+        while (!Files.exists(file)) {
+            if (System.nanoTime() >= deadline)
+                fail("timed out waiting for " + file);
+            Thread.sleep(50);
         }
     }
 

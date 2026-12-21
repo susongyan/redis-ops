@@ -160,8 +160,15 @@ public class NativeSyncCoordinator {
                             "task left RESUMING during resume preparation: " + current.status()));
                 return;
             }
+            // A task whose full sync is not over on every channel is a full sync again (a channel
+            // re-applies its RDB, or starts over when the source cannot continue it); the state
+            // machine never goes back from INCR_SYNCING to FULL_SYNCING, so the choice is made
+            // here (ADR-052).
             service.engineTransition(taskId, current.version(),
-                    current.fullSyncEpoch() == null ? SyncContractStatus.FULL_SYNCING : SyncContractStatus.INCR_SYNCING,
+                    current.fullSyncEpoch() == null
+                            || service.hasUnfinishedFullProgress(current.id(), current.fullSyncEpoch())
+                                    ? SyncContractStatus.FULL_SYNCING
+                                    : SyncContractStatus.INCR_SYNCING,
                     current.lastRpoSeconds(), null, null, "resuming sync runner", "sync:" + instanceId);
             runners.resumePrepared(taskId);
         } catch (SyncCapacityException capacity) {

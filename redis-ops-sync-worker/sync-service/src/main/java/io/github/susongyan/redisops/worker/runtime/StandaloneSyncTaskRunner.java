@@ -64,7 +64,8 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     private final long metricIntervalNanos;
     private final ExecutorService workers;
     /** The reader's handover to the applier (ADR-049): the queue while the applier keeps up, the spool alone behind. */
-    private IncrementalInbox inbox;
+    /** Replaced together with the spool when a resume starts the full sync over (ADR-052). */
+    private volatile IncrementalInbox inbox;
     private final AtomicBoolean cancelled = new AtomicBoolean();
     private final AtomicBoolean stoppedByFailure = new AtomicBoolean();
     private final AtomicBoolean paused = new AtomicBoolean();
@@ -94,6 +95,8 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     private long fsyncBatchBytes = EncryptedSpool.DEFAULT_FSYNC_BATCH_BYTES;
     /** Incremental frame, argument, transaction, and batch size ceilings (ADR-051); set before prepare(). */
     private ReplicationLimits replicationLimits = ReplicationLimits.defaults();
+    /** Whether a resume starts the full sync over for a task the source can no longer continue (ADR-052). */
+    private volatile boolean freshFullOnResume = true;
     private volatile SourceReplicationSession source;
     private volatile RedisEndpoint sourceEndpoint;
     private volatile RedisEndpoint targetEndpoint;
@@ -102,7 +105,8 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     private TargetCommandSession target;
     /** The source's replication offset as the reader last read it (ADR-043 §2); it decides an RPO of zero. */
     private volatile SourceOffsetWatermark watermark;
-    private EncryptedSpool spool;
+    /** Read from other threads ({@link #spoolBytes()}, {@link #close()}); replaced on a full redo (ADR-052). */
+    private volatile EncryptedSpool spool;
     private CommandPlanner planner;
     private SourceExecutionBatcher transactionBatcher;
     private SourceTransactionPlanner transactionPlanner;
@@ -401,6 +405,15 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     }
 
     /**
+     * Whether a resume whose source can no longer continue a task without a target cursor starts the
+     * full sync over (ADR-052) instead of blocking on {@code BLOCKED_REQUIRES_FULL_RESYNC}. To be
+     * called before {@link #prepare()}; the default is on.
+     */
+    public void configureResumePolicy(boolean freshFullOnResume) {
+        this.freshFullOnResume = freshFullOnResume;
+    }
+
+    /**
      * When the spool makes an appended record durable (ADR-048 §2): fdatasync every
      * {@code intervalMillis}, or once {@code batchBytes} are appended without one; an interval of 0
      * makes every record durable before its append returns. To be called before {@link #prepare()};
@@ -455,8 +468,15 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         try {
             leaseGuard.assertValid();
             Optional<TargetCheckpoint> existing = checkpointAtFence;
+            // The continuation is asked for before anything is re-applied (ADR-052): the source's
+            // backlog only moves on while an RDB and a spool are replayed, so a link made behind them
+            // was refused for a gap the replay itself created. The reader streams from the
+            // continuation into the spool meanwhile; what it queues behind the replay, the applier
+            // skips (ADR-049: re-delivery is harmless). The offset asked for is the spool's end, the
+            // offset the replay would have reached.
+            long continuation;
+            long baseOffset = -1;
             if (existing.isPresent()) {
-                reportRecovery("RECOVERING_SPOOL", "RECOVERY_FROM_SPOOL");
                 TargetCheckpoint checkpoint = existing.get();
                 replicationId = checkpoint.replicationId();
                 appliedOffset.set(checkpoint.appliedOffset());
@@ -468,25 +488,95 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                 appliedOffset.set(adopted.appliedOffset());
                 persistedOffset = adopted.appliedOffset();
                 receivedOffset.accumulateAndGet(adopted.appliedOffset(), Math::max);
-                replaySpool();
-                reportRecovery("RECOVERING_PSYNC", "RECOVERY_FROM_PSYNC");
-                connectPartial();
-                applyLive();
+                continuation = continuationOffset(adopted.appliedOffset());
+            } else {
+                EncryptedSpool.FullMetadata metadata = spool.fullMetadata().orElse(null);
+                if (metadata == null) {
+                    // Nothing of this full sync is on this disk (a takeover on another worker), and
+                    // the target has no cursor: the full sync is all there is to do.
+                    if (!freshFullOnResume)
+                        throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC",
+                                "full sync spool metadata is missing");
+                    freshFullOnResume("SPOOL_METADATA_MISSING", -1);
+                    return;
+                }
+                replicationId = metadata.replicationId();
+                baseOffset = metadata.baseOffset();
+                appliedOffset.set(baseOffset);
+                continuation = continuationOffset(baseOffset);
+            }
+            receivedOffset.accumulateAndGet(continuation, Math::max);
+            reportRecovery("RECOVERING_PSYNC", "RECOVERY_FROM_PSYNC");
+            try {
+                connectPartial(continuation);
+            } catch (SyncBlockedException refused) {
+                // A task without a cursor has nothing to lose but time: its target is a partial
+                // RESTORE of an RDB the source sends whole again.
+                if (!"BLOCKED_REQUIRES_FULL_RESYNC".equals(refused.reason()) || existing.isPresent()
+                        || !freshFullOnResume)
+                    throw refused;
+                freshFullOnResume("SOURCE_BACKLOG_GAP", continuation);
                 return;
             }
-            EncryptedSpool.FullMetadata metadata = spool.fullMetadata()
-                    .orElseThrow(() -> new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC",
-                            "full sync spool metadata is missing"));
-            replicationId = metadata.replicationId();
+            if (existing.isEmpty()) {
+                restartFullProgress();
+                applyRdb(baseOffset);
+            }
             reportRecovery("RECOVERING_SPOOL", "RECOVERY_FROM_SPOOL");
-            applyRdb(metadata.baseOffset());
             replaySpool();
-            reportRecovery("RECOVERING_PSYNC", "RECOVERY_FROM_PSYNC");
-            connectPartial();
             applyLive();
         } catch (Exception error) {
             fail(error);
         }
+    }
+
+    /** Where a resume asks the source to continue: the spool's last durable record, else where the target stopped. */
+    private long continuationOffset(long fallback) {
+        long durableEnd = spool.durableEndOffset();
+        return durableEnd >= 0 ? durableEnd : fallback;
+    }
+
+    /**
+     * The full sync of a task without a target cursor starts over inside the same epoch (ADR-052):
+     * the source cannot continue the stream the spool ended at ({@code SOURCE_BACKLOG_GAP}), or
+     * nothing of the full sync is on this disk ({@code SPOOL_METADATA_MISSING}). The spool of the
+     * attempt goes first - its RDB and commands belong to a stream the source no longer offers -
+     * then the fresh start's pipeline runs on the wiped directory. The fence stays: it was
+     * published for this runtime above.
+     */
+    private void freshFullOnResume(String reason, long continuationOffset) throws Exception {
+        closeSource();
+        closeQuietly(spool);
+        spool = null;
+        // Wiped under its lock, exactly like a start that begins the epoch (ADR-047).
+        openSpool(false);
+        sync.deleteFullProgress(originalTask.id(), originalTask.fullSyncEpoch(), CHANNEL);
+        source = openSource();
+        ReplicationReply reply = source.start(sourceProfile, null, -1);
+        if (!(reply instanceof ReplicationReply.FullResync full))
+            throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC",
+                    "full resync on resume did not receive FULLRESYNC");
+        reportRecovery("FULL_SYNCING", "FULL_RESYNC_STARTED channel=" + CHANNEL + " reason=" + reason
+                + " continuationOffset=" + continuationOffset + " fromReplId=" + replicationId
+                + " toReplId=" + full.replicationId() + " sourceOffset=" + full.offset());
+        replicationId = full.replicationId();
+        receivedOffset.set(full.offset());
+        appliedOffset.set(full.offset());
+        spoolRdb(source, full);
+    }
+
+    /**
+     * The progress rows of the full sync start over with the attempt that re-applies the spooled
+     * RDB (ADR-052): the upsert keeps the greater of old and new, so the first attempt's numbers
+     * would hide the re-apply. The RDB is already on disk, so it counts as received.
+     */
+    private void restartFullProgress() throws IOException {
+        sync.deleteFullProgress(originalTask.id(), originalTask.fullSyncEpoch(), CHANNEL);
+        fullProgress = new FullSyncProgressTracker(originalTask.id(), originalTask.fullSyncEpoch(), CHANNEL,
+                taskFullApplyConcurrency(), sync);
+        long rdbBytes = spool.rdbBytes();
+        fullProgress.startReceiving(rdbBytes);
+        fullProgress.rdbReceived(rdbBytes);
     }
 
     private void spoolRdb(SourceReplicationSession session, ReplicationReply.FullResync full) throws Exception {
@@ -511,11 +601,9 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     private void applyRdb(long baseOffset) throws IOException {
         phase = "FULL_SYNCING";
         int restoreConcurrency = taskFullApplyConcurrency();
-        if (fullProgress == null) {
+        if (fullProgress == null)
             fullProgress = new FullSyncProgressTracker(originalTask.id(), originalTask.fullSyncEpoch(), CHANNEL,
                     restoreConcurrency, sync);
-            fullProgress.startReceiving(-1);
-        }
         int restoreQueueCapacity = Math.max(fullApplyQueueCapacity, restoreConcurrency);
         try (var input = spool.openRdb()) {
             try (var restores = new FullRestorePool(targetProfile, endpoints, originalTask.targetDb(),
@@ -929,12 +1017,15 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         pruneSpoolThrottled();
     }
 
-    private void connectPartial() throws IOException {
+    /**
+     * Asks the source to continue at {@code continuation} - on a resume, the spool's end, asked for
+     * before the backlog is applied (ADR-052) - and starts the reader behind the answer.
+     */
+    private void connectPartial(long continuation) throws IOException {
         leaseGuard.assertValid();
         closeSource();
         source = openSource();
-        continueFrom(source, appliedOffset.get(),
-                "source backlog no longer contains the requested offset");
+        continueFrom(source, continuation, "source backlog no longer contains the requested offset");
         reader = workers.submit(this::readLoop);
     }
 
@@ -1417,11 +1508,16 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     private void prepareSpool() throws IOException {
         // The spool directory is bound to the full sync epoch (ADR-047): a fresh full sync never
         // reads the previous epoch's segments, and a recovery continues only its own epoch's.
-        EncryptedSpool primary = new EncryptedSpool(dataDirectory, originalTask.id(), null,
-                originalTask.fullSyncEpoch(), recovery, spoolKeys.taskKey(originalTask.id()),
-                spoolKeys.encryption(), segmentBytes, originalTask.spoolLimitBytes());
-        primary.limitCommandReads(replicationLimits.spoolRecordReadLimitBytes(), replicationLimits.maxArguments());
-        primary.fsyncPolicy(fsyncIntervalMillis, fsyncBatchBytes);
+        openSpool(recovery);
+    }
+
+    /**
+     * Opens the task's spool and the reader's inbox over it. {@code continuing} false is a start that
+     * begins the epoch and also the full sync a resume starts over (ADR-052): the directory is wiped
+     * under its lock, and whatever is in it belongs to the attempt that is left behind.
+     */
+    private void openSpool(boolean continuing) throws IOException {
+        EncryptedSpool primary = newSpool(dataDirectory, continuing);
         try {
             primary.prepare();
             spool = primary;
@@ -1431,16 +1527,25 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                 throw error;
             spoolFallback = true;
             Path takeoverDirectory = dataDirectory.resolve("takeover-" + java.util.UUID.randomUUID());
-            spool = new EncryptedSpool(takeoverDirectory, originalTask.id(), null,
-                    originalTask.fullSyncEpoch(), recovery, spoolKeys.taskKey(originalTask.id()),
-                    spoolKeys.encryption(), segmentBytes, originalTask.spoolLimitBytes());
-            spool.limitCommandReads(replicationLimits.spoolRecordReadLimitBytes(), replicationLimits.maxArguments());
-            spool.fsyncPolicy(fsyncIntervalMillis, fsyncBatchBytes);
+            spool = newSpool(takeoverDirectory, continuing);
             spool.prepare();
         }
+        inbox = newInbox();
+    }
+
+    private EncryptedSpool newSpool(Path directory, boolean continuing) {
+        EncryptedSpool spool = new EncryptedSpool(directory, originalTask.id(), null,
+                originalTask.fullSyncEpoch(), continuing, spoolKeys.taskKey(originalTask.id()),
+                spoolKeys.encryption(), segmentBytes, originalTask.spoolLimitBytes());
+        spool.limitCommandReads(replicationLimits.spoolRecordReadLimitBytes(), replicationLimits.maxArguments());
+        spool.fsyncPolicy(fsyncIntervalMillis, fsyncBatchBytes);
+        return spool;
+    }
+
+    private IncrementalInbox newInbox() {
         var overflowTotal = meters.counter("sync_inbox_overflow_total", "channel", CHANNEL);
         var resumedTotal = meters.counter("sync_inbox_resumed_total", "channel", CHANNEL);
-        inbox = new IncrementalInbox(spool, receivedOffset, appliedOffset::get,
+        return new IncrementalInbox(spool, receivedOffset, appliedOffset::get,
                 replicationLimits.incrementalBatchMaxBytes(),
                 count -> overflowTotal.increment(count), count -> resumedTotal.increment(count),
                 this::targetEvent);

@@ -3,6 +3,7 @@ package io.github.susongyan.redisops.worker.persistence;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncRuntime;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncTask;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncPrecheckReport;
+import org.apache.ibatis.annotations.Delete;
 import org.apache.ibatis.annotations.Insert;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
@@ -227,6 +228,18 @@ public interface WorkerSyncMapper {
               split_skipped_bytes=GREATEST(split_skipped_bytes,VALUES(split_skipped_bytes)),status=VALUES(status)
             """)
     void upsertFullProgress(io.github.susongyan.redisops.worker.domain.WorkerSyncFullProgress progress);
+
+    // The primary key is (task_id, full_sync_epoch, channel_id, lane): the delete is a prefix range.
+    @Delete("DELETE FROM sync_full_progress WHERE task_id=#{taskId} AND full_sync_epoch=#{fullSyncEpoch} "
+            + "AND channel_id=#{channelId}")
+    void deleteFullProgress(@Param("taskId") long taskId, @Param("fullSyncEpoch") String fullSyncEpoch,
+            @Param("channelId") String channelId);
+
+    // lane -1 is the aggregate row every channel writes from the first byte of its RDB on; a channel
+    // that never reported has no row and is not seen here (ADR-052).
+    @Select("SELECT COUNT(*) FROM sync_full_progress WHERE task_id=#{taskId} "
+            + "AND full_sync_epoch=#{fullSyncEpoch} AND lane=-1 AND status<>'COMPLETED'")
+    int countUnfinishedFullProgress(@Param("taskId") long taskId, @Param("fullSyncEpoch") String fullSyncEpoch);
 
     class PrecheckRow {
         public Long id;

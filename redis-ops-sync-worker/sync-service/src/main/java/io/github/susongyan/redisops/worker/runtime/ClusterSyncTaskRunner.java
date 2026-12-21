@@ -87,6 +87,8 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
     private boolean targetSupportsFunctions = true;
     /** Incremental frame, argument, transaction, and batch size ceilings (ADR-051); set before prepare(). */
     private ReplicationLimits replicationLimits = ReplicationLimits.defaults();
+    /** A resume starts a cursor-less channel's full sync over when the source cannot continue it (ADR-052). */
+    private volatile boolean freshFullOnResume = true;
     private final SplitKeySettings splitSettings;
     private final io.micrometer.core.instrument.MeterRegistry meters;
 
@@ -307,6 +309,15 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
     }
 
     /**
+     * Whether a resume starts the full sync of a channel over when the source cannot continue it
+     * and the target holds no cursor of the channel (ADR-052). To be called before
+     * {@link #prepare()}; on by default.
+     */
+    public void configureResumePolicy(boolean freshFullOnResume) {
+        this.freshFullOnResume = freshFullOnResume;
+    }
+
+    /**
      * When the spool of every channel makes an appended record durable (ADR-048 §2): fdatasync every
      * {@code intervalMillis}, or once {@code batchBytes} are appended without one; an interval of 0
      * makes every record durable before its append returns. To be called before {@link #prepare()};
@@ -438,6 +449,17 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         activeApplies.decrementAndGet();
     }
 
+    private synchronized void channelFullRedone() {
+        // A resume that redoes a channel's full sync is a full sync again, for as long as that
+        // takes (ADR-052). The coordinator reports FULL_SYNCING at RESUMING when the task has an
+        // unfinished channel; the runtime phase follows here for whichever way the resume came
+        // about. The channel's own entry into incremental replication moves the phase on again.
+        if (cancelled.get())
+            return;
+        if ("RESUMING".equals(phase))
+            phase = "FULL_SYNCING";
+    }
+
     private synchronized void channelIncremental() {
         // A channel that is still draining while another one failed must not move the phase on.
         if (cancelled.get())
@@ -566,12 +588,20 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         private final int restoreConcurrency;
         private final int restoreQueueCapacity;
         private final long restoreQueueMaxBytes;
-        private final EncryptedSpool spool;
+        private final long spoolLimit;
+        /**
+         * Replaced when a resume redoes the channel's full sync inside the same epoch (ADR-052):
+         * the spool of the earlier attempt is closed and a fresh one takes over its directory.
+         * Volatile: {@link #channelFailed(Channel, Throwable)} closes it from another channel's
+         * thread.
+         */
+        private volatile EncryptedSpool spool;
         /**
          * The reader's handover to the applier (ADR-049): the queue while the applier keeps up, the spool alone behind.
          */
-        private final IncrementalInbox inbox;
-        private final FullSyncProgressTracker fullProgress;
+        private volatile IncrementalInbox inbox;
+        /** Replaced together with the spool it reads from (ADR-052); volatile for the same reason. */
+        private volatile FullSyncProgressTracker fullProgress;
         private final io.micrometer.core.instrument.Counter splitFallback;
         private final ExecutorService executor;
         private final AtomicLong received = new AtomicLong(-1);
@@ -615,6 +645,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             this.restoreConcurrency = restoreConcurrency;
             this.restoreQueueCapacity = restoreQueueCapacity;
             this.restoreQueueMaxBytes = restoreQueueMaxBytes;
+            this.spoolLimit = spoolLimit;
             this.sourceEndpoint = spec.endpoint();
             this.planner = new CommandPlanner(filter, targetProfile.mode() == WorkerClusterMode.CLUSTER,
                     commandPolicy(), task.sourceDb(), targetSupportsFunctions);
@@ -625,25 +656,9 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             this.transactionPlanner = new SourceTransactionPlanner(filter,
                     targetProfile.mode() == WorkerClusterMode.CLUSTER,
                     commandPolicy(), task.sourceDb());
-            this.spool = new EncryptedSpool(dataDirectory, task.id(), spec.channel(),
-                    task.fullSyncEpoch(), recovery, spoolKeys.taskKey(task.id()), spoolKeys.encryption(),
-                    segmentBytes, spoolLimit);
-            this.spool.fsyncPolicy(fsyncIntervalMillis, fsyncBatchBytes);
-            this.spool.limitCommandReads(replicationLimits.spoolRecordReadLimitBytes(),
-                    replicationLimits.maxArguments());
-            // The fence is published by the pipeline thread, after this constructor: an overflow before
-            // that has no actor to tell of.
-            var overflowTotal = meters.counter("sync_inbox_overflow_total", "channel", spec.channel());
-            var resumedTotal = meters.counter("sync_inbox_resumed_total", "channel", spec.channel());
-            this.inbox = new IncrementalInbox(spool, received, applied::get,
-                    replicationLimits.incrementalBatchMaxBytes(),
-                    count -> overflowTotal.increment(count), count -> resumedTotal.increment(count),
-                    line -> {
-                        if (channelFence != null)
-                            targetEvent(line);
-                    });
-            this.fullProgress = new FullSyncProgressTracker(task.id(), task.fullSyncEpoch(), spec.channel(),
-                    restoreConcurrency, sync);
+            this.spool = newSpool(recovery);
+            this.inbox = newInbox();
+            this.fullProgress = newTracker();
             this.splitFallback = meters.counter("sync_split_fallback_total", "channel", spec.channel());
             this.executor = Executors.newFixedThreadPool(2, runnable -> {
                 Thread thread = new Thread(runnable, "redis-cluster-sync-" + task.id() + "-" + spec.channel());
@@ -693,51 +708,185 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             try {
                 TargetCommandSession.FencePublication publication = publishFence();
                 if (recover) {
-                    if (publication.checkpoint().isPresent()) {
-                        TargetCheckpoint targetCheckpoint = publication.checkpoint().get();
-                        replicationId = targetCheckpoint.replicationId();
-                        sourceDatabase = targetCheckpoint.sourceDatabase();
-                        applied.set(targetCheckpoint.appliedOffset());
-                        persisted = targetCheckpoint.appliedOffset();
-                        received.set(targetCheckpoint.appliedOffset());
-                        replaySpool();
-                        connectPartial(applied.get(), true);
-                        applyLive();
-                        return;
-                    }
-                    EncryptedSpool.FullMetadata metadata = spool.fullMetadata()
-                            .orElseThrow(() -> new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC",
-                                    "channel has no target checkpoint or local full RDB spool"));
-                    replicationId = metadata.replicationId();
-                    applyRdb(metadata.baseOffset());
-                    replaySpool();
-                    connectPartial(applied.get(), true);
-                    applyLive();
+                    runRecovering(publication);
                     return;
                 }
-                source = openSource();
-                ReplicationReply reply = source.start(sourceProfile, null, -1);
-                if (!(reply instanceof ReplicationReply.FullResync full))
-                    throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC",
-                            "new Cluster channel did not receive FULLRESYNC");
-                replicationId = full.replicationId();
-                received.set(full.offset());
-                applied.set(full.offset());
-                persisted = full.offset();
-                fullProgress.startReceiving(full.transfer().length());
-                fullRdbBytes = source.spoolRdb(full, spool, fullProgress::received);
-                fullProgress.rdbReceived(fullRdbBytes);
-                spool.saveFullMetadata(full.replicationId(), full.offset());
-                source.acknowledge(full.offset());
-                source.readTimeout(Duration.ofSeconds(1));
-                reader = executor.submit(this::readLoop);
-                applyRdb(full.offset());
-                replaySpool();
-                applyLive();
+                freshFull();
             } catch (Throwable error) {
                 stopped.set(true);
                 channelFailed(this, error);
             }
+        }
+
+        /** The pipeline of a start: a FULLRESYNC from the source, then everything behind it. */
+        private void freshFull() throws Exception {
+            source = openSource();
+            ReplicationReply reply = source.start(sourceProfile, null, -1);
+            if (!(reply instanceof ReplicationReply.FullResync full))
+                throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC",
+                        "new Cluster channel did not receive FULLRESYNC");
+            replicationId = full.replicationId();
+            received.set(full.offset());
+            applied.set(full.offset());
+            persisted = full.offset();
+            spoolAndApply(full);
+        }
+
+        /**
+         * Behind a FULLRESYNC answer: the RDB into the spool and onto the target, then the commands
+         * the reader spooled meanwhile, then the live stream.
+         */
+        private void spoolAndApply(ReplicationReply.FullResync full) throws Exception {
+            fullProgress.startReceiving(full.transfer().length());
+            fullRdbBytes = source.spoolRdb(full, spool, fullProgress::received);
+            fullProgress.rdbReceived(fullRdbBytes);
+            spool.saveFullMetadata(full.replicationId(), full.offset());
+            source.acknowledge(full.offset());
+            source.readTimeout(Duration.ofSeconds(1));
+            reader = executor.submit(this::readLoop);
+            applyRdb(full.offset());
+            replaySpool();
+            applyLive();
+        }
+
+        /**
+         * A resume asks the source to continue the channel before anything is applied again
+         * (ADR-052): the backlog moves on while an RDB or a spool is replayed, so a link made
+         * behind them was refused for a gap the replay itself created. The reader streams from the
+         * continuation into the spool meanwhile, and the applier skips what it queued behind the
+         * replay (ADR-049: a re-delivered command is harmless). The offset asked for is the spool's
+         * end, where a replay of the spool would have stopped.
+         */
+        private void runRecovering(TargetCommandSession.FencePublication publication) throws Exception {
+            Optional<TargetCheckpoint> cursor = publication.checkpoint();
+            long baseOffset = -1;
+            long continuation;
+            if (cursor.isPresent()) {
+                TargetCheckpoint targetCheckpoint = cursor.get();
+                replicationId = targetCheckpoint.replicationId();
+                sourceDatabase = targetCheckpoint.sourceDatabase();
+                applied.set(targetCheckpoint.appliedOffset());
+                persisted = targetCheckpoint.appliedOffset();
+                // Its full sync ended earlier in this epoch: it counts for the phase once every
+                // channel does.
+                incremental = true;
+                continuation = continuationOffset(targetCheckpoint.appliedOffset());
+            } else {
+                EncryptedSpool.FullMetadata metadata = spool.fullMetadata().orElse(null);
+                if (metadata == null) {
+                    // Nothing of this channel's full sync is on this disk (the attempt ran on
+                    // another worker): the full sync is all there is to do.
+                    if (!freshFullOnResume)
+                        throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC",
+                                "channel has no target checkpoint or local full RDB spool");
+                    freshFullOnResume("SPOOL_METADATA_MISSING", -1);
+                    return;
+                }
+                replicationId = metadata.replicationId();
+                baseOffset = metadata.baseOffset();
+                applied.set(baseOffset);
+                persisted = baseOffset;
+                continuation = continuationOffset(baseOffset);
+            }
+            received.set(continuation);
+            try {
+                connectPartial(continuation, true);
+            } catch (SyncBlockedException refused) {
+                // A channel without a cursor has nothing to lose but time: its slots on the target
+                // are a partial RESTORE of an RDB the source sends whole again.
+                if (!"BLOCKED_REQUIRES_FULL_RESYNC".equals(refused.reason()) || cursor.isPresent()
+                        || !freshFullOnResume)
+                    throw refused;
+                freshFullOnResume("SOURCE_BACKLOG_GAP", continuation);
+                return;
+            }
+            if (cursor.isEmpty()) {
+                restartFullProgress();
+                applyRdb(baseOffset);
+            }
+            replaySpool();
+            applyLive();
+        }
+
+        /**
+         * The full sync of a channel without a target cursor starts over inside the same epoch
+         * (ADR-052): the source cannot continue the stream the spool ended at, or nothing of the
+         * full sync is on this disk. The spool of the earlier attempt is closed and its directory
+         * wiped under the lock, as the start that began the epoch wiped it (ADR-047); the fence
+         * published above stays, it belongs to this runtime. No FLUSH: the target reset is the
+         * start's alone (PRESERVE semantics, see ADR-052).
+         */
+        private void freshFullOnResume(String reason, long continuationOffset) throws Exception {
+            closeQuietly(source);
+            source = null;
+            closeQuietly(spool);
+            spool = newSpool(false);
+            spool.prepare();
+            inbox = newInbox();
+            fullProgress = newTracker();
+            sync.deleteFullProgress(task.id(), task.fullSyncEpoch(), spec.channel());
+            source = openSource();
+            ReplicationReply reply = source.start(sourceProfile, null, -1);
+            if (!(reply instanceof ReplicationReply.FullResync full))
+                throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC",
+                        "full resync on resume did not receive FULLRESYNC");
+            targetEvent("FULL_RESYNC_STARTED channel=" + spec.channel() + " reason=" + reason
+                    + " continuationOffset=" + continuationOffset + " fromReplId=" + replicationId
+                    + " toReplId=" + full.replicationId() + " sourceOffset=" + full.offset());
+            channelFullRedone();
+            replicationId = full.replicationId();
+            received.set(full.offset());
+            applied.set(full.offset());
+            persisted = full.offset();
+            spoolAndApply(full);
+        }
+
+        /**
+         * The rows of the attempt whose RDB is re-applied are dropped first: the upsert keeps the
+         * greater count (ADR-052), so the replay would otherwise look like no progress at all. The
+         * RDB is already on the disk, so the new attempt starts with all of it received.
+         */
+        private void restartFullProgress() throws IOException {
+            sync.deleteFullProgress(task.id(), task.fullSyncEpoch(), spec.channel());
+            fullProgress = newTracker();
+            long rdbBytes = spool.rdbBytes();
+            fullProgress.startReceiving(rdbBytes);
+            fullProgress.rdbReceived(rdbBytes);
+            fullRdbBytes = rdbBytes;
+        }
+
+        private long continuationOffset(long fallback) {
+            long durableEnd = spool.durableEndOffset();
+            return durableEnd >= 0 ? durableEnd : fallback;
+        }
+
+        private EncryptedSpool newSpool(boolean continuing) {
+            EncryptedSpool spool = new EncryptedSpool(dataDirectory, task.id(), spec.channel(),
+                    task.fullSyncEpoch(), continuing, spoolKeys.taskKey(task.id()), spoolKeys.encryption(),
+                    segmentBytes, spoolLimit);
+            spool.fsyncPolicy(fsyncIntervalMillis, fsyncBatchBytes);
+            spool.limitCommandReads(replicationLimits.spoolRecordReadLimitBytes(),
+                    replicationLimits.maxArguments());
+            return spool;
+        }
+
+        private IncrementalInbox newInbox() {
+            // The fence is published by the pipeline thread, after the constructor: an overflow
+            // before that has no actor to tell of.
+            var overflowTotal = meters.counter("sync_inbox_overflow_total", "channel", spec.channel());
+            var resumedTotal = meters.counter("sync_inbox_resumed_total", "channel", spec.channel());
+            return new IncrementalInbox(spool, received, applied::get,
+                    replicationLimits.incrementalBatchMaxBytes(),
+                    count -> overflowTotal.increment(count), count -> resumedTotal.increment(count),
+                    line -> {
+                        if (channelFence != null)
+                            targetEvent(line);
+                    });
+        }
+
+        private FullSyncProgressTracker newTracker() {
+            return new FullSyncProgressTracker(task.id(), task.fullSyncEpoch(), spec.channel(),
+                    restoreConcurrency, sync);
         }
 
         /**

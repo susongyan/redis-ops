@@ -14,6 +14,13 @@ public interface WorkerSyncExecutionPort {
 
     void upsertFullProgress(WorkerSyncFullProgress progress);
 
+    /**
+     * Drops every progress row of one channel's full sync in an epoch, so that an attempt that starts
+     * over (the RDB re-applied on a resume, a full redone for a channel whose source can no longer
+     * continue it) reports its own numbers: the upsert keeps {@code GREATEST(old, new)} (ADR-052).
+     */
+    void deleteFullProgress(long taskId, String fullSyncEpoch, String channelId);
+
     void upsertChannel(WorkerSyncChannelCheckpoint checkpoint);
 
     void saveMetric(WorkerSyncMetricSnapshot metric);

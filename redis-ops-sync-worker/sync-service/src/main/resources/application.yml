@@ -61,6 +61,13 @@ sync:
     lease-renew-interval-ms: ${SYNC_ENGINE_LEASE_RENEW_INTERVAL_MS:5000}
     lease-safety-margin-ms: ${SYNC_ENGINE_LEASE_SAFETY_MARGIN_MS:2000}
     recovery-scan-interval-ms: ${SYNC_ENGINE_RECOVERY_SCAN_INTERVAL_MS:2000}
+    # A resume asks the source to continue every channel before it re-applies anything (ADR-052).
+    # A channel whose source can no longer continue it and whose target has no cursor starts its
+    # full sync over inside the same epoch instead of blocking with BLOCKED_REQUIRES_FULL_RESYNC;
+    # a channel with a cursor still blocks (its loss is incremental data: an operator's call).
+    # The redo does not flush the target; with PRESERVE, keys the first attempt restored and the
+    # source deleted since may remain - the same as restart-full with PRESERVE.
+    resume-fresh-full-on-backlog-gap: ${SYNC_ENGINE_RESUME_FRESH_FULL_ON_BACKLOG_GAP:true}
     # Graceful shutdown budget for in-flight target batches: applies are paused and every runner
     # waits (one budget shared by all tasks) for its batches to confirm their checkpoints before
     # the lease is parked and the connections close. A batch cut in between leaves a pending
