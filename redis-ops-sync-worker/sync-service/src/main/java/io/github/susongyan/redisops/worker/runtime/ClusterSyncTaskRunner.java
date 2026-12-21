@@ -10,6 +10,8 @@ import io.github.susongyan.redisops.worker.domain.WorkerSyncChannelCheckpoint;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncMetricSnapshot;
 import io.github.susongyan.redisops.worker.persistence.WorkerSyncExecutionPort;
 import io.github.susongyan.redisops.worker.protocol.*;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -30,6 +32,7 @@ import java.util.concurrent.locks.LockSupport;
  * channel and spool. Cluster targets commit business commands with a checkpoint and fence key in the same Redis slot.
  */
 final class ClusterSyncTaskRunner implements SyncTaskRunner {
+    private static final Logger log = LoggerFactory.getLogger(ClusterSyncTaskRunner.class);
     private static final TypeReference<List<String>> STRING_LIST = new TypeReference<>() {
     };
     // channelFailed() tears down the channel workers but keeps the managed entry warm so the
@@ -368,6 +371,9 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
     }
 
     private synchronized void channelIncremental() {
+        // A channel that is still draining while another one failed must not move the phase on.
+        if (cancelled.get())
+            return;
         if (channels.stream().allMatch(Channel::incremental)) {
             phase = "INCR_SYNCING";
             reporter.transition(task.id(), SyncContractStatus.INCR_SYNCING, null, null, null,
@@ -376,6 +382,8 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
     }
 
     private synchronized void channelCaughtUp() {
+        if (cancelled.get())
+            return;
         if (channels.stream().allMatch(Channel::caughtUp)) {
             phase = "CAUGHT_UP";
             reporter.transition(task.id(), SyncContractStatus.CAUGHT_UP, 0L, null, null,
@@ -392,6 +400,9 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         String safe = safe(error);
         lastFailure = channel.spec.channel() + " (" + channel.sourceEndpoint + ", RDB "
                 + channel.fullRdbBytes + " bytes): " + safe;
+        log.error("Cluster sync task {} channel {} {} ({}); received offset {}, applied offset {}", task.id(),
+                channel.spec.channel(), error instanceof SyncBlockedException ? "blocked" : "failed", lastFailure,
+                channel.received.get(), channel.applied.get(), error);
         if (error instanceof SyncBlockedException blocked) {
             SyncCommandObservations.blocked();
             phase = "BLOCKED";
@@ -403,6 +414,9 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                     "Cluster channel failed: " + channel.spec.channel());
         }
         cancelled.set(true);
+        // The runner stays managed until the task leaves BLOCKED/FAILED, so nothing of the failed
+        // channel may be left open behind it.
+        channel.abandon();
         for (Channel value : channels)
             if (value != channel)
                 value.close();
@@ -750,10 +764,15 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                     // The session already acknowledged the idle link before rethrowing the timeout.
                     if (finishing)
                         return;
+                    // The heartbeat writes to the source through its own session. Anything escaping
+                    // here would vanish into the reader Future and leave the applier polling an
+                    // empty queue.
                     try {
                         writeHeartbeat();
-                    } catch (IOException error) {
-                        throw new UncheckedIOException(error);
+                    } catch (Exception heartbeatFailure) {
+                        stopped.set(true);
+                        channelFailed(this, heartbeatFailure);
+                        return;
                     }
                 } catch (RespProtocolException | SyncBlockedException unsafe) {
                     stopped.set(true);
@@ -765,9 +784,16 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                 } catch (Throwable error) {
                     if (cancelled.get() || stopped.get() || finishing)
                         return;
+                    log.warn("Cluster sync task {} channel {}: source read interrupted at offset {}, reconnecting",
+                            task.id(), spec.channel(), received.get(), error);
                     try {
                         reconnect(received.get());
-                    } catch (IOException reconnectFailure) {
+                    } catch (Exception reconnectFailure) {
+                        // reconnect() also raises unchecked failures (PSYNC answered FULLRESYNC or
+                        // an error, source topology changed). Escaping readLoop here used to vanish
+                        // into the reader Future: dead reader, idle applier, task frozen while the
+                        // lease keeps renewing.
+                        reconnectFailure.addSuppressed(error);
                         stopped.set(true);
                         channelFailed(this, reconnectFailure);
                         return;
@@ -791,6 +817,19 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                         queueBudget.release(command);
                     applyBatch(batch);
                 }
+                if (readerLost()) {
+                    // readLoop only returns on its own while finishing, cancelled or stopped. Done
+                    // otherwise means its failure escaped the loop: fail the channel instead of
+                    // polling an empty queue forever while the lease keeps renewing.
+                    Throwable failure = readerFailure();
+                    stopped.set(true);
+                    channelFailed(this, failure != null
+                            ? failure
+                            : new SyncBlockedException(
+                                    "BLOCKED_SOURCE_READER_EXITED",
+                                    "source reader exited while the channel is running"));
+                    return;
+                }
                 if (finishing && (reader == null || reader.isDone()) && queue.isEmpty()) {
                     if (transactionBatcher != null) {
                         try {
@@ -807,6 +846,26 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                     channelCaughtUp();
                 }
                 saveMetric();
+            }
+        }
+
+        /** True once the reader has ended while the channel is still supposed to be replicating. */
+        private boolean readerLost() {
+            Future<?> current = reader;
+            return !finishing && current != null && current.isDone() && queue.isEmpty();
+        }
+
+        private Throwable readerFailure() {
+            try {
+                reader.get();
+                return null;
+            } catch (ExecutionException error) {
+                return error.getCause() != null ? error.getCause() : error;
+            } catch (CancellationException error) {
+                return error;
+            } catch (InterruptedException error) {
+                Thread.currentThread().interrupt();
+                return error;
             }
         }
 
@@ -925,14 +984,21 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         private void connectPartial(long offset, boolean startReader) throws IOException {
             reconnectEndpoint();
             source = new SourceReplicationSession(sourceProfile, sourceEndpoint, connectTimeout);
-            ReplicationReply reply = source.start(sourceProfile, replicationId, offset);
-            if (!(reply instanceof ReplicationReply.Continue continued))
-                throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC",
-                        "source channel backlog cannot continue at offset " + offset);
-            if (continued.replicationId() != null)
-                replicationId = continued.replicationId();
-            source.continueCommands(offset);
-            source.readTimeout(Duration.ofSeconds(1));
+            try {
+                ReplicationReply reply = source.start(sourceProfile, replicationId, offset);
+                if (!(reply instanceof ReplicationReply.Continue continued))
+                    // The FULLRESYNC reply already consumed the RDB header: the session is closed
+                    // below so the master stops streaming an RDB nobody will read.
+                    throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC",
+                            "source channel backlog cannot continue at offset " + offset);
+                if (continued.replicationId() != null)
+                    replicationId = continued.replicationId();
+                source.continueCommands(offset);
+                source.readTimeout(Duration.ofSeconds(1));
+            } catch (IOException | RuntimeException failure) {
+                closeQuietly(source);
+                throw failure;
+            }
             if (startReader)
                 reader = executor.submit(this::readLoop);
         }
@@ -975,7 +1041,9 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                 return;
             try {
                 heartbeatSource.writeHeartbeat(System.currentTimeMillis());
-            } catch (IOException error) {
+            } catch (Exception error) {
+                // Redis error replies surface as RespProtocolException (MOVED after a source
+                // failover), not as IOException: re-resolve the endpoint and retry those too.
                 closeQuietly(heartbeatSource);
                 reconnectEndpoint();
                 heartbeatSource = heartbeatSession();
@@ -1088,12 +1156,23 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         @Override
         public void close() {
             stopped.set(true);
+            release();
+            executor.shutdownNow();
+        }
+
+        /** Stops this channel without interrupting its threads: a channel failure is raised on one of them. */
+        private void abandon() {
+            stopped.set(true);
+            release();
+            executor.shutdown();
+        }
+
+        private void release() {
             closeQuietly(source);
             closeQuietly(singleTarget);
             closeQuietly(heartbeatSource);
             closeQuietly(routedTarget);
             closeQuietly(spool);
-            executor.shutdownNow();
         }
     }
 
