@@ -48,8 +48,10 @@ public class DomainTopologyService {
                     relation.activeSide(), null);
         boolean hitPrimary = intersects(ips, nodeIps(relation.primaryClusterId()));
         boolean hitStandby = intersects(ips, nodeIps(relation.standbyClusterId()));
-        DomainCheckVerdict verdict = hitPrimary && hitStandby ? DomainCheckVerdict.MIXED
-                : hitPrimary ? DomainCheckVerdict.PRIMARY
+        DomainCheckVerdict verdict = hitPrimary && hitStandby
+                ? DomainCheckVerdict.MIXED
+                : hitPrimary
+                        ? DomainCheckVerdict.PRIMARY
                         : hitStandby ? DomainCheckVerdict.STANDBY : DomainCheckVerdict.UNRECOGNIZED;
         Boolean consistent = verdict == DomainCheckVerdict.PRIMARY || verdict == DomainCheckVerdict.STANDBY
                 ? verdict.name().equals(relation.activeSide().name())

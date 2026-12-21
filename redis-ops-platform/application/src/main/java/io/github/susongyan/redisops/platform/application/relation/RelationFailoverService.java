@@ -61,9 +61,11 @@ public class RelationFailoverService {
             throw invalid("relation must be ACTIVE to start a failover");
         if (failovers.countOpen(relationId) > 0)
             throw inUse("relation already has an open failover ticket");
-        long from = type == FailoverSwitchType.SWITCHOVER ? relation.primaryClusterId()
+        long from = type == FailoverSwitchType.SWITCHOVER
+                ? relation.primaryClusterId()
                 : relation.standbyClusterId();
-        long to = type == FailoverSwitchType.SWITCHOVER ? relation.standbyClusterId()
+        long to = type == FailoverSwitchType.SWITCHOVER
+                ? relation.standbyClusterId()
                 : relation.primaryClusterId();
         requireDirection(type, relation.activeSide());
 
@@ -161,7 +163,8 @@ public class RelationFailoverService {
         var ticket = get(ticketId);
         lockRelation(ticket.relationId());
         if (ticket.mode() != FailoverMode.PLANNED || ticket.postHoc())
-            throw invalid("abort applies to a live PLANNED failover; EMERGENCY traffic is switched externally and can only be confirmed");
+            throw invalid(
+                    "abort applies to a live PLANNED failover; EMERGENCY traffic is switched externally and can only be confirmed");
         if (ticket.state() == FailoverState.DONE || ticket.state() == FailoverState.ABORTED)
             throw invalid("ticket already closed");
         List<SyncTask> forward = forwardTasks(ticket.relationId(), ticket.fromClusterId(), ticket.toClusterId());
@@ -198,9 +201,11 @@ public class RelationFailoverService {
         if (failovers.countOpen(relationId) > 0)
             throw inUse("relation already has an open failover ticket");
         requireDirection(switchType, relation.activeSide());
-        long from = switchType == FailoverSwitchType.SWITCHOVER ? relation.primaryClusterId()
+        long from = switchType == FailoverSwitchType.SWITCHOVER
+                ? relation.primaryClusterId()
                 : relation.standbyClusterId();
-        long to = switchType == FailoverSwitchType.SWITCHOVER ? relation.standbyClusterId()
+        long to = switchType == FailoverSwitchType.SWITCHOVER
+                ? relation.standbyClusterId()
                 : relation.primaryClusterId();
         var ticket = failovers.save(new RelationFailover(null, relationId, switchType, FailoverMode.EMERGENCY,
                 true, false, FailoverState.DONE, from, to, null, true, null, operator, note, switchedAt,
@@ -315,7 +320,8 @@ public class RelationFailoverService {
     /** 翻转 active_side 并把关系放回 ACTIVE——账本唯一的指针写点。 */
     private void flipActiveSide(RelationFailover ticket, boolean toActive, String operator) {
         var relation = lockRelation(ticket.relationId());
-        ActiveSide flipped = ticket.switchType() == FailoverSwitchType.SWITCHOVER ? ActiveSide.STANDBY
+        ActiveSide flipped = ticket.switchType() == FailoverSwitchType.SWITCHOVER
+                ? ActiveSide.STANDBY
                 : ActiveSide.PRIMARY;
         var x = new ClusterRelation(relation.id(), relation.name(), relation.relationType(),
                 relation.primaryClusterId(), relation.standbyClusterId(),

@@ -166,7 +166,8 @@ class RelationFailoverServiceTest {
     @Test
     void emergencyTicketCannotPauseForwardAgain() {
         when(relations.lock(3)).thenReturn(Optional.of(relation(RelationStatus.SWITCHING, ActiveSide.PRIMARY)));
-        when(failovers.find(9L)).thenReturn(Optional.of(ticket(FailoverMode.EMERGENCY, FailoverState.AWAITING_TRAFFIC)));
+        when(failovers.find(9L))
+                .thenReturn(Optional.of(ticket(FailoverMode.EMERGENCY, FailoverState.AWAITING_TRAFFIC)));
 
         var e = assertThrows(BusinessException.class, () -> service.pauseForward(9, 2, false, "op"));
 

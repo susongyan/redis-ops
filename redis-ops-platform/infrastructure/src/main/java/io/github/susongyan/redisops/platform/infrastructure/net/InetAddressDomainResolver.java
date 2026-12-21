@@ -32,7 +32,8 @@ public class InetAddressDomainResolver implements DomainResolver {
     @Override
     public List<String> resolve(String host) {
         Future<List<String>> job = executor.submit(
-                () -> Arrays.stream(InetAddress.getAllByName(host)).map(InetAddress::getHostAddress).distinct().toList());
+                () -> Arrays.stream(InetAddress.getAllByName(host)).map(InetAddress::getHostAddress).distinct()
+                        .toList());
         try {
             return job.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
         } catch (InterruptedException e) {
