@@ -36,7 +36,7 @@ public class SyncController {
                         body.syncMode, body.sourceDb, body.targetDb, body.includePatterns, body.excludePatterns,
                         body.rateLimitOps, body.bandwidthLimitBytesPerSecond, body.spoolLimitBytes,
                         body.fullApplyConcurrency, body.fullApplyPipelineSize,
-                        body.incrementalApplyPipelineSize,
+                        body.incrementalApplyPipelineSize, body.bufferMode,
                         body.commandPolicy == null ? null : body.commandPolicy.allowDestructiveCommands,
                         body.commandPolicy == null ? null : body.commandPolicy.allowSafeSplit,
                         body.commandPolicy == null ? null : body.commandPolicy.additionalBlockedCommands,
@@ -182,7 +182,8 @@ public class SyncController {
             HttpServletRequest request) {
         return action(request, key, "SYNC_LIMITS", body, () -> service.updateLimits(id, version, body.rateLimitOps,
                 body.bandwidthLimitBytesPerSecond, body.spoolLimitBytes, body.fullApplyConcurrency,
-                body.fullApplyPipelineSize, body.incrementalApplyPipelineSize, operator(request), key));
+                body.fullApplyPipelineSize, body.incrementalApplyPipelineSize, body.bufferMode,
+                operator(request), key));
     }
 
     @GetMapping("/api/v1/sync-tasks/{id}/runtime")
@@ -241,6 +242,7 @@ public class SyncController {
             @Min(1) @Max(64) Integer fullApplyConcurrency,
             @Min(1) @Max(10000) Integer fullApplyPipelineSize,
             @Min(1) @Max(10000) Integer incrementalApplyPipelineSize,
+            @Pattern(regexp = "SPOOL|MEMORY") String bufferMode,
             @Valid SyncCommandPolicyRequest commandPolicy, Boolean confirmFullKeyspace) {
         @AssertTrue(message = "full keyspace requires explicit confirmation")
         public boolean isFullKeyspaceConfirmed() {
@@ -280,7 +282,9 @@ public class SyncController {
             @Positive long spoolLimitBytes,
             @Min(1) @Max(64) Integer fullApplyConcurrency,
             @Min(1) @Max(10000) Integer fullApplyPipelineSize,
-            @Min(1) @Max(10000) Integer incrementalApplyPipelineSize) {
+            @Min(1) @Max(10000) Integer incrementalApplyPipelineSize,
+            // null keeps the buffer as it is; a change is allowed before the precheck only (ADR-055).
+            @Pattern(regexp = "SPOOL|MEMORY") String bufferMode) {
     }
     public record TaskDetail(SyncTask task, List<SyncTaskEvent> events, long eventTotal, SyncRuntime runtime,
             List<SyncChannelCheckpoint> channels, SyncPrecheckReport precheck,

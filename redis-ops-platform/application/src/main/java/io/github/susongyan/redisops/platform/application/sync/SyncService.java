@@ -93,6 +93,26 @@ public class SyncService {
             Long rateLimitOps, Long bandwidthLimit, Long spoolLimit, Integer fullApplyConcurrency,
             Integer fullApplyPipelineSize, Integer incrementalApplyPipelineSize, Boolean allowDestructiveCommands,
             Boolean allowSafeSplit, Set<String> additionalBlockedCommands, String policyVersion, String operator) {
+        return create(relationId, sourceId, targetId, purpose, mode, sourceDb, targetDb, includes, excludes,
+                rateLimitOps, bandwidthLimit, spoolLimit, fullApplyConcurrency, fullApplyPipelineSize,
+                incrementalApplyPipelineSize, null, allowDestructiveCommands, allowSafeSplit,
+                additionalBlockedCommands, policyVersion, operator);
+    }
+
+    /**
+     * {@code bufferMode} is the task's incremental buffer (ADR-055 in redis-ops-sync): null or SPOOL
+     * puts every command on disk, MEMORY lets them pass through memory alone once the applier has
+     * caught up. It is fixed here: the worker reads it from the row at every start, a MEMORY task's
+     * precheck reads the source's replication backlog against it, and it cannot be changed once the
+     * task is started ({@link #updateLimits}).
+     */
+    @Transactional
+    public SyncTask create(Long relationId, Long sourceId, Long targetId, SyncPurpose purpose, SyncMode mode,
+            Integer sourceDb, Integer targetDb, List<String> includes, List<String> excludes,
+            Long rateLimitOps, Long bandwidthLimit, Long spoolLimit, Integer fullApplyConcurrency,
+            Integer fullApplyPipelineSize, Integer incrementalApplyPipelineSize, String bufferMode,
+            Boolean allowDestructiveCommands, Boolean allowSafeSplit, Set<String> additionalBlockedCommands,
+            String policyVersion, String operator) {
         long source, target;
         SyncPurpose actualPurpose;
         if (relationId != null) {
@@ -130,6 +150,7 @@ public class SyncService {
                 1, 10_000, "fullApplyPipelineSize");
         int incrementalPipelineSize = boundedOrDefault(incrementalApplyPipelineSize,
                 SyncTask.DEFAULT_INCREMENTAL_APPLY_PIPELINE_SIZE, 1, 10_000, "incrementalApplyPipelineSize");
+        String buffer = normalizeBufferMode(bufferMode);
         var commandPolicy = new SyncCommandPolicy(Boolean.TRUE.equals(allowDestructiveCommands),
                 allowSafeSplit == null || allowSafeSplit, additionalBlockedCommands,
                 policyVersion == null || policyVersion.isBlank()
@@ -137,7 +158,7 @@ public class SyncService {
                         : policyVersion);
         var task = newTask(relationId, source, target, actualPurpose, actualSourceDb, actualTargetDb,
                 toJson(actualIncludes), toJson(actualExcludes), toJson(commandPolicy), ops, bandwidth, spool,
-                concurrency, pipelineSize, incrementalPipelineSize);
+                concurrency, pipelineSize, incrementalPipelineSize, buffer);
         var saved = sync.saveTask(task, operator, "native Java sync task created");
         audits.append(operator, "SYNC_TASK_CREATE", "SYNC_TASK", saved.id().toString(), "SUCCESS",
                 AuditDetails.change("创建同步任务：" + saved.taskNo(), Map.of(), AuditDetails.sync(saved), null));
@@ -436,10 +457,17 @@ public class SyncService {
         return get(id);
     }
 
+    /**
+     * {@code bufferMode} null leaves the buffer as it is (ADR-055). A change is allowed only before
+     * the precheck: the precheck of a MEMORY task reads the source's replication backlog against the
+     * memory budget, so a report made for the other mode says nothing of the new one, and a READY
+     * task cannot be prechecked again. Once a task has started, its epoch is set and the mode is fixed:
+     * the worker reads it when it builds the runner, at a resume as at a start.
+     */
     @Transactional
     public SyncTask updateLimits(long id, long version, long rateLimit, long bandwidth, long spoolLimit,
             Integer fullApplyConcurrency, Integer fullApplyPipelineSize, Integer incrementalApplyPipelineSize,
-            String operator, String requestKey) {
+            String bufferMode, String operator, String requestKey) {
         var old = get(id);
         long ops = positiveOrDefault(rateLimit, 0, "rateLimitOps");
         long bytes = positiveOrDefault(bandwidth, 0, "bandwidthLimitBytesPerSecond");
@@ -455,12 +483,24 @@ public class SyncService {
         if ((concurrency != old.fullApplyConcurrency() || pipelineSize != old.fullApplyPipelineSize())
                 && running(old.status()))
             throw invalid("full apply tuning cannot be changed after synchronization has started");
+        String buffer = old.bufferMode();
+        String requestedBuffer = bufferMode == null || bufferMode.isBlank() ? null : normalizeBufferMode(bufferMode);
+        if (requestedBuffer != null && !requestedBuffer.equals(buffer)) {
+            if (old.fullSyncEpoch() != null)
+                throw invalid("buffer mode cannot be changed after synchronization has started; create a new task");
+            if (old.status() == SyncTaskStatus.CHECKING)
+                throw invalid("buffer mode cannot be changed while the precheck runs");
+            if (old.status() == SyncTaskStatus.READY)
+                throw invalid("buffer mode cannot be changed after the precheck, which was made for "
+                        + buffer + "; start the task as it is or cancel it");
+            buffer = requestedBuffer;
+        }
         var changed = new SyncTask(old.id(), old.taskNo(), old.relationId(), old.sourceClusterId(),
                 old.targetClusterId(),
                 old.purpose(), old.syncMode(), old.status(), old.toolType(), old.sourceDb(), old.targetDb(),
                 old.includePatternsJson(), old.excludePatternsJson(), old.commandPolicyJson(), old.resetMode(),
                 ops, bytes, spool,
-                concurrency, pipelineSize, incrementalPipelineSize,
+                concurrency, pipelineSize, incrementalPipelineSize, buffer,
                 SyncAction.RATE_LIMIT.name(),
                 old.writeFenced(), old.writeFenceNote(), old.blockedReason(), old.assignedWorker(),
                 old.fullSyncEpoch(), old.lastRpoSeconds(),
@@ -491,7 +531,7 @@ public class SyncService {
                     changed.excludePatternsJson(), changed.commandPolicyJson(), changed.resetMode(),
                     changed.rateLimitOps(), changed.bandwidthLimitBytesPerSecond(), changed.spoolLimitBytes(),
                     changed.fullApplyConcurrency(), changed.fullApplyPipelineSize(),
-                    changed.incrementalApplyPipelineSize(),
+                    changed.incrementalApplyPipelineSize(), changed.bufferMode(),
                     changed.desiredAction(), changed.writeFenced(), changed.writeFenceNote(),
                     changed.blockedReason(), changed.assignedWorker(), changed.fullSyncEpoch(), rpo,
                     changed.lastError(), changed.version(), changed.createdAt(), changed.updatedAt(),
@@ -582,7 +622,7 @@ public class SyncService {
                 oldTask.excludePatternsJson(), oldTask.commandPolicyJson(), oldTask.rateLimitOps(),
                 oldTask.bandwidthLimitBytesPerSecond(),
                 oldTask.spoolLimitBytes(), oldTask.fullApplyConcurrency(), oldTask.fullApplyPipelineSize(),
-                oldTask.incrementalApplyPipelineSize()), operator,
+                oldTask.incrementalApplyPipelineSize(), oldTask.bufferMode()), operator,
                 "reverse full-sync task created; requires precheck and target flush confirmation");
         var done = new Switchover(sw.id(), sw.relationId(), sw.oldPrimaryClusterId(), sw.oldStandbyClusterId(),
                 sw.stoppedTaskId(), reverse.id(), SwitchoverStatus.CONFIRMED, sw.operator(),
@@ -656,7 +696,8 @@ public class SyncService {
 
     private SyncTask newTask(Long relationId, long source, long target, SyncPurpose purpose, int sourceDb, int targetDb,
             String includes, String excludes, String commandPolicy, long ops, long bandwidth, long spool,
-            int fullApplyConcurrency, int fullApplyPipelineSize, int incrementalApplyPipelineSize) {
+            int fullApplyConcurrency, int fullApplyPipelineSize, int incrementalApplyPipelineSize,
+            String bufferMode) {
         var now = Instant.now();
         return new SyncTask(null,
                 "SYNC-" + UUID.randomUUID().toString().replace("-", "").substring(0, 20).toUpperCase(),
@@ -664,7 +705,7 @@ public class SyncService {
                 "NATIVE_JAVA",
                 sourceDb, targetDb, includes, excludes, commandPolicy, SyncTask.RESET_MODE_PRESERVE, ops, bandwidth,
                 spool, fullApplyConcurrency,
-                fullApplyPipelineSize, incrementalApplyPipelineSize, null, false, null, null, null,
+                fullApplyPipelineSize, incrementalApplyPipelineSize, bufferMode, null, false, null, null, null,
                 null, null, null, 0, now, now, null);
     }
 
@@ -675,8 +716,8 @@ public class SyncService {
                 old.includePatternsJson(), old.excludePatternsJson(), old.commandPolicyJson(), old.resetMode(),
                 old.rateLimitOps(),
                 old.bandwidthLimitBytesPerSecond(), old.spoolLimitBytes(), old.fullApplyConcurrency(),
-                old.fullApplyPipelineSize(), old.incrementalApplyPipelineSize(), desired, fenced, fenceNote, blocked,
-                old.assignedWorker(),
+                old.fullApplyPipelineSize(), old.incrementalApplyPipelineSize(), old.bufferMode(), desired, fenced,
+                fenceNote, blocked, old.assignedWorker(),
                 epoch == null ? old.fullSyncEpoch() : epoch, old.lastRpoSeconds(), error, old.version(),
                 old.createdAt(),
                 Instant.now(), status.terminal() ? Instant.now() : null);
@@ -736,6 +777,14 @@ public class SyncService {
                 || x.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 1024))
             throw invalid("key patterns must be nonblank and at most 1024 UTF-8 bytes");
         return List.copyOf(result);
+    }
+    /** SPOOL, MEMORY, or SPOOL when nothing is named (ADR-055); anything else is refused. */
+    private static String normalizeBufferMode(String value) {
+        try {
+            return SyncTask.normalizeBufferMode(value);
+        } catch (IllegalArgumentException unknown) {
+            throw invalid("bufferMode must be SPOOL or MEMORY");
+        }
     }
     private static long positiveOrDefault(Long value, long fallback, String field) {
         if (value == null)

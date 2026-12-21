@@ -77,6 +77,6 @@ public final class AuditDetails {
                 "目标重置模式", t.resetMode(),
                 "操作速率上限", t.rateLimitOps(), "带宽上限", t.bandwidthLimitBytesPerSecond(), "Spool 上限", t.spoolLimitBytes(),
                 "全量写入并发", t.fullApplyConcurrency(), "Pipeline 大小", t.fullApplyPipelineSize(),
-                "增量 Pipeline 大小", t.incrementalApplyPipelineSize());
+                "增量 Pipeline 大小", t.incrementalApplyPipelineSize(), "增量缓冲", t.bufferMode());
     }
 }

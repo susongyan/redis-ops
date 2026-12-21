@@ -166,7 +166,7 @@ class SyncServiceTest {
         when(fixture.sync.updateTask(any(), eq(2L), eq("operator"), anyString())).thenReturn(true);
 
         fixture.service.updateLimits(8, 2, 60_000, 200 * 1024 * 1024L,
-                60L * 1024 * 1024 * 1024, 8, 250, 400, "operator", "request-1");
+                60L * 1024 * 1024 * 1024, 8, 250, 400, null, "operator", "request-1");
 
         ArgumentCaptor<SyncTask> changed = ArgumentCaptor.forClass(SyncTask.class);
         verify(fixture.sync).updateTask(changed.capture(), eq(2L), eq("operator"), anyString());
@@ -492,7 +492,7 @@ class SyncServiceTest {
 
         BusinessException error = assertThrows(BusinessException.class,
                 () -> fixture.service.updateLimits(8, 2, 50_000, 100 * 1024 * 1024L,
-                        50L * 1024 * 1024 * 1024, 8, 100, null, "operator", "request-1"));
+                        50L * 1024 * 1024 * 1024, 8, 100, null, null, "operator", "request-1"));
 
         assertEquals("INVALID_ARGUMENT", error.code());
         verify(fixture.sync, never()).updateTask(any(), anyLong(), anyString(), anyString());
@@ -535,7 +535,7 @@ class SyncServiceTest {
         when(fixture.sync.updateTask(any(), eq(2L), eq("operator"), anyString())).thenReturn(true);
 
         fixture.service.updateLimits(8, 2, 50_000, 100 * 1024 * 1024L, 50L * 1024 * 1024 * 1024,
-                null, null, 400, "operator", "request-1");
+                null, null, 400, null, "operator", "request-1");
 
         // Unlike the full-apply tuning, the incremental size is read from the row on every batch,
         // so a running task takes the new value and the worker is told to reload the row.
@@ -546,6 +546,107 @@ class SyncServiceTest {
         assertEquals(100, changed.getValue().fullApplyPipelineSize());
         verify(fixture.jobs).enqueue(eq("SYNC_RATE_LIMIT"), eq(8L), contains("\"incrementalApplyPipelineSize\":400"),
                 eq("sync:8:RATE_LIMIT:request-1"));
+    }
+
+    /** ADR-055: the buffer is the task's own, SPOOL unless MEMORY is named, and nothing else passes. */
+    @Test
+    void bufferModeDefaultsToSpoolAndTakesMemoryOnCreate() {
+        for (String requested : new String[]{null, "SPOOL", " memory "}) {
+            Fixture fixture = new Fixture();
+            when(fixture.clusters.findById(11)).thenReturn(Optional.of(cluster(11, ClusterMode.STANDALONE)));
+            when(fixture.clusters.findById(22)).thenReturn(Optional.of(cluster(22, ClusterMode.STANDALONE)));
+            when(fixture.sync.saveTask(any(), anyString(), anyString()))
+                    .thenReturn(fixture.task(SyncTaskStatus.CREATED));
+            fixture.service.create(null, 11L, 22L, SyncPurpose.ADHOC, SyncMode.FULL_AND_INCREMENTAL, 0, 0,
+                    List.of("biz:*"), List.of(), null, null, null, null, null, null, requested, false, true,
+                    java.util.Set.of(), "v3", "operator");
+            ArgumentCaptor<SyncTask> saved = ArgumentCaptor.forClass(SyncTask.class);
+            verify(fixture.sync).saveTask(saved.capture(), eq("operator"), anyString());
+            assertEquals(requested == null ? "SPOOL" : requested.trim().toUpperCase(java.util.Locale.ROOT),
+                    saved.getValue().bufferMode());
+        }
+        Fixture fixture = new Fixture();
+        when(fixture.clusters.findById(11)).thenReturn(Optional.of(cluster(11, ClusterMode.STANDALONE)));
+        when(fixture.clusters.findById(22)).thenReturn(Optional.of(cluster(22, ClusterMode.STANDALONE)));
+        BusinessException error = assertThrows(BusinessException.class,
+                () -> fixture.service.create(null, 11L, 22L, SyncPurpose.ADHOC, SyncMode.FULL_AND_INCREMENTAL, 0, 0,
+                        List.of("biz:*"), List.of(), null, null, null, null, null, null, "DISK", false, true,
+                        java.util.Set.of(), "v3", "operator"));
+        assertEquals("INVALID_ARGUMENT", error.code());
+        verify(fixture.sync, never()).saveTask(any(), anyString(), anyString());
+    }
+
+    /**
+     * ADR-055: the buffer may change before the precheck only - a MEMORY task's precheck reads the
+     * source's replication backlog against the memory budget, and a READY task cannot be prechecked
+     * again - and is fixed once the task has started, whatever else changes around it.
+     */
+    @Test
+    void bufferModeChangesOnlyBeforeThePrecheck() {
+        Fixture fixture = new Fixture();
+        when(fixture.sync.findTask(8)).thenReturn(Optional.of(unstarted(SyncTaskStatus.CREATED, "SPOOL")));
+        when(fixture.sync.updateTask(any(), eq(2L), eq("operator"), anyString())).thenReturn(true);
+        fixture.service.updateLimits(8, 2, 50_000, 100 * 1024 * 1024L, 50L * 1024 * 1024 * 1024,
+                null, null, null, "MEMORY", "operator", "request-1");
+        ArgumentCaptor<SyncTask> changed = ArgumentCaptor.forClass(SyncTask.class);
+        verify(fixture.sync).updateTask(changed.capture(), eq(2L), eq("operator"), anyString());
+        assertEquals("MEMORY", changed.getValue().bufferMode());
+        verify(fixture.jobs, never()).enqueue(anyString(), anyLong(), anyString(), anyString());
+
+        // Back again, still before the precheck; the same value is no change at all.
+        when(fixture.sync.findTask(8)).thenReturn(Optional.of(unstarted(SyncTaskStatus.CREATED, "MEMORY")));
+        fixture.service.updateLimits(8, 2, 50_000, 100 * 1024 * 1024L, 50L * 1024 * 1024 * 1024,
+                null, null, null, "SPOOL", "operator", "request-2");
+        verify(fixture.sync, times(2)).updateTask(changed.capture(), eq(2L), eq("operator"), anyString());
+        assertEquals("SPOOL", changed.getValue().bufferMode());
+
+        // After the precheck, in either state it leaves, and after a start: refused, nothing written.
+        for (SyncTask old : new SyncTask[]{
+                unstarted(SyncTaskStatus.CHECKING, "SPOOL"), unstarted(SyncTaskStatus.READY, "SPOOL"),
+                fixture.task(SyncTaskStatus.CREATED), fixture.task(SyncTaskStatus.PAUSED),
+                fixture.task(SyncTaskStatus.INCR_SYNCING)}) {
+            when(fixture.sync.findTask(8)).thenReturn(Optional.of(old));
+            BusinessException error = assertThrows(BusinessException.class,
+                    () -> fixture.service.updateLimits(8, 2, 50_000, 100 * 1024 * 1024L,
+                            50L * 1024 * 1024 * 1024, null, null, null, "MEMORY", "operator", "request-3"));
+            assertEquals("INVALID_ARGUMENT", error.code());
+        }
+        BusinessException unknown = assertThrows(BusinessException.class,
+                () -> fixture.service.updateLimits(8, 2, 50_000, 100 * 1024 * 1024L,
+                        50L * 1024 * 1024 * 1024, null, null, null, "DISK", "operator", "request-4"));
+        assertEquals("INVALID_ARGUMENT", unknown.code());
+        verify(fixture.sync, times(2)).updateTask(any(), anyLong(), anyString(), anyString());
+    }
+
+    /** ADR-055: a limit change or a state change of a running MEMORY task leaves the mode alone. */
+    @Test
+    void aRunningTaskKeepsItsBufferModeAcrossLimitAndStateChanges() {
+        Fixture fixture = new Fixture();
+        when(fixture.sync.findTask(8)).thenReturn(Optional.of(fixture.task(SyncTaskStatus.CAUGHT_UP, "MEMORY")));
+        when(fixture.sync.updateTask(any(), eq(2L), eq("operator"), anyString())).thenReturn(true);
+        when(fixture.sync.updateTask(any(), eq(2L), eq("worker"), anyString())).thenReturn(true);
+        fixture.service.updateLimits(8, 2, 60_000, 100 * 1024 * 1024L, 50L * 1024 * 1024 * 1024,
+                null, null, null, null, "operator", "request-1");
+        ArgumentCaptor<SyncTask> changed = ArgumentCaptor.forClass(SyncTask.class);
+        verify(fixture.sync).updateTask(changed.capture(), eq(2L), eq("operator"), anyString());
+        assertEquals("MEMORY", changed.getValue().bufferMode());
+        assertEquals(60_000, changed.getValue().rateLimitOps());
+
+        fixture.service.engineTransition(8, 2, SyncTaskStatus.INCR_SYNCING, 7L, null, null, "rpo 7", "worker");
+        verify(fixture.sync).updateTask(changed.capture(), eq(2L), eq("worker"), anyString());
+        assertEquals("MEMORY", changed.getValue().bufferMode());
+        assertEquals(7L, changed.getValue().lastRpoSeconds());
+    }
+
+    /** A task that never started: no epoch, whatever its status - the fixture's own always has one. */
+    private static SyncTask unstarted(SyncTaskStatus status, String bufferMode) {
+        Instant now = Instant.now();
+        return new SyncTask(8L, "SYNC-X", 3L, 11, 22, SyncPurpose.DISASTER_RECOVERY,
+                SyncMode.FULL_AND_INCREMENTAL, status, "NATIVE_JAVA", 0, 0, "[\"*\"]", "[]",
+                "{\"allowDestructiveCommands\":false,\"allowSafeSplit\":true,\"additionalBlockedCommands\":[],"
+                        + "\"policyVersion\":\"v3\"}",
+                "PRESERVE", 50_000, 100 * 1024 * 1024L, 50L * 1024 * 1024 * 1024, 4, 100, 100, bufferMode, null,
+                true, "initial fence", null, null, null, null, null, 2, now, now, null);
     }
 
     @Test
@@ -658,6 +759,17 @@ class SyncServiceTest {
 
         private SyncTask caughtUpTask(Instant now) {
             return task(SyncTaskStatus.CAUGHT_UP);
+        }
+
+        /** The started task as the fixture sees it, with the buffer {@code bufferMode} (ADR-055). */
+        private SyncTask task(SyncTaskStatus status, String bufferMode) {
+            Instant now = Instant.now();
+            return new SyncTask(8L, "SYNC-X", 3L, 11, 22, SyncPurpose.DISASTER_RECOVERY,
+                    SyncMode.FULL_AND_INCREMENTAL, status, "NATIVE_JAVA", 0, 0, "[\"*\"]", "[]",
+                    "{\"allowDestructiveCommands\":false,\"allowSafeSplit\":true,\"additionalBlockedCommands\":[],"
+                            + "\"policyVersion\":\"v3\"}",
+                    "PRESERVE", 50_000, 100 * 1024 * 1024L, 50L * 1024 * 1024 * 1024, 4, 100, 100, bufferMode,
+                    null, true, "initial fence", null, null, "epoch", 2L, null, 2, now, now, null);
         }
 
         private SyncTask task(SyncTaskStatus status) {

@@ -18,7 +18,7 @@ public interface SyncMapper {
             "CAST(command_policy_json AS CHAR) command_policy_json,reset_mode,rate_limit_ops,bandwidth_limit_bytes_per_second,"
             +
             "spool_limit_bytes,full_apply_concurrency,full_apply_pipeline_size,incremental_apply_pipeline_size,"
-            + "desired_action,write_fenced,"
+            + "buffer_mode,desired_action,write_fenced,"
             + "write_fence_note,blocked_reason,assigned_worker,full_sync_epoch," +
             "last_rpo_seconds,last_error,version,created_at,updated_at,finished_at";
     String SWITCH_COLUMNS = "id,relation_id,old_primary_cluster_id,old_standby_cluster_id,stopped_task_id,reverse_task_id,status,operator_id AS operator,source_write_fenced,source_fence_note,last_error,version,created_at,updated_at,confirmed_at,CAST(operator_snapshot AS CHAR) operatorSnapshot";
@@ -26,7 +26,7 @@ public interface SyncMapper {
             INSERT INTO sync_task(task_no,relation_id,source_cluster_id,target_cluster_id,purpose,sync_mode,status,
               tool_type,source_db,target_db,include_patterns_json,exclude_patterns_json,command_policy_json,rate_limit_ops,
               bandwidth_limit_bytes_per_second,spool_limit_bytes,desired_action,write_fenced,write_fence_note,
-              full_apply_concurrency,full_apply_pipeline_size,incremental_apply_pipeline_size,blocked_reason,
+              full_apply_concurrency,full_apply_pipeline_size,incremental_apply_pipeline_size,buffer_mode,blocked_reason,
               full_sync_epoch,last_rpo_seconds,
               last_error,finished_at)
             VALUES(#{taskNo},#{relationId},#{sourceClusterId},#{targetClusterId},#{purpose},#{syncMode},#{status},
@@ -34,7 +34,7 @@ public interface SyncMapper {
               CAST(#{commandPolicyJson} AS JSON),
               #{rateLimitOps},#{bandwidthLimitBytesPerSecond},#{spoolLimitBytes},#{desiredAction},#{writeFenced},
               #{writeFenceNote},#{fullApplyConcurrency},#{fullApplyPipelineSize},#{incrementalApplyPipelineSize},
-              #{blockedReason},#{fullSyncEpoch},
+              #{bufferMode},#{blockedReason},#{fullSyncEpoch},
               #{lastRpoSeconds},#{lastError},#{finishedAt})
             """)
     @Options(useGeneratedKeys = true, keyProperty = "id")
@@ -53,6 +53,7 @@ public interface SyncMapper {
               spool_limit_bytes=#{row.spoolLimitBytes},full_apply_concurrency=#{row.fullApplyConcurrency},
               full_apply_pipeline_size=#{row.fullApplyPipelineSize},
               incremental_apply_pipeline_size=#{row.incrementalApplyPipelineSize},reset_mode=#{row.resetMode},
+              buffer_mode=#{row.bufferMode},
               last_rpo_seconds=#{row.lastRpoSeconds},
               last_error=#{row.lastError},
               finished_at=#{row.finishedAt},version=version+1
@@ -197,7 +198,7 @@ public interface SyncMapper {
               CAST(t.exclude_patterns_json AS CHAR) exclude_patterns_json,
               CAST(t.command_policy_json AS CHAR) command_policy_json,t.reset_mode,t.rate_limit_ops,
               t.bandwidth_limit_bytes_per_second,t.spool_limit_bytes,t.full_apply_concurrency,
-              t.full_apply_pipeline_size,t.incremental_apply_pipeline_size,t.desired_action,t.write_fenced,
+              t.full_apply_pipeline_size,t.incremental_apply_pipeline_size,t.buffer_mode,t.desired_action,t.write_fenced,
               t.write_fence_note,t.blocked_reason,
               t.full_sync_epoch,t.last_rpo_seconds,t.last_error,t.version,
               t.created_at,t.updated_at,t.finished_at
@@ -339,8 +340,8 @@ public interface SyncMapper {
         public int sourceDb, targetDb, fullApplyConcurrency, fullApplyPipelineSize, incrementalApplyPipelineSize;
         public boolean writeFenced;
         public String taskNo, purpose, syncMode, status, toolType, includePatternsJson,
-                excludePatternsJson, commandPolicyJson, resetMode, desiredAction, writeFenceNote, blockedReason,
-                assignedWorker, fullSyncEpoch, lastError;
+                excludePatternsJson, commandPolicyJson, resetMode, bufferMode, desiredAction, writeFenceNote,
+                blockedReason, assignedWorker, fullSyncEpoch, lastError;
         public java.time.Instant finishedAt;
         static TaskRow from(SyncTask x) {
             var r = new TaskRow();
@@ -365,6 +366,7 @@ public interface SyncMapper {
             r.fullApplyConcurrency = x.fullApplyConcurrency();
             r.fullApplyPipelineSize = x.fullApplyPipelineSize();
             r.incrementalApplyPipelineSize = x.incrementalApplyPipelineSize();
+            r.bufferMode = x.bufferMode();
             r.desiredAction = x.desiredAction();
             r.writeFenced = x.writeFenced();
             r.writeFenceNote = x.writeFenceNote();
