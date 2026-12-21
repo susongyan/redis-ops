@@ -86,12 +86,42 @@ class SyncPrecheckDowngradeRiskTest {
     void risksAreSortedByCallsAndThenByName() {
         var risks = SyncPrecheckExecutor.downgradeRisks(Map.of("SET", 9L, "SETEX", 5L, "LPOP", 9L, "EXPIRE", 99L),
                 "7.0.10", "5.0.7");
-        assertEquals(List.of("LPOP|9", "SET|9", "SETEX|5"), risks.stream()
+        assertEquals(List.of("EXPIRE|99", "LPOP|9", "SET|9", "SETEX|5"), risks.stream()
                 .map(risk -> risk.get("command") + "|" + risk.get("calls")).toList());
         assertEquals(List.of("calls", "category", "command", "reason"),
                 risks.get(0).keySet().stream().sorted().toList());
         assertEquals("DOWNGRADE_TARGET_REFUSES", risks.get(0).get("category"));
-        assertEquals("带个数的 LPOP k n（6.2 起）", risks.get(0).get("reason"));
+        assertEquals("带 NX / XX / GT / LT 的传播成 PEXPIREAT k <毫秒> <条件>（条件 7.0 起）",
+                risks.get(0).get("reason"));
+        assertEquals("带个数的 LPOP k n（6.2 起）", risks.get(1).get("reason"));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void aConditionalExpireIsARiskOnlyWhenTheSourceIs70OrLater() throws Exception {
+        // 7.0 keeps the NX / XX / GT / LT of an EXPIRE when it propagates it as PEXPIREAT; a 6.2
+        // target takes PEXPIREAT with exactly three arguments, so it is refused (ADR-042 §2, the
+        // row restored on 2026-12-08). A 6.2 source has no such option to leave in its stream.
+        String reason = "带 NX / XX / GT / LT 的传播成 PEXPIREAT k <毫秒> <条件>（条件 7.0 起）";
+        history.put("EXPIRE", 99L);
+        List<Map<String, Object>> checks = new ArrayList<>();
+        var executor = fixture("7.0.10", "6.2.24");
+        executor.downgradeRisk(checks, downgrade("7.0.10", "6.2.24"), executor.sourceCommands(task()));
+        assertEquals("WARNING", checks.get(0).get("status"));
+        assertEquals("源端历史统计里的 1 种写入，目标端 6.2.24 不认识 7.0.10 传播出来的形式（见下）；"
+                + "同步期间再来一条，任务就 BLOCKED，不能跳过，只能停写后重新全量。"
+                + "降级迁移建议在源端停写（只读窗口）之后做，全量追平后直接切换；历史调用不代表同步期间一定发生",
+                checks.get(0).get("message"));
+        var risks = (List<Map<String, Object>>) checks.get(0).get("risks");
+        assertEquals(List.of("EXPIRE|99|" + reason), risks.stream()
+                .map(risk -> risk.get("command") + "|" + risk.get("calls") + "|" + risk.get("reason")).toList());
+        checks = new ArrayList<>();
+        executor = fixture("6.2.24", "5.0.7");
+        executor.downgradeRisk(checks, downgrade("6.2.24", "5.0.7"), executor.sourceCommands(task()));
+        assertEquals(Map.of("name", "DOWNGRADE_RISK", "status", "PASSED", "message",
+                "源端历史统计里没有目标端 5.0.7 不认识的写入（按命令名看，分不出参数）；"
+                        + "增量阶段出现 SET … EX/PX 这类写入仍会阻塞；历史调用不代表同步期间一定发生"),
+                checks.get(0));
     }
 
     @Test

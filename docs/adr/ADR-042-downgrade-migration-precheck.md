@@ -72,6 +72,7 @@ zset、set 都能落到 5.0。卡住的只剩预检查这一道门。
 | 7.0 | `LMPOP`、`BLMPOP` | 6.2 | 传播成 `LPOP k n`，参数个数错误 |
 | 6.2 | `LMOVE`、`BLMOVE`、`COPY` | 6.2 | `LMOVE`（`BLMOVE` 传播成它）与 `COPY` 原样，unknown command |
 | 6.2 | `XADD`、`XTRIM` | 6.2 | `MINID` / `LIMIT` 原样；`XADD` 还会带 `NOMKSTREAM` |
+| 7.0 | `EXPIRE`、`PEXPIRE`、`EXPIREAT`、`PEXPIREAT` | 7.0 | `PEXPIREAT k <毫秒> NX / XX / GT / LT`（条件 7.0 起），参数个数错误 |
 | — | `RESTORE` | 目标端 RDB 版本低于源端 | 负载尾部版本或类型 |
 
 - 一行只在"源端不低于左列、目标端低于右列"时适用：源端取各 master 里最高的版本、目标端取最低
@@ -82,9 +83,14 @@ zset、set 都能落到 5.0。卡住的只剩预检查这一道门。
   `INCRBYFLOAT` 从 6.0 起传播成 `SET k <新值> KEEPTTL`（5.0 传播成不带过期的 `SET k <新值>`）；`LMPOP`、
   `BLMPOP` 传播成 `LPOP k n`，拒绝它的是低于 6.2 的目标端，6.2 及以上认；`MINID`、`NOMKSTREAM`
   在 6.2.24 的 `t_stream.c` 里已有，5.0.7 没有。
-- **`EXPIRE … NX / XX / GT / LT`（7.0 起）不在表里**：7.0.10、7.2.17、8.2.12 的 `expire.c` 在条件
-  判断通过之后把它改写成不带条件的 `PEXPIREAT key <毫秒>` 再传播，旧目标端认。初稿里有这一行，
-  实施时核对源码去掉了（见文末落地记录）。
+- **`EXPIRE … NX / XX / GT / LT`（7.0 起）在表里（2026-12-08 更正）**：7.0.10、7.2.17、7.4.12、8.2.12
+  的 `expire.c` 在条件判断通过之后只把命令名换成 `PEXPIREAT`、把时间参数换成绝对毫秒，条件参数
+  原样留在后面，传播出去的是 `PEXPIREAT key <毫秒> NX`；5.0.7、6.0.20、6.2.24 的 `PEXPIREAT`
+  参数个数固定是 3，回 `ERR wrong number of arguments for 'pexpireat' command`。条件不成立时
+  （键不存在、`NX` 而键已有过期时间等）命令不传播；时间已过的传播成 `DEL` / `UNLINK`；两种都
+  不涉及版本。实施第 2 步时误读了源码（以为条件也一起去掉了），把初稿里的这一行和第 4 节的
+  `PEXPIREAT` 一组删掉了；当天用 7.0.10 的一次性实例实测（`EXPIRE px 100 NX` 成功后流里是
+  `PEXPIREAT px <毫秒> NX`，5.0.7 回上面那个错误）后加回（见文末落地记录）。
 - 同一命令命中多行时（目标端低于 6.0 时 `SET` 同时命中 `PXAT` 与 `KEEPTTL`）只记一条，`reason`
   把几种形式都写上。
 - worker 读 `INFO commandstats` 时按命令名合并计数（`TargetCommandSession.commandStats`），分不出
@@ -123,10 +129,10 @@ stream 不是跳过而是全量失败：源端 7.0.10 写出的 stream 目标端
   与日志在现有内容后带一句该命令参数的版本，如 `command=SET` 之后是 `参数版本：KEEPTTL 6.0 起；
   PXAT / EXAT 6.2 起（7.0 起的源端把 SETEX、SET … EX/PX 改写成 PXAT 再传播）`，读到的人不必去查
   应用写的是 `SETEX` 还是 `SET … EX`。只有 `SET`、`ZADD`、`LPOP` / `RPOP`、`LMOVE` / `COPY`、
-  `XADD` / `XTRIM`、`RESTORE` 六组有这句，是一张静态小表（第 2 节那张表，按目标端看到的名字，
-  即源端传播出来的名字，不是应用写的名字）；其它错误类（`OOM`、`LOADING` 等）不带，免得误导。
-  初稿里还有 `PEXPIREAT`，实施时去掉了：`EXPIRE … NX` 传播成不带条件的 `PEXPIREAT`，认证范围内
-  的目标端都认（见文末落地记录）。
+  `XADD` / `XTRIM`、`PEXPIREAT`、`RESTORE` 七组有这句，是一张静态小表（第 2 节那张表，按目标端
+  看到的名字，即源端传播出来的名字，不是应用写的名字）；其它错误类（`OOM`、`LOADING` 等）不带，
+  免得误导。`PEXPIREAT` 一组是 2026-12-08 更正时补回的（第 2 节）：`EXPIRE … NX` 传播成带条件的
+  `PEXPIREAT`，低于 7.0 的目标端不认。
 - worker 不认识的命令（`BLOCKED_UNSUPPORTED_COMMAND`）：事件与日志带参数个数（`SETRANGE at
   offset 49391419 (3 arguments)`），不带参数内容——没有 key 表就分不清哪个是键、哪个是值。个数
   不含命令名；两个 runner 里凡是单条命令被 planner 拒绝的都带（不认识的、被策略屏蔽的、跨槽

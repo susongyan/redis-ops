@@ -6,6 +6,7 @@ import io.github.susongyan.redisops.worker.domain.WorkerSyncRuntime;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncMetricSnapshot;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncTask;
 import io.github.susongyan.redisops.worker.persistence.WorkerSyncExecutionPort;
+import io.lettuce.core.ExpireArgs;
 import io.lettuce.core.LettuceFutures;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisFuture;
@@ -670,6 +671,72 @@ class StandaloneSyncTaskRunnerIntegrationTest {
                 verify(sync).appendTaskEvent(eq(task.id()), anyString(), startsWith("BLOCKED generation="));
                 assertNull(target.sync().get("dg:ttl"), "the refused command must not take effect");
                 assertEquals("with a ttl", source.sync().get("dg:ttl"));
+            } finally {
+                runner.close();
+            }
+        } finally {
+            sourceClient.shutdown();
+            targetClient.shutdown();
+        }
+    }
+
+    /**
+     * ADR-042 §2, the row restored on 2026-12-08: a 7.x master keeps the {@code NX / XX / GT / LT}
+     * of an {@code EXPIRE} when it rewrites it into {@code PEXPIREAT key <ms> <condition>}, and a
+     * target below 7.0 takes {@code PEXPIREAT} with exactly three arguments. The task blocks on it,
+     * the record names the release of the option, and the key keeps no TTL on the target while the
+     * source has one. Disposable instances only (source 6390 on 7.x, target 6391 before 7.0).
+     */
+    @Test
+    void aConditionalExpireA7xSourceKeptBlocksATargetBelow70WithTheRecord() throws Exception {
+        RedisClient sourceClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6390"));
+        RedisClient targetClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6391"));
+        try (var source = sourceClient.connect(); var target = targetClient.connect()) {
+            String sourceVersion = infoField(source.sync().info("server"), "redis_version");
+            String targetVersion = infoField(target.sync().info("server"), "redis_version");
+            assumeTrue(major(sourceVersion) >= 7 && olderThan(targetVersion, 7, 0),
+                    "a 7.x source and a target before 7.0 are needed, not " + sourceVersion + " -> "
+                            + targetVersion);
+            source.sync().flushall();
+            target.sync().flushall();
+            source.sync().set("plain", "copied");
+            WorkerSyncTask task = task(203, "epoch-expire-nx");
+            WorkerRedisConnectionProfilePort profiles = clusterId -> new WorkerRedisConnectionProfile(clusterId,
+                    WorkerClusterMode.STANDALONE, List.of("127.0.0.1:" + (clusterId == 1 ? 6390 : 6391)),
+                    null, null, "NONE", null);
+            SyncRunnerStateReporter reporter = mock(SyncRunnerStateReporter.class);
+            WorkerSyncExecutionPort sync = mock(WorkerSyncExecutionPort.class);
+            var runner = new StandaloneSyncTaskRunner(task, false, profiles, sync, reporter,
+                    new SpoolKeyProvider("v1:" + Base64.getEncoder().encodeToString(new byte[32])),
+                    new RedisDataEndpointResolver(5000), new ObjectMapper(), dataDirectory, 1024 * 1024,
+                    Duration.ofSeconds(5), Duration.ofSeconds(10), 4, 32, 8, 100, 4 * 1024 * 1024L,
+                    64 * 1024 * 1024L, Duration.ofSeconds(2), Duration.ofSeconds(1), splitSettings(),
+                    new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
+            try {
+                runner.prepare();
+                runner.leaseAcquired(runtime(task.id(), 1));
+                runner.start();
+                await(() -> "copied".equals(target.sync().get("plain")), runner);
+
+                source.sync().set("dg:nx", "to expire");
+                await(() -> "to expire".equals(target.sync().get("dg:nx")), runner);
+                assertEquals(Boolean.TRUE, source.sync().expire("dg:nx", 600, ExpireArgs.Builder.nx()));
+                await(() -> "BLOCKED".equals(runner.phase()), runner);
+                // The batch holds that one command, so nothing of it was applied; the refusal is an
+                // ERR, so the record names the release of the option the source left in the command.
+                String versions = "条件参数 NX / XX / GT / LT 7.0 起（7.0 起的源端把 EXPIRE / PEXPIRE / EXPIREAT "
+                        + "改写成 PEXPIREAT 再传播，条件原样保留）";
+                String refusal = "the target kept refusing a command of the batch: "
+                        + "target rejected PEXPIREAT at index 0 (ERR, nothing applied)；参数版本：" + versions;
+                assertTrue(runner.lastFailure().endsWith(": " + refusal), runner.lastFailure());
+                verify(reporter).transition(eq(task.id()), eq(SyncContractStatus.BLOCKED), isNull(),
+                        eq("BLOCKED_TARGET_COMMAND_REJECTED"), eq(runner.lastFailure()),
+                        startsWith("sync runner blocked ("));
+                verify(sync).appendTaskEvent(eq(task.id()), anyString(),
+                        eq("TARGET_COMMAND_REJECTED key=dg:nx command=PEXPIREAT error=ERR index=0 rejected=1"
+                                + " 参数版本：" + versions));
+                assertEquals(-1L, target.sync().ttl("dg:nx"), "the refused command must not take effect");
+                assertTrue(source.sync().ttl("dg:nx") > 0, "the source keeps the TTL the target lost");
             } finally {
                 runner.close();
             }

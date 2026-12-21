@@ -10,7 +10,7 @@ import org.junit.jupiter.api.Test;
 /** The history command → refused form table of {@link DowngradeRefusals}. */
 class DowngradeRefusalsTest {
     private static final String[] EVERY_COMMAND = {"SETEX", "PSETEX", "SET", "INCRBYFLOAT", "ZADD", "LPOP", "RPOP",
-            "LMPOP", "BLMPOP", "LMOVE", "BLMOVE", "COPY", "XADD", "XTRIM", "RESTORE"};
+            "LMPOP", "BLMPOP", "LMOVE", "BLMOVE", "COPY", "XADD", "XTRIM", "EXPIRE", "RESTORE"};
 
     private static Map<String, Long> history(String... commands) {
         Map<String, Long> calls = new LinkedHashMap<>();
@@ -26,16 +26,27 @@ class DowngradeRefusalsTest {
 
     @Test
     void a70SourceToA50TargetRefusesEveryRow() {
-        assertEquals(List.of("BLMOVE", "BLMPOP", "COPY", "INCRBYFLOAT", "LMOVE", "LMPOP", "LPOP", "PSETEX",
-                "RESTORE", "RPOP", "SET", "SETEX", "XADD", "XTRIM", "ZADD"),
+        assertEquals(List.of("BLMOVE", "BLMPOP", "COPY", "EXPIRE", "INCRBYFLOAT", "LMOVE", "LMPOP", "LPOP",
+                "PSETEX", "RESTORE", "RPOP", "SET", "SETEX", "XADD", "XTRIM", "ZADD"),
                 names(history(EVERY_COMMAND), "7.0.10", "5.0.7"));
     }
 
     @Test
-    void expireTravelsAsPlainPexpireatSoNoTargetRefusesIt() {
+    void aConditionalExpireKeepsItsConditionSoTargetsBelow70RefuseIt() {
+        // 7.0 propagates EXPIRE k n NX as PEXPIREAT k <ms> NX: the name and the time are rewritten,
+        // the option stays (expire.c of 7.0.10, 7.2.17, 7.4.12, 8.2.12); PEXPIREAT below 7.0 takes
+        // exactly three arguments.
+        String reason = "带 NX / XX / GT / LT 的传播成 PEXPIREAT k <毫秒> <条件>（条件 7.0 起）";
         Map<String, Long> expire = history("EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT");
-        for (String[] pair : new String[][]{{"7.0.10", "5.0.7"}, {"7.2.17", "6.0.20"}, {"8.2.12", "6.2.24"}})
-            assertTrue(DowngradeRefusals.refused(expire, pair[0], pair[1]).isEmpty(), pair[0] + " -> " + pair[1]);
+        List<DowngradeRefusals.Form> forms = List.of(new DowngradeRefusals.Form("EXPIRE", reason),
+                new DowngradeRefusals.Form("EXPIREAT", reason), new DowngradeRefusals.Form("PEXPIRE", reason),
+                new DowngradeRefusals.Form("PEXPIREAT", reason));
+        for (String[] pair : new String[][]{{"7.0.10", "5.0.7"}, {"7.0.10", "6.2.24"}, {"7.2.17", "6.0.20"}})
+            assertEquals(forms, DowngradeRefusals.refused(expire, pair[0], pair[1]), pair[0] + " -> " + pair[1]);
+        // A 6.2 source has no such option to leave in the stream, and a 7.0 target reads it.
+        assertTrue(DowngradeRefusals.refused(expire, "6.2.24", "5.0.7").isEmpty());
+        assertTrue(DowngradeRefusals.refused(expire, "7.2.17", "7.0.10").isEmpty());
+        assertTrue(DowngradeRefusals.refused(history("EXPIRE"), "7.2.17", "7.0.10").isEmpty());
     }
 
     @Test
@@ -44,13 +55,13 @@ class DowngradeRefusalsTest {
         List<String> toA50 = names(all, "7.0.10", "5.0.7");
         assertEquals(toA50, names(all, "7.0.10", "5.0.14"));
         // 6.0 and 6.1 read KEEPTTL; what a 6.2 target reads on top is left below.
-        List<String> below62 = List.of("BLMOVE", "BLMPOP", "COPY", "LMOVE", "LMPOP", "LPOP", "PSETEX", "RESTORE",
-                "RPOP", "SET", "SETEX", "XADD", "XTRIM", "ZADD");
+        List<String> below62 = List.of("BLMOVE", "BLMPOP", "COPY", "EXPIRE", "LMOVE", "LMPOP", "LPOP", "PSETEX",
+                "RESTORE", "RPOP", "SET", "SETEX", "XADD", "XTRIM", "ZADD");
         assertEquals(below62, names(all, "7.0.10", "6.0.20"));
         assertEquals(below62, names(all, "7.0.10", "6.1.0"));
-        // 6.2 reads every 6.2 form; only RESTORE's RDB version is left.
-        assertEquals(List.of("RESTORE"), names(all, "7.0.10", "6.2.24"));
-        assertEquals(List.of("RESTORE"), names(all, "7.2.17", "6.2.24"));
+        // 6.2 reads every 6.2 form; EXPIRE's option and RESTORE's RDB version are left.
+        assertEquals(List.of("EXPIRE", "RESTORE"), names(all, "7.0.10", "6.2.24"));
+        assertEquals(List.of("EXPIRE", "RESTORE"), names(all, "7.2.17", "6.2.24"));
         assertEquals(List.of("RESTORE"), names(all, "7.4.12", "7.2.17"));
         assertTrue(names(all, "7.0.10", "7.0.10").isEmpty());
         assertTrue(names(all, "8.0.3", "7.4.12").isEmpty());
@@ -105,12 +116,14 @@ class DowngradeRefusalsTest {
         assertEquals("个数参数 6.2 起（7.0 起的源端把带 LEFT 的 LMPOP / BLMPOP 传播成 LPOP k n）",
                 DowngradeRefusals.parameterVersions("lpop"));
         // Every form a target below 6.2 refuses (the table above) has its versions.
-        for (String seen : List.of("SET", "ZADD", "LPOP", "RPOP", "LMOVE", "COPY", "XADD", "XTRIM", "RESTORE"))
+        for (String seen : List.of("SET", "ZADD", "LPOP", "RPOP", "LMOVE", "COPY", "XADD", "XTRIM", "PEXPIREAT",
+                "RESTORE"))
             assertFalse(DowngradeRefusals.parameterVersions(seen).isEmpty(), seen);
         // What the application wrote is not what the target saw: nothing under those names.
         for (String written : List.of("SETEX", "PSETEX", "INCRBYFLOAT", "LMPOP", "BLMPOP", "BLMOVE"))
             assertEquals("", DowngradeRefusals.parameterVersions(written), written);
-        assertEquals("", DowngradeRefusals.parameterVersions("PEXPIREAT"), "every certified target reads it");
+        assertEquals("条件参数 NX / XX / GT / LT 7.0 起（7.0 起的源端把 EXPIRE / PEXPIRE / EXPIREAT 改写成 "
+                + "PEXPIREAT 再传播，条件原样保留）", DowngradeRefusals.parameterVersions("pexpireat"));
         assertEquals("", DowngradeRefusals.parameterVersions("INCR"));
         assertEquals("", DowngradeRefusals.parameterVersions("?"));
         assertEquals("", DowngradeRefusals.parameterVersions(null));

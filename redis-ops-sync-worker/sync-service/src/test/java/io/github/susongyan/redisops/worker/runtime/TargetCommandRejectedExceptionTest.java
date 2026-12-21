@@ -88,8 +88,19 @@ class TargetCommandRejectedExceptionTest {
     void anErrNamesTheVersionsOfTheArgumentsOnlyWhereAFormHasSome() {
         // Every form the table of ADR-042 §2 lists, under the name the target saw.
         for (String command : List.of("SET", "ZADD", "LPOP", "RPOP", "LMOVE", "COPY", "XADD", "XTRIM",
-                "RESTORE"))
+                "PEXPIREAT", "RESTORE"))
             assertFalse(TargetCommandRejectedException.parameterVersions(command, "ERR").isEmpty(), command);
+        // 7.0 keeps the condition when it propagates an EXPIRE as PEXPIREAT; a target below 7.0
+        // refuses it for the argument count, an ERR, and the record names the option's release.
+        var conditional = TargetCommandRejectedException.execTime(0,
+                command("PEXPIREAT", "k", "1796709002970", "NX"),
+                new RespValue.Error("ERR wrong number of arguments for 'pexpireat' command")).beside(0);
+        assertEquals("target rejected PEXPIREAT at index 0 (ERR, nothing applied)；参数版本：条件参数 NX / XX / GT / LT "
+                + "7.0 起（7.0 起的源端把 EXPIRE / PEXPIRE / EXPIREAT 改写成 PEXPIREAT 再传播，条件原样保留）",
+                conditional.getMessage());
+        assertEquals("TARGET_COMMAND_REJECTED key=k command=PEXPIREAT error=ERR index=0 rejected=1 参数版本："
+                + "条件参数 NX / XX / GT / LT 7.0 起（7.0 起的源端把 EXPIRE / PEXPIRE / EXPIREAT 改写成 PEXPIREAT "
+                + "再传播，条件原样保留）", conditional.eventLine());
         assertEquals(TargetCommandRejectedException.parameterVersions("LPOP", "ERR"),
                 TargetCommandRejectedException.parameterVersions("lpop", "ERR"), "the source's case is not relied on");
         // No other error class: OOM, LOADING and the like are not about the arguments.

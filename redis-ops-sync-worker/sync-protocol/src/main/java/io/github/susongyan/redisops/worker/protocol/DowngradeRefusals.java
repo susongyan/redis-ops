@@ -16,13 +16,15 @@ import java.util.stream.Collectors;
  * {@code INCRBYFLOAT} as {@code SET k <new value> KEEPTTL}. The worker replays such a command as
  * is, so the target's refusal blocks the task; this table names the commands in the source's
  * {@code INFO commandstats} that can lead there. It cannot see the arguments, so a name is listed
- * whenever one of its forms is refused. An {@code EXPIRE … NX} of 7.0 is not among them: it
- * travels as a plain {@code PEXPIREAT key <ms>}, which every certified target reads.
+ * whenever one of its forms is refused. An {@code EXPIRE … NX} of 7.0 is among them: it travels
+ * as {@code PEXPIREAT key <ms> NX}, the condition stays, and a target below 7.0 refuses it for
+ * the argument count.
  *
  * <p>
  * A row applies to a pair of versions when the source is at least {@code sourceAtLeast} and the
  * target below {@code targetBelow}. The thresholds were read from 5.0.7, 6.0.20, 6.2.24, 7.0.10,
- * 7.2.17 and 8.2.12 ({@code t_string.c}, {@code t_list.c}, {@code t_stream.c}, {@code expire.c}).
+ * 7.2.17, 7.4.12 and 8.2.12 ({@code t_string.c}, {@code t_list.c}, {@code t_stream.c},
+ * {@code expire.c}).
  */
 public final class DowngradeRefusals {
 
@@ -50,7 +52,9 @@ public final class DowngradeRefusals {
             new Row(new String[]{"LMOVE", "BLMOVE", "COPY"}, v(6, 2), v(6, 2),
                     "LMOVE 原样传播、BLMOVE 传播成 LMOVE，COPY 原样传播（6.2 起）"),
             new Row(new String[]{"XADD", "XTRIM"}, v(6, 2), v(6, 2),
-                    "带 MINID / LIMIT 的原样传播，XADD 还会带 NOMKSTREAM（6.2 起）"));
+                    "带 MINID / LIMIT 的原样传播，XADD 还会带 NOMKSTREAM（6.2 起）"),
+            new Row(new String[]{"EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT"}, v(7, 0), v(7, 0),
+                    "带 NX / XX / GT / LT 的传播成 PEXPIREAT k <毫秒> <条件>（条件 7.0 起）"));
 
     private DowngradeRefusals() {
     }
@@ -110,6 +114,8 @@ public final class DowngradeRefusals {
             Map.entry("COPY", "COPY 6.2 起"),
             Map.entry("XADD", "MINID / LIMIT / NOMKSTREAM 6.2 起"),
             Map.entry("XTRIM", "MINID / LIMIT 6.2 起"),
+            Map.entry("PEXPIREAT", "条件参数 NX / XX / GT / LT 7.0 起（7.0 起的源端把 EXPIRE / PEXPIRE / EXPIREAT "
+                    + "改写成 PEXPIREAT 再传播，条件原样保留）"),
             Map.entry("RESTORE", "负载里的 RDB 版本或值类型高于目标端能读的；增量阶段原样转发，不按目标端重编码"));
 
     private static int[] v(int major, int minor) {
