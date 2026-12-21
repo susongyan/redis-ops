@@ -99,6 +99,9 @@ class SyncCommandCapabilitiesHttpTest {
                     byName.get("PUBLISH").path("category").asText());
             assertEquals("HARD_BLOCKED", byName.get("MOVE").path("category").asText());
             assertEquals("HARD_BLOCKED", byName.get("SFLUSH").path("category").asText());
+            // ADR-044 §8: SCRIPT LOAD / FLUSH travel in the stream but never reach the target.
+            assertEquals("IGNORED", byName.get("SCRIPT").path("category").asText());
+            assertFalse(byName.get("SCRIPT").path("currentlyBlocked").asBoolean());
         }
     }
 }
