@@ -65,7 +65,7 @@ runner 构造（全新启动 / 恢复 / 跨机接管）
         │        → 切换点 S = 此刻的 received；≤ S 的留在 spool，> S 的进池
         ▼
      内存相（进程内单向，不降级回 spool）：读线程 → 内存池（按任务一个，各通道共用）→ 写线程
-        │  池占用 ≥ 预算 且事务外 ── 读线程停读 ── 停满 park（30 s）── 断开源连接
+        │  池占用 ≥ 预算 且事务外 ── 读线程停读 ── 停满 park（30 s，没降回一半）── 断开源连接
         │  占用 ≤ 预算一半 ── PSYNC(已收到) ── CONTINUE → 继续读
         │                                     └─ 被拒 → BLOCKED_REQUIRES_FULL_RESYNC
         ▼
@@ -171,10 +171,20 @@ runner 构造（全新启动 / 恢复 / 跨机接管）
   | 已停读（连接已断）且 finishing | — | END：读线程退出，不再重连，读到的以停读那一刻为止 |
   | 已停读 | 占用 ≤ 预算一半 | MAKE_LINK：`PSYNC <replId> received`，继续读 |
   | 已停读 | 占用 > 一半 | WAIT |
-  | 在读 | 未满，或在事务内 | READ（停读计时清零） |
+  | 在读 | 占用 ≤ 预算一半，或在事务内 | READ（停读计时清零） |
+  | 在读 | 高于一半、未满 | READ（读得进就读；**停读计时不清**） |
   | 在读 | 满，finishing | WAIT：收尾期间永不断链 |
   | 在读 | 满，第一次看到 | STALLED：记一条事件，WAIT |
-  | 在读 | 满，停满 `park-ms` | DROP_LINK：断开源连接，计时清零 |
+  | 在读 | 满，自第一次看到起满 `park-ms`、其间没降到一半 | DROP_LINK：断开源连接，计时清零 |
+
+  "**计时到降回一半才清**"是 2026-12-20 活体 ⑤ 改的。第一版按"未满即清零"实现：写线程每应用一批腾出
+  一点，读线程下一次轮询（100 ms）就读回来又满，计时每一拍重来——限速低于源端的任务，池子一直贴着
+  预算，`park-ms` 永远到不了，链从不断，源端的输出缓冲替我们攒着没读的那部分（实测：限速 1 万 ops/s
+  对 40 万 ops/s 的源端，源端写了 33.9 MB 时读线程只收下 8.2 MB，其余约 25 MB 由源端持着），直到
+  `client-output-buffer-limit` 把我们踢掉。现在停读从第一次看到满起算，池子回到一半才算结束；高于
+  一半时读线程照读（不白等），只是计时不清。代价：贴着预算跑的任务（限速压着、源端略快）每
+  `park-ms` 掉一次线、降到一半再续传，重连的缺口 ≈ 预算的一半 ÷ 每流字节的驻留比（小命令约 2、大
+  value 约 1）× 源端/写线程速率比，默认预算下小命令、两端同速时约 375 MiB——backlog 要按这个配。
 
   "占用高于一半时不重连"：这时连上也读不进。断开状态用独立的标记（`sourceParked`），不能借用
   `source == null`（读循环把它当作收尾退出）。
@@ -224,8 +234,13 @@ runner 构造（全新启动 / 恢复 / 跨机接管）
 - 关闭时的那一份最终快照保留，不论哪个相（草案写的是内存相关闭时不再写）：runner 可能在 spool 相里
   停机而边车还有没钉住的样本；内存相关闭时写的也只是 spool 相留下的那一段，代价是一次写。
 - 重启后从 backlog 重发的命令按重新收到的时刻改写相对 TTL：目标端的键比源端多活一段（停机时长，加上
-  重启前池里的积压时长）。spool 相有边车所以没有这一段。这是内存相的固有代价；"停机期间源端写的键"
-  今天已经如此。
+  重启前池里的积压时长）。这是内存相的固有代价；"停机期间源端写的键"今天已经如此。spool 相有边车，
+  盘上积压的命令保持接收时刻，例外是回放到 ADR-053 索引最老样本之前的那些（游标后一代之内没有样本；
+  重发流的样本把边车样本挤稀；之后每个 PING 修剪留下的缺口）——活体 ⑦ 三次量到 151,206 条里 1,116 条、
+  147,302 条里 4,017 条、147,203 条里 487 条按停机时长偏移，其余保持接收时刻（均值 +0.3 s）。（另一条
+  边界与 kill 无关：ADR-053 的环只留最近 ≈ 245k 个样本，未应用的带 TTL 命令超过它时更早的连 spool 相也
+  查不到样本、按 apply 时刻，两种模式一样。）两条都记在 ADR-053 文末"修订待定"与"晚补充"，修法待定、
+  未动代码。
 
 ### 7. 预检与界面
 
@@ -261,8 +276,8 @@ runner 构造（全新启动 / 恢复 / 跨机接管）
 
 - **吞吐不变**。瓶颈在写目标，不在盘，不要指望变快。
 - **续传依赖源端 backlog**：重启、长暂停、停读断开之后的重连都要求 backlog 覆盖缺口，装不下就是
-  `BLOCKED_REQUIRES_FULL_RESYNC`。源端 `repl-backlog-size` 要按"预期最长停机 × 写入速率 + 一个预算"来配，
-  这是一条生产配置，得单独评估。
+  `BLOCKED_REQUIRES_FULL_RESYNC`。停读断开之后的那次缺口 ≈ 预算的一半（§3）。源端 `repl-backlog-size`
+  要按"预期最长停机 × 写入速率 + 一个预算"来配，这是一条生产配置，得单独评估。
 - **持续追不上会阻塞**：限速低于源端速率、长时间突发、目标长时间变慢，在 spool 相被盘接住，在内存相是
   停读—断开—重连的循环，缺口一轮比一轮大，直到被拒。这是"不降级到 spool"的直接代价；预算大了只是让
   它来得更晚。
@@ -325,8 +340,76 @@ runner 构造（全新启动 / 恢复 / 跨机接管）
   原样到达 `create`/`updateLimits`）。
 - 前端：`syncBufferMode.test.js` 5 条（`node --test src/*.test.js` 93 条全绿）；`SyncTasksPage.jsx` 与
   `syncBufferMode.js` 过 rolldown transform。**没有起浏览器跑过**。
-- **活体未做**（发版前在私有端口的临时实例上做）：① 追平后切换，稳态下 spool 目录没有命令段；② kill -9
-  后从游标续传（backlog 足够），dbsize 与语义比对一致；③ backlog 不足 → `BLOCKED_REQUIRES_FULL_RESYNC`；
-  ④ 超过预算的 PAUSE → RESUME 后重连续传；⑤ 限速低于源端 → 停读/断开/重连循环，不丢不重；⑥ Xmx 6g、
-  默认预算下的堆峰值与 GC（含 50 MiB 大 value）；⑦ 内存相的 PTTL 精度与重启后的偏移量；⑧ 集群三通道
-  共用池、热分片倾斜；⑨ 与 SPOOL 模式的吞吐和 CPU 对比。
+- **活体（2026-12-20，私有端口的临时实例；runner 级 harness——`prepare → leaseAcquired → start`，不接平台
+  与 DB；源 17801/17802、目标 17811/17812，集群 17821–17823 → 17831–17833；日志在
+  `/home/pc/workspace/bench/live054/logs/`）**。除 ⑥ 外子 JVM 都是 `-Xmx768m`，自动预算 ≈ 201 MiB；各场景
+  显式配了小预算以缩短时间（见各项）。线上 Xmx 6g 下 ≈ 1.5 GiB 的预算**没有量过**——本机内存吃紧、起不了
+  6g 的堆，⑥ 用 `-Xmx1g`（预算 256 MiB，同一个 25%）代替；发版后在线上任务上看一次 GC。九项都过：
+  - **① 追平后切换、稳态不落盘**（Redis 7.0.10，预算 64 MiB、切换阈值 32 MiB）：全量刚结束就切换
+    （`INCREMENTAL_BUFFER_SWITCHED channel=standalone at=33894583 lagBytes=0 budgetBytes=67108864`）；
+    之后 100,000 条写入 spool 恒为 0.000 MiB、切换后没有出现过命令段、边车不再写；150,000 个键与源端相等。
+  - **② 内存相里 kill -9，从游标续传**（Redis 5.0.7，预算 64 MiB、切换阈值 1 MiB、停 5 s；源端 backlog
+    128 MiB）：第一个进程切到内存相后立刻停在预算上，写了 1.7 s 被 kill（已收到 69,443,809、已应用
+    39,859,223，池里 28.2 MiB 随之丢失）；第二个进程 0.01 s 后在同一目录启动，从 40,264,223 续传（比读
+    线程最后收到的少 27.8 MiB = 池里丢掉的那段），源端超前 98.2 MiB；部分重同步 2 → 6（4 次重连，没有
+    全量）、全量 3 → 3；事件按序 SWITCHED → STALLED → DISCONNECTED → RECONNECTED；77.4 s 追平；
+    875,000 个键与源端相等。重发比预算大时第二个进程照 §3 反复"停读—断开—重连"直到追平：第一版断言
+    "恰好一次重连"在这里不成立（重发 ≈ 100 MiB 对 64 MiB 预算）。
+  - **③ backlog 不足 → `BLOCKED_REQUIRES_FULL_RESYNC`**（源端 `repl-backlog-size` 1 MB）：
+    - A 重启路径（预算 64 MiB）：内存相里 kill -9，停机期间写 60,000 条（7 MB）；第二个进程
+      `RECOVERING_PSYNC: source backlog no longer contains the requested offset` → BLOCKED，记
+      `FULL_RESYNC_REQUIRED generation=2 reason=BLOCKED_REQUIRES_FULL_RESYNC`；三次被拒的链接各让源端
+      `sync_full +1` 并 BGSAVE（部分重同步 ok/err 2/0 → 2/3，全量 8 → 11）；目标 50,006 / 110,000 个键。
+    - B 在线路径（预算 2 MiB、停 1 s）：PAUSE 中 40,000 条灌满池、链在 745,338,410 断开，再写 80,000 条
+      （9 MB）；RESUME 后重连被拒 → BLOCKED，消息 `the source backlog cannot continue a memory buffer:
+      bufferMode=MEMORY received=745338410 gapBytes=9859918 (source offset 755198328)`；事件 SWITCHED →
+      STALLED → DISCONNECTED；部分重同步 2/3 → 2/6，全量 12 → 15；目标 26,864 / 100,000 个键。
+  - **④ 超过预算的 PAUSE → RESUME 重连续传**（Redis 7.0.10，预算 4 MiB、停 2 s）：PAUSE 后 41 ms 停读，
+    1,991 ms 后断链（已收到 51,033,600 / 已应用 47,422,438）；暂停期间写 15,000 条（15 MiB），其中 5 MiB
+    是没有副本挂着时写进 backlog 的；事件 STALLED → DISCONNECTED → RECONNECTED；RESUME 后一次部分重
+    同步（5 → 6）、无全量；35,000 个键与源端相等。
+  - **⑤ 限速低于源端**（Redis 5.0.7，10,000 ops/s，预算 16 MiB、停 1 s，250,000 条 0.63 s 灌完）：读线程
+    立刻停在预算上；写线程每批腾出一点就读回来又满，停读计时不清；1 s 后断链、池降到一半时重连。写完
+    24.3 s 追平，最大积压 7.2 MiB，源端最多替读线程持着 24.3 MiB；事件各一条（60 s 节流）、按序
+    STALLED → DISCONNECTED → RECONNECTED；部分重同步 0 → 5（源端计 5 次重连）；260,000 个键与源端相等、
+    无命令段。**这一跑改了 §3 的计时规则**：第一版"未满即清零"下池子一直贴着预算、`park-ms` 永远到不了，
+    链从不断，直到 `client-output-buffer-limit` 把我们踢掉。
+  - **⑥ 自动预算下的堆与 GC**（`-Xmx1g`，预算 256 MiB = 268,435,456 B；为什么不是 6g 见上）：A 50 条
+    1 MiB 值 @ 20/s（20 MiB/s）：子进程 +2.5 s、CPU 270 ms、GC 4 次 9 ms、堆峰 113 MiB；B 6 条 50 MiB 一次
+    突发（300 MiB 对 256 MiB 预算）：+1.0 s、CPU 1,070 ms、GC 25 次 50 ms、堆峰 322 MiB；C 100 条 1 MiB
+    @ 40/s：+2.0 s、CPU 340 ms、GC 5 次 4 ms、堆峰 528 MiB（1 GiB 的 52%）；全程 GC 35 次 65 ms、0 命令段、
+    边车没写；1,156 个键与源端相等。堆峰高于预算是解码的瞬时分配（§3），GC 停顿都在毫秒级。
+  - **⑦ 相对 TTL 的精度与重启后的偏移**：
+    - a 内存相内（Redis 5.0.7，预算 64 MiB）：追平时 EX/PX/SETEX/PSETEX/EXPIRE/PEXPIRE/`SET … NX`/
+      MULTI/`SET … XX`/RESTORE 的偏差全是 +0…+2 ms；积压 20,000 条、限速 2,000 ops/s（10 s 才追平）
+      时 +8…+10 ms，`SET … NX` 例外 +9,935 ms（相对 TTL 的 `SET … NX` 在 <6.2 的源端改写不了，按应用
+      时刻算——ADR-053 的既有残留，待定）；PAUSE 10 s 同样：`SET … NX` +10,445 ms、其余 +0。
+    - b kill -9 之后（限速 5,000 ops/s，0.6 s 灌完、停 15 s）：MEMORY——重启后源端重发的 155,232 条
+      全部 +17.08…+17.72 s（停机时长加上池里积压的时长，§6 的固有代价），游标之前没丢的 4,768 条在
+      ±1 s 之内（均值 +64 ms）；SPOOL——盘上积压 147,203 条里 146,716 条保持接收时刻（均值 +292 ms）、
+      487 条按停机时长偏移（均值 +18 s），源端重发的 41,797 条 +16.8…+17.1 s。SPOOL 那 487 条是
+      ADR-053 索引最老样本之前没有日子的边界，不在本文，记在 ADR-053 文末"晚补充"与"修订待定"。
+  - **⑧ 集群三通道共用一个池、热分片倾斜**（3×3，Redis 5.0.7；预算 32 MiB、切换阈值 1 MiB、停 2 s，
+    子 JVM `-Xmx128m`）：三条通道都在 lag 0 切换；热分片 10.0 s 内写 600,000 条（59,754/s，80.6 MiB
+    流），另两个分片只有 200 条零星写入。热分片把池打满，**三条通道一起** STALLED（32 MiB）→
+    DISCONNECTED → RECONNECTED——连只收到一个 PING 的 17821 也停读、断开、重连，池是共用的；
+    17822 已收到 35,590,436 / 已应用 25,502,309，17823 24,553 / 24,417；部分重同步 17821 0 → 1、
+    17822 0 → 5、17823 0 → 1（err 0），全量 1 → 1；热分片写完 34.7 s 后追平（全程 17,311 条/s），堆峰
+    138 MiB，0 命令段、边车没写；630,200 个键与源端相等。**这一跑暴露了租约丢失后的死循环**：读线程
+    在重连里抛 `LeaseLostException`，generic `catch` 只在 `cancelled/stopped/finishing` 时退出，于是
+    每圈都向源端 PSYNC、每圈一条堆栈（1 小时 7.6 GB 日志）；两个 runner 的读循环各加一个
+    `catch (LeaseLostException)` 走失败路径。
+  - **⑨ SPOOL 对 MEMORY 的吞吐与 CPU**（Redis 5.0.7，不限速，400,000 条小命令 ≈ 0.8 s 灌完，MEMORY
+    预算自动 201 MiB）：SPOOL 追平 153.7k 条/s（1.76 s）、子进程 CPU 5.9 s、GC 19 次 43 ms、堆峰
+    85.9 MiB、spool 峰 65.2 MiB；MEMORY 追平 246.3k 条/s（0.82 s）、CPU 4.03 s、GC 14 次 86 ms、堆峰
+    126.4 MiB、0 命令段。第二对 152.9k 对 248.1k 条/s。**本机回环、不限速：吞吐 +60…+62%、CPU
+    −32…−40%**（ADR-054 微基准里纯 spool 对内存队列中性，省掉的是 CRC、文件写与回放的重解码）。线上受
+    目标端与网络约束，别指望同样的比例。
+- 活体里改掉的两处引擎改动（sync `38020f6` 与 `f821af4`，2026-12-21 提交）：§3 的停读计时规则
+  （`MemoryBackpressure`；`MemoryBackpressureTest` 改为 8 条，新增"高于一半时读回来不清计时""进事务清
+  计时"）与两个 runner 读循环对 `LeaseLostException` 的处理（⑧）。改后单测 sync-protocol 198、
+  sync-service 618 跑 131 跳过，全绿；spotless 无过滤 check 绿。harness 在
+  `/home/pc/workspace/bench/live054/src`（`MemoryLive`、`MemoryBufferLiveTest`、`MemoryKillNineLiveTest`、
+  `MemoryClusterLiveTest`），不入仓。
+- 活体之后仍开着的：ADR-053 的两处修法（最老样本作晚界、环可达范围的步长）待定；`SET … NX` 在 <6.2
+  源端的相对 TTL 不改写；线上 Xmx 6g 下的堆与 GC 没量。

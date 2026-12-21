@@ -1220,6 +1220,14 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                 } catch (InterruptedException error) {
                     Thread.currentThread().interrupt();
                     return;
+                } catch (LeaseGuard.LeaseLostException error) {
+                    // Nothing is left to renew the lease: a reader that reconnected here asked the
+                    // source for a PSYNC and logged a stack trace every turn, for as long as the
+                    // control loop did not notice (2026-12-20, live ⑧ of ADR-055: 7.6 GB of log in
+                    // an hour). channelFailed steps aside as every lease loss does.
+                    stopped.set(true);
+                    channelFailed(this, error);
+                    return;
                 } catch (Throwable error) {
                     if (cancelled.get() || stopped.get() || finishing)
                         return;
@@ -1316,7 +1324,8 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         /**
          * The memory phase's back-pressure, before each read (ADR-055), by {@link MemoryBackpressure}:
          * at the budget, outside a transaction, the reader stops reading; after {@link #memoryParkNanos}
-         * of that it drops the link, and makes it again, from what was received, once the pool is half
+         * of that - counted until the pool is back at half, a read above half does not end it - it
+         * drops the link, and makes it again, from what was received, once the pool is half
          * empty - a source whose backlog no longer reaches that far blocks with
          * {@code BLOCKED_REQUIRES_FULL_RESYNC}. While finishing it goes on waiting and never drops the
          * link. Reader's thread.
@@ -1340,8 +1349,8 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                         sourceParked = true;
                         memoryEvent(MemoryEvent.DISCONNECTED, "the memory buffer stayed at its budget for "
                                 + TimeUnit.NANOSECONDS.toMillis(memoryParkNanos)
-                                + " ms, the source link is dropped at offset " + received.get()
-                                + " until the buffer falls to half");
+                                + " ms without falling to half, the source link is dropped at offset "
+                                + received.get() + " until the buffer falls to half");
                     }
                     case MAKE_LINK -> {
                         // Dated as of now: the gap in the refusal is what the source has beyond what was received.

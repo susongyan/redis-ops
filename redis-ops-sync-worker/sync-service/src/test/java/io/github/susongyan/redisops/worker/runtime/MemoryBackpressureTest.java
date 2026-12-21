@@ -37,14 +37,38 @@ class MemoryBackpressureTest {
     }
 
     @Test
-    void aReadEndsTheStallAndTheNextIsCountedFromItsOwnFirstSight() {
+    void aReadAboveHalfDoesNotEndTheStall() {
         var backpressure = new MemoryBackpressure();
         assertEquals(Step.STALLED, backpressure.step(false, false, false, true, false, T0, PARK));
-        // The applier made room before the park time: the reader reads on, and the clock starts over.
-        assertEquals(Step.READ, backpressure.step(false, false, false, false, false, T0 + PARK / 2, PARK));
+        // The applier freed a batch: the reader reads on, but a pool that stays above half is as
+        // stalled as before - the clock of the stall goes on from its first sight, and the link is
+        // dropped at the park time all the same (a rate-limited applier keeps a pool exactly so).
+        assertEquals(Step.READ, backpressure.step(false, false, false, false, false, T0 + PARK / 4, PARK));
+        assertEquals(Step.WAIT, backpressure.step(false, false, false, true, false, T0 + PARK / 2, PARK));
+        assertEquals(Step.READ, backpressure.step(false, false, false, false, false, T0 + 3 * PARK / 4, PARK));
+        assertEquals(Step.DROP_LINK, backpressure.step(false, false, false, true, false, T0 + PARK, PARK));
+    }
+
+    @Test
+    void halfTheBudgetEndsTheStallAndTheNextIsCountedFromItsOwnFirstSight() {
+        var backpressure = new MemoryBackpressure();
+        assertEquals(Step.STALLED, backpressure.step(false, false, false, true, false, T0, PARK));
+        // The applier made room down to half before the park time: the reader reads on, and the clock
+        // starts over.
+        assertEquals(Step.READ, backpressure.step(false, false, false, false, true, T0 + PARK / 2, PARK));
         assertEquals(Step.STALLED, backpressure.step(false, false, false, true, false, T0 + PARK, PARK));
         assertEquals(Step.WAIT, backpressure.step(false, false, false, true, false, T0 + PARK + PARK / 2, PARK));
         assertEquals(Step.DROP_LINK, backpressure.step(false, false, false, true, false, T0 + 2 * PARK, PARK));
+    }
+
+    @Test
+    void aTransactionEndsTheStall() {
+        var backpressure = new MemoryBackpressure();
+        assertEquals(Step.STALLED, backpressure.step(false, false, false, true, false, T0, PARK));
+        // The stream enters a MULTI: read on to its EXEC whatever the pool, and the stall is over.
+        assertEquals(Step.READ, backpressure.step(false, false, true, true, false, T0 + PARK / 2, PARK));
+        assertEquals(Step.STALLED, backpressure.step(false, false, false, true, false, T0 + PARK, PARK));
+        assertEquals(Step.WAIT, backpressure.step(false, false, false, true, false, T0 + 3 * PARK / 2, PARK));
     }
 
     @Test
