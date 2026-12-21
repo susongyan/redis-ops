@@ -1075,7 +1075,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             reconnectEndpoint();
             source = new SourceReplicationSession(sourceProfile, sourceEndpoint, connectTimeout);
             try {
-                ReplicationReply reply = source.start(sourceProfile, replicationId, offset);
+                ReplicationReply reply = source.startContinuation(replicationId, offset);
                 if (reply instanceof ReplicationReply.FullResync full) {
                     // A FULLRESYNC reply already consumed the RDB header: unless it starts where the
                     // channel stopped, the source session drains, the session is closed below so the

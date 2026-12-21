@@ -3,8 +3,11 @@
 - 状态：Accepted（已实施，按五个提交落地：文档与错误分类表 → 会话原语与单机路径 → 集群路径 →
   空批次合并写 cursor 与接管终局 → 能力版本 3 与设计文档；2026-12-04 修订第 2 节：fence 发布被
   目标以瞬时类错误拒绝时退避重试、重试用尽阻塞而非失败；2026-12-04 修订第 5 节：续传遇源端同
-  replId、同偏移的 FULLRESYNC 时丢弃 RDB 继续而非阻塞，部分重同步之后的空闲链路不再每秒重连）
-- 日期：2026-12-03（修订 2026-12-04）
+  replId、同偏移的 FULLRESYNC 时丢弃 RDB 继续而非阻塞，部分重同步之后的空闲链路不再每秒重连；
+  2026-12-05 修订第 5 节：续传遇源端同 replId、更大偏移的 FULLRESYNC 时按下一字节重新 PSYNC，
+  不再阻塞；2026-12-07 修订第 5 节：diskless 全量之后按 100 ms 轮询补发 ACK，首批命令不再等一个
+  读超时）
+- 日期：2026-12-03（修订 2026-12-04、2026-12-05、2026-12-07）
 - 决策者：susongyan
 - 关联契约：ADR-002（目标 fence 的排斥边界，本文修订）、ADR-004（失败关闭，保持）、
   ADR-013（目标 fence 与 checkpoint 为数据写入的最终事实，保持）、ADR-025 / ADR-026
@@ -165,8 +168,24 @@ ADR-025 / ADR-026 中"未确认批次只能阻塞核实，不能自动重放非�
 每次重连得到的都是 `+FULLRESYNC`，此前即 `BLOCKED_REQUIRES_FULL_RESYNC`（2026-12-04 端到端
 验证跑出）。现在答复里的 replId 与 offset 都与通道停下的一致时，丢弃源端送来的 RDB、从原偏移
 继续：同一个 replId 意味着 backlog 自本通道全量起一直存在、期间每个写命令都计入了 offset，
-offset 未动即源端没有传播过任何命令，RDB 就是目标已持有的数据。replId 或 offset 任一不同
-（源端已有新写入、backlog 被释放后重建、分片故障切换）照旧阻塞。
+offset 未动即源端没有传播过任何命令，RDB 就是目标已持有的数据。replId 不同（backlog 被释放后
+重建、分片故障切换）照旧阻塞；offset 更大见下一条修订。
+
+续传遇源端答同 replId、更大偏移的 FULLRESYNC（2026-12-05 修订）——2026-12-04 的规则把"offset
+不同"一律当成本通道没见过的写入而阻塞，在 diskless 源端（`repl-diskless-sync yes`）上会误伤
+没丢任何命令的通道。`+FULLRESYNC <replId> <offset>` 在磁盘模式下于 `syncCommand` 里同步写出；
+diskless 模式下由 fork 出的子进程在 master 的下一次 cron tick 写出，而 `replicationCron` 在同一个
+tick 里先向副本传播周期 PING（`repl-ping-slave-period`，默认 10 s；每帧 14 字节、计入 offset）
+再启动 BGSAVE。PSYNC 恰好落在 PING 所在 tick 之前约 1 s 内时，答复的 offset 比请求的大 14，
+同偏移判定不成立（2026-12-05 在 diskless 源端上跑全量门控时 `ClusterSyncTaskRunnerIntegrationTest
+.recoversChannelsThatConsumedNothingAfterTheFullSync` 因此失败；探针在静止的 diskless master 上
+每 10 轮恢复出现 1 轮）。同 replId、offset 更大只说明源端无法从请求的偏移起回放——backlog
+首字节在它之后——不说明数据缺失：若 backlog 仍从通道偏移的下一字节起，这一字节之后的内容都
+在其中。现在这种答复不再直接阻塞，而是换一条连接按 `offset + 1` 重新 PSYNC，至多 3 条连接：
+源端答 `+CONTINUE` 就照常回放 backlog 并续上（漏掉的是 PING 还是写入都一样；通道停下期间源端
+有写入的情形由此一并覆盖——此前同样阻塞）；仍是 FULLRESYNC（backlog 被重建或缩放、ping 周期
+短到每次重试都落在窗口里）或 replId 不同，照旧 `BLOCKED_REQUIRES_FULL_RESYNC`。replId 相同仍是
+前提：id 在 backlog 创建、释放时更换，同一个 id 保证 backlog 里的字节接得上通道已有的数据。
 
 续传成功之后的空闲链路（2026-12-04 修订）——源端接受部分重同步后回 `+CONTINUE <replId>\r\n`，
 随后从**请求的偏移本身**开始回放 backlog，也就是把读端已经计数的最后一字节（上一帧结尾的
@@ -175,6 +194,24 @@ offset 未动即源端没有传播过任何命令，RDB 就是目标已持有的
 一模一样：追平的任务在静止的源端上每秒 PSYNC 一次，直到源端有写入（同一次端到端验证跑出）。
 现在帧首之前的 `\r` / `\n` 不计入帧的字节数，其后的超时仍是空闲——照常 `REPLCONF ACK`、写心跳、
 等下一条命令；半帧防御（帧已开始消费则转 EOF、offset 不推进）不变。
+
+diskless 全量之后的首批命令（2026-12-07 修订）——diskless 传输以 EOF marker 结束，Redis 5 的子进程直
+接往副本连接上写，写完 marker 即退出；master 要到之后的 cron tick 才回收它，回收时才把副本置为
+ONLINE，此后才接受 `REPLCONF ACK` 放行其后缓冲的写命令（`putSlaveOnline`），回收之前到达的 ACK 只记
+下偏移和时间、不放行。磁盘模式的副本在 RDB 写完时已是 ONLINE，不受影响。runner 在 RDB 之后立即发出的
+第一个 ACK 通常早于回收——读完 marker 到发出 ACK 只有几毫秒，回收却在 fork 之后的下一个 tick——读循环
+带着 1 s 读超时阻塞，超时才会话补发的 ACK 才被接受：每次 diskless 全量之后的第一条实时命令因此晚到约
+1 s（2026-12-05 对真实 master 验证时观察到）。数据不丢：这段时间源端的写入仍由 master 缓冲，随后一并
+到达。现在会话在 diskless RDB 之后（`spoolRdb` / `drainRdb`）记下这一点，首条命令到达之前以 100 ms
+的短超时轮询读，每次超时照常补发 `REPLCONF ACK`，直到第一条命令到来；读循环可见的读超时不变（仍由
+runner 设的时长到点才抛出），心跳与空闲处理照旧。100 ms 取 master 的默认 cron 周期（hz 10）：回收之
+后的第一次补发即被接受，首批命令在一到两个周期内到达（以上是 Redis 5 的行为）。半帧防御不变——轮询超
+时落在帧中间同样转 EOF、重连。只作用于同一条链路上紧跟 diskless RDB 的读（初次全量，以及续传时同偏移
+FULLRESYNC 丢弃的那个 RDB）；部分重同步一上来就是 ONLINE，不轮询。6.0 起（2026-12-07 核对源码，并在
+Redis 7.0.10 上实测，数字见落地记录）子进程改经管道交出 RDB，`REPLCONF ACK` 到达时 master 先就地回收
+一次子进程：子进程已退出的话同一个 ACK 就放行；紧跟 marker 的第一个 ACK 在子进程退出之前到达时同样只
+记下偏移，要等之后的下一个 ACK——实测中轮询补发的那个 ACK 都被接受，首批命令最晚约 100 ms 到达，与
+cron 周期无关。实现不区分源端版本。
 
 ### 6. 错误回复（毒丸命令）
 
@@ -385,7 +422,55 @@ cursor 住在目标上，清库即失去恢复事实，不能靠重放补救。
   （真实 Redis：先释放 backlog 让本任务的全量新建它，首个 runner 全量后即关，接管时源端对每个
   分片都答同偏移 FULLRESYNC，丢弃 RDB 后恢复过来的第一条写入复制到目标）。RDB 传输的定长 /
   EOF marker 读取抽到 `sync-protocol` 的 `RdbTransferReader`（spool 落盘与丢弃共用，
-  `RdbTransferReaderTest`）。
+  `RdbTransferReaderTest`）。diskless 传输每次最多从源端读 `RdbTransferReader.READ_BYTES`（64 KB）：
+  读到 40 字节 EOF marker 之前的最后一次读可能把 marker 之后的字节一起带进来，这些字节要推回
+  `PushbackInputStream`；原来一次读 256 KB（`CHUNK_BYTES`）而回退缓冲区只有 64 KB，同一读里 marker
+  之后多于 64 KB 就 `Push back buffer is full`、全量失败。Redis 5.0.7（源码与实测）不会把传输期间
+  缓冲的写命令粘在 marker 后面——它们要等副本第一次 `REPLCONF ACK` 才发，而会话读完 marker 才
+  ACK——所以以 Redis 为源端时触发不到；协议并不保证所有 master 都如此，上限作为防御保留。会话的
+  回退缓冲区按这个常量创建。`RdbTransferReaderTest
+  .disklessPushesBackNoMoreThanOneReadBehindTheMarker`（单元）与 `SourceReplicationSessionTest
+  .aDisklessRdbIsDrainedUpToTheMarkerHoweverMuchTheMasterWritesBehindIt`（脚本 master 一次写出
+  marker 后 320 KB 命令——Redis 自己不会这样做，读端也不依赖这一点），修复前均以
+  `Push back buffer is full` 失败。
+- 真实 diskless master（2026-12-05 验证，Redis 5.0.7，`repl-diskless-sync yes`、
+  `repl-diskless-sync-delay 0`）：`PSYNC ? -1` 之后副本处于 `WAIT_BGSAVE_START`，fork 发生在
+  master 的下一次 cron tick——delay 0 时 `+FULLRESYNC` 0.6–1.4 s 后到，默认 delay 5 时约 6.3 s
+  （握手读没有超时，`start()` 只是阻塞）。子进程写完 marker 退出；父进程到之后的 cron tick 才
+  回收它，回收时把副本置为 ONLINE 且 `repl_put_online_on_ack=1`；`REPLCONF ACK` 只在副本已是
+  ONLINE 时被接受（`putSlaveOnline`，源码注释："we don't want to glue the end of the RDB
+  trasfer with the start of the other replication data"）。实测：传输期间处理 6000 条 SET
+  （1,125,890 B），约 2.4 MB 的 RDB 里没有命令帧、marker 之后 0 字节，ACK 前 2 s 静默，
+  ACK 后 0.1 ms 内全部到达。所以修复前的 256 KB 读对真实 Redis 源端不会 `Push back buffer is
+  full`：把修复前的 `RdbTransferReader` + `SourceReplicationSession` 编出来，按 worker 的顺序
+  （读到 marker → ACK → 读命令）对真实 diskless master 跑，传输期间压 1.1 MB 写入，9/9 通过；
+  现实现 9/9 通过。读上限作为防御保留——协议不保证；实测在 5.0.7 与 7.0.10 上做，其余版本的源码
+  （2026-12-07 核对，见下）同样不会把缓冲的写命令粘在 marker 后面。观察：worker 在 spool 完
+  立即发出的第一次 ACK 通常早于 master 回收子进程而被忽略，读循环 1 s 读超时时再 ACK 才
+  放行，所以每次 diskless 全量的第一条实时命令晚到约 1 s——不丢数据（第 5 节 2026-12-07
+  修订）。IT：`SourceReplicationSessionDisklessTest`
+  （真实 6390，用例内把 ping 周期调到 600 s 让链路上只有这一批写入：EOF 头、RDB 读到 marker、
+  首个 ACK 之后 6000 条 SET 偏移首尾相接并停在 `master_repl_offset`；2026-12-05 的版本还断言过
+  ACK 前读不到任何字节，会话改为读时补发 ACK 之后这项无法再从会话外观察到，以上面的实测为准；
+  用例 2026-12-07 起另断言首批命令的延迟，见下）与
+  `StandaloneSyncTaskRunnerIntegrationTest
+  .copiesADisklessFullSyncWithTheWritesBufferedDuringTheTransfer`（副本挂上后持续写 6000 条，
+  覆盖 fork 前后与传输期间；目标键与值和源端一致、偏移追平、之后的增量照常）；两个用例自己
+  改配置并在 finally 还原。集群 runner 没有单独的 diskless 用例，走的是同一个
+  `SourceReplicationSession`。带 IT 的全量门控在 diskless 源端上跑了一遍（全部一次性实例
+  `repl-diskless-sync yes`、delay 0）：协议 97、服务 319 运行 / 16 跳过 / 1 失败——
+  `ClusterSyncTaskRunnerIntegrationTest.recoversChannelsThatConsumedNothingAfterTheFullSync`，
+  接管的通道在 7502 上 `BLOCKED_REQUIRES_FULL_RESYNC`。失败与读 RDB 无关：diskless 下
+  `+FULLRESYNC` 到 fork 时才写出，这期间 master 的周期 PING 推进了偏移，2026-12-04 的同偏移
+  判定不成立（第 5 节 2026-12-05 修订）。
+- 续传遇同 replId、更大偏移的 FULLRESYNC（2026-12-05 修订）：`SourceReplicationSessionTest
+  .aFullResyncAnswerPastOurOffsetIsFollowedByAPsyncForTheNextByte`（第一条连接答
+  `+FULLRESYNC <id> 1888828`，第二条按 `offset + 1` PSYNC 得 `+CONTINUE`，命令偏移首尾相接）、
+  `.aFullResyncWithAnotherReplicationIdIsNotRetried`、`.aFullResyncAnswerPastOurOffsetIsRetriedOnAtMostThreeLinks`；
+  `StandaloneSyncTaskRunnerIntegrationTest.copiesTheWritesTheSourceTookWhileTheTaskWasDownAfterAFullSync`
+  与 `ClusterSyncTaskRunnerIntegrationTest.recoversChannelsTheSourceWroteToWhileTheTaskWasDown`
+  （真实 Redis：全量到 CAUGHT_UP 后停下 runner，源端有写入，接管的 runner 追平并复制这些键；
+  修复前稳定 `BLOCKED_REQUIRES_FULL_RESYNC`，磁盘与 diskless 两种源端各跑一遍）。
 - 续传成功后的空闲链路（2026-12-04 修订）：`ReplicationCommandReaderTest
   .aBareNewlineBehindContinueIsAnIdleLinkNotHalfAFrame`（单元：裸 `\n` 之后的超时原样抛出、offset
   不动，紧随其后的命令从正确偏移起算）；`StandaloneSyncTaskRunnerIntegrationTest
@@ -393,6 +478,72 @@ cursor 住在目标上，清库即失去恢复事实，不能靠重放补救。
   接管恰好落在源端当前偏移，源端只回一个重发字节；修复前接管一秒后重连一次——源端日志
   `Sending 1 bytes of backlog` 后 `Connection with replica lost`——修复后空闲期间只有接管自己的
   那一次 PSYNC，链路照常承载下一条写入）。
+- diskless 全量之后的首批命令（2026-12-07 修订）。真实 master 上的时序（Redis 5.0.7，约 2.4 MB
+  的 RDB，探针）：fork 后约 30 ms marker 读完，fork 后约 100 ms（下一个 cron tick）回收子进程；
+  回收之前到达的 ACK（marker 之后 0 / 25 / 50 ms 发出）之后 1.5 s 内不放行一个字节，回收之后的
+  第一个 ACK 0.2 ms 内放行。`SourceReplicationSessionTest
+  .behindADisklessRdbTheFirstCommandDoesNotWaitOutTheReadTimeout`（脚本 master 把命令扣到链路上
+  来第 3 个 ACK：首条命令不到一个读超时就到达，ACK 恰好 3 个——runner 的 1 个加每轮 1 个）、
+  `.behindADisklessRdbTheReadTimeoutStillBoundsTheWait`（一直不收 ACK 的 master：400 ms 读超时
+  照常抛出，期间补发多次）、`.behindADisklessRdbThePollingStopsAtTheFirstCommand`（首条命令之后
+  恢复调用方的读超时，一次空闲读只补发一次）；前两个修复前以读超时失败。真实 Redis：
+  `SourceReplicationSessionDisklessTest
+  .theWritesBufferedDuringTheTransferDoNotWaitOutAReadTimeoutBehindTheMarker`——按 runner 的顺序
+  读完 marker、ACK，断言首条命令在 ACK 之后 800 ms 内到达：默认 hz 下实测 180–220 ms（含用例
+  等待那批写入回复的时间），修复前同一用例 1.0–1.1 s。用例把 master 的 `hz` 调到 2（回收落在
+  fork 后 500 ms，实测 440–490 ms）：默认 hz 下回收窗口只有 100 ms，JVM 里从 RDB 读完到发出 ACK
+  偶尔已越过它，那样修复前的代码也能通过（4 次里 1 次），用例就不成立。
+- 源码核对（2026-12-07；download.redis.io 的发布包，5.0.7 另与华为云镜像逐字节一致）：5.0.7、
+  6.0.20、6.2.24、7.0.15、7.2.17、7.4.12、8.2.12、8.12.1 的 `replication.c` / `rdb.c` /
+  `networking.c` / `server.c`，只读、未编译运行。
+  - 5.0.7：`rdbSaveToSlavesSockets` fork 出的子进程把副本连接改成阻塞后直接写 RDB 与 EOF marker，
+    经管道报回成功的副本列表即退出。父进程在 `serverCron` 里回收子进程——每个 tick 一次
+    `wait3(WNOHANG)`，tick 间隔 `1000/hz`——`backgroundSaveDoneHandlerSocket` →
+    `updateSlavesWaitingBgsave` 把副本置为 ONLINE、`repl_put_online_on_ack=1`，同时打出日志
+    `Waiting for REPLCONF ACK from slave to enable streaming`。传输期间缓冲的写命令进了副本的回复
+    缓冲区，但不排进待写队列（`clientInstallWriteHandler`、`flushSlavesOutputBuffers` 都要求副本
+    已 ONLINE 且该标志为 0）。`REPLCONF ACK` 只更新 `repl_ack_off` / `repl_ack_time`，标志为 1 且
+    已 ONLINE 时才 `putSlaveOnline`——清标志、装上写处理器，同时打出
+    `Synchronization with replica … succeeded`。master 只在 `WAIT` 时向副本发 `REPLCONF
+    GETACK`，放行靠的是副本自己发来的 ACK。与探针和第 5 节的描述一致。
+  - 6.0 起：RDB 由子进程写进管道，父进程 `rdbPipeReadHandler` 转发到副本连接，读到管道 EOF 才
+    关闭 `rdb_child_exit_pipe` 让子进程退出；`REPLCONF ACK` 的处理在标志判断之前多了一步——副本
+    还在 `WAIT_BGSAVE_END` 且有 RDB 子进程时就地 `checkChildrenDone()`（源码注释："There's a
+    chance the ACK got to us before we detected that the bgsave is done … so run a quick check
+    first"）。7.0 起标志改名 `repl_start_cmd_stream_on_ack`（`replicaPutOnline` /
+    `replicaStartCommandStream`），放行门槛在 `putClientInPendingWriteQueue`，以上各版本一致。
+  - master 日志印证（一次性 6390，Redis 5.0.7；`Waiting for REPLCONF ACK` 到随后的
+    `Synchronization with replica … succeeded`）：fork 到回收为 100–102 ms（hz 10，个别 111 ms）
+    或 500–502 ms（hz 2）。修复前的对照运行，默认 hz 四次里三次相隔 1060–1082 ms，另一次第一个
+    ACK 恰在回收之后到达，32 ms；hz 2 三次都是 646–657 ms（回收在 fork 后 500 ms，读超时仍在 ACK
+    后 1 s 到点）。修复后 IT（hz 2）52–68 ms；diskless 模式的全量门控 17 次都是 1–60 ms。
+- Redis 7.0.10 上的实测（2026-12-07；Debian bullseye-backports 的
+  `redis-server 5:7.0.10-1~bpo11+1`，按签名与哈希校验后解包在 `~/software/redis-7.0/`，不进 PATH；
+  放行路径上的九个函数与读过的 7.0.15 源码逐个比对一致。一次性 6390，约 2.4 MB 的 RDB）：
+  - 探针（修复时用的那个，脚本不入库）：`+FULLRESYNC` 到 marker 读完 12–22 ms。marker 之后 0 ms
+    发出的 ACK 6 次里 4 次当场放行（之后 0.3–0.4 ms 收到第一个字节）、2 次被丢弃——1.5 s 内不放行
+    一个字节；5 / 10 / 25 ms 发出的 18 次全部当场放行（ACK 之后 0.2–0.3 ms）；50 / 100 ms 的 6 次
+    到达时子进程已被 cron tick 回收，同样当场放行（之后 0.1 ms）。
+  - 会话（`SourceReplicationSession`，按 IT 的顺序读完 marker → ACK → 读命令；hz 10、delay 0 的
+    80 轮，hz 2 的 20 轮，7.0 默认 delay 5 的 25 轮）：第一个 ACK 105 轮里 38 轮被接受，首批命令
+    0–22 ms 后到达；其余 67 轮它早于子进程退出，被丢弃，100 ms 轮询补发的第二个 ACK 全部被接受，
+    首批命令在 100 ms 到达，hz 2 下也一样。没有一轮抛出调用方的 1 s 读超时，没有一轮用到第三个
+    ACK。master 日志（40 轮）：fork 到管道读完 11–21 ms，fork 到回收 12–121 ms，整段区间里都有，
+    不都落在 cron tick 上；就地回收的直接证据是探针里放行紧跟 ACK。
+  - IT：`SourceReplicationSessionDisklessTest` 与 `StandaloneSyncTaskRunnerIntegrationTest` 在
+    7.0.10 → 7.0.10、5.0.7 → 7.0.10 上全绿（共 12 个用例，2 个需要 Lua / ACL 专用实例而跳过）。
+    集群 runner 没有在 7.0 源端上跑。
+  - 7.0 的默认配置是 `repl-diskless-sync yes`、`repl-diskless-sync-delay 5`：`PSYNC` 到
+    `+FULLRESYNC` 实测 4.5–5.9 s（master 等 5 s 看有没有别的副本可以共用一次 fork），每次 diskless
+    全量因此多等 5 s；握手读没有超时，不影响正确性。
+  - 顺带发现（未处理，待定）：7.0.10 → 5.0.7 时 `StandaloneSyncTaskRunnerIntegrationTest` 执行的
+    9 个用例全部 `FAILED`，原因只有一句 `target master remained unavailable during full restore`——
+    目标端其实可用，只是在拒绝负载，worker 日志里没有它的回复。全量应用走 `RESTORE`，worker 把源端
+    RDB 的版本号写进负载尾部（`RdbStreamParser.toDumpPayload`），7.0 的负载是版本 10，5.0.7 对每种
+    类型都回 `ERR DUMP payload version or checksum are wrong`；探针把尾部改写成 9 并重算 CRC 之后，
+    字符串与集合（intset / hashtable）能落地，列表（quicklist2）、哈希与有序集合（listpack）、流
+    （listpacks2）回 `ERR Bad data format`——这些编码是 7.0 才有的。即源端不低于 7.0 而目标端低于
+    7.0 时全量无法完成，而预检查不比对版本；目标端 6.x 按源码同样不认识这些编码（未实测）。
 - 验证：`mvn clean verify`（含 spotless）。本机 Redis 5.0.7 上 `TargetBatchThroughputRedisTest`
   （`SYNC_BATCH_BENCHMARK_REDIS`）：v3 `apply` 与手写的"只有成功事务"路径持平（100 批
   17–31 ms，ratio 0.65–1.0），即每批约 3 次往返、不再有 pending 的额外往返。

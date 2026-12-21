@@ -804,11 +804,13 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
 
     /**
      * PSYNC at {@code offset} and switches the session to the command stream. A FULLRESYNC answer
-     * blocks with {@code refusal} unless it starts at {@code offset} under the replication id the
-     * channel stopped at, in which case the session drains the RDB and continues.
+     * past {@code offset} under the replication id the task stopped at is retried for the byte
+     * behind it first (see {@link SourceReplicationSession#startContinuation(String, long)}); a
+     * FULLRESYNC that remains blocks with {@code refusal} unless it starts at {@code offset} under
+     * that id, in which case the session drains the RDB and continues.
      */
     private void continueFrom(SourceReplicationSession session, long offset, String refusal) throws IOException {
-        ReplicationReply reply = session.start(sourceProfile, replicationId, offset);
+        ReplicationReply reply = session.startContinuation(replicationId, offset);
         if (reply instanceof ReplicationReply.FullResync full) {
             if (!SourceReplicationSession.startsAtOurOffset(full, replicationId, offset))
                 throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC", refusal);

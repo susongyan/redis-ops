@@ -648,6 +648,51 @@ class ClusterSyncTaskRunnerIntegrationTest {
     }
 
     /**
+     * The same recovery, with the source written to while the task was down. The write lands after the
+     * channel's offset and before the backlog's first byte, so the source cannot resume from that
+     * offset and answers FULLRESYNC - at the new offset, under the same replication id. Nothing is
+     * missing (the backlog starts one byte past the channel's offset), so recovery PSYNCs again for
+     * the next byte, continues, and the write replicates. It used to be BLOCKED_REQUIRES_FULL_RESYNC,
+     * which on a diskless source also hit channels that had missed nothing: the full resync's reply is
+     * written when the child forks, and the master's periodic PING can move the offset in between.
+     */
+    @Test
+    void recoversChannelsTheSourceWroteToWhileTheTaskWasDown() throws Exception {
+        RedisClusterClient sourceClient = clusterClient(SOURCE_PORTS);
+        RedisClusterClient targetClient = clusterClient(TARGET_PORTS);
+        WorkerRedisConnectionProfilePort profiles = clusterProfiles();
+        try (var source = sourceClient.connect(); var target = targetClient.connect()) {
+            var sourceCommands = source.sync();
+            var targetCommands = target.sync();
+            WorkerSyncTask task = task(201, 1, 2, "epoch-cluster-written-while-down");
+            boolean quiet = false;
+            for (int attempt = 1; attempt <= 3 && !quiet; attempt++)
+                quiet = primeChannelsAtRest(task, profiles, sourceCommands, targetCommands);
+            assertTrue(quiet, "the first runner's heartbeat already wrote to a source master");
+
+            // The write every channel missed, on the hash tag whose source master the first runner
+            // synced from, so that channel's backlog holds it.
+            sourceCommands.set("{quiet}:while-down", "copied");
+            ClusterSyncTaskRunner recovered = runner(task, true, profiles, keyRing());
+            try {
+                recovered.prepare();
+                recovered.leaseAcquired(runtime(task.id(), 2));
+                recovered.resume();
+                await(() -> "copied".equals(targetCommands.get("{quiet}:while-down"))
+                        && "CAUGHT_UP".equals(recovered.phase()), recovered);
+                sourceCommands.set("{quiet}:after-recovery", "copied");
+                await(() -> "copied".equals(targetCommands.get("{quiet}:after-recovery"))
+                        && "CAUGHT_UP".equals(recovered.phase()), recovered);
+            } finally {
+                recovered.close();
+            }
+        } finally {
+            sourceClient.shutdown();
+            targetClient.shutdown();
+        }
+    }
+
+    /**
      * One full sync from masters without a backlog, so that the backlog every channel gets is
      * created at its own full resync and holds nothing; the runner is closed as soon as the data is
      * on the target and the task caught up. Returns whether no source moved its offset meanwhile.

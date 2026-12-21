@@ -5,7 +5,6 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.PushbackInputStream;
 import java.nio.charset.StandardCharsets;
-import java.util.Arrays;
 import java.util.function.LongConsumer;
 
 /**
@@ -18,6 +17,16 @@ import java.util.function.LongConsumer;
 public final class RdbTransferReader {
     /** Payload bytes handed to the sink at a time. */
     public static final int CHUNK_BYTES = 256 * 1024;
+    /**
+     * The most a single read takes off the source. What a read carries behind the EOF marker goes
+     * back into the source's push back buffer, and the protocol does not bound what a master may
+     * send there. Redis itself keeps the marker clean - it holds the writes buffered during a
+     * diskless transfer back until the replica's first REPLCONF ACK, which the session sends only
+     * once the marker is read - but the reader must not rely on that: a source is safe for any
+     * master only with a push back buffer of at least this size
+     * ({@code new PushbackInputStream(source, RdbTransferReader.READ_BYTES)}).
+     */
+    public static final int READ_BYTES = 64 * 1024;
 
     /** Receives the payload; the buffer is reused between calls, so the sink must not keep it. */
     @FunctionalInterface
@@ -48,44 +57,52 @@ public final class RdbTransferReader {
         return length;
     }
 
-    /** Reads until the EOF marker; returns the payload length without the marker. */
+    /**
+     * Reads until the EOF marker; returns the payload length without the marker. The source is read
+     * at most {@link #READ_BYTES} at a time, so the bytes behind the marker never exceed a push back
+     * buffer of that size; the sink still gets up to {@link #CHUNK_BYTES} of payload at a time.
+     */
     public static long readUntilMarker(InputStream source, String markerValue, LongConsumer progress,
             ChunkSink sink) throws IOException {
         if (!(source instanceof PushbackInputStream input))
             throw new IllegalArgumentException("diskless RDB source must support pushback");
         byte[] marker = markerValue.getBytes(StandardCharsets.US_ASCII);
-        byte[] tail = new byte[0];
-        byte[] buffer = new byte[CHUNK_BYTES];
+        // Holds a chunk of payload plus what may be the head of the marker at its end.
+        byte[] chunk = new byte[CHUNK_BYTES + marker.length - 1];
+        int held = 0; // bytes of the chunk not handed to the sink yet
         long written = 0;
         while (true) {
-            int read = input.read(buffer);
-            if (read < 0)
+            int count = input.read(chunk, held, Math.min(READ_BYTES, chunk.length - held));
+            if (count < 0)
                 throw new EOFException("diskless RDB EOF marker was not received");
-            byte[] combined = new byte[tail.length + read];
-            System.arraycopy(tail, 0, combined, 0, tail.length);
-            System.arraycopy(buffer, 0, combined, tail.length, read);
-            int markerAt = indexOf(combined, marker);
+            held += count;
+            // Only what arrived can complete a marker whose head was held back before.
+            int markerAt = indexOf(chunk, marker, held - count - marker.length + 1, held);
             if (markerAt >= 0) {
                 if (markerAt > 0)
-                    sink.accept(combined, markerAt);
+                    sink.accept(chunk, markerAt);
                 written += markerAt;
                 progress.accept(written);
-                int after = combined.length - markerAt - marker.length;
+                int after = held - markerAt - marker.length;
                 if (after > 0)
-                    input.unread(combined, markerAt + marker.length, after);
+                    input.unread(chunk, markerAt + marker.length, after);
                 return written;
             }
-            int safe = Math.max(0, combined.length - marker.length + 1);
-            if (safe > 0)
-                sink.accept(combined, safe);
-            written += safe;
-            progress.accept(written);
-            tail = Arrays.copyOfRange(combined, safe, combined.length);
+            if (held >= CHUNK_BYTES) {
+                // A chunk without the marker: all but a possible head of it is payload.
+                int safe = held - marker.length + 1;
+                sink.accept(chunk, safe);
+                written += safe;
+                progress.accept(written);
+                held -= safe;
+                System.arraycopy(chunk, safe, chunk, 0, held);
+            }
         }
     }
 
-    private static int indexOf(byte[] source, byte[] target) {
-        outer : for (int i = 0; i <= source.length - target.length; i++) {
+    /** The first index at least {@code from} where {@code target} lies entirely before {@code to}. */
+    private static int indexOf(byte[] source, byte[] target, int from, int to) {
+        outer : for (int i = Math.max(0, from); i <= to - target.length; i++) {
             for (int j = 0; j < target.length; j++)
                 if (source[i + j] != target[j])
                     continue outer;

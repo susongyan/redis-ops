@@ -2,6 +2,7 @@ package io.github.susongyan.redisops.worker.runtime;
 
 import io.github.susongyan.redisops.worker.protocol.ReplicationCommand;
 import io.github.susongyan.redisops.worker.protocol.ReplicationReply;
+import io.github.susongyan.redisops.worker.protocol.RdbTransferReader;
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayOutputStream;
@@ -18,6 +19,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -94,6 +96,232 @@ class SourceReplicationSessionTest {
         }
     }
 
+    /**
+     * Diskless full sync through the session with a master that glues a burst of commands far larger
+     * than the session's push back buffer right behind the EOF marker - more than Redis itself ever
+     * sends there, but the session does not rely on that. The RDB is drained to the last byte and
+     * the command stream starts right behind the marker.
+     */
+    @Test
+    void aDisklessRdbIsDrainedUpToTheMarkerHoweverMuchTheMasterWritesBehindIt() throws Exception {
+        String marker = "0123456789abcdef0123456789abcdef01234567";
+        byte[] rdb = new byte[300_000];
+        for (int i = 0; i < rdb.length; i++)
+            rdb[i] = (byte) (i % 251);
+        byte[] frame = "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n".getBytes(StandardCharsets.US_ASCII);
+        int frames = 5 * RdbTransferReader.READ_BYTES / frame.length + 1;
+        byte[] commands = new byte[frame.length * frames];
+        for (int at = 0; at < commands.length; at += frame.length)
+            System.arraycopy(frame, 0, commands, at, frame.length);
+        try (ScriptedMaster master = new ScriptedMaster()) {
+            master.answerPsyncWith("+FULLRESYNC " + REPLICATION_ID + " 1888801\r\n",
+                    concat(("$EOF:" + marker + "\r\n").getBytes(StandardCharsets.US_ASCII), rdb,
+                            marker.getBytes(StandardCharsets.US_ASCII), commands));
+            WorkerRedisConnectionProfile profile = profile(master);
+            SourceReplicationSession session = new SourceReplicationSession(profile, Duration.ofSeconds(5));
+            try {
+                session.readTimeout(Duration.ofSeconds(5));
+                ReplicationReply.FullResync full = (ReplicationReply.FullResync) session.start(profile, null, -1);
+                assertTrue(full.transfer().diskless());
+                assertEquals(marker, full.transfer().eofMarker());
+                assertEquals(rdb.length, session.drainRdb(full));
+                session.continueCommands(1888801);
+                long offset = 1888801;
+                for (int i = 0; i < frames; i++) {
+                    ReplicationCommand command = session.readCommand();
+                    assertEquals(offset + 1, command.startOffset(), "command " + i);
+                    assertEquals("SET", command.name());
+                    offset = command.endOffset();
+                }
+                assertEquals(1888801 + commands.length, offset);
+            } finally {
+                session.close();
+            }
+        }
+    }
+
+    /**
+     * A continuation whose PSYNC is answered FULLRESYNC past the channel's offset, under its id: the
+     * write the source took behind that offset sits in the backlog, one byte past it. The session
+     * opens a second link and PSYNCs for that byte; the answer is a partial resync it continues from,
+     * with the command stream starting right behind the channel's offset.
+     */
+    @Test
+    void aFullResyncAnswerPastOurOffsetIsFollowedByAPsyncForTheNextByte() throws Exception {
+        byte[] rdb = new byte[8];
+        try (ScriptedMaster master = new ScriptedMaster()) {
+            master.answerPsyncWith("+FULLRESYNC " + REPLICATION_ID + " 1888828\r\n",
+                    concat(("$" + rdb.length + "\r\n").getBytes(StandardCharsets.US_ASCII), rdb));
+            // The second link answers the PSYNC for the next byte with a partial resync (the default).
+            WorkerRedisConnectionProfile profile = profile(master);
+            SourceReplicationSession session = new SourceReplicationSession(profile, Duration.ofSeconds(5));
+            try {
+                ReplicationReply reply = session.startContinuation(REPLICATION_ID, 1888801);
+                assertEquals(new ReplicationReply.Continue(REPLICATION_ID), reply);
+                session.continueCommands(1888801);
+                master.sendCommand("SET", "a", "b");
+                ReplicationCommand command = session.readCommand();
+                assertEquals(1888802, command.startOffset());
+                assertEquals(1888828, command.endOffset());
+                assertEquals(List.of("PSYNC " + REPLICATION_ID + " 1888801", "PSYNC " + REPLICATION_ID + " 1888802"),
+                        master.psyncsSoFar());
+            } finally {
+                session.close();
+            }
+        }
+    }
+
+    /**
+     * The retry is for the same id only. A FULLRESYNC under another replication id says nothing
+     * about the data; it is returned after the first link, for the caller to block on.
+     */
+    @Test
+    void aFullResyncWithAnotherReplicationIdIsNotRetried() throws Exception {
+        try (ScriptedMaster master = new ScriptedMaster()) {
+            master.answerPsyncWith("+FULLRESYNC " + "0".repeat(40) + " 1888828\r\n",
+                    "$0\r\n".getBytes(StandardCharsets.US_ASCII));
+            WorkerRedisConnectionProfile profile = profile(master);
+            SourceReplicationSession session = new SourceReplicationSession(profile, Duration.ofSeconds(5));
+            try {
+                ReplicationReply reply = session.startContinuation(REPLICATION_ID, 1888801);
+                assertInstanceOf(ReplicationReply.FullResync.class, reply);
+                assertEquals("0".repeat(40), ((ReplicationReply.FullResync) reply).replicationId());
+                assertEquals(List.of("PSYNC " + REPLICATION_ID + " 1888801"), master.psyncsSoFar());
+            } finally {
+                session.close();
+            }
+        }
+    }
+
+    /**
+     * The retries stop at {@code CONTINUATION_LINKS} links: a source that keeps answering FULLRESYNC
+     * past the offset (backlog rebuilt or shrunk, a ping period short enough to land in the window
+     * every time) has the last answer returned, and the caller blocks on it as before.
+     */
+    @Test
+    void aFullResyncAnswerPastOurOffsetIsRetriedOnAtMostThreeLinks() throws Exception {
+        try (ScriptedMaster master = new ScriptedMaster()) {
+            String full = "+FULLRESYNC " + REPLICATION_ID + " 1888842\r\n";
+            for (int link = 0; link < 5; link++)
+                master.answerPsyncWith(full, ("$0\r\n").getBytes(StandardCharsets.US_ASCII));
+            WorkerRedisConnectionProfile profile = profile(master);
+            SourceReplicationSession session = new SourceReplicationSession(profile, Duration.ofSeconds(5));
+            try {
+                ReplicationReply reply = session.startContinuation(REPLICATION_ID, 1888801);
+                assertInstanceOf(ReplicationReply.FullResync.class, reply);
+                assertEquals(1888842, ((ReplicationReply.FullResync) reply).offset());
+                assertEquals(List.of("PSYNC " + REPLICATION_ID + " 1888801", "PSYNC " + REPLICATION_ID + " 1888802",
+                        "PSYNC " + REPLICATION_ID + " 1888802"), master.psyncsSoFar());
+            } finally {
+                session.close();
+            }
+        }
+    }
+
+    /**
+     * Behind a diskless RDB the master takes an acknowledgement only once it has reaped the
+     * transfer's child, at its next cron tick: the first ACK, sent right behind the RDB, is ignored
+     * and the stream starts at a later one. While nothing has come the session acknowledges again
+     * at a short interval, so the first command does not wait out the read timeout as it used to.
+     */
+    @Test
+    void behindADisklessRdbTheFirstCommandDoesNotWaitOutTheReadTimeout() throws Exception {
+        String marker = "0123456789abcdef0123456789abcdef01234567";
+        byte[] rdb = new byte[300_000];
+        for (int i = 0; i < rdb.length; i++)
+            rdb[i] = (byte) (i % 251);
+        byte[] set = "*3\r\n$3\r\nSET\r\n$1\r\na\r\n$1\r\nb\r\n".getBytes(StandardCharsets.US_ASCII);
+        try (ScriptedMaster master = new ScriptedMaster()) {
+            // The master holds its command back until the link has carried three ACKs.
+            master.answerPsyncWith("+FULLRESYNC " + REPLICATION_ID + " 1888801\r\n",
+                    concat(("$EOF:" + marker + "\r\n").getBytes(StandardCharsets.US_ASCII), rdb,
+                            marker.getBytes(StandardCharsets.US_ASCII)),
+                    set, 3);
+            WorkerRedisConnectionProfile profile = profile(master);
+            SourceReplicationSession session = new SourceReplicationSession(profile, Duration.ofSeconds(5));
+            try {
+                session.readTimeout(Duration.ofSeconds(5));
+                ReplicationReply.FullResync full = (ReplicationReply.FullResync) session.start(profile, null, -1);
+                assertEquals(rdb.length, session.drainRdb(full));
+                session.continueCommands(1888801);
+                session.readTimeout(Duration.ofSeconds(1));
+                session.acknowledge(1888801); // the runner's, right behind the RDB: ignored
+                long started = System.nanoTime();
+                assertEquals(1888828, session.readCommand().endOffset());
+                long waitedMillis = (System.nanoTime() - started) / 1_000_000;
+                assertTrue(waitedMillis < 700, "the first command waited " + waitedMillis + " ms");
+                assertEquals(3, master.acksSoFar(3), "one ACK by the runner, then one per poll");
+            } finally {
+                session.close();
+            }
+        }
+    }
+
+    /**
+     * The polls only shorten how often the link is acknowledged; how long a read may block is still
+     * the caller's read timeout, and every poll acknowledges as an idle read does.
+     */
+    @Test
+    void behindADisklessRdbTheReadTimeoutStillBoundsTheWait() throws Exception {
+        String marker = "0123456789abcdef0123456789abcdef01234567";
+        try (ScriptedMaster master = new ScriptedMaster()) {
+            master.answerPsyncWith("+FULLRESYNC " + REPLICATION_ID + " 1888801\r\n",
+                    ("$EOF:" + marker + "\r\n" + marker).getBytes(StandardCharsets.US_ASCII),
+                    new byte[0], 1_000); // a master that never takes the ACK
+            WorkerRedisConnectionProfile profile = profile(master);
+            SourceReplicationSession session = new SourceReplicationSession(profile, Duration.ofSeconds(5));
+            try {
+                session.readTimeout(Duration.ofSeconds(5));
+                ReplicationReply.FullResync full = (ReplicationReply.FullResync) session.start(profile, null, -1);
+                assertEquals(0, session.drainRdb(full));
+                session.continueCommands(1888801);
+                session.readTimeout(Duration.ofMillis(400));
+                long started = System.nanoTime();
+                assertThrows(SocketTimeoutException.class, session::readCommand);
+                long waitedMillis = (System.nanoTime() - started) / 1_000_000;
+                assertTrue(waitedMillis >= 380, "the read gave up after " + waitedMillis + " ms");
+                assertTrue(waitedMillis < 900, "the read lasted " + waitedMillis + " ms");
+                int acks = master.acksSoFar(3);
+                assertTrue(acks >= 3, "each poll acknowledges: " + acks);
+            } finally {
+                session.close();
+            }
+        }
+    }
+
+    /**
+     * Once a command has come the master has taken an acknowledgement: reads go back to the
+     * caller's timeout, acknowledged once per idle read as on any link.
+     */
+    @Test
+    void behindADisklessRdbThePollingStopsAtTheFirstCommand() throws Exception {
+        String marker = "0123456789abcdef0123456789abcdef01234567";
+        byte[] set = "*3\r\n$3\r\nSET\r\n$1\r\na\r\n$1\r\nb\r\n".getBytes(StandardCharsets.US_ASCII);
+        try (ScriptedMaster master = new ScriptedMaster()) {
+            master.answerPsyncWith("+FULLRESYNC " + REPLICATION_ID + " 1888801\r\n",
+                    ("$EOF:" + marker + "\r\n" + marker).getBytes(StandardCharsets.US_ASCII), set, 1);
+            WorkerRedisConnectionProfile profile = profile(master);
+            SourceReplicationSession session = new SourceReplicationSession(profile, Duration.ofSeconds(5));
+            try {
+                session.readTimeout(Duration.ofSeconds(5));
+                ReplicationReply.FullResync full = (ReplicationReply.FullResync) session.start(profile, null, -1);
+                assertEquals(0, session.drainRdb(full));
+                session.continueCommands(1888801);
+                session.readTimeout(Duration.ofMillis(300));
+                assertEquals(1888828, session.readCommand().endOffset());
+                assertEquals(1, master.acksSoFar(1));
+
+                long started = System.nanoTime();
+                assertThrows(SocketTimeoutException.class, session::readCommand);
+                long waitedMillis = (System.nanoTime() - started) / 1_000_000;
+                assertTrue(waitedMillis >= 280, "the idle read lasted " + waitedMillis + " ms");
+                assertEquals(2, master.acksSoFar(2), "one ACK for the idle read, none per poll");
+            } finally {
+                session.close();
+            }
+        }
+    }
+
     private static byte[] concat(byte[]... parts) {
         ByteArrayOutputStream all = new ByteArrayOutputStream();
         for (byte[] part : parts)
@@ -118,15 +346,22 @@ class SourceReplicationSessionTest {
     /**
      * Scripted replication master: answers the handshake with a partial resync, then records
      * whatever the replica sends. Replication commands can be pushed with {@link #sendCommand}.
+     * Serves the links a replica opens one after another: each PSYNC is answered from
+     * {@link #psyncReplies} in order (then with the last one queued), so a test can script a
+     * FULLRESYNC on the first link and a CONTINUE on the next.
      */
     private static final class ScriptedMaster implements AutoCloseable {
         private final ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress());
         private final BlockingQueue<String> received = new LinkedBlockingQueue<>();
+        private final BlockingQueue<PsyncAnswer> psyncReplies = new LinkedBlockingQueue<>();
+        private final List<String> psyncRequests = java.util.Collections.synchronizedList(new ArrayList<>());
+        private final AtomicInteger acks = new AtomicInteger();
         private final Thread thread;
         private volatile Socket accepted;
         private volatile OutputStream out;
-        private volatile String psyncReply = "+CONTINUE " + REPLICATION_ID + "\r\n";
-        private volatile byte[] afterPsyncReply = new byte[0];
+
+        private record PsyncAnswer(String reply, byte[] behind, byte[] held, int acksBeforeHeld) {
+        }
 
         ScriptedMaster() throws IOException {
             thread = new Thread(this::serve, "scripted-replication-master");
@@ -138,10 +373,18 @@ class SourceReplicationSessionTest {
             return server.getLocalPort();
         }
 
-        /** Answers the next PSYNC with {@code reply} and sends {@code followUp} right behind it. */
-        void answerPsyncWith(String reply, byte[] followUp) {
-            psyncReply = reply;
-            afterPsyncReply = followUp;
+        /** Queues an answer for the next PSYNC: {@code reply}, then {@code behind} right behind it. */
+        void answerPsyncWith(String reply, byte[] behind) {
+            answerPsyncWith(reply, behind, new byte[0], 0);
+        }
+
+        /**
+         * As above, and keeps {@code held} back until the link has carried {@code acksBeforeHeld}
+         * REPLCONF ACKs: behind a diskless RDB a master takes an ACK only once it has reaped the
+         * transfer's child, so the first ones go unanswered.
+         */
+        void answerPsyncWith(String reply, byte[] behind, byte[] held, int acksBeforeHeld) {
+            psyncReplies.add(new PsyncAnswer(reply, behind, held, acksBeforeHeld));
         }
 
         void sendCommand(String... arguments) throws IOException {
@@ -174,11 +417,36 @@ class SourceReplicationSessionTest {
             return result;
         }
 
+        /** The links the replica has opened so far, each as the PSYNC it asked with. */
+        List<String> psyncsSoFar() {
+            return new ArrayList<>(psyncRequests);
+        }
+
+        /** The REPLCONF ACKs carried so far, waiting up to 2s for the given count. */
+        int acksSoFar(int atLeast) throws InterruptedException {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (acks.get() < atLeast && System.nanoTime() < deadline)
+                Thread.sleep(10);
+            return acks.get();
+        }
+
         private void serve() {
             try {
-                accepted = server.accept();
-                InputStream in = accepted.getInputStream();
-                out = accepted.getOutputStream();
+                while (true) {
+                    accepted = server.accept();
+                    serveLink(accepted);
+                }
+            } catch (IOException closed) {
+                // The server socket closed: the test ended.
+            }
+        }
+
+        private void serveLink(Socket link) {
+            byte[] held = new byte[0];
+            int acksBeforeHeld = 0;
+            try {
+                InputStream in = link.getInputStream();
+                out = link.getOutputStream();
                 String command;
                 while ((command = readCommand(in)) != null) {
                     if (command.startsWith("PING"))
@@ -187,16 +455,32 @@ class SourceReplicationSessionTest {
                             || command.startsWith("REPLCONF capa"))
                         reply("+OK\r\n");
                     else if (command.startsWith("PSYNC")) {
-                        reply(psyncReply);
-                        if (afterPsyncReply.length > 0) {
-                            out.write(afterPsyncReply);
+                        psyncRequests.add(command);
+                        PsyncAnswer answer = psyncReplies.poll();
+                        if (answer == null)
+                            answer = new PsyncAnswer("+CONTINUE " + REPLICATION_ID + "\r\n", new byte[0],
+                                    new byte[0], 0);
+                        reply(answer.reply());
+                        if (answer.behind().length > 0) {
+                            out.write(answer.behind());
                             out.flush();
                         }
-                    } else
+                        held = answer.held();
+                        acksBeforeHeld = answer.acksBeforeHeld();
+                    } else {
                         received.add(command); // REPLCONF ACK: a master never answers these on the link
+                        if (command.startsWith("REPLCONF ACK")) {
+                            acks.incrementAndGet();
+                            if (held.length > 0 && --acksBeforeHeld <= 0) {
+                                out.write(held);
+                                out.flush();
+                                held = new byte[0];
+                            }
+                        }
+                    }
                 }
             } catch (IOException closed) {
-                // The replica closed the link or the test ended.
+                // The replica closed the link; the next one is accepted by serve().
             }
         }
 

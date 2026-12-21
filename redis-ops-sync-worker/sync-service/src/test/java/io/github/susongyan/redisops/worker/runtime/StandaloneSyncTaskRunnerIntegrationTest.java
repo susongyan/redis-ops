@@ -5,7 +5,9 @@ import io.github.susongyan.redisops.sync.contract.SyncContractStatus;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncRuntime;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncTask;
 import io.github.susongyan.redisops.worker.persistence.WorkerSyncExecutionPort;
+import io.lettuce.core.LettuceFutures;
 import io.lettuce.core.RedisClient;
+import io.lettuce.core.RedisFuture;
 import io.lettuce.core.RedisURI;
 import io.lettuce.core.XReadArgs;
 import io.lettuce.core.api.StatefulRedisConnection;
@@ -19,9 +21,15 @@ import java.io.UncheckedIOException;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Base64;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.contains;
@@ -33,6 +41,12 @@ import static org.mockito.Mockito.verify;
 class StandaloneSyncTaskRunnerIntegrationTest {
     @TempDir
     Path dataDirectory;
+
+    /**
+     * Writes the diskless test lands from the moment its replica attaches, for longer than the
+     * master's fork and transfer take.
+     */
+    private static final int BUFFERED_WRITES = 6000;
 
     @Test
     @EnabledIfEnvironmentVariable(named = "REDIS_SYNC_LEGACY_LUA_IT", matches = "true")
@@ -343,6 +357,137 @@ class StandaloneSyncTaskRunnerIntegrationTest {
     }
 
     /**
+     * A diskless source: the full-sync RDB comes without a length and ends at its EOF marker, and
+     * the writes landing while it streams stay off the link until the worker acknowledges the full
+     * sync's offset. A writer starts when the worker's replica attaches and keeps writing past the
+     * master's fork and the transfer, so its writes land before the fork (in the RDB), while it
+     * streams (buffered on the master) and behind it (live): the target must end up with all of
+     * them, once.
+     */
+    @Test
+    void copiesADisklessFullSyncWithTheWritesBufferedDuringTheTransfer() throws Exception {
+        RedisClient sourceClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6390"));
+        RedisClient targetClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6391"));
+        try (var source = sourceClient.connect(); var target = targetClient.connect()) {
+            var control = source.sync();
+            String diskless = control.configGet("repl-diskless-sync").get("repl-diskless-sync");
+            String delay = control.configGet("repl-diskless-sync-delay").get("repl-diskless-sync-delay");
+            Thread writer = null;
+            try {
+                // No wait for further replicas: the fork comes at the master's next cron tick.
+                control.configSet("repl-diskless-sync", "yes");
+                control.configSet("repl-diskless-sync-delay", "0");
+                control.flushall();
+                target.sync().flushall();
+                // Large enough that streaming the RDB takes longer than a batch of writes.
+                var random = new Random(43);
+                Map<String, String> base = new HashMap<>();
+                for (int i = 0; i < 12_000; i++)
+                    base.put("diskless:" + i, randomValue(random, 600));
+                control.mset(base);
+
+                WorkerSyncTask task = task(183, "epoch-diskless");
+                WorkerRedisConnectionProfilePort profiles = clusterId -> new WorkerRedisConnectionProfile(clusterId,
+                        WorkerClusterMode.STANDALONE, List.of("127.0.0.1:" + (clusterId == 1 ? 6390 : 6391)),
+                        null, null, "NONE", null);
+                byte[] masterKey = new byte[32];
+                java.util.Arrays.fill(masterKey, (byte) 9);
+                String keyRing = "v1:" + Base64.getEncoder().encodeToString(masterKey);
+                var runner = runner(task, false, profiles, keyRing);
+                AtomicReference<Throwable> writerFailure = new AtomicReference<>();
+                try {
+                    runner.prepare();
+                    runner.leaseAcquired(runtime(task.id(), 1));
+                    runner.start();
+                    writer = new Thread(() -> bufferedWriter(sourceClient, writerFailure), "diskless-writer");
+                    writer.start();
+
+                    await(() -> "CAUGHT_UP".equals(runner.phase()), runner);
+                    await(() -> caughtUpWithSource(runner, source), runner);
+                    assertNull(writerFailure.get(), "the writer must land its whole burst");
+
+                    Set<String> sourceKeys = new HashSet<>(source.sync().keys("*"));
+                    Set<String> targetKeys = new HashSet<>(target.sync().keys("*"));
+                    sourceKeys.removeIf(key -> key.startsWith("__redis_ops_sync_"));
+                    targetKeys.removeIf(key -> key.startsWith("__redis_ops_sync_"));
+                    assertEquals(sourceKeys, targetKeys, "the target must hold exactly the source's keys");
+                    assertEquals(12_000 + BUFFERED_WRITES, sourceKeys.size());
+                    List<String> sorted = new ArrayList<>(sourceKeys);
+                    java.util.Collections.sort(sorted);
+                    for (int start = 0; start < sorted.size(); start += 500) {
+                        String[] batch = sorted.subList(start, Math.min(sorted.size(), start + 500))
+                                .toArray(new String[0]);
+                        assertEquals(source.sync().mget(batch), target.sync().mget(batch), "values from " + start);
+                    }
+
+                    source.sync().set("after-diskless", "copied");
+                    await(() -> "copied".equals(target.sync().get("after-diskless")), runner);
+                } finally {
+                    if (writer != null) {
+                        writer.interrupt();
+                        writer.join(Duration.ofSeconds(10).toMillis());
+                    }
+                    runner.close();
+                }
+            } finally {
+                control.configSet("repl-diskless-sync", diskless);
+                control.configSet("repl-diskless-sync-delay", delay);
+            }
+        } finally {
+            sourceClient.shutdown();
+            targetClient.shutdown();
+        }
+    }
+
+    /**
+     * 6000 SETs in batches of ten from the moment a replica attaches: the master forks about a
+     * second later, and the burst outlasts its transfer.
+     */
+    private static void bufferedWriter(RedisClient sourceClient, AtomicReference<Throwable> failure) {
+        try (StatefulRedisConnection<String, String> writer = sourceClient.connect()) {
+            long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+            while (!"1".equals(infoField(writer.sync().info("replication"), "connected_slaves"))) {
+                if (System.nanoTime() >= deadline)
+                    throw new IllegalStateException("the worker's replica did not attach");
+                Thread.sleep(5);
+            }
+            writer.setAutoFlushCommands(false);
+            List<RedisFuture<?>> replies = new ArrayList<>();
+            for (int i = 0; i < BUFFERED_WRITES; i++) {
+                replies.add(writer.async().set("buffered:" + i, "v".repeat(150)));
+                if (i % 10 == 9) {
+                    writer.flushCommands();
+                    Thread.sleep(2);
+                }
+            }
+            writer.flushCommands();
+            if (!LettuceFutures.awaitAll(Duration.ofSeconds(20), replies.toArray(new RedisFuture[0])))
+                throw new IllegalStateException("the master did not take the burst");
+        } catch (Throwable error) {
+            failure.compareAndSet(null, error);
+        }
+    }
+
+    /** One sample on which the runner took and applied everything the source had propagated. */
+    private static boolean caughtUpWithSource(StandaloneSyncTaskRunner runner,
+            StatefulRedisConnection<String, String> source) {
+        var progress = java.util.regex.Pattern.compile("received=(\\d+), applied=(\\d+)")
+                .matcher(runner.diagnostics());
+        assertTrue(progress.find(), runner.diagnostics());
+        long master = masterOffset(source.sync());
+        return Long.parseLong(progress.group(1)) == master && Long.parseLong(progress.group(2)) == master;
+    }
+
+    /** Incompressible: the RDB stays large enough for the transfer to outlast a batch of writes. */
+    private static String randomValue(Random random, int length) {
+        String alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        StringBuilder value = new StringBuilder(length);
+        for (int i = 0; i < length; i++)
+            value.append(alphabet.charAt(random.nextInt(alphabet.length())));
+        return value.toString();
+    }
+
+    /**
      * ADR-040 §3: a batch whose every command is skipped (keys outside the include patterns; also
      * the worker's own heartbeat on the source, which this runner skips) advances the in-memory
      * offset but writes no cursor; five idle seconds produce exactly one write carrying everything
@@ -506,6 +651,52 @@ class StandaloneSyncTaskRunnerIntegrationTest {
                 // Caught up means the source was PSYNCed again. A write before that lands after the
                 // task's offset but before the backlog's first byte, where no PSYNC can resume.
                 await(() -> "CAUGHT_UP".equals(recovered.phase()), recovered);
+                sourceCommands.set("after-recovery", "copied");
+                await(() -> "copied".equals(targetCommands.get("after-recovery")), recovered);
+            } finally {
+                recovered.close();
+            }
+        } finally {
+            sourceClient.shutdown();
+            targetClient.shutdown();
+        }
+    }
+
+    /**
+     * The same recovery, with the source written to while the task was down. The write lands after the
+     * task's offset and before the backlog's first byte, so the source cannot resume from that offset
+     * and answers FULLRESYNC - at the new offset, under the same replication id. Nothing is missing
+     * (the backlog starts one byte past the task's offset), so recovery PSYNCs again for the next byte,
+     * continues, and the write replicates. It used to be BLOCKED_REQUIRES_FULL_RESYNC, which on a
+     * diskless source also hit tasks that had missed nothing: the full resync's reply is written when
+     * the child forks, and the master's periodic PING can move the offset in between.
+     */
+    @Test
+    void copiesTheWritesTheSourceTookWhileTheTaskWasDownAfterAFullSync() throws Exception {
+        RedisClient sourceClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6390"));
+        RedisClient targetClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6391"));
+        try (var source = sourceClient.connect(); var target = targetClient.connect()) {
+            var sourceCommands = source.sync();
+            var targetCommands = target.sync();
+            WorkerSyncTask task = task(184, "epoch-written-while-down");
+            WorkerRedisConnectionProfilePort profiles = clusterId -> new WorkerRedisConnectionProfile(clusterId,
+                    WorkerClusterMode.STANDALONE, List.of("127.0.0.1:" + (clusterId == 1 ? 6390 : 6391)),
+                    null, null, "NONE", null);
+            String keyRing = "v1:" + Base64.getEncoder().encodeToString(new byte[32]);
+            boolean quiet = false;
+            for (int attempt = 1; attempt <= 3 && !quiet; attempt++)
+                quiet = primeAtRest(task, profiles, keyRing, sourceCommands, targetCommands);
+            assertTrue(quiet, "the first runner's heartbeat already wrote to the source");
+
+            // The write the task missed: in the backlog, past the task's offset.
+            sourceCommands.set("while-down", "copied");
+            var recovered = runner(task, true, profiles, keyRing);
+            try {
+                recovered.prepare();
+                recovered.leaseAcquired(runtime(task.id(), 2));
+                recovered.resume();
+                await(() -> "copied".equals(targetCommands.get("while-down"))
+                        && "CAUGHT_UP".equals(recovered.phase()), recovered);
                 sourceCommands.set("after-recovery", "copied");
                 await(() -> "copied".equals(targetCommands.get("after-recovery")), recovered);
             } finally {
