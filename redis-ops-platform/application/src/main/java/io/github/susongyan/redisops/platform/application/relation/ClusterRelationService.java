@@ -25,13 +25,14 @@ public class ClusterRelationService {
     }
     @Transactional
     public ClusterRelation create(String name, RelationType type, long primaryId, long standbyId, long rpo,
-            String description, String operator) {
+            String description, String serviceDomain, String operator) {
         require(name, "name");
         if (rpo <= 0)
             throw invalid("desiredRpoSeconds must be positive");
         validateRelationPair(primaryId, standbyId);
         var x = relations.save(new ClusterRelation(null, name, type == null ? RelationType.DISASTER_RECOVERY : type,
-                primaryId, standbyId, RelationStatus.ACTIVE, rpo, description, 0, Instant.now(), Instant.now()));
+                primaryId, standbyId, RelationStatus.ACTIVE, rpo, description, 0, Instant.now(), Instant.now(),
+                ActiveSide.PRIMARY, serviceDomain));
         audit(operator, "CLUSTER_RELATION_CREATE", x.id());
         return x;
     }
@@ -43,7 +44,7 @@ public class ClusterRelationService {
     }
     @Transactional
     public ClusterRelation update(long id, long version, String name, RelationType type, long primaryId, long standbyId,
-            RelationStatus status, long rpo, String description, String operator) {
+            RelationStatus status, long rpo, String description, String serviceDomain, String operator) {
         var old = get(id);
         if (old.status() == RelationStatus.SWITCHING)
             throw invalid("relation cannot be edited during switchover");
@@ -56,9 +57,10 @@ public class ClusterRelationService {
         if (rpo <= 0)
             throw invalid("desiredRpoSeconds must be positive");
         validateRelationPair(primaryId, standbyId);
+        // active_side 只能由切换工单翻转;通用编辑永远透传旧值,serviceDomain 可改
         var x = new ClusterRelation(id, name, type == null ? RelationType.DISASTER_RECOVERY : type, primaryId,
                 standbyId, status == null ? RelationStatus.ACTIVE : status, rpo, description, version, old.createdAt(),
-                Instant.now());
+                Instant.now(), old.activeSide(), serviceDomain == null ? old.serviceDomain() : serviceDomain);
         if (!relations.update(x, version))
             concurrent();
         audit(operator, "CLUSTER_RELATION_UPDATE", id);

@@ -34,9 +34,11 @@ class SyncIdcValidationTest {
                 50_000, 100 * 1024 * 1024L, 50L * 1024 * 1024 * 1024, 4, 100, null, true,
                 "initial fence", null, "epoch", 2L, null, 0, Instant.now(), Instant.now(), null);
         when(sync.saveTask(any(), anyString(), anyString())).thenReturn(result);
-        when(relations.find(3)).thenReturn(Optional.of(new ClusterRelation(3L, "dr",
-                RelationType.DISASTER_RECOVERY, 1, 2, RelationStatus.ACTIVE, 30, null, 0, Instant.now(),
-                Instant.now())));
+        var dr = new ClusterRelation(3L, "dr", RelationType.DISASTER_RECOVERY, 1, 2, RelationStatus.ACTIVE,
+                30, null, 0, Instant.now(), Instant.now(), ActiveSide.PRIMARY, null);
+        when(relations.find(3)).thenReturn(Optional.of(dr));
+        when(relations.lock(3)).thenReturn(Optional.of(dr));
+        when(sync.findReverseActiveTaskId(anyLong(), anyLong())).thenReturn(Optional.empty());
     }
 
     private SyncTask create(Long relation, long target) {
@@ -75,9 +77,10 @@ class SyncIdcValidationTest {
     @Test
     void relationCreateAndUpdateStillRequireCrossIdc() {
         clusters(10L, 10L, ClusterStatus.ACTIVE);
-        assertThrows(BusinessException.class, () -> relationService.create("dr", null, 1, 2, 30, null, "tester"));
+        assertThrows(BusinessException.class,
+                () -> relationService.create("dr", null, 1, 2, 30, null, null, "tester"));
         assertThrows(BusinessException.class, () -> relationService.update(3, 0, "dr", null, 1, 2,
-                RelationStatus.ACTIVE, 30, null, "tester"));
+                RelationStatus.ACTIVE, 30, null, null, "tester"));
     }
 
     private RedisCluster cluster(long id, Long idc, ClusterStatus status) {

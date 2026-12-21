@@ -95,6 +95,7 @@ public class SyncService {
             target = targetId;
             actualPurpose = purpose == null ? SyncPurpose.ADHOC : purpose;
         }
+        guardSingleDirection(relationId, source, target);
         if (mode != null && mode != SyncMode.FULL_AND_INCREMENTAL)
             throw invalid("new tasks only support FULL_AND_INCREMENTAL; INCREMENTAL is reserved for checkpoint resume");
         if (relationId == null)
@@ -302,6 +303,7 @@ public class SyncService {
     @Transactional
     public SyncTask requestResume(long id, long version, String operator, String requestKey) {
         var old = get(id);
+        guardSingleDirection(old.relationId(), old.sourceClusterId(), old.targetClusterId());
         if (!(old.status() == SyncTaskStatus.PAUSED || old.status() == SyncTaskStatus.BLOCKED))
             throw invalid("task must be PAUSED or BLOCKED");
         update(replace(old, SyncTaskStatus.RESUMING, SyncAction.RESUME.name(), old.writeFenced(),
@@ -314,6 +316,7 @@ public class SyncService {
     public SyncTask requestRestartFull(long id, long version, String resetMode, boolean allowTargetFlush,
             Boolean writeFenced, String writeFenceNote, String operator, String requestKey) {
         var old = get(id);
+        guardSingleDirection(old.relationId(), old.sourceClusterId(), old.targetClusterId());
         if (old.status() != SyncTaskStatus.BLOCKED)
             throw invalid("task must be BLOCKED");
         String mode = resetMode == null || resetMode.isBlank()
@@ -441,6 +444,12 @@ public class SyncService {
         return get(id);
     }
 
+    /**
+     * @deprecated V3 主备互换模型已被 V46 灾备切换取代:角色永不互换,active_side 指针翻转,
+     *             见 {@link io.github.susongyan.redisops.platform.application.relation.RelationFailoverService}。
+     *             保留至前端迁移到新 API 后移除。
+     */
+    @Deprecated
     @Transactional
     public Switchover startSwitchover(long relationId, String operator) {
         var relation = relationService.get(relationId);
@@ -455,7 +464,7 @@ public class SyncService {
         var switching = new ClusterRelation(relation.id(), relation.name(), relation.relationType(),
                 relation.primaryClusterId(), relation.standbyClusterId(), RelationStatus.SWITCHING,
                 relation.desiredRpoSeconds(), relation.description(), relation.version(), relation.createdAt(),
-                Instant.now());
+                Instant.now(), relation.activeSide(), relation.serviceDomain());
         if (!relations.update(switching, relation.version()))
             concurrent();
         var result = sync.saveSwitchover(new Switchover(null, relationId, relation.primaryClusterId(),
@@ -465,6 +474,8 @@ public class SyncService {
         return result;
     }
 
+    /** @deprecated V3 互换流程,随 {@link #startSwitchover} 一并移除。 */
+    @Deprecated
     @Transactional
     public Switchover confirmSourceFence(long id, long version, String note, String operator, String requestKey) {
         var sw = getSwitchover(id);
@@ -491,6 +502,8 @@ public class SyncService {
         return sync.findSwitchovers(relationId);
     }
 
+    /** @deprecated V3 互换流程,随 {@link #startSwitchover} 一并移除。 */
+    @Deprecated
     @Transactional
     public Switchover confirm(long id, long version, String operator) {
         var sw = getSwitchover(id);
@@ -502,7 +515,7 @@ public class SyncService {
         var swapped = new ClusterRelation(relation.id(), relation.name(), relation.relationType(),
                 relation.standbyClusterId(), relation.primaryClusterId(), RelationStatus.ACTIVE,
                 relation.desiredRpoSeconds(), relation.description(), relation.version(), relation.createdAt(),
-                Instant.now());
+                Instant.now(), relation.activeSide(), relation.serviceDomain());
         if (!relations.update(swapped, relation.version()))
             concurrent();
         var oldTask = get(sw.stoppedTaskId());
@@ -522,6 +535,8 @@ public class SyncService {
         return getSwitchover(id);
     }
 
+    /** @deprecated V3 互换流程,随 {@link #startSwitchover} 一并移除。 */
+    @Deprecated
     @Transactional
     public Switchover cancel(long id, long version, String operator) {
         var sw = getSwitchover(id);
@@ -532,7 +547,7 @@ public class SyncService {
         var restored = new ClusterRelation(relation.id(), relation.name(), relation.relationType(),
                 sw.oldPrimaryClusterId(), sw.oldStandbyClusterId(), RelationStatus.ACTIVE,
                 relation.desiredRpoSeconds(), relation.description(), relation.version(), relation.createdAt(),
-                Instant.now());
+                Instant.now(), relation.activeSide(), relation.serviceDomain());
         if (!relations.update(restored, relation.version()))
             concurrent();
         var cancelled = new Switchover(sw.id(), sw.relationId(), sw.oldPrimaryClusterId(), sw.oldStandbyClusterId(),
@@ -624,6 +639,21 @@ public class SyncService {
 
     private RedisCluster cluster(long id) {
         return clusters.findById(id).orElseThrow(() -> BusinessException.notFound("cluster", id));
+    }
+
+    /**
+     * 单向守卫(灾备切换设计·二②):同对集群同一时刻只允许一个方向的活态任务。
+     * 活态=非终态(FAILED 可经 precheck 复活,计入)。挂关系的任务先锁关系行——
+     * 与同关系的创建/恢复串行化,消除"检查反向→插入新任务"之间的竞态窗口。
+     */
+    private void guardSingleDirection(Long relationId, long source, long target) {
+        if (relationId != null)
+            relations.lock(relationId)
+                    .orElseThrow(() -> BusinessException.notFound("cluster relation", relationId));
+        sync.findReverseActiveTaskId(source, target).ifPresent(reverse -> {
+            throw inUse("cluster pair already has an active task in the opposite direction (task " + reverse
+                    + "); only one direction may sync at a time — cancel or finish it first");
+        });
     }
     private static int validateDb(String field, ClusterMode mode, Integer value) {
         if (mode == ClusterMode.CLUSTER) {

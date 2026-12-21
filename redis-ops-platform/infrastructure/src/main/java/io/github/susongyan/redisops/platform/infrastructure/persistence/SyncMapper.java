@@ -86,6 +86,11 @@ public interface SyncMapper {
     List<SyncTaskEvent> findSplitSkips(@Param("taskId") long taskId, @Param("limit") int limit);
     @Select("SELECT COUNT(*) FROM sync_task WHERE relation_id=#{relationId} AND status NOT IN ('FINISHED','CANCELLED','FAILED')")
     long countActiveTasks(long relationId);
+    // 单向守卫:反向活态任务(terminal()=FINISHED/CANCELLED;FAILED 可复活故计入)。
+    // 注意参数语义:查"source→target 的反向"= source 当目标、target 当源。
+    @Select("SELECT id FROM sync_task WHERE source_cluster_id=#{target} AND target_cluster_id=#{source} "
+            + "AND status NOT IN ('FINISHED','CANCELLED') ORDER BY id LIMIT 1")
+    Long findReverseActiveTaskId(@Param("source") long source, @Param("target") long target);
     @Insert("INSERT INTO switchover(relation_id,old_primary_cluster_id,old_standby_cluster_id,stopped_task_id,reverse_task_id,status,operator_id,source_write_fenced,source_fence_note,last_error,confirmed_at,operator_snapshot) VALUES(#{relationId},#{oldPrimaryClusterId},#{oldStandbyClusterId},#{stoppedTaskId},#{reverseTaskId},#{status},#{operator},#{sourceWriteFenced},#{sourceFenceNote},#{lastError},#{confirmedAt},#{operatorSnapshot})")
     @Options(useGeneratedKeys = true, keyProperty = "id")
     void insertSwitchover(SwitchoverRow row);

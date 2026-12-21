@@ -15,6 +15,11 @@ public interface SyncRepository {
     long countSplitSkips(long taskId);
     List<SyncTaskEvent> findSplitSkips(long taskId, int limit);
     long countActiveTasks(long relationId);
+    /**
+     * 单向守卫(灾备切换设计·二②):同对集群反方向上是否存在活态任务。
+     * 活态=非终态(FAILED 可经 precheck 复活,计入);返回任务 id 用于友好报错。
+     */
+    Optional<Long> findReverseActiveTaskId(long source, long target);
     Switchover saveSwitchover(Switchover switchover);
     Optional<Switchover> findSwitchover(long id);
     List<Switchover> findSwitchovers(long relationId);

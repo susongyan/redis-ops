@@ -23,7 +23,7 @@ class ClusterRelationServiceTest {
         when(clusters.findById(1)).thenReturn(Optional.of(cluster(1, 10)));
         when(clusters.findById(2)).thenReturn(Optional.of(cluster(2, 10)));
         BusinessException e = assertThrows(BusinessException.class,
-                () -> service.create("dr", RelationType.DISASTER_RECOVERY, 1, 2, 30, null, "tester"));
+                () -> service.create("dr", RelationType.DISASTER_RECOVERY, 1, 2, 30, null, null, "tester"));
         assertTrue(e.getMessage().contains("different IDCs"));
     }
     @Test
@@ -33,9 +33,10 @@ class ClusterRelationServiceTest {
         when(relations.save(any())).thenAnswer(i -> {
             ClusterRelation x = i.getArgument(0);
             return new ClusterRelation(7L, x.name(), x.relationType(), x.primaryClusterId(), x.standbyClusterId(),
-                    x.status(), x.desiredRpoSeconds(), x.description(), 0, x.createdAt(), x.updatedAt());
+                    x.status(), x.desiredRpoSeconds(), x.description(), 0, x.createdAt(), x.updatedAt(),
+                    x.activeSide(), x.serviceDomain());
         });
-        assertEquals(7L, service.create("dr", null, 1, 2, 30, null, "tester").id());
+        assertEquals(7L, service.create("dr", null, 1, 2, 30, null, null, "tester").id());
     }
     private static RedisCluster cluster(long id, long idc) {
         return new RedisCluster(id, "c" + id, "prod", null, "owner", null, null, ClusterMode.CLUSTER, "7.4",

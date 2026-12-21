@@ -495,6 +495,19 @@ class SyncServiceTest {
                 mode, "7.4", "127.0.0.1:6379", 1L, ClusterStatus.ACTIVE, 0, now, now);
     }
 
+    @Test
+    void rejectsCreateWhenReverseDirectionTaskIsActive() {
+        Fixture fixture = new Fixture();
+        when(fixture.relationService.get(3L)).thenReturn(fixture.relation(Instant.now()));
+        when(fixture.sync.findReverseActiveTaskId(11L, 22L)).thenReturn(Optional.of(99L));
+        BusinessException e = assertThrows(BusinessException.class,
+                () -> fixture.service.create(3L, null, null, SyncPurpose.DISASTER_RECOVERY, null,
+                        null, null, null, null, null, null, null, null, null, null, null, null, "tester"));
+        assertEquals("RESOURCE_IN_USE", e.code());
+        assertTrue(e.getMessage().contains("99"));
+        verify(fixture.sync, never()).saveTask(any(), anyString(), anyString());
+    }
+
     private static final class Fixture {
         private final SyncRepository sync = mock(SyncRepository.class);
         private final ClusterRelationRepository relations = mock(ClusterRelationRepository.class);
@@ -505,10 +518,15 @@ class SyncServiceTest {
         private final WorkerLoadPort loads = mock(WorkerLoadPort.class);
         private final SyncService service = new SyncService(sync, relations, relationService, clusters, jobs, audits,
                 new ObjectMapper(), 60, 21600, loads);
+        {
+            // 单向守卫:无反向活态任务;关系行锁返回任一关系(守卫只做存在性与反向检查)
+            lenient().when(sync.findReverseActiveTaskId(anyLong(), anyLong())).thenReturn(Optional.empty());
+            lenient().when(relations.lock(3L)).thenReturn(Optional.of(relation(Instant.now())));
+        }
 
         private ClusterRelation relation(Instant now) {
             return new ClusterRelation(3L, "dr", RelationType.DISASTER_RECOVERY, 11, 22,
-                    RelationStatus.ACTIVE, 30, null, 4, now, now);
+                    RelationStatus.ACTIVE, 30, null, 4, now, now, ActiveSide.PRIMARY, null);
         }
 
         private SyncTask caughtUpTask(Instant now) {

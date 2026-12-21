@@ -61,6 +61,9 @@ public class MyBatisSyncRepository implements SyncRepository {
     public long countActiveTasks(long id) {
         return mapper.countActiveTasks(id);
     }
+    public Optional<Long> findReverseActiveTaskId(long source, long target) {
+        return Optional.ofNullable(mapper.findReverseActiveTaskId(source, target));
+    }
     public Switchover saveSwitchover(Switchover x) {
         var r = SyncMapper.SwitchoverRow.from(x);
         r.operatorSnapshot = actors.capture(x.operator());
