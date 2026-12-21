@@ -83,7 +83,9 @@ class StandaloneSyncTaskRunnerIntegrationTest {
      */
     private static final int BUFFERED_WRITES = 6000;
 
-    /** The ADR-049 spill: three times what the inbox holds, at a tenth of the default limit. */
+    /**
+     * The ADR-049 spill: thirty thousand commands in one burst, six seconds of work at a tenth of the default limit.
+     */
     private static final int SPILLED = 30_000;
     private static final long SPILL_RATE = 5_000;
 
@@ -1621,12 +1623,11 @@ class StandaloneSyncTaskRunnerIntegrationTest {
     }
 
     /**
-     * ADR-049: the applier is held to 5,000 commands a second and thirty thousand arrive in one burst,
-     * three times what the inbox holds. The reader used to wait for room once the inbox was full, and
-     * the difference piled up in the source's replica buffer; it now leaves what does not fit to the
-     * spool and reads on, so the whole burst is read while most of it is still to be applied. The
-     * applier takes the difference from the spool at its own pace, the overflow and its end are told
-     * of, and the target ends with exactly the source's keys.
+     * ADR-049: the applier is held to 5,000 commands a second and thirty thousand arrive in one burst.
+     * The reader used to wait for room once its inbox was full, and the difference piled up in the
+     * source's replica buffer; it now puts every command on the spool and reads on (since ADR-054 the
+     * only path), so the whole burst is read while most of it is still to be applied. The applier takes
+     * the difference from the spool at its own pace, and the target ends with exactly the source's keys.
      */
     @Test
     void spillsABurstIntoTheSpoolWhileTheApplierIsRateLimited() throws Exception {
@@ -1679,7 +1680,7 @@ class StandaloneSyncTaskRunnerIntegrationTest {
                         "the catch-up from the spool stays within the rate limit: "
                                 + (System.nanoTime() - started) / 1e9 + " s for " + SPILLED + " commands");
 
-                // One more write takes the runner back to its queue, which is told of as the end.
+                // One more write behind the backlog: handed out from the spool like the rest.
                 control.set("spill:after", "copied");
                 await(() -> "copied".equals(target.sync().get("spill:after")), runner);
                 Set<String> sourceKeys = new HashSet<>(control.keys("*"));
@@ -1694,13 +1695,6 @@ class StandaloneSyncTaskRunnerIntegrationTest {
                             .toArray(new String[0]);
                     assertEquals(control.mget(batch), target.sync().mget(batch), "values from " + start);
                 }
-                ArgumentCaptor<String> events = ArgumentCaptor.forClass(String.class);
-                verify(sync, atLeastOnce()).appendTaskEvent(eq(task.id()), anyString(), events.capture());
-                List<String> lines = events.getAllValues();
-                assertTrue(lines.stream().anyMatch(line -> line.startsWith("INCREMENTAL_OVERFLOW gapMiB=")),
-                        "no INCREMENTAL_OVERFLOW event among " + lines);
-                assertTrue(lines.stream().anyMatch(line -> line.startsWith("INCREMENTAL_RESUMED gapMiB=")),
-                        "no INCREMENTAL_RESUMED event among " + lines);
                 assertTrue("INCR_SYNCING".equals(runner.phase()) || "CAUGHT_UP".equals(runner.phase()),
                         runner.phase());
             } finally {

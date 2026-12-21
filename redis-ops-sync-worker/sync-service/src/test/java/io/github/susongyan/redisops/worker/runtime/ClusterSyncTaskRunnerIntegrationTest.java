@@ -85,7 +85,9 @@ class ClusterSyncTaskRunnerIntegrationTest {
     private static final List<Integer> TARGET_PORTS = ports("SYNC_IT_CLUSTER_TARGET_PORTS", "7201,7202,7203");
     private static final int STANDALONE_SOURCE = port("SYNC_IT_CLUSTER_STANDALONE_SOURCE", 7301);
     private static final int STANDALONE_TARGET = port("SYNC_IT_CLUSTER_STANDALONE_TARGET", 7302);
-    /** The ADR-049 spill: three times what a channel's inbox holds, at a tenth of the default limit. */
+    /**
+     * The ADR-049 spill: thirty thousand commands in one burst, six seconds of work at a tenth of the default limit.
+     */
     private static final int SPILLED = 30_000;
     private static final long SPILL_RATE = 5_000;
     /** The split settings of the runners over an owned sync port: splitting off, as everywhere here. */
@@ -728,11 +730,11 @@ class ClusterSyncTaskRunnerIntegrationTest {
     }
 
     /**
-     * ADR-049 on a channel: the applier is held to 5,000 commands a second and thirty thousand arrive
-     * in one burst on a single hash tag - one source master, one channel, three times what the inbox
-     * holds. The reader goes on reading instead of waiting for room, so the whole burst is on disk
-     * while most of it is still to be applied; the applier takes the difference from the spool at its
-     * own pace, the overflow and its end are told of, and the channel neither blocks nor fails.
+     * ADR-049 on a channel, since ADR-054 the only path: the applier is held to 5,000 commands a second
+     * and thirty thousand arrive in one burst on a single hash tag - one source master, one channel. The
+     * reader puts every command on disk and reads on instead of waiting for the applier, so the whole
+     * burst is received while most of it is still to be applied; the applier takes the difference from
+     * the spool at its own pace, and the channel neither blocks nor fails.
      */
     @Test
     void spillsABurstIntoTheSpoolWhileTheApplierIsRateLimited() throws Exception {
@@ -747,7 +749,19 @@ class ClusterSyncTaskRunnerIntegrationTest {
             WorkerSyncTask task = task(210, 1, 2, "epoch-cluster-spill",
                     v3() ? "{\"policyVersion\":\"v3\",\"allowSafeSplit\":true}" : "{}", "[\"*\"]", 100, SPILL_RATE);
             WorkerSyncExecutionPort sync = mock(WorkerSyncExecutionPort.class);
-            ClusterSyncTaskRunner runner = runner(task, false, clusterProfiles(), keyRing(), sync,
+            WorkerRedisConnectionProfilePort profiles = clusterProfiles();
+            // The source master of the hash tag's slot, on a connection of its own: its replication
+            // offset is what the channel has to receive.
+            var resolver = new RedisDataEndpointResolver(5000);
+            int slot = RedisSlot.of("{spill}:full");
+            var sourceMaster = resolver.resolveClusterMasters(profiles.get(1)).stream()
+                    .filter(range -> range.slotStart() <= slot && slot <= range.slotEnd()).findFirst()
+                    .orElseThrow();
+            String channel = channelId(sourceMaster);
+            RedisClient sourceNodeClient = RedisClient
+                    .create("redis://" + sourceMaster.endpoint().host() + ":" + sourceMaster.endpoint().port());
+            var sourceNode = sourceNodeClient.connect();
+            ClusterSyncTaskRunner runner = runner(task, false, profiles, keyRing(), sync,
                     new SplitKeySettings(0, 64 * 1024, 128, 0, false));
             try {
                 runner.prepare();
@@ -757,6 +771,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
                         && "CAUGHT_UP".equals(runner.phase()), runner);
 
                 int reserved = reservedKeyCount("__redis_ops_sync_*");
+                long before = masterOffset(sourceNode);
                 long started = System.nanoTime();
                 source.setAutoFlushCommands(false);
                 List<RedisFuture<String>> replies = new ArrayList<>();
@@ -772,12 +787,23 @@ class ClusterSyncTaskRunnerIntegrationTest {
                 assertTrue(targetCommands.dbsize() - reserved <= (long) (SPILL_RATE * seconds) + SPILL_RATE,
                         "the target must lag the burst: dbsize=" + targetCommands.dbsize() + " after "
                                 + seconds + " s");
+                // Received whole while most of it is still to be applied: the reader never waits for the
+                // applier, which has about six seconds of the burst left at its rate. The report is a
+                // second behind at most, and the applier applies a thousand in the time it settles.
+                long burstEnd = masterOffset(sourceNode);
+                awaitChannelReceived(sync, channel, burstEnd);
+                WorkerSyncChannelCheckpoint checkpoint = channelCheckpoint(sync, channel);
+                assertNotNull(checkpoint, "the channel reported where it stands");
+                assertTrue(checkpoint.appliedOffset() < before + (burstEnd - before) / 2,
+                        "the applier must lag the read burst: applied " + checkpoint.appliedOffset()
+                                + " of received " + checkpoint.receivedOffset() + ", the burst ran "
+                                + before + " to " + burstEnd);
                 await(() -> targetCommands.dbsize() == sourceCommands.dbsize() + reserved, runner);
                 assertTrue(System.nanoTime() - started >= Duration.ofSeconds(4).toNanos(),
                         "the catch-up from the spool stays within the rate limit: "
                                 + (System.nanoTime() - started) / 1e9 + " s for " + SPILLED + " commands");
 
-                // One more write takes the channel back to its queue, which is told of as the end.
+                // One more write behind the backlog: handed out from the spool like the rest.
                 sourceCommands.set("{spill}:after", "copied");
                 await(() -> "copied".equals(targetCommands.get("{spill}:after")), runner);
                 Set<String> sourceKeys = new HashSet<>(sourceCommands.keys("*"));
@@ -787,17 +813,11 @@ class ClusterSyncTaskRunnerIntegrationTest {
                 assertEquals(SPILLED + 2, sourceKeys.size());
                 for (int i = 0; i < SPILLED; i += 1_000)
                     assertEquals("value-" + i, targetCommands.get("{spill}:key:" + i));
-                ArgumentCaptor<String> events = ArgumentCaptor.forClass(String.class);
-                verify(sync, atLeastOnce()).appendTaskEvent(eq(task.id()), anyString(), events.capture());
-                List<String> lines = events.getAllValues();
-                assertTrue(lines.stream().anyMatch(line -> line.startsWith("INCREMENTAL_OVERFLOW gapMiB=")),
-                        "no INCREMENTAL_OVERFLOW event among " + lines);
-                assertTrue(lines.stream().anyMatch(line -> line.startsWith("INCREMENTAL_RESUMED gapMiB=")),
-                        "no INCREMENTAL_RESUMED event among " + lines);
                 assertTrue("INCR_SYNCING".equals(runner.phase()) || "CAUGHT_UP".equals(runner.phase()),
                         runner.phase());
             } finally {
                 runner.close();
+                sourceNodeClient.shutdown();
             }
         } finally {
             sourceClient.shutdown();
@@ -1307,17 +1327,26 @@ class ClusterSyncTaskRunnerIntegrationTest {
                 fail("timed out waiting for channel " + channel + " to receive offset " + offset);
             Thread.sleep(50);
         }
-        // The report is throttled to once a second and precedes the queue put by a hair: let it settle.
+        // The report is throttled to once a second and trails the publish by a hair: let it settle.
         Thread.sleep(200);
     }
 
     private static long channelReceived(WorkerSyncExecutionPort sync, String channel) {
-        return mockingDetails(sync).getInvocations().stream()
-                .filter(invocation -> invocation.getMethod().getName().equals("upsertChannel"))
-                .map(Invocation::getArguments)
-                .map(args -> (WorkerSyncChannelCheckpoint) args[0])
-                .filter(checkpoint -> checkpoint.channelId().equals(channel))
-                .mapToLong(WorkerSyncChannelCheckpoint::receivedOffset).max().orElse(-1);
+        WorkerSyncChannelCheckpoint checkpoint = channelCheckpoint(sync, channel);
+        return checkpoint == null ? -1 : checkpoint.receivedOffset();
+    }
+
+    /** The checkpoint the runner reported furthest for {@code channel}: where it stands, or null. */
+    private static WorkerSyncChannelCheckpoint channelCheckpoint(WorkerSyncExecutionPort sync, String channel) {
+        WorkerSyncChannelCheckpoint latest = null;
+        for (Invocation invocation : mockingDetails(sync).getInvocations())
+            if (invocation.getMethod().getName().equals("upsertChannel")) {
+                WorkerSyncChannelCheckpoint checkpoint = (WorkerSyncChannelCheckpoint) invocation.getArguments()[0];
+                if (checkpoint.channelId().equals(channel)
+                        && (latest == null || checkpoint.receivedOffset() >= latest.receivedOffset()))
+                    latest = checkpoint;
+            }
+        return latest;
     }
 
     /** WATCH calls the node counted so far: the anchor read-check opens every batch with target commands. */

@@ -615,7 +615,8 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
          */
         private volatile EncryptedSpool spool;
         /**
-         * The reader's handover to the applier (ADR-049): the queue while the applier keeps up, the spool alone behind.
+         * The reader's handover to the applier (ADR-054): every command on disk, the applier reads its batches
+         * from the spool.
          */
         private volatile IncrementalInbox inbox;
         /** Replaced together with the spool it reads from (ADR-052); volatile for the same reason. */
@@ -781,9 +782,9 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
          * A resume asks the source to continue the channel before anything is applied again
          * (ADR-052): the backlog moves on while an RDB or a spool is replayed, so a link made
          * behind them was refused for a gap the replay itself created. The reader streams from the
-         * continuation into the spool meanwhile, and the applier skips what it queued behind the
-         * replay (ADR-049: a re-delivered command is harmless). The offset asked for is the spool's
-         * end, where a replay of the spool would have stopped.
+         * continuation into the spool meanwhile, and the applier skips what the reader appends
+         * behind the replay (ADR-049: a re-delivered command is harmless). The offset asked for is
+         * the spool's end, where a replay of the spool would have stopped.
          */
         private void runRecovering(TargetCommandSession.FencePublication publication) throws Exception {
             Optional<TargetCheckpoint> cursor = publication.checkpoint();
@@ -899,10 +900,6 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         }
 
         private IncrementalInbox newInbox() {
-            // The fence is published by the pipeline thread, after the constructor: an overflow
-            // before that has no actor to tell of.
-            var overflowTotal = meters.counter("sync_inbox_overflow_total", "channel", spec.channel());
-            var resumedTotal = meters.counter("sync_inbox_resumed_total", "channel", spec.channel());
             var journalFailed = meters.counter("sync_receive_time_journal_failed_total", "channel",
                     spec.channel());
             // The switch may be turned while the task runs, and the watermark is made by initialize(),
@@ -912,11 +909,6 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                     () -> absoluteExpiryEnabled, () -> {
                         SourceOffsetWatermark current = watermark;
                         return current == null ? SourceOffsetWatermark.NO_READING : current.clockOffsetMillis();
-                    },
-                    count -> overflowTotal.increment(count), count -> resumedTotal.increment(count),
-                    line -> {
-                        if (channelFence != null)
-                            targetEvent(line);
                     },
                     count -> journalFailed.increment(count));
         }
@@ -1134,14 +1126,12 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             while (!cancelled.get() && !stopped.get()) {
                 try {
                     leaseGuard.assertValid();
-                    // Finishing exits at the first quiet boundary - nothing announced, no open
-                    // transaction - rather than waiting for a 1s stream silence that a busy
-                    // source never hits. The top-of-loop placement matters: right after a publish
-                    // into the queue it is never empty, but during the next sub-second read gap
-                    // the apply side drains it and this check fires. Never cuts MULTI...EXEC: a
-                    // MULTI still lying in the spool alone (ADR-049) is seen here by the stream's
-                    // own state, the assembler's lags behind it.
-                    if (finishing && inbox.isEmpty() && !inbox.insideTransaction()
+                    // Finishing exits at the first boundary outside any transaction, rather than
+                    // waiting for a 1s stream silence that a busy source never hits. Never cuts
+                    // MULTI...EXEC: a MULTI still lying in the spool, not yet seen by the applier's
+                    // assembler, is seen here by the stream's own state. What was read is on disk;
+                    // the applier hands it all out before it ends (ADR-054).
+                    if (finishing && !inbox.insideTransaction()
                             && (transactionBatcher == null || !transactionBatcher.hasOpenTransaction()))
                         return;
                     ReplicationCommand command = source.readCommand();
@@ -1156,7 +1146,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                     if (finishing)
                         return;
                     // Read-only, and it keeps its failures to itself: nothing of it may end up in
-                    // the reader Future and leave the applier polling an empty queue.
+                    // the reader Future and leave the applier waiting on an empty inbox.
                     watermark.read();
                 } catch (RespProtocolException | SyncBlockedException unsafe) {
                     stopped.set(true);
@@ -1201,7 +1191,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                 if (readerLost()) {
                     // readLoop only returns on its own while finishing, cancelled or stopped. Done
                     // otherwise means its failure escaped the loop: fail the channel instead of
-                    // polling an empty queue forever while the lease keeps renewing.
+                    // polling an empty inbox forever while the lease keeps renewing.
                     Throwable failure = readerFailure();
                     stopped.set(true);
                     channelFailed(this, failure != null
@@ -1225,19 +1215,17 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                     if (applied.get() >= received.get())
                         return;
                 }
-                if (!caughtUp && applied.get() == received.get() && inbox.isEmpty()) {
+                if (!caughtUp && applied.get() == received.get() && inbox.drained()) {
                     caughtUp = true;
                     channelCaughtUp();
                 }
-                // The applier's thread: an event is a database write, which the reader never makes.
-                inbox.reportTransitions(limits.rateLimitOps(), limits.bandwidthLimitBytesPerSecond());
                 saveMetric();
             }
         }
 
         /**
          * True once the reader has ended while the channel is still supposed to be replicating, and
-         * nothing it received is left to apply: what only the spool holds is drained first (ADR-049).
+         * nothing it received is left to apply: what only the spool holds is drained first (ADR-054).
          */
         private boolean readerLost() {
             Future<?> current = reader;
@@ -1267,7 +1255,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             long[] batchBytes = {0};
             spool.forEachCommandAfter(applied.get(),
                     command -> {
-                        // The byte cap stays: a spool batch is not bounded by the live queue's budget.
+                        // The byte cap stays: a backlog's replay is bounded by it as a live batch is (ADR-054).
                         if (!batch.isEmpty() && batchBytes[0] + command.encodedBytes() > batchMaxBytes) {
                             applyBatch(batch);
                             batch.clear();

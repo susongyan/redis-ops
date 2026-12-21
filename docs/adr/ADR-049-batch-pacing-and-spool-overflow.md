@@ -6,6 +6,11 @@
 - 关联契约：契约 10、`ApplyPacer`、`IncrementalInbox`、`EncryptedSpool`、`ClusterSyncTaskRunner`、
   `StandaloneSyncTaskRunner`、ADR-040（第 5 节的说法由本文取代）、ADR-048
 
+> **2026-12-18 修订（[ADR-054](ADR-054-spool-only-incremental-inbox.md)）**：第 2 节的两态协议与第 4 节的事件、计数器
+> 已由 ADR-054 取代——内存队列删除，读线程只写 spool，写线程只从 spool 回放；`INCREMENTAL_OVERFLOW` /
+> `INCREMENTAL_RESUMED` 事件与 `sync_inbox_overflow_total` / `sync_inbox_resumed_total` 一并删除。第 1 节（限速
+> 按批）与第 3 节（游标回放与定位标记）不变，第 3 节的回放路径现在是增量的唯一路径。
+
 ## 背景
 
 增量链路上有两件事在 2026-12-09 的实测里（HEAD `2d83fa2`，8 vCPU KVM、无 AES-NI、timer slack 50µs，私有

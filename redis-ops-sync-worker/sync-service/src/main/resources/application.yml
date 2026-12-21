@@ -113,9 +113,9 @@ sync:
     # replication stream). A task row's incremental_apply_pipeline_size, set by the platform when the
     # task is created or its limits are updated, overrides it; the task row is re-read on every batch.
     incremental-apply-pipeline-size: ${SYNC_ENGINE_INCREMENTAL_APPLY_PIPELINE_SIZE:1000}
-    # Byte cap for one ordinary incremental batch across live queue, overflow replay, and recovery
-    # replay (ADR-051; aligns with full-apply-transaction-max-bytes). A single oversized command
-    # passes alone without starving the channel.
+    # Byte cap for one ordinary incremental batch, across the live replay from the spool and the
+    # recovery replay alike (ADR-051, ADR-054; aligns with full-apply-transaction-max-bytes). A single
+    # oversized command passes alone without starving the channel.
     incremental-apply-batch-max-bytes: ${SYNC_ENGINE_INCREMENTAL_APPLY_BATCH_MAX_BYTES:4194304}
     # Per-command incremental RESP frame ceilings, enforced uniformly across v1/v2/v3 policies and
     # spool replay (ADR-051). The spool per-record read limit is derived automatically as

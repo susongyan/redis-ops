@@ -20,7 +20,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.LongSupplier;
 import java.util.stream.LongStream;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -42,52 +41,25 @@ class IncrementalInboxTest {
     private static final long NOT_THE_WHOLE_TIMEOUT = TimeUnit.SECONDS.toNanos(3);
     private static final long QUARTER_SECOND = TimeUnit.MILLISECONDS.toNanos(250);
     private static final List<SpoolEncryption> MODES = List.of(SpoolEncryption.NONE, SpoolEncryption.AES_GCM);
-    /** A clock that stands still: what waits on it never comes back on its own. */
-    private static final LongSupplier FROZEN = () -> 1_000_000_000L;
-    private static final long OPS_LIMIT = 50_000;
-    private static final long BYTES_LIMIT = 100L * MIB;
-    /** What the events say of the limits, and of a channel nothing moved for on a clock that stood still. */
-    private static final String STILL = " rateLimitOps=50000 bandwidthLimitMiBPerSecond=100.0"
-            + " sourceMiBPerSecond=0.0 targetOpsPerSecond=0 targetMiBPerSecond=0.0";
 
     @Test
-    void announcesInTheQueueWhileTheCommandFits(@TempDir Path directory) throws Exception {
-        try (Rig rig = new Rig(directory, SpoolEncryption.NONE, 5, 32L * MIB, FROZEN)) {
-            for (int end = 1; end <= 5; end++)
-                rig.publish(end);
-            assertEquals(IncrementalInbox.State.QUEUED, rig.inbox.state());
-            assertFalse(rig.inbox.drained(), "received, but not handed out yet");
-            assertEquals(List.of(1L, 2L), ends(rig.inbox.next(2, NO_WAIT)));
-            assertEquals(List.of(3L, 4L, 5L), ends(rig.inbox.next(16, NO_WAIT)));
-            // Handed out is not applied: drained is about the handover, not about the target.
-            assertTrue(rig.inbox.isEmpty());
-            assertTrue(rig.inbox.drained());
-            assertEquals(5, rig.inbox.gap());
-            assertTrue(rig.inbox.next(16, NO_WAIT).isEmpty());
-            assertEquals(0, rig.inbox.overflowEnters());
-        }
-    }
-
-    @Test
-    void leavesTheQueueForTheSpoolOnceACommandDoesNotFitAndIsHandedTheWholeStretch(
-            @TempDir Path directory) throws Exception {
+    void handsEveryPublishedCommandFromTheSpoolInStreamOrder(@TempDir Path directory) throws Exception {
         for (SpoolEncryption mode : MODES) {
-            try (Rig rig = new Rig(forMode(directory, mode), mode, 5, 32L * MIB, FROZEN)) {
+            try (Rig rig = new Rig(forMode(directory, mode), mode)) {
+                assertTrue(rig.inbox.drained(), mode + ": nothing received");
                 for (int end = 1; end <= 7; end++)
                     rig.publish(end);
-                assertEquals(IncrementalInbox.State.OVERFLOW, rig.inbox.state(), mode.name());
-                assertTrue(rig.inbox.isEmpty(), mode + ": the queue is given up as a whole");
-                assertEquals(1, rig.inbox.overflowEnters());
-                // The five that were announced are read from the spool like the rest: one source.
+                assertFalse(rig.inbox.drained(), mode + ": received, not handed out yet");
+                // Read from the spool, in batches of three: one source for all seven.
                 List<List<ReplicationCommand>> batches = new ArrayList<>();
                 for (int take = 0; take < 3; take++)
                     batches.add(rig.inbox.next(3, NO_WAIT));
                 assertEquals(List.of(List.of(1L, 2L, 3L), List.of(4L, 5L, 6L), List.of(7L)),
                         batches.stream().map(IncrementalInboxTest::ends).toList(), mode.name());
                 assertEquals(List.of("k1", "k2", "k3"), labels(batches.get(0)), mode + ": round trip");
-                assertEquals(7, rig.inbox.gap(), "the gap until the applier moves");
+                // Handed out is not applied: drained is about the handover, not about the target.
+                assertTrue(rig.inbox.drained(), mode + ": everything handed, nothing applied");
                 rig.applied.set(7);
-                assertEquals(0, rig.inbox.gap());
                 assertTrue(rig.inbox.next(3, NO_WAIT).isEmpty(), mode + ": the tail is no hole");
                 assertTrue(rig.inbox.drained());
             }
@@ -95,48 +67,50 @@ class IncrementalInboxTest {
     }
 
     @Test
-    void goesBackToTheQueueOnlyOnceEverythingInTheSpoolIsApplied(@TempDir Path directory) throws Exception {
-        for (SpoolEncryption mode : MODES) {
-            try (Rig rig = new Rig(forMode(directory, mode), mode, 5, 32L * MIB, FROZEN)) {
-                for (int end = 1; end <= 10; end++)
-                    rig.publish(end);
-                assertEquals(IncrementalInbox.State.OVERFLOW, rig.inbox.state(), mode.name());
-                assertEquals(List.of(1L, 2L, 3L, 4L, 5L), ends(rig.inbox.next(5, NO_WAIT)));
-                rig.applied.set(5);
-                // Handed out is not applied: five of the spool's are still to be written to the target.
-                rig.publish(11);
-                assertEquals(IncrementalInbox.State.OVERFLOW, rig.inbox.state(), mode + ": 11 stays in the spool");
-                assertEquals(1, rig.inbox.overflowEnters(), mode + ": still the same episode");
-
-                assertEquals(List.of(6L, 7L, 8L, 9L, 10L), ends(rig.inbox.next(5, NO_WAIT)));
-                rig.applied.set(10);
-                assertEquals(List.of(11L), ends(rig.inbox.next(5, NO_WAIT)));
-                rig.applied.set(11);
-                assertTrue(rig.inbox.next(5, NO_WAIT).isEmpty());
-                // The state turns on the reader's next command, not by the applier's having read up.
-                assertEquals(IncrementalInbox.State.OVERFLOW, rig.inbox.state(), mode.name());
-
-                rig.publish(12);
-                assertEquals(IncrementalInbox.State.QUEUED, rig.inbox.state(), mode.name());
-                assertEquals(1, rig.inbox.resumes());
-                assertEquals(1, rig.inbox.overflowEnters());
-                assertEquals(List.of(12L), ends(rig.inbox.next(5, NO_WAIT)));
-            }
+    void goesByWhatWasHandedOutNotByWhatTheTargetAppliedSoNothingIsHandedTwice(@TempDir Path directory)
+            throws Exception {
+        try (Rig rig = new Rig(directory, SpoolEncryption.NONE)) {
+            for (int end = 1; end <= 10; end++)
+                rig.publish(end);
+            assertEquals(List.of(1L, 2L, 3L, 4L, 5L), ends(rig.inbox.next(5, NO_WAIT)));
+            // Handed out is not applied: the target has committed nothing. The reader goes on, and the
+            // next read starts behind what was handed, not behind what was applied.
+            rig.publish(11);
+            assertEquals(List.of(6L, 7L, 8L, 9L, 10L), ends(rig.inbox.next(5, NO_WAIT)));
+            rig.applied.set(10);
+            assertEquals(List.of(11L), ends(rig.inbox.next(5, NO_WAIT)));
+            rig.applied.set(11);
+            assertTrue(rig.inbox.next(5, NO_WAIT).isEmpty(), "the tail is no hole");
+            assertTrue(rig.inbox.drained());
         }
     }
 
     @Test
-    void handsEveryCommandOnceInStreamOrderWhileTheReaderOverflows(@TempDir Path directory) throws Exception {
+    void readsFromBehindWhatAReplayStraightOffTheSpoolApplied(@TempDir Path directory) throws Exception {
+        // A resume replays the spool without the inbox (ADR-052) and moves applied past what this inbox
+        // ever handed: the read starts there, and nothing of the replay comes twice.
+        try (Rig rig = new Rig(directory, SpoolEncryption.NONE)) {
+            for (int end = 1; end <= 4; end++)
+                rig.publish(end);
+            rig.applied.set(2);
+            assertEquals(List.of(3L, 4L), ends(rig.inbox.next(16, NO_WAIT)));
+            assertTrue(rig.inbox.drained());
+        }
+    }
+
+    @Test
+    void handsEveryCommandOnceInStreamOrderWhileTheReaderRunsAhead(@TempDir Path directory) throws Exception {
         int total = 20_000;
-        try (Rig rig = new Rig(directory, SpoolEncryption.NONE, 64, 256L * 1024, System::nanoTime)) {
+        // Segments of a quarter MiB: the stream is spread over a few, read through the cursor.
+        try (Rig rig = new Rig(directory, SpoolEncryption.NONE, 256L * 1024)) {
             List<Long> handed = Collections.synchronizedList(new ArrayList<>());
             AtomicReference<Throwable> failure = new AtomicReference<>();
-            CountDownLatch overflowed = new CountDownLatch(1);
+            CountDownLatch quarter = new CountDownLatch(1);
             AtomicLong applied = rig.applied;
             Thread applier = new Thread(() -> {
                 try {
-                    // Held back until the reader has overflowed, then taking batches of uneven sizes.
-                    assertTrue(overflowed.await(30, TimeUnit.SECONDS));
+                    // Held back until the reader is a quarter of the way, then taking uneven batches.
+                    assertTrue(quarter.await(30, TimeUnit.SECONDS));
                     while (applied.get() < total) {
                         List<ReplicationCommand> batch = rig.inbox.next(
                                 1 + ThreadLocalRandom.current().nextInt(97), QUARTER_SECOND);
@@ -153,28 +127,25 @@ class IncrementalInboxTest {
             for (int end = 1; end <= total; end++) {
                 rig.publish(end);
                 if (end == total / 4)
-                    overflowed.countDown();
+                    quarter.countDown();
             }
             applier.join(TimeUnit.SECONDS.toMillis(60));
             assertFalse(applier.isAlive(), "the applier is handed everything that was published");
             assertNull(failure.get());
             assertEquals(total, applied.get());
-            // The source stream is contiguous, and so is what the applier is handed: from the queue and
-            // from the spool, across every overflow and resume, nothing twice and nothing left out.
+            // The source stream is contiguous, and so is what the applier is handed: across every
+            // uneven batch and every stretch of the reader's lead, nothing twice and nothing left out.
             assertEquals(LongStream.rangeClosed(1, total).boxed().toList(), handed);
-            assertTrue(rig.inbox.overflowEnters() >= 1, "the reader did overflow behind the held applier");
             assertTrue(rig.inbox.drained());
-            // Everything spooled is applied: the reader's next command is announced in the queue again.
             rig.publish(total + 1);
-            assertEquals(IncrementalInbox.State.QUEUED, rig.inbox.state());
             assertEquals(List.of((long) total + 1), ends(rig.inbox.next(16, NO_WAIT)));
         }
     }
 
     @Test
-    void handsATransactionThatLiesInTheSpoolWholeToTheBatcherAndNothingTwice(@TempDir Path directory)
+    void handsATransactionWholeToTheBatcherAndNothingTwiceWhileItsUnitIsUncommitted(@TempDir Path directory)
             throws Exception {
-        try (Rig rig = new Rig(directory, SpoolEncryption.NONE, 2, 32L * MIB, FROZEN)) {
+        try (Rig rig = new Rig(directory, SpoolEncryption.NONE)) {
             rig.publish("MULTI", 1);
             rig.publish(2);
             rig.publish(3);
@@ -182,14 +153,13 @@ class IncrementalInboxTest {
             assertTrue(rig.inbox.insideTransaction());
             rig.publish("EXEC", 4);
             assertFalse(rig.inbox.insideTransaction());
-            assertEquals(IncrementalInbox.State.OVERFLOW, rig.inbox.state());
             SourceExecutionBatcher batcher = new SourceExecutionBatcher();
             List<SourceTransactionAssembler.Unit> units = new ArrayList<>();
             units.addAll(batcher.accept(rig.inbox.next(2, NO_WAIT), rig.applied.get(), 2));
             assertTrue(batcher.hasOpenTransaction(), "the MULTI is in, its EXEC still in the spool");
             units.addAll(batcher.accept(rig.inbox.next(2, NO_WAIT), rig.applied.get(), 2));
             // Handed, but not applied: the unit is not committed yet. Nothing is handed twice while the
-            // applier is busy with it, and the tail of the spool is not taken for a hole.
+            // applier is busy with it, and an empty spool behind it is not taken for a hole.
             assertTrue(rig.inbox.next(2, NO_WAIT).isEmpty());
             assertTrue(rig.inbox.drained(), "everything handed; nothing of it twice");
             assertEquals(1, units.size());
@@ -198,24 +168,21 @@ class IncrementalInboxTest {
             assertEquals(4, units.get(0).endOffset());
             assertDoesNotThrow(batcher::endOfInput);
 
-            // Only the unit's commit, not its having been read, lets the queue carry again.
+            // The unit committed, and the reader goes on: from behind what was handed.
             rig.applied.set(4);
             rig.publish(5);
-            assertEquals(IncrementalInbox.State.QUEUED, rig.inbox.state());
             assertEquals(List.of(5L), ends(rig.inbox.next(2, NO_WAIT)));
         }
     }
 
     @Test
-    void spoolsACommandLargerThanTheBudgetWithoutBlocking(@TempDir Path directory) throws Exception {
-        try (Rig rig = new Rig(directory, SpoolEncryption.NONE, 5, MIB, FROZEN)) {
+    void handsACommandLargerThanAReplayBatchAlone(@TempDir Path directory) throws Exception {
+        try (Rig rig = new Rig(directory, SpoolEncryption.NONE)) {
             byte[] large = new byte[4 * (int) MIB];
             rig.publish("SET", List.of(ascii("SET"), ascii("large"), large), 0, 1);
-            // Alone it takes the whole budget, as under the byte budget this inbox replaces.
-            assertEquals(IncrementalInbox.State.QUEUED, rig.inbox.state());
             rig.publish(2);
-            assertEquals(IncrementalInbox.State.OVERFLOW, rig.inbox.state(), "no room behind it");
-            // Larger than a spool batch: alone in one.
+            // Larger than a replay batch (64 KiB in this rig): alone in one, and never starving what
+            // lies behind it.
             List<ReplicationCommand> alone = rig.inbox.next(16, NO_WAIT);
             assertEquals(List.of(1L), ends(alone));
             assertEquals(4 * MIB, alone.get(0).arguments().get(2).length);
@@ -228,7 +195,7 @@ class IncrementalInboxTest {
     @Test
     void failsTheChannelOverAHoleInTheSpool(@TempDir Path directory) throws Exception {
         for (SpoolEncryption mode : MODES) {
-            try (Rig rig = new Rig(forMode(directory, mode), mode, 5, 32L * MIB, FROZEN)) {
+            try (Rig rig = new Rig(forMode(directory, mode), mode)) {
                 for (int end = 1; end <= 7; end++)
                     rig.publish(end);
                 Files.delete(rig.spool.directory().resolve("commands-00000000." + extension(mode)));
@@ -243,8 +210,7 @@ class IncrementalInboxTest {
     @Test
     void failsTheChannelOverAHoleBehindWhatTheSpoolStillHolds(@TempDir Path directory) throws Exception {
         for (SpoolEncryption mode : MODES) {
-            try (Rig rig = new Rig(forMode(directory, mode), mode, 2, 32L * MIB, TWO_RECORD_SEGMENT_BYTES,
-                    FROZEN)) {
+            try (Rig rig = new Rig(forMode(directory, mode), mode, TWO_RECORD_SEGMENT_BYTES)) {
                 for (int end = 1; end <= 5; end++)
                     rig.publishSized(end);
                 // Two records to a segment: the fifth lies alone in the last one, which is lost.
@@ -260,74 +226,43 @@ class IncrementalInboxTest {
 
     @Test
     void wakesAnApplierThatIsWaiting(@TempDir Path directory) throws Exception {
-        try (Rig rig = new Rig(directory, SpoolEncryption.NONE, 5, 32L * MIB, System::nanoTime)) {
-            // In QUEUED, for what the queue is given.
-            Taker first = new Taker(rig.inbox);
-            Thread queued = first.start();
+        try (Rig rig = new Rig(directory, SpoolEncryption.NONE)) {
+            Taker taker = new Taker(rig.inbox);
+            Thread waiting = taker.start();
             // Well short of the taker's five seconds: it comes back on the publish, not on its timeout.
             Thread.sleep(200);
             rig.publish(1);
-            queued.join(TimeUnit.SECONDS.toMillis(3));
-            assertFalse(queued.isAlive(), "woken by the publish");
-            assertEquals(List.of(1L), first.ends());
-
-            // In OVERFLOW, with everything the spool held read: for what is appended next.
-            rig.applied.set(1);
-            for (int end = 2; end <= 7; end++)
-                rig.publish(end);
-            assertEquals(IncrementalInbox.State.OVERFLOW, rig.inbox.state());
-            assertEquals(List.of(2L, 3L, 4L, 5L, 6L, 7L), ends(rig.inbox.next(16, NO_WAIT)));
-            assertTrue(rig.inbox.next(16, NO_WAIT).isEmpty());
-            Taker second = new Taker(rig.inbox);
-            Thread overflowing = second.start();
-            Thread.sleep(200);
-            rig.publish(8);
-            overflowing.join(TimeUnit.SECONDS.toMillis(3));
-            assertFalse(overflowing.isAlive(), "woken by the publish");
-            assertEquals(List.of(8L), second.ends());
+            waiting.join(TimeUnit.SECONDS.toMillis(3));
+            assertFalse(waiting.isAlive(), "woken by the publish");
+            assertEquals(List.of(1L), taker.ends());
         }
     }
 
     @Test
-    void looksAgainBeforeItWaitsForWhatTheReaderAnnouncedWhileTheLockWasOff(@TempDir Path directory)
-            throws Exception {
-        // The applier reads the spool without the lock. A reader announcing a command right then wakes
-        // nobody: the applier is not waiting yet. It must look again before it waits, or that command
-        // sits out the timeout.
-        try (Rig rig = new Rig(directory, SpoolEncryption.NONE, 5, 32L * MIB, System::nanoTime)) {
+    void handsWhatTheReaderPublishedWhileTheApplierReadTheSpoolOnTheNextCallWithoutWaiting(
+            @TempDir Path directory) throws Exception {
+        // The applier reads the spool without the lock, up to what was received when it looked. A
+        // reader publishing right then wakes nobody - the applier is not waiting - and is not in that
+        // batch. What it published is handed on the applier's next turn, at once: whether anything is
+        // to hand is looked at under the lock the reader signals under, never waited out.
+        try (Rig rig = new Rig(directory, SpoolEncryption.NONE)) {
             for (int end = 1; end <= 7; end++)
                 rig.publish(end);
-            assertEquals(IncrementalInbox.State.OVERFLOW, rig.inbox.state());
-            // Everything handed out, so that the applier's next read of the spool is the one that comes
-            // back empty: the reader announces a command during that read.
-            assertEquals(List.of(1L, 2L, 3L, 4L, 5L, 6L, 7L), ends(rig.inbox.next(16, NO_WAIT)));
-
-            // The applier is behind: the command goes to the spool alone, and is read from there at once.
-            Announcement spoolOnly = new Announcement(rig, 8);
-            rig.announcement = spoolOnly;
-            long started = System.nanoTime();
-            assertEquals(List.of(8L), ends(rig.inbox.next(16, FIVE_SECONDS)));
-            spoolOnly.joined();
-            assertTrue(System.nanoTime() - started < NOT_THE_WHOLE_TIMEOUT, "left to wait out its timeout");
-            assertEquals(IncrementalInbox.State.OVERFLOW, rig.inbox.state());
-
-            // The applier is caught up: the announcement takes the inbox back to the queue, and is taken
-            // from there at once.
-            rig.applied.set(8);
-            Announcement backToTheQueue = new Announcement(rig, 9);
-            rig.announcement = backToTheQueue;
-            started = System.nanoTime();
-            assertEquals(List.of(9L), ends(rig.inbox.next(16, FIVE_SECONDS)));
-            backToTheQueue.joined();
-            assertTrue(System.nanoTime() - started < NOT_THE_WHOLE_TIMEOUT, "left to wait out its timeout");
-            assertEquals(IncrementalInbox.State.QUEUED, rig.inbox.state());
-            assertEquals(1, rig.inbox.resumes());
+            assertEquals(List.of(1L, 2L, 3L, 4L), ends(rig.inbox.next(4, NO_WAIT)));
+            Announcement duringRead = new Announcement(rig, 8);
+            rig.announcement = duringRead;
+            assertEquals(List.of(5L, 6L, 7L), ends(rig.inbox.next(16, FIVE_SECONDS)),
+                    "up to what was received when the applier looked");
+            duringRead.joined();
+            assertFalse(rig.inbox.drained(), "8 is received, not handed out yet");
+            assertEquals(List.of(8L), ends(rig.inbox.next(16, NO_WAIT)), "handed on the next turn, without a wait");
+            assertTrue(rig.inbox.drained());
         }
     }
 
     @Test
     void followsTheStreamsTransactionState(@TempDir Path directory) throws Exception {
-        try (Rig rig = new Rig(directory, SpoolEncryption.NONE, 64, 32L * MIB, FROZEN)) {
+        try (Rig rig = new Rig(directory, SpoolEncryption.NONE)) {
             assertFalse(rig.inbox.insideTransaction());
             rig.publish("MULTI", 1);
             assertTrue(rig.inbox.insideTransaction());
@@ -344,142 +279,46 @@ class IncrementalInboxTest {
     }
 
     @Test
-    void countsEachTransitionOnceAndTellsOfEachAtMostOnceAMinute(@TempDir Path directory) throws Exception {
-        AtomicLong now = new AtomicLong(1_000_000_000L);
-        try (Rig rig = new Rig(directory, SpoolEncryption.NONE, 5, 32L * MIB, now::get)) {
-            for (int index = 1; index <= 6; index++)
-                rig.publishMiB(index);
-            rig.inbox.reportTransitions(OPS_LIMIT, BYTES_LIMIT);
-            rig.inbox.reportTransitions(OPS_LIMIT, BYTES_LIMIT);
-            assertEquals(List.of(1L), rig.overflowCounts, "counted once");
-            assertEquals(List.of("INCREMENTAL_OVERFLOW gapMiB=6.0" + STILL), rig.events,
-                    "the gap in stream bytes is received less applied, told in MiB");
-
-            rig.applied.set(6 * MIB);
-            rig.publishMiB(7);
-            rig.inbox.reportTransitions(OPS_LIMIT, BYTES_LIMIT);
-            assertEquals(List.of(1L), rig.resumeCounts);
-            assertEquals(List.of("INCREMENTAL_OVERFLOW gapMiB=6.0" + STILL,
-                    "INCREMENTAL_RESUMED gapMiB=1.0" + STILL), rig.events);
-
-            for (int index = 8; index <= 12; index++)
-                rig.publishMiB(index);
-            rig.inbox.reportTransitions(OPS_LIMIT, BYTES_LIMIT);
-            assertEquals(List.of(1L, 1L), rig.overflowCounts, "counted again");
-            assertEquals(2, rig.events.size(), "told of an overflow at most once a minute");
-
-            rig.applied.set(12 * MIB);
-            for (int index = 13; index <= 15; index++)
-                rig.publishMiB(index);
-            now.addAndGet(TimeUnit.SECONDS.toNanos(61));
-            rig.inbox.reportTransitions(OPS_LIMIT, BYTES_LIMIT);
-            assertEquals(List.of(1L, 1L), rig.resumeCounts);
-            // The clock jumped a minute since the one sample before: 9 MiB came in and 12 MiB were
-            // applied in it.
-            assertEquals(List.of("INCREMENTAL_OVERFLOW gapMiB=6.0" + STILL,
-                    "INCREMENTAL_RESUMED gapMiB=1.0" + STILL, "INCREMENTAL_RESUMED gapMiB=3.0"
-                            + " rateLimitOps=50000 bandwidthLimitMiBPerSecond=100.0 sourceMiBPerSecond=0.1"
-                            + " targetOpsPerSecond=0 targetMiBPerSecond=0.2"),
-                    rig.events);
-
-            rig.inbox.reportTransitions(OPS_LIMIT, BYTES_LIMIT);
-            assertEquals(3, rig.events.size(), "nothing new, nothing told");
+    void isDrainedOnceEverythingReceivedIsHandedOut(@TempDir Path directory) throws Exception {
+        // Drained is about the handover, not about the target: what the applier still has to write is
+        // not waited for. The runners' finishing checks go by this.
+        try (Rig rig = new Rig(directory, SpoolEncryption.NONE)) {
+            assertTrue(rig.inbox.drained(), "nothing received");
+            rig.publish(1);
+            rig.publish(2);
+            assertFalse(rig.inbox.drained(), "received, not handed out");
+            assertEquals(List.of(1L), ends(rig.inbox.next(1, NO_WAIT)));
+            assertFalse(rig.inbox.drained(), "one still to hand");
+            rig.applied.set(1);
+            assertFalse(rig.inbox.drained(), "the target's progress hands nothing out");
+            assertEquals(List.of(2L), ends(rig.inbox.next(1, NO_WAIT)));
+            assertTrue(rig.inbox.drained(), "everything handed, nothing of it applied");
+            rig.publish(3);
+            assertFalse(rig.inbox.drained(), "the reader goes on");
         }
     }
 
     @Test
-    void tellsTheLimitsAndTheRatesOfTheLastSecond(@TempDir Path directory) throws Exception {
-        AtomicLong now = new AtomicLong(1_000_000_000L);
-        try (Rig rig = new Rig(directory, SpoolEncryption.NONE, 5, 32L * MIB, now::get)) {
-            for (int index = 1; index <= 6; index++)
-                rig.publishMiB(index);
-            rig.inbox.reportTransitions(OPS_LIMIT, BYTES_LIMIT);
-            assertEquals(List.of("INCREMENTAL_OVERFLOW gapMiB=6.0" + STILL), rig.events,
-                    "nothing was handed out before the first overflow: every rate is zero");
-
-            // A second in which the applier drains the six from the spool: the sample before it is what
-            // the next event measures the second against.
-            now.addAndGet(TimeUnit.SECONDS.toNanos(1));
-            assertEquals(6, rig.inbox.next(64, NO_WAIT).size(), "from the spool, in OVERFLOW");
-            rig.applied.set(6 * MIB);
-            rig.inbox.reportTransitions(OPS_LIMIT, BYTES_LIMIT);
-            assertEquals(1, rig.events.size(), "a sample only: no transition, no event");
-
-            // The next second takes one command of one MiB from the queue, and resumes.
-            now.addAndGet(TimeUnit.SECONDS.toNanos(1));
-            rig.publishMiB(7);
-            assertEquals(1, rig.inbox.next(64, NO_WAIT).size(), "from the queue, back in QUEUED");
-            rig.applied.set(7 * MIB);
-            rig.inbox.reportTransitions(OPS_LIMIT, BYTES_LIMIT);
-            assertEquals(List.of("INCREMENTAL_OVERFLOW gapMiB=6.0" + STILL, "INCREMENTAL_RESUMED gapMiB=0.0"
-                    + " rateLimitOps=50000 bandwidthLimitMiBPerSecond=100.0 sourceMiBPerSecond=1.0"
-                    + " targetOpsPerSecond=1 targetMiBPerSecond=1.0"), rig.events,
-                    "one command of one MiB received and applied in the second before the event");
-
-            // The overflow event is due again a minute after the first; its rates are of the second
-            // before it, in which ten commands of one MiB came from the spool.
-            now.addAndGet(TimeUnit.SECONDS.toNanos(61));
-            rig.inbox.reportTransitions(OPS_LIMIT, BYTES_LIMIT);
-            now.addAndGet(TimeUnit.SECONDS.toNanos(1));
-            for (int index = 8; index <= 17; index++)
-                rig.publishMiB(index);
-            assertEquals(10, rig.inbox.next(64, NO_WAIT).size());
-            rig.applied.set(17 * MIB);
-            rig.inbox.reportTransitions(OPS_LIMIT, BYTES_LIMIT);
-            assertEquals(List.of("INCREMENTAL_OVERFLOW gapMiB=6.0" + STILL, "INCREMENTAL_RESUMED gapMiB=0.0"
-                    + " rateLimitOps=50000 bandwidthLimitMiBPerSecond=100.0 sourceMiBPerSecond=1.0"
-                    + " targetOpsPerSecond=1 targetMiBPerSecond=1.0",
-                    "INCREMENTAL_OVERFLOW gapMiB=0.0"
-                            + " rateLimitOps=50000 bandwidthLimitMiBPerSecond=100.0 sourceMiBPerSecond=10.0"
-                            + " targetOpsPerSecond=10 targetMiBPerSecond=10.0"),
-                    rig.events);
-        }
-    }
-
-    @Test
-    void refusesLimitsThatCouldNotHandOutACommand(@TempDir Path directory) throws Exception {
+    void refusesAReplayBatchThatCouldNotHandOutACommand(@TempDir Path directory) throws Exception {
         try (EncryptedSpool spool = new EncryptedSpool(directory, 7, null, new byte[32], SpoolEncryption.NONE,
                 1024, LIMIT_BYTES)) {
             spool.prepare();
             AtomicLong offset = new AtomicLong();
-            LongSupplier clock = FROZEN;
-            assertThrows(IllegalArgumentException.class, () -> new IncrementalInbox(spool, offset, offset::get,
-                    0, MIB, 1024, clock, count -> {
-                    }, count -> {
-                    }, line -> {
-                    }));
-            assertThrows(IllegalArgumentException.class, () -> new IncrementalInbox(spool, offset, offset::get,
-                    1, 0, 1024, clock, count -> {
-                    }, count -> {
-                    }, line -> {
-                    }));
-            assertThrows(IllegalArgumentException.class, () -> new IncrementalInbox(spool, offset, offset::get,
-                    1, MIB, 0, clock, count -> {
-                    }, count -> {
-                    }, line -> {
-                    }));
-            IncrementalInbox inbox = new IncrementalInbox(spool, offset, offset::get, 1, MIB, 1024, clock,
-                    count -> {
-                    }, count -> {
-                    }, line -> {
-                    });
+            assertThrows(IllegalArgumentException.class, () -> new IncrementalInbox(spool, offset, offset::get, 0));
+            IncrementalInbox inbox = new IncrementalInbox(spool, offset, offset::get, 1);
             assertThrows(IllegalArgumentException.class, () -> inbox.next(0, NO_WAIT));
         }
     }
 
     @Test
-    void queuedStateBatchesByReplayBatchBytesAndHandsOversizedCommandAlone(@TempDir Path directory) throws Exception {
+    void batchesByReplayBatchBytesAndHandsAnOversizedCommandAlone(@TempDir Path directory) throws Exception {
         try (EncryptedSpool spool = new EncryptedSpool(directory, 88, null, new byte[32], SpoolEncryption.NONE,
                 1024 * 1024, LIMIT_BYTES)) {
             spool.prepare();
             AtomicLong received = new AtomicLong();
             AtomicLong applied = new AtomicLong();
             long batchMaxBytes = 1000;
-            IncrementalInbox inbox = new IncrementalInbox(spool, received, applied::get, 64, 32L * MIB,
-                    batchMaxBytes, FROZEN, count -> {
-                    }, count -> {
-                    }, line -> {
-                    });
+            IncrementalInbox inbox = new IncrementalInbox(spool, received, applied::get, batchMaxBytes);
             // Two ~410-byte commands fit under 1000 bytes; the third pushes over -> cut at 2.
             byte[] medium = "x".repeat(380).getBytes(StandardCharsets.US_ASCII);
             byte[] oversized = "y".repeat(2500).getBytes(StandardCharsets.US_ASCII);
@@ -488,10 +327,10 @@ class IncrementalInboxTest {
             inbox.publish(new ReplicationCommand("SET", List.of(ascii("SET"), ascii("k3"), medium), 2, 3));
             inbox.publish(new ReplicationCommand("SET", List.of(ascii("SET"), ascii("big"), oversized), 3, 4));
             inbox.publish(new ReplicationCommand("SET", List.of(ascii("SET"), ascii("k5"), ascii("v")), 4, 5));
-            assertEquals(IncrementalInbox.State.QUEUED, inbox.state());
 
             assertEquals(List.of(1L, 2L), ends(inbox.next(16, NO_WAIT)), "first two fit under 1000B");
-            assertEquals(List.of(3L), ends(inbox.next(16, NO_WAIT)), "third stops before oversized fourth");
+            assertEquals(List.of(3L), ends(inbox.next(16, NO_WAIT)),
+                    "third alone: the oversized fourth would not fit behind it");
             assertEquals(List.of(4L), ends(inbox.next(16, NO_WAIT)), "oversized command handed alone, never starving");
             assertEquals(List.of(5L), ends(inbox.next(16, NO_WAIT)), "subsequent command flows normally");
             assertTrue(inbox.next(16, NO_WAIT).isEmpty());
@@ -880,11 +719,8 @@ class IncrementalInboxTest {
         }
 
         IncrementalInbox newInbox() {
-            return new IncrementalInbox(spool, new AtomicLong(), applied::get, 10_000, 32L * MIB, 1024L * MIB,
-                    nanos::get, epoch::get, count -> {
-                    }, count -> {
-                    }, line -> {
-                    }, on::get, reading::get, count -> journalFailures.add(count));
+            return new IncrementalInbox(spool, new AtomicLong(), applied::get, 1024L * MIB, on::get, reading::get,
+                    count -> journalFailures.add(count), nanos::get, epoch::get);
         }
 
         Path sidecar() {
@@ -1033,31 +869,26 @@ class IncrementalInboxTest {
         }
     }
 
-    /** A spool in its own directory with the inbox over it, and what the applier's side is told. */
+    /** A spool in its own directory with the inbox over it. */
     private static final class Rig implements AutoCloseable {
         /** Received and applied start at the same offset: nothing of the stream is in yet. */
         final AtomicLong received = new AtomicLong();
         final AtomicLong applied = new AtomicLong();
-        final List<Long> overflowCounts = new ArrayList<>();
-        final List<Long> resumeCounts = new ArrayList<>();
-        final List<String> events = new ArrayList<>();
         final EncryptedSpool spool;
         final IncrementalInbox inbox;
         /** The announcement the applier's next reading of {@code applied} queues up behind it. */
         volatile Announcement announcement;
 
-        Rig(Path directory, SpoolEncryption mode, int capacity, long budgetBytes, LongSupplier nanoTime)
-                throws IOException {
-            this(directory, mode, capacity, budgetBytes, 1024L * MIB, nanoTime);
+        Rig(Path directory, SpoolEncryption mode) throws IOException {
+            this(directory, mode, 1024L * MIB);
         }
 
         /** {@code segmentBytes} is small where the test wants the stream spread over many segments. */
-        Rig(Path directory, SpoolEncryption mode, int capacity, long budgetBytes, long segmentBytes,
-                LongSupplier nanoTime) throws IOException {
+        Rig(Path directory, SpoolEncryption mode, long segmentBytes) throws IOException {
             spool = new EncryptedSpool(directory, 7, null, new byte[32], mode, segmentBytes, 64L * MIB);
             spool.prepare();
-            inbox = new IncrementalInbox(spool, received, this::appliedOffset, capacity, budgetBytes,
-                    64L * 1024, nanoTime, overflowCounts::add, resumeCounts::add, events::add);
+            // A replay batch of 64 KiB: a command larger than that is handed alone.
+            inbox = new IncrementalInbox(spool, received, this::appliedOffset, 64L * 1024);
         }
 
         /**
@@ -1081,11 +912,6 @@ class IncrementalInboxTest {
 
         void publish(String name, long endOffset) throws IOException {
             publish(name, List.of(ascii(name)), endOffset - 1, endOffset);
-        }
-
-        /** Command {@code index} of a stream whose commands span one MiB each: a small record, a wide span. */
-        void publishMiB(long index) throws IOException {
-            publish("SET", List.of(ascii("SET"), ascii("k" + index), ascii("v")), (index - 1) * MIB, index * MIB);
         }
 
         void publish(String name, List<byte[]> arguments, long startOffset, long endOffset) throws IOException {

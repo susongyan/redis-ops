@@ -63,7 +63,10 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     private final LeaseGuard leaseGuard;
     private final long metricIntervalNanos;
     private final ExecutorService workers;
-    /** The reader's handover to the applier (ADR-049): the queue while the applier keeps up, the spool alone behind. */
+    /**
+     * The reader's handover to the applier (ADR-054): every command on disk, the applier reads its batches from the
+     * spool.
+     */
     /** Replaced together with the spool when a resume starts the full sync over (ADR-052). */
     private volatile IncrementalInbox inbox;
     private final AtomicBoolean cancelled = new AtomicBoolean();
@@ -338,7 +341,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         requirePrepared();
         // The coordinator moves the task to INCR_SYNCING for the resume (ADR-040 §3, 2026-12-08):
         // the catch-up is reported again from here. Nothing else made the applier leave its catch-up
-        // when the queue was empty, and the task stayed in INCR_SYNCING until the next command.
+        // when the inbox was drained, and the task stayed in INCR_SYNCING until the next command.
         // Both writes precede the un-paused flag the applier waits on, so it sees them.
         phase = "RESUMING";
         caughtUp = false;
@@ -498,9 +501,9 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             // The continuation is asked for before anything is re-applied (ADR-052): the source's
             // backlog only moves on while an RDB and a spool are replayed, so a link made behind them
             // was refused for a gap the replay itself created. The reader streams from the
-            // continuation into the spool meanwhile; what it queues behind the replay, the applier
-            // skips (ADR-049: re-delivery is harmless). The offset asked for is the spool's end, the
-            // offset the replay would have reached.
+            // continuation into the spool meanwhile; what the reader appends behind the replay, the
+            // applier skips (ADR-049: re-delivery is harmless). The offset asked for is the spool's
+            // end, the offset the replay would have reached.
             long continuation;
             long baseOffset = -1;
             if (existing.isPresent()) {
@@ -730,14 +733,12 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                 if (currentSource == null)
                     return;
                 leaseGuard.assertValid();
-                // Finishing exits at the first quiet boundary - nothing announced, no open
-                // transaction - rather than waiting for a 1s stream silence that a busy
-                // source never hits. Top-of-loop placement: right after a publish into the
-                // queue it is never empty, but during the sub-second read gap the apply side
-                // drains it and this check fires. Never cuts MULTI...EXEC: a MULTI still lying
-                // in the spool alone (ADR-049) is seen here by the stream's own state, the
-                // assembler's lags behind it.
-                if (finishing && inbox.isEmpty() && !inbox.insideTransaction()
+                // Finishing exits at the first boundary outside any transaction, rather than
+                // waiting for a 1s stream silence that a busy source never hits. Never cuts
+                // MULTI...EXEC: a MULTI still lying in the spool, not yet seen by the applier's
+                // assembler, is seen here by the stream's own state. What was read is on disk;
+                // the applier hands it all out before it ends (ADR-054).
+                if (finishing && !inbox.insideTransaction()
                         && (transactionBatcher == null || !transactionBatcher.hasOpenTransaction()))
                     return;
                 // Checked here, the last wait being over: the inbox never waits for the applier.
@@ -795,7 +796,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         long[] batchBytes = {0};
         spool.forEachCommandAfter(appliedOffset.get(),
                 command -> {
-                    // The byte cap stays: a spool batch is not bounded by the live queue's budget.
+                    // The byte cap stays: a backlog's replay is bounded by it as a live batch is (ADR-054).
                     if (!batch.isEmpty() && batchBytes[0] + command.encodedBytes() > batchMaxBytes) {
                         applyBatchWhenAllowed(batch);
                         batch.clear();
@@ -832,8 +833,6 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                     return;
             }
             markCaughtUpIfNeeded();
-            // The applier's thread: an event is a database write, which the reader never makes.
-            inbox.reportTransitions(limits.rateLimitOps(), limits.bandwidthLimitBytesPerSecond());
             saveMetricThrottled();
         }
     }
@@ -1036,7 +1035,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         }
         appliedOffset.set(committed.appliedOffset());
         observations.confirmed();
-        if (shouldLeaveCaughtUp(caughtUp, appliedOffset.get(), receivedOffset.get(), inbox.isEmpty())) {
+        if (shouldLeaveCaughtUp(caughtUp, appliedOffset.get(), receivedOffset.get(), inbox.drained())) {
             caughtUp = false;
             phase = "INCR_SYNCING";
             reporter.transition(originalTask.id(), SyncContractStatus.INCR_SYNCING, null, null, null,
@@ -1091,7 +1090,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
 
     private void markCaughtUpIfNeeded() {
         if (!stoppedByFailure.get() && !caughtUp && appliedOffset.get() == receivedOffset.get()
-                && inbox.isEmpty()) {
+                && inbox.drained()) {
             caughtUp = true;
             phase = "CAUGHT_UP";
             reporter.transition(originalTask.id(), SyncContractStatus.CAUGHT_UP, 0L, null, null,
@@ -1171,8 +1170,8 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     }
 
     static boolean shouldLeaveCaughtUp(boolean caughtUp, long appliedOffset, long receivedOffset,
-            boolean applyQueueEmpty) {
-        return caughtUp && (appliedOffset < receivedOffset || !applyQueueEmpty);
+            boolean inboxDrained) {
+        return caughtUp && (appliedOffset < receivedOffset || !inboxDrained);
     }
 
     private int selectedDatabase(ReplicationCommand command) {
@@ -1576,8 +1575,6 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     }
 
     private IncrementalInbox newInbox() {
-        var overflowTotal = meters.counter("sync_inbox_overflow_total", "channel", CHANNEL);
-        var resumedTotal = meters.counter("sync_inbox_resumed_total", "channel", CHANNEL);
         var journalFailed = meters.counter("sync_receive_time_journal_failed_total", "channel", CHANNEL);
         // The switch may be turned while the task runs, and the watermark is made after the spool is
         // opened: both are read as they stand at every publish (ADR-053).
@@ -1587,8 +1584,6 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                     SourceOffsetWatermark current = watermark;
                     return current == null ? SourceOffsetWatermark.NO_READING : current.clockOffsetMillis();
                 },
-                count -> overflowTotal.increment(count), count -> resumedTotal.increment(count),
-                this::targetEvent,
                 count -> journalFailed.increment(count));
     }
 

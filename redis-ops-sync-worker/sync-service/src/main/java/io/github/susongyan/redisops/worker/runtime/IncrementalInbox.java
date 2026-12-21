@@ -6,57 +6,44 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
-import java.util.function.Consumer;
 import java.util.function.LongConsumer;
 import java.util.function.LongSupplier;
 
 /**
- * The handover from a source channel's reader to its applier (ADR-049). The reader never waits for the
- * applier: a command that fits the queue is announced in it, and one that does not is left to the spool
- * alone, which holds every command anyway. A reader blocked on the queue used to back the backlog up into
- * the source's replica buffer, and a source that overflowed dropped the link: a full resync for what is a
- * slow target.
- * <p>
- * Two states. In {@code QUEUED} the applier takes the queue's head, as it did from a blocking queue. The
- * first command that does not fit takes the channel to {@code OVERFLOW}: the queue is dropped in the same
- * critical section, and from then on the applier reads the spool, from the offset it has applied up to the
- * last command that is not in the queue. The reader puts the channel back into {@code QUEUED} once the
- * applier has applied that far; until then everything stays in the spool, a transaction's commands with
- * it.
+ * The handover from a source channel's reader to its applier (ADR-054). The reader never waits for the
+ * applier: it puts every command on disk and moves {@code received} to where the stream stands, and the
+ * applier reads its batches from the spool, from the offset it has applied up to there. One path,
+ * whether the applier is behind by a command or by an hour's backlog.
  * <p>
  * What keeps the stream whole:
  * <ul>
- * <li>Commands are announced only in {@code QUEUED}, by the reader's one hand, and leave the queue only at
- * its head or by the one {@link #overflowLocked()}: the queue is always a contiguous stretch of the stream,
- * and the applier is handed commands in the stream's order whichever side they come from.
- * <li>The spool is read from {@code max(applied, handed)} only, so nothing is handed twice. A read that
- * comes back empty over a range the reader did publish is a hole in the spool: the channel is failed, not
+ * <li>Every published command is on disk before it counts as received, and {@code received} moves under
+ * the lock: wherever it stands, the spool holds the stream up to it.
+ * <li>The spool is read from {@code max(applied, handed)} only, so nothing is handed twice: not while
+ * the applier holds a unit it has not committed, not behind a reader that ran ahead. A read that comes
+ * back empty over a range the reader did publish is a hole in the spool: the channel is failed, not
  * left to skip it.
- * <li>{@code received} moves under the lock, behind the announcement, so whether everything received was
- * handed is decided on one consistent view.
+ * <li>Whether anything is to hand is decided under the lock the reader signals under, so a command
+ * published while the applier's lock was off for a read is handed on its next turn, without a wait.
  * </ul>
  * <p>
  * The reader also notes, under the same lock, when the stream stood at an offset: the receive-time index
- * (ADR-053), a small ring of samples by end offset that the applier looks a command's time up in, from the
- * queue and from the spool alike. That is what turns relative TTLs into absolute ones. A command that
- * carries a relative TTL is noted exactly; any other is noted at most four times a second, which is what
- * bounds how late a decimated sample can be. Only what the applier has not written is kept, so that the
- * ring holds the unapplied stretch of the stream: nearly nothing when caught up. The index is written to
- * a sidecar of the spool's directory every few seconds and at {@link #close()}, and read back by the next
- * process over the directory, so that a replay after a restart keeps its absolute TTLs.
+ * (ADR-053), a small ring of samples by end offset that the applier looks a command's time up in. That
+ * is what turns relative TTLs into absolute ones. A command that carries a relative TTL is noted
+ * exactly; any other is noted at most four times a second, which is what bounds how late a decimated
+ * sample can be. Only what the applier has not written is kept, so that the ring holds the unapplied
+ * stretch of the stream: nearly nothing when caught up. The index is written to a sidecar of the
+ * spool's directory every few seconds and at {@link #close()}, and read back by the next process over
+ * the directory, so that a replay after a restart keeps its absolute TTLs.
  */
 final class IncrementalInbox {
-    static final int DEFAULT_CAPACITY = 10_000;
-    static final long DEFAULT_BUDGET_BYTES = 32L * 1024 * 1024;
     /** Segment bytes handed out by one read of the spool, as in the replay after a full sync. */
     static final long REPLAY_BATCH_BYTES = 1024 * 1024;
     /**
@@ -77,15 +64,9 @@ final class IncrementalInbox {
     private static final long FAILURE_REPORT_NANOS = TimeUnit.MINUTES.toNanos(1);
     private static final Logger log = LoggerFactory.getLogger(IncrementalInbox.class);
 
-    enum State {
-        QUEUED, OVERFLOW
-    }
-
     private final EncryptedSpool spool;
     private final AtomicLong received;
     private final LongSupplier applied;
-    private final int capacity;
-    private final long budgetBytes;
     private final long replayBatchBytes;
     private final LongSupplier nanoTime;
     private final LongSupplier epochMillis;
@@ -94,20 +75,8 @@ final class IncrementalInbox {
     private final LongConsumer journalFailed;
     private final ReentrantLock lock = new ReentrantLock();
     private final Condition changed = lock.newCondition();
-    /** Announcements of commands the applier has not taken: a contiguous stretch of the stream. */
-    private final ArrayDeque<ReplicationCommand> queue = new ArrayDeque<>();
-    /** Guarded by {@link #lock}. */
-    private State state = State.QUEUED;
-    private long reservedBytes;
-    /**
-     * End offset of the last command that is not in the queue: dropped from it, or published behind it.
-     * Guarded by {@link #lock}.
-     */
-    private long spoolTail = -1;
     /** End offset of the last command handed to the applier. Guarded by {@link #lock}. */
     private long handedThrough = -1;
-    /** End offset of the last command read past from the spool. Guarded by {@link #lock}. */
-    private long replayedThrough = -1;
     /**
      * When the stream stood at an end offset (ADR-053): a ring of at most {@link #CLOCK_SAMPLES}
      * pairs, the oldest at {@code clockHead}, rising in offset. Guarded by {@link #lock}.
@@ -123,28 +92,23 @@ final class IncrementalInbox {
     private volatile long lastFailureReportNanos;
     /** Set by {@link #close()}; the reader then notes nothing more and writes no more. */
     private volatile boolean closed;
-    /**
-     * Commands handed to the applier so far, from the queue and from the spool alike: the ops of the
-     * rates the reporter tells of. The applier's thread only, moved without the lock, like the cursor.
-     */
-    private long handedOps;
-    private volatile int overflowEnters;
-    private volatile int resumes;
     /** Whether the stream, as far as published, stands inside a MULTI. */
     private volatile boolean insideTransaction;
     /** The applier's place in the spool; moved by the applier only, without the lock. */
     private final EncryptedSpool.ReplayCursor cursor = new EncryptedSpool.ReplayCursor();
-    private final TransitionReporter reporter;
 
-    IncrementalInbox(EncryptedSpool spool, AtomicLong received, LongSupplier applied, LongConsumer overflowed,
-            LongConsumer resumed, Consumer<String> events) {
-        this(spool, received, applied, REPLAY_BATCH_BYTES, overflowed, resumed, events);
+    /** With the receive-time index off: a command's time is never known, and relative TTLs stay relative. */
+    IncrementalInbox(EncryptedSpool spool, AtomicLong received, LongSupplier applied) {
+        this(spool, received, applied, REPLAY_BATCH_BYTES, () -> false, () -> SourceOffsetWatermark.NO_READING,
+                count -> {
+                }, System::nanoTime, System::currentTimeMillis);
     }
 
-    IncrementalInbox(EncryptedSpool spool, AtomicLong received, LongSupplier applied, long replayBatchBytes,
-            LongConsumer overflowed, LongConsumer resumed, Consumer<String> events) {
-        this(spool, received, applied, DEFAULT_CAPACITY, DEFAULT_BUDGET_BYTES, replayBatchBytes,
-                System::nanoTime, overflowed, resumed, events);
+    /** With the receive-time index off; {@code replayBatchBytes} bounds one read of the spool. */
+    IncrementalInbox(EncryptedSpool spool, AtomicLong received, LongSupplier applied, long replayBatchBytes) {
+        this(spool, received, applied, replayBatchBytes, () -> false, () -> SourceOffsetWatermark.NO_READING,
+                count -> {
+                }, System::nanoTime, System::currentTimeMillis);
     }
 
     /**
@@ -154,57 +118,34 @@ final class IncrementalInbox {
      * counts a sidecar that could not be written or trusted.
      */
     IncrementalInbox(EncryptedSpool spool, AtomicLong received, LongSupplier applied, long replayBatchBytes,
-            BooleanSupplier clocked, LongSupplier sourceMinusLocal, LongConsumer overflowed,
-            LongConsumer resumed, Consumer<String> events, LongConsumer journalFailed) {
-        this(spool, received, applied, DEFAULT_CAPACITY, DEFAULT_BUDGET_BYTES, replayBatchBytes,
-                System::nanoTime, System::currentTimeMillis, overflowed, resumed, events, clocked,
-                sourceMinusLocal, journalFailed);
+            BooleanSupplier clocked, LongSupplier sourceMinusLocal, LongConsumer journalFailed) {
+        this(spool, received, applied, replayBatchBytes, clocked, sourceMinusLocal, journalFailed,
+                System::nanoTime, System::currentTimeMillis);
     }
 
-    IncrementalInbox(EncryptedSpool spool, AtomicLong received, LongSupplier applied, int capacity,
-            long budgetBytes, long replayBatchBytes, LongSupplier nanoTime, LongConsumer overflowed,
-            LongConsumer resumed, Consumer<String> events) {
-        this(spool, received, applied, capacity, budgetBytes, replayBatchBytes, nanoTime,
-                System::currentTimeMillis, overflowed, resumed, events);
-    }
-
-    IncrementalInbox(EncryptedSpool spool, AtomicLong received, LongSupplier applied, int capacity,
-            long budgetBytes, long replayBatchBytes, LongSupplier nanoTime, LongSupplier epochMillis,
-            LongConsumer overflowed, LongConsumer resumed, Consumer<String> events) {
-        this(spool, received, applied, capacity, budgetBytes, replayBatchBytes, nanoTime, epochMillis,
-                overflowed, resumed, events, () -> true, () -> SourceOffsetWatermark.NO_READING,
-                count -> {
-                });
-    }
-
-    IncrementalInbox(EncryptedSpool spool, AtomicLong received, LongSupplier applied, int capacity,
-            long budgetBytes, long replayBatchBytes, LongSupplier nanoTime, LongSupplier epochMillis,
-            LongConsumer overflowed, LongConsumer resumed, Consumer<String> events, BooleanSupplier clocked,
-            LongSupplier sourceMinusLocal, LongConsumer journalFailed) {
-        if (capacity < 1 || budgetBytes < 1 || replayBatchBytes < 1)
+    IncrementalInbox(EncryptedSpool spool, AtomicLong received, LongSupplier applied, long replayBatchBytes,
+            BooleanSupplier clocked, LongSupplier sourceMinusLocal, LongConsumer journalFailed,
+            LongSupplier nanoTime, LongSupplier epochMillis) {
+        if (replayBatchBytes < 1)
             throw new IllegalArgumentException("invalid incremental inbox limits");
         this.spool = spool;
         this.received = received;
         this.applied = applied;
-        this.capacity = capacity;
-        this.budgetBytes = budgetBytes;
         this.replayBatchBytes = replayBatchBytes;
         this.nanoTime = nanoTime;
         this.epochMillis = epochMillis;
         this.clocked = clocked;
         this.sourceMinusLocal = sourceMinusLocal;
         this.journalFailed = journalFailed;
-        this.reporter = new TransitionReporter(this, overflowed, resumed, events, nanoTime);
     }
 
     /**
-     * The reader's side. Puts the command on disk, then announces it where it fits: in the queue, or
-     * nowhere, since the applier in {@code OVERFLOW} reads the spool on its own. Never waits for the
+     * The reader's side. Puts the command on disk, then counts it received. Never waits for the
      * applier.
      */
     void publish(ReplicationCommand command) throws IOException {
         // Before the lock: a failed append leaves nothing to take back, and the applier's turns with the
-        // lock stay short. Every published command is on disk by the time spoolTail or the queue names it.
+        // lock stay short. Every command is on disk by the time received names it.
         spool.append(command);
         // The index's predicate reads the command's own arrays and allocates nothing (ADR-053); whether
         // to note at all is read here, as the switch may be turned while the task runs.
@@ -212,20 +153,6 @@ final class IncrementalInbox {
         boolean exact = noting && RelativeExpiryRewriter.carriesRelativeTtl(command);
         lock.lock();
         try {
-            if (state == State.OVERFLOW && applied.getAsLong() >= spoolTail) {
-                // Everything the spool held for the applier is applied: the queue can carry again.
-                state = State.QUEUED;
-                resumes++;
-            }
-            long permits = permits(command);
-            if (state == State.QUEUED && queue.size() < capacity && reservedBytes + permits <= budgetBytes) {
-                reservedBytes += permits;
-                queue.addLast(command);
-            } else {
-                if (state == State.QUEUED)
-                    overflowLocked();
-                spoolTail = command.endOffset();
-            }
             trackTransaction(command);
             received.set(command.endOffset());
             if (noting && !closed)
@@ -458,36 +385,15 @@ final class IncrementalInbox {
         }
     }
 
-    /** The queue is given up in one critical section, so its commands are handed by the spool alone after it. */
-    private void overflowLocked() {
-        state = State.OVERFLOW;
-        overflowEnters++;
-        ReplicationCommand command;
-        while ((command = queue.pollFirst()) != null) {
-            reservedBytes -= permits(command);
-            spoolTail = command.endOffset();
-        }
-        changed.signal();
-    }
-
     private void trackTransaction(ReplicationCommand command) {
-        // The reader's finishing check reads this: in OVERFLOW the queue is empty while a MULTI and its
-        // commands may still lie in the spool, not yet seen by the applier's assembler.
+        // The reader's finishing check reads this: a MULTI and its commands may still lie in the spool,
+        // not yet seen by the applier's assembler.
         switch (command.name()) {
             case "MULTI" -> insideTransaction = true;
             case "EXEC", "DISCARD" -> insideTransaction = false;
             default -> {
             }
         }
-    }
-
-    /**
-     * What a command takes of the budget, on the queue and off it: its encoded bytes, and a command
-     * larger than the whole budget all of it, so it passes alone once the queue is empty - the rule of
-     * the byte budget this inbox replaces.
-     */
-    private long permits(ReplicationCommand command) {
-        return Math.min(command.encodedBytes(), budgetBytes);
     }
 
     /**
@@ -505,35 +411,30 @@ final class IncrementalInbox {
         lock.lockInterruptibly();
         try {
             while (true) {
-                if (state == State.OVERFLOW) {
-                    if (spoolTail > replayedThrough) {
-                        long after = Math.max(applied.getAsLong(), handedThrough);
-                        long through = spoolTail;
-                        // Read without the lock: the reader goes on publishing meanwhile.
-                        lock.unlock();
-                        List<ReplicationCommand> batch;
-                        try {
-                            batch = replay(after, through, maxCommands);
-                        } finally {
-                            lock.lock();
-                        }
-                        if (!batch.isEmpty()) {
-                            handedThrough = batch.get(batch.size() - 1).endOffset();
-                            handedOps += batch.size();
-                            return batch;
-                        }
-                        replayedThrough = through;
-                        if (after < through)
-                            throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC",
-                                    "the sync spool is missing the commands between offsets " + after + " and "
-                                            + through);
-                        // Nothing new behind the cursor. The reader may have published while the lock was
-                        // off, its signal finding nobody waiting yet: look again before waiting.
-                        continue;
+                long after = Math.max(applied.getAsLong(), handedThrough);
+                long through = received.get();
+                if (after < through) {
+                    // Read without the lock: the reader goes on publishing meanwhile.
+                    lock.unlock();
+                    List<ReplicationCommand> batch;
+                    try {
+                        batch = replay(after, through, maxCommands);
+                    } finally {
+                        lock.lock();
                     }
-                } else if (!queue.isEmpty()) {
-                    return takeLocked(maxCommands);
+                    if (!batch.isEmpty()) {
+                        handedThrough = batch.get(batch.size() - 1).endOffset();
+                        return batch;
+                    }
+                    // Every published command was on disk before it counted as received: a range the
+                    // reader did publish and the spool does not hold is a hole, not a quiet moment.
+                    throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC",
+                            "the sync spool is missing the commands between offsets " + after + " and "
+                                    + through);
                 }
+                // Caught up as far as received. Looked at under the lock the reader signals under: a
+                // command published while the lock was off for the read above is seen here, on the
+                // next turn, not waited out.
                 long remaining = deadline - nanoTime.getAsLong();
                 if (remaining <= 0)
                     return List.of();
@@ -544,66 +445,21 @@ final class IncrementalInbox {
         }
     }
 
-    private List<ReplicationCommand> takeLocked(int maxCommands) {
-        List<ReplicationCommand> batch = new ArrayList<>(Math.min(maxCommands, queue.size()));
-        long batchBytes = 0;
-        while (batch.size() < maxCommands && !queue.isEmpty()) {
-            ReplicationCommand next = queue.peekFirst();
-            long nextBytes = next.encodedBytes();
-            if (!batch.isEmpty() && batchBytes + nextBytes > replayBatchBytes)
-                break;
-            queue.pollFirst();
-            reservedBytes -= permits(next);
-            batch.add(next);
-            batchBytes += nextBytes;
-        }
-        handedThrough = batch.get(batch.size() - 1).endOffset();
-        handedOps += batch.size();
-        return batch;
-    }
-
     private List<ReplicationCommand> replay(long after, long through, int maxCommands) throws IOException {
         List<ReplicationCommand> batch = new ArrayList<>(Math.min(maxCommands, 1024));
         spool.replayCommands(cursor, after, through, maxCommands, replayBatchBytes, batch::add);
         return batch;
     }
 
-    /** No command is waiting in the queue. In {@code OVERFLOW} that is so by construction, backlog or not. */
-    boolean isEmpty() {
-        lock.lock();
-        try {
-            return queue.isEmpty();
-        } finally {
-            lock.unlock();
-        }
-    }
-
     /**
-     * Everything received was handed out, and nothing waits in the queue. The applier's finishing check
-     * goes by this, not by {@link #isEmpty()}: what only the spool holds has to be read before the stream
+     * Everything received was handed out, whether or not applied yet. The applier's finishing check
+     * goes by this: what the spool holds and the applier has not read has to be read before the stream
      * may be declared at its end.
      */
     boolean drained() {
         lock.lock();
         try {
-            return queue.isEmpty() && Math.max(handedThrough, applied.getAsLong()) >= received.get();
-        } finally {
-            lock.unlock();
-        }
-    }
-
-    /**
-     * Replication bytes received and not applied yet: the offset gap, which counts bytes of the stream
-     * and not commands.
-     */
-    long gap() {
-        return Math.max(0, received.get() - applied.getAsLong());
-    }
-
-    State state() {
-        lock.lock();
-        try {
-            return state;
+            return Math.max(handedThrough, applied.getAsLong()) >= received.get();
         } finally {
             lock.unlock();
         }
@@ -612,137 +468,5 @@ final class IncrementalInbox {
     /** Whether the stream, as far as published, stands inside a MULTI. */
     boolean insideTransaction() {
         return insideTransaction;
-    }
-
-    int overflowEnters() {
-        return overflowEnters;
-    }
-
-    int resumes() {
-        return resumes;
-    }
-
-    /**
-     * Counts and reports the transitions since the last call. Called by the applier's thread only: an
-     * event is a database write, and the reader must not make any.
-     *
-     * @param rateLimitOps
-     *            the task's ops/s limit as it stands; nothing is limited when it is not positive
-     * @param bandwidthLimitBytesPerSecond
-     *            the task's bytes/s limit as it stands; nothing is limited when it is not positive
-     */
-    void reportTransitions(long rateLimitOps, long bandwidthLimitBytesPerSecond) {
-        reporter.report(rateLimitOps, bandwidthLimitBytesPerSecond);
-    }
-
-    /**
-     * Each transition is counted once, and told of in a task event at most once a minute per kind: a
-     * source whose rate hovers around the applier's overflows every few seconds. The event names the
-     * task's limits and the channel's rates over the last second, bytes in MiB: the limits pace the
-     * whole task (ADR-049), so an applier held at one of them is told from a target slow on its own
-     * by the numbers, without the metric series at hand.
-     */
-    private static final class TransitionReporter {
-        private static final long EVENT_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(60);
-        private static final long RATE_WINDOW_NANOS = TimeUnit.SECONDS.toNanos(1);
-        private static final long SAMPLE_INTERVAL_NANOS = TimeUnit.MILLISECONDS.toNanos(200);
-        private static final long NANOS_PER_SECOND = TimeUnit.SECONDS.toNanos(1);
-        private static final double MIB = 1024d * 1024;
-
-        private final IncrementalInbox inbox;
-        private final LongConsumer overflowed;
-        private final LongConsumer resumed;
-        private final Consumer<String> events;
-        private final LongSupplier nanoTime;
-        private int reportedOverflows;
-        private int reportedResumes;
-        private long lastOverflowEventNanos;
-        private long lastResumeEventNanos;
-        /** Progress as sampled on the way: {nanoTime, received bytes, applied bytes, handed commands}. */
-        private final ArrayDeque<long[]> samples = new ArrayDeque<>();
-
-        private TransitionReporter(IncrementalInbox inbox, LongConsumer overflowed, LongConsumer resumed,
-                Consumer<String> events, LongSupplier nanoTime) {
-            this.inbox = inbox;
-            this.overflowed = overflowed;
-            this.resumed = resumed;
-            this.events = events;
-            this.nanoTime = nanoTime;
-            // No event is written yet: the first transition writes one whenever it comes.
-            lastOverflowEventNanos = nanoTime.getAsLong() - EVENT_INTERVAL_NANOS;
-            lastResumeEventNanos = lastOverflowEventNanos;
-        }
-
-        private void report(long rateLimitOps, long bandwidthLimitBytesPerSecond) {
-            long now = nanoTime.getAsLong();
-            sample(now);
-            int overflows = inbox.overflowEnters;
-            int total = inbox.resumes;
-            int newOverflows = overflows - reportedOverflows;
-            int newResumes = total - reportedResumes;
-            if (newOverflows <= 0 && newResumes <= 0)
-                return;
-            reportedOverflows = overflows;
-            reportedResumes = total;
-            if (newOverflows > 0) {
-                overflowed.accept(newOverflows);
-                if (due(lastOverflowEventNanos, now)) {
-                    lastOverflowEventNanos = now;
-                    events.accept("INCREMENTAL_OVERFLOW " + detail(now, rateLimitOps, bandwidthLimitBytesPerSecond));
-                }
-            }
-            if (newResumes > 0) {
-                resumed.accept(newResumes);
-                if (due(lastResumeEventNanos, now)) {
-                    lastResumeEventNanos = now;
-                    events.accept("INCREMENTAL_RESUMED " + detail(now, rateLimitOps, bandwidthLimitBytesPerSecond));
-                }
-            }
-        }
-
-        /**
-         * At most one sample per {@link #SAMPLE_INTERVAL_NANOS}: the applier comes round with every
-         * batch.
-         */
-        private void sample(long now) {
-            long[] newest = samples.peekLast();
-            if (newest != null && now - newest[0] < SAMPLE_INTERVAL_NANOS)
-                return;
-            long[] sample = {now, inbox.received.get(), inbox.applied.getAsLong(), inbox.handedOps};
-            samples.addLast(sample);
-            // Two windows back at most: one to measure a window against, and one to spare.
-            while (samples.size() > 2 && now - samples.peekFirst()[0] > 2 * RATE_WINDOW_NANOS)
-                samples.pollFirst();
-        }
-
-        private String detail(long now, long rateLimitOps, long bandwidthLimitBytesPerSecond) {
-            // Measured to the newest sample, from the oldest one inside the window before it; from the
-            // one before that, should the applier have stood still for longer than the window.
-            long[] newest = samples.peekLast();
-            long[] base = newest;
-            for (long[] sample : samples) {
-                if (sample == newest)
-                    break;
-                base = sample;
-                if (now - sample[0] <= RATE_WINDOW_NANOS)
-                    break;
-            }
-            long elapsed = Math.max(1, newest[0] - base[0]);
-            double perSecond = (double) NANOS_PER_SECOND / elapsed;
-            // Bytes in MiB to one decimal, the unit the limits and the gaps are read in; ops as they are.
-            return "gapMiB=" + mib(inbox.gap()) + " rateLimitOps=" + rateLimitOps
-                    + " bandwidthLimitMiBPerSecond=" + mib(bandwidthLimitBytesPerSecond)
-                    + " sourceMiBPerSecond=" + mib((newest[1] - base[1]) * perSecond)
-                    + " targetOpsPerSecond=" + (newest[3] - base[3]) * NANOS_PER_SECOND / elapsed
-                    + " targetMiBPerSecond=" + mib((newest[2] - base[2]) * perSecond);
-        }
-
-        private static String mib(double bytes) {
-            return String.format(Locale.ROOT, "%.1f", bytes / MIB);
-        }
-
-        private boolean due(long lastEventNanos, long now) {
-            return now - lastEventNanos >= EVENT_INTERVAL_NANOS;
-        }
     }
 }

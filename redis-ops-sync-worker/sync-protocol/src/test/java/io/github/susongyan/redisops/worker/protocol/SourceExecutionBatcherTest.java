@@ -15,7 +15,8 @@ class SourceExecutionBatcherTest {
         assertFalse(first.get(0).transaction());
         assertEquals(1, first.get(0).endOffset());
         assertTrue(batcher.hasOpenTransaction());
-        // Spool replay overlaps the live queue: do not assemble or apply the same prefix twice.
+        // A replay re-feeds from the committed boundary and overlaps what was handed out: do not assemble or
+        // apply the same prefix twice.
         var next = batcher.accept(List.of(command(2, "MULTI"), command(3, "INCR", "b"), command(4, "INCR", "c"),
                 command(5, "EXEC"), command(6, "INCR", "d")), 1);
         assertEquals(2, next.size());
