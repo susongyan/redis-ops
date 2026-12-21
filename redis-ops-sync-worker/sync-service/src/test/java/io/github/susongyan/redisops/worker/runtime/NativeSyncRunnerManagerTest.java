@@ -335,7 +335,7 @@ class NativeSyncRunnerManagerTest {
         Instant now = Instant.now();
         return new WorkerSyncTask(id, "SYNC-" + id, null, 11, 22, "ADHOC", "FULL_AND_INCREMENTAL",
                 SyncContractStatus.STARTING, "NATIVE_JAVA", 0, 0, "[\"*\"]", "[]", "{}", "PRESERVE",
-                50_000, 100 * 1024 * 1024L, 50L * 1024 * 1024 * 1024, 4, 100,
+                50_000, 100 * 1024 * 1024L, 50L * 1024 * 1024 * 1024, 4, 100, 100,
                 SyncControlAction.START.name(), true,
                 "test fence", null, "epoch-1", null, null, 0, now, now, null);
     }

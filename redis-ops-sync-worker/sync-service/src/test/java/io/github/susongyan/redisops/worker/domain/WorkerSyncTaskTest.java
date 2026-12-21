@@ -39,14 +39,14 @@ class WorkerSyncTaskTest {
                     Long.class, String.class, Long.class, long.class, long.class, String.class, String.class,
                     io.github.susongyan.redisops.sync.contract.SyncContractStatus.class, String.class,
                     int.class, int.class, String.class, String.class, String.class, String.class, long.class,
-                    long.class, long.class, int.class, int.class, String.class, boolean.class, String.class,
-                    String.class, String.class, Long.class, String.class, long.class,
+                    long.class, long.class, int.class, int.class, int.class, String.class, boolean.class,
+                    String.class, String.class, String.class, Long.class, String.class, long.class,
                     Instant.class, Instant.class, Instant.class);
             constructor.setAccessible(true);
             return constructor.newInstance(1L, "SYNC-1", null, 1, 2, "MIGRATION", "FULL_AND_INCREMENTAL",
                     io.github.susongyan.redisops.sync.contract.SyncContractStatus.STARTING, "NATIVE_JAVA",
-                    0, 0, "[\"*\"]", "[]", "{}", resetMode, 50_000, 100_000_000, 1024 * 1024, 4, 100, "START",
-                    true, null, null, "epoch", null, null, 0, Instant.now(), Instant.now(), null);
+                    0, 0, "[\"*\"]", "[]", "{}", resetMode, 50_000, 100_000_000, 1024 * 1024, 4, 100, 100,
+                    "START", true, null, null, "epoch", null, null, 0, Instant.now(), Instant.now(), null);
         } catch (InvocationTargetException error) {
             if (error.getCause() instanceof RuntimeException runtime) {
                 throw runtime;

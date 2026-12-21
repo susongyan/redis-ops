@@ -5,10 +5,24 @@ import java.util.List;
 
 /** Keeps transaction boundaries across spool/live batches and suppresses their overlapping delivery. */
 public final class SourceExecutionBatcher {
+    /** Ordinary commands per unit when the caller names no size; one unit becomes one target transaction. */
+    public static final int DEFAULT_BATCH_SIZE = 1000;
     private final SourceTransactionAssembler transactions = new SourceTransactionAssembler();
     private long consumedOffset = -1;
 
     public List<SourceTransactionAssembler.Unit> accept(List<ReplicationCommand> commands, long committedOffset) {
+        return accept(commands, committedOffset, DEFAULT_BATCH_SIZE);
+    }
+
+    /**
+     * {@code batchSize} (at least 1) is the task's incremental batch size: the ordinary commands of one
+     * unit never exceed it, so one unit is never more than one target transaction of that size (ADR-040
+     * §3). The runner cuts its live and replay batches to the same size; passing it here keeps the two in
+     * step when the task row changes the size. A source transaction is never split by it.
+     */
+    public List<SourceTransactionAssembler.Unit> accept(List<ReplicationCommand> commands, long committedOffset,
+            int batchSize) {
+        int limit = Math.max(1, batchSize);
         List<SourceTransactionAssembler.Unit> result = new ArrayList<>();
         List<ReplicationCommand> ordinary = new ArrayList<>();
         for (var command : commands) {
@@ -26,7 +40,7 @@ public final class SourceExecutionBatcher {
                 result.add(unit);
             } else {
                 ordinary.add(command);
-                if (ordinary.size() == 100)
+                if (ordinary.size() == limit)
                     flush(ordinary, result);
             }
         }

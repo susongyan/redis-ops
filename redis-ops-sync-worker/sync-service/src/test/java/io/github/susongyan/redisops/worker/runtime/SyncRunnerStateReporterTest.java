@@ -83,7 +83,7 @@ class SyncRunnerStateReporterTest {
     private static WorkerSyncTask task(SyncContractStatus status, long version) {
         Instant now = Instant.now();
         return new WorkerSyncTask(1L, "SYNC-T", null, 11, 22, "ADHOC", "FULL_AND_INCREMENTAL", status,
-                "NATIVE_JAVA", 0, 0, "[\"*\"]", "[]", "{}", "FLUSH", 50_000, 100_000_000, 1024 * 1024, 4, 100,
+                "NATIVE_JAVA", 0, 0, "[\"*\"]", "[]", "{}", "FLUSH", 50_000, 100_000_000, 1024 * 1024, 4, 100, 100,
                 "START", true, "fence", null, "epoch", null, null, version, now, now, null);
     }
 }

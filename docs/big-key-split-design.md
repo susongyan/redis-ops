@@ -96,7 +96,7 @@ RDB 解析线程 ──submit──▶ apply 队列 ──▶ N 个 lane 线程 
 |---|---|---|
 | `full-apply-concurrency` | 4 | 每通道 apply lane（恢复池工作线程）数。lane 同时是进度上报维度（`FullSyncProgressTracker` 按 lane 记录，即进度表"每通道 N+1 行"的 N） |
 | `full-apply-queue-capacity` | 2000 | apply 队列**条目数**上限：解析线程生产、lane 消费，队满 submit 阻塞形成反压，防止解析把 worker 内存吃爆。多通道时按通道均分，但下限对齐并发数：`max(ceil(2000/通道数), 并发数)`（`ClusterSyncTaskRunner.java:127-132`） |
-| `full-apply-pipeline-size` | 100 | 每条 lane 向目标发命令时管道内攒多少条再批量 flush，摊薄网络往返 |
+| `full-apply-pipeline-size` | 1000 | 每条 lane 向目标发命令时管道内攒多少条再批量 flush，摊薄网络往返（另有 `full-apply-transaction-max-bytes` 的字节上限） |
 
 **② 队列字节预算**
 
@@ -146,6 +146,12 @@ int taskConcurrency = task.fullApplyConcurrency() > 0 ? task.fullApplyConcurrenc
   `Executors.newFixedThreadPool(concurrency)`，`FullRestorePool.java:76`、
   `ClusterFullRestorePool.java:42`）。实际 apply 线程总数 = 并发数 × 通道数（源 master 个数），
   再被目标拓扑（写按目标 master 连接串行化）与 `max-concurrent-tasks`（默认 2）封顶。
+
+增量阶段有一条同构的配置：`incremental_apply_pipeline_size` 列（platform 建/改任务时写入，范围
+1–10000）决定一批增量命令的条数，行值为 0 时用 `sync.engine.incremental-apply-pipeline-size`
+（默认 1000）；worker 每批读一次任务行，所以改任务对下一批即生效，不需重启。它与上表的
+`full-apply-pipeline-size` 是两回事：后者是全量 lane 的 RESTORE 攒批，前者是增量批次（单机一个
+`MULTI`、集群每节点一条 pipeline）里的命令条数，重放窗口按它计（ADR-040 §3、§4）。
 
 **设计主线**：条目数 + 字节数双维反压保护 worker 内存；按 wire 体积分流避免单命令超过目标
 bulk-len 上限；拆批参数控制重建阶段的批次粒度；5 分钟读超时给大 RESTORE 留足余量。默认组合

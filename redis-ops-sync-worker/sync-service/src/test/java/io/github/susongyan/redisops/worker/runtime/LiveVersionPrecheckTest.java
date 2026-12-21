@@ -41,7 +41,7 @@ class LiveVersionPrecheckTest {
         Instant now = Instant.now();
         var task = new WorkerSyncTask(1L, "SYNC", relation, 1, 2, "MIGRATION", "FULL_AND_INCREMENTAL",
                 SyncContractStatus.STARTING, "NATIVE_JAVA", 0, 0, "[\"*\"]", "[]", "{\"policyVersion\":\"v3\"}",
-                "PRESERVE", 50000, 100000000, 1048576, 4, 8, "START", true, "test", null, "epoch", null, null, 0,
+                "PRESERVE", 50000, 100000000, 1048576, 4, 8, 8, "START", true, "test", null, "epoch", null, null, 0,
                 now, now, null);
         var method = SyncPrecheckExecutor.class.getDeclaredMethod("compatibleVersions", WorkerSyncTask.class);
         method.setAccessible(true);

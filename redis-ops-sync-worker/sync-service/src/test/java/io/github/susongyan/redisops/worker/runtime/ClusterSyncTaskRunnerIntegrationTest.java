@@ -2,6 +2,7 @@ package io.github.susongyan.redisops.worker.runtime;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.susongyan.redisops.sync.contract.SyncContractStatus;
+import io.github.susongyan.redisops.worker.domain.WorkerSyncChannelCheckpoint;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncRuntime;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncTask;
 import io.github.susongyan.redisops.worker.persistence.WorkerSyncExecutionPort;
@@ -13,6 +14,7 @@ import io.lettuce.core.api.StatefulRedisConnection;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.io.TempDir;
+import org.mockito.invocation.Invocation;
 
 import java.nio.file.Path;
 import java.time.Duration;
@@ -30,6 +32,7 @@ import static org.junit.jupiter.api.Assertions.fail;
 import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockingDetails;
 import static org.mockito.Mockito.verify;
 
 /**
@@ -365,6 +368,128 @@ class ClusterSyncTaskRunnerIntegrationTest {
     }
 
     /**
+     * ADR-040 §3 on a cluster channel: the task row's batch size (5) bounds the commands in one pipeline
+     * round and with it one cursor write; a row pushed through updateLimits that names no size returns the
+     * channel to the worker default (100) from the next batch on. Forty INCRs on one hash tag - one source
+     * master, one channel - queued while the channels are paused are at least eight batches of five and
+     * then one batch of forty. Every batch with target commands starts with the anchor read-check, so
+     * WATCH calls on the anchor node count batches; the channel's own heartbeat is a carrying batch once
+     * a second, so each count allows for a heartbeat or two.
+     */
+    @Test
+    void channelBatchesFollowTheTaskRowIncrementalBatchSize() throws Exception {
+        flushMasters(SOURCE_PORTS);
+        flushMasters(TARGET_PORTS);
+        RedisClusterClient sourceClient = clusterClient(SOURCE_PORTS);
+        RedisClusterClient targetClient = clusterClient(TARGET_PORTS);
+        try (var source = sourceClient.connect(); var target = targetClient.connect()) {
+            var sourceCommands = source.sync();
+            var targetCommands = target.sync();
+            sourceCommands.set("{batch}:full", "copied");
+            String policy = v3() ? "{\"policyVersion\":\"v3\",\"allowSafeSplit\":true}" : "{}";
+            WorkerSyncTask task = task(197, 1, 2, "epoch-cluster-batch", policy, "[\"*\"]", 5);
+            WorkerRedisConnectionProfilePort profiles = clusterProfiles();
+            WorkerSyncExecutionPort sync = mock(WorkerSyncExecutionPort.class);
+            var resolver = new RedisDataEndpointResolver(5000);
+            var sourceRange = resolver.resolveClusterMasters(profiles.get(1)).stream()
+                    .filter(range -> range.slotStart() <= RedisSlot.of("{batch}:full")
+                            && RedisSlot.of("{batch}:full") <= range.slotEnd())
+                    .findFirst().orElseThrow();
+            int anchorSlot = sourceRange.slotStart();
+            String channel = "master-" + (sourceRange.endpoint().host() + "-" + sourceRange.endpoint().port())
+                    .replaceAll("[^A-Za-z0-9._-]", "_");
+            RedisEndpoint anchorNode = resolver.resolveClusterMasters(profiles.get(2)).stream()
+                    .filter(range -> range.slotStart() <= anchorSlot && anchorSlot <= range.slotEnd())
+                    .map(RedisDataEndpointResolver.ClusterMaster::endpoint).findFirst().orElseThrow();
+            RedisClient sourceNodeClient = RedisClient
+                    .create("redis://" + sourceRange.endpoint().host() + ":" + sourceRange.endpoint().port());
+            RedisClient anchorNodeClient = RedisClient.create("redis://" + anchorNode.host() + ":" + anchorNode.port());
+            try (var sourceNode = sourceNodeClient.connect(); var anchor = anchorNodeClient.connect()) {
+                ClusterSyncTaskRunner runner = runner(task, false, profiles, keyRing(), sync,
+                        new SplitKeySettings(0, 64 * 1024, 128, 0, false));
+                try {
+                    runner.prepare();
+                    runner.leaseAcquired(runtime(task.id(), 1));
+                    runner.start();
+                    await(() -> "copied".equals(targetCommands.get("{batch}:full")), runner);
+
+                    long five = queuedBatches(runner, sync, sourceCommands, targetCommands, sourceNode, anchor,
+                            channel, "five");
+                    assertTrue(five >= 8 && five <= 10, "batches of five: " + five);
+                    // The platform's limits update reaches the runner as a new task row without a size.
+                    runner.updateLimits(task(197, 1, 2, "epoch-cluster-batch", policy, "[\"*\"]", 0));
+                    long workerDefault = queuedBatches(runner, sync, sourceCommands, targetCommands, sourceNode,
+                            anchor, channel, "default");
+                    assertTrue(workerDefault >= 1 && workerDefault <= 3, "one batch of forty: " + workerDefault);
+                } finally {
+                    runner.close();
+                }
+            } finally {
+                sourceNodeClient.shutdown();
+                anchorNodeClient.shutdown();
+            }
+        } finally {
+            sourceClient.shutdown();
+            targetClient.shutdown();
+        }
+    }
+
+    /**
+     * Pauses the channels, queues forty INCRs on the hash tag's source master, waits until that channel
+     * has received them, resumes and returns the WATCH calls the anchor node counted in between: the
+     * read-check of every batch the applier needed for the burst.
+     */
+    private static long queuedBatches(ClusterSyncTaskRunner runner, WorkerSyncExecutionPort sync,
+            io.lettuce.core.cluster.api.sync.RedisAdvancedClusterCommands<String, String> sourceCommands,
+            io.lettuce.core.cluster.api.sync.RedisAdvancedClusterCommands<String, String> targetCommands,
+            StatefulRedisConnection<String, String> sourceNode, StatefulRedisConnection<String, String> anchor,
+            String channel, String prefix) throws Exception {
+        runner.pause();
+        for (int i = 0; i < 40; i++)
+            sourceCommands.incr("{batch}:" + prefix + ":" + i);
+        awaitChannelReceived(sync, channel, masterOffset(sourceNode));
+        long before = watches(anchor);
+        runner.resume();
+        await(() -> {
+            for (int i = 0; i < 40; i++)
+                if (!"1".equals(targetCommands.get("{batch}:" + prefix + ":" + i)))
+                    return false;
+            return true;
+        }, runner);
+        return watches(anchor) - before;
+    }
+
+    /** Waits until the channel reported having received everything its master had replicated at {@code offset}. */
+    private static void awaitChannelReceived(WorkerSyncExecutionPort sync, String channel, long offset)
+            throws Exception {
+        long deadline = System.nanoTime() + Duration.ofSeconds(20).toNanos();
+        while (channelReceived(sync, channel) < offset) {
+            if (System.nanoTime() >= deadline)
+                fail("timed out waiting for channel " + channel + " to receive offset " + offset);
+            Thread.sleep(50);
+        }
+        // The report is throttled to once a second and precedes the queue put by a hair: let it settle.
+        Thread.sleep(200);
+    }
+
+    private static long channelReceived(WorkerSyncExecutionPort sync, String channel) {
+        return mockingDetails(sync).getInvocations().stream()
+                .filter(invocation -> invocation.getMethod().getName().equals("upsertChannel"))
+                .map(Invocation::getArguments)
+                .map(args -> (WorkerSyncChannelCheckpoint) args[0])
+                .filter(checkpoint -> checkpoint.channelId().equals(channel))
+                .mapToLong(WorkerSyncChannelCheckpoint::receivedOffset).max().orElse(-1);
+    }
+
+    /** WATCH calls the node counted so far: the anchor read-check opens every batch with target commands. */
+    private static long watches(StatefulRedisConnection<String, String> node) {
+        var matcher = java.util.regex.Pattern.compile("cmdstat_watch:calls=(\\d+)")
+                .matcher(node.sync().info("commandstats"));
+        assertTrue(matcher.find(), "cmdstat_watch missing from INFO commandstats");
+        return Long.parseLong(matcher.group(1));
+    }
+
+    /**
      * The channel's cursor as the runner leaves it, read directly from the target master owning its
      * anchor slot; the test's own connection never writes.
      */
@@ -405,7 +530,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
         return new ClusterSyncTaskRunner(task, recovery, profiles, sync,
                 mock(SyncRunnerStateReporter.class), new SpoolKeyProvider(keyRing),
                 new RedisDataEndpointResolver(5000), new ObjectMapper(),
-                dataDirectory, 1024 * 1024, Duration.ofSeconds(5), Duration.ofSeconds(10), 4, 32, 8,
+                dataDirectory, 1024 * 1024, Duration.ofSeconds(5), Duration.ofSeconds(10), 4, 32, 8, 100,
                 4 * 1024 * 1024L, 64 * 1024 * 1024L, Duration.ofSeconds(2), Duration.ofMillis(200),
                 split, new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
     }
@@ -427,12 +552,18 @@ class ClusterSyncTaskRunnerIntegrationTest {
 
     private static WorkerSyncTask task(long id, long sourceClusterId, long targetClusterId, String epoch,
             String policy, String includes) {
+        return task(id, sourceClusterId, targetClusterId, epoch, policy, includes, 100);
+    }
+
+    /** {@code incrementalApplyPipelineSize} 0 stands for a row that names no size (worker default). */
+    private static WorkerSyncTask task(long id, long sourceClusterId, long targetClusterId, String epoch,
+            String policy, String includes, int incrementalApplyPipelineSize) {
         Instant now = Instant.now();
         return new WorkerSyncTask(id, "SYNC-CLUSTER-IT-" + id, null, sourceClusterId, targetClusterId,
                 "MIGRATION", "FULL_AND_INCREMENTAL", SyncContractStatus.STARTING, "NATIVE_JAVA", 0, 0,
                 includes, "[]", policy, "FLUSH",
                 50_000,
-                100_000_000, 64 * 1024 * 1024, 4, 8, "START", true,
+                100_000_000, 64 * 1024 * 1024, 4, 8, incrementalApplyPipelineSize, "START", true,
                 "cluster integration", null, epoch, null, null, 0, now, now, null);
     }
 

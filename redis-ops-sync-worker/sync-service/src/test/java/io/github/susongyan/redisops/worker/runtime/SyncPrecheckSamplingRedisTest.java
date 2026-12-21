@@ -48,7 +48,7 @@ class SyncPrecheckSamplingRedisTest {
         Instant now = Instant.now();
         return new WorkerSyncTask(1L, "SYNC", null, 1, 2, "MIGRATION", "FULL_AND_INCREMENTAL",
                 SyncContractStatus.STARTING, "NATIVE_JAVA", 0, 0, "[\"*\"]", "[]",
-                "{\"allowSafeSplit\":true}", "PRESERVE", 50000, 100000000, 1048576, 4, 8, "START", true,
+                "{\"allowSafeSplit\":true}", "PRESERVE", 50000, 100000000, 1048576, 4, 8, 8, "START", true,
                 "test", null, "epoch", null, null, 0, now, now, null);
     }
 

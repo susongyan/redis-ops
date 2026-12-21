@@ -69,6 +69,36 @@ class StandaloneTransactionExecutionTest {
             verifyNoInteractions(fixture.target);
         }
     }
+    /**
+     * ADR-040 §3: the task row's incremental batch size is the number of ordinary commands in one
+     * target transaction. A spool batch cut by its byte cap can be larger than the count, so the
+     * batcher cuts to the same size instead of its own default.
+     */
+    @Test
+    void ordinaryCommandsAreCutToTheConfiguredIncrementalBatchSize() throws Exception {
+        try (var fixture = new Fixture()) {
+            when(fixture.task.incrementalApplyPipelineSize()).thenReturn(40);
+            fixture.apply(ordinaryCommands(250));
+            verify(fixture.target, times(6)).applyMulti(argThat(commands -> commands.size() == 40), any(), any());
+            verify(fixture.target).applyMulti(argThat(commands -> commands.size() == 10), any(), any());
+            verify(fixture.target, times(7)).writeCursor(any(), any());
+        }
+    }
+    @Test
+    void workerDefaultCutsOrdinaryCommandsWhenTheTaskRowNamesNoSize() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.apply(ordinaryCommands(250));
+            verify(fixture.target, times(2)).applyMulti(argThat(commands -> commands.size() == 100), any(), any());
+            verify(fixture.target).applyMulti(argThat(commands -> commands.size() == 50), any(), any());
+            verify(fixture.target, times(3)).writeCursor(any(), any());
+        }
+    }
+    private ReplicationCommand[] ordinaryCommands(int count) {
+        ReplicationCommand[] commands = new ReplicationCommand[count];
+        for (int i = 0; i < count; i++)
+            commands[i] = command(i + 1, "INCR", "biz:a");
+        return commands;
+    }
     private ReplicationCommand command(long offset, String... args) {
         return new ReplicationCommand(args[0],
                 Arrays.stream(args).map(s -> s.getBytes(StandardCharsets.UTF_8)).toList(), offset, offset);
@@ -76,15 +106,15 @@ class StandaloneTransactionExecutionTest {
     private static final class Fixture implements AutoCloseable {
         final TargetCommandSession target = mock(TargetCommandSession.class,
                 withSettings().mockMaker("mock-maker-inline"));
+        final WorkerSyncTask task = mock(WorkerSyncTask.class, withSettings().mockMaker("mock-maker-inline"));
         final StandaloneSyncTaskRunner runner;
         Fixture() throws Exception {
-            var task = mock(WorkerSyncTask.class, withSettings().mockMaker("mock-maker-inline"));
             when(task.id()).thenReturn(17L);
             when(task.fullSyncEpoch()).thenReturn("test-epoch");
             var sync = mock(WorkerSyncExecutionPort.class);
             runner = new StandaloneSyncTaskRunner(task, false, null, sync, mock(SyncRunnerStateReporter.class), null,
                     null, new ObjectMapper(), Path.of("unused"), 1024, Duration.ofSeconds(1), Duration.ofSeconds(10), 1,
-                    1, 1,
+                    1, 1, 100,
                     1024,
                     64 * 1024 * 1024L, Duration.ZERO, Duration.ofSeconds(1),
                     new SplitKeySettings(0, 64 * 1024, 128, 0, false),

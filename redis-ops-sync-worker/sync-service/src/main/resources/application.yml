@@ -81,7 +81,11 @@ sync:
     connect-timeout-ms: ${SYNC_ENGINE_CONNECT_TIMEOUT_MS:10000}
     full-apply-concurrency: ${SYNC_ENGINE_FULL_APPLY_CONCURRENCY:4}
     full-apply-queue-capacity: ${SYNC_ENGINE_FULL_APPLY_QUEUE_CAPACITY:2000}
-    full-apply-pipeline-size: ${SYNC_ENGINE_FULL_APPLY_PIPELINE_SIZE:100}
+    full-apply-pipeline-size: ${SYNC_ENGINE_FULL_APPLY_PIPELINE_SIZE:1000}
+    # Worker default for the incremental batch size (commands per target transaction on the
+    # replication stream). A task row's incremental_apply_pipeline_size, set by the platform when the
+    # task is created or its limits are updated, overrides it; the task row is re-read on every batch.
+    incremental-apply-pipeline-size: ${SYNC_ENGINE_INCREMENTAL_APPLY_PIPELINE_SIZE:1000}
     full-apply-transaction-max-bytes: ${SYNC_ENGINE_FULL_APPLY_TRANSACTION_MAX_BYTES:4194304}
     # Byte budget of the full-apply queue (in addition to its item count): submits block once the
     # queued encoded bytes reach this limit, so one huge key cannot pile up behind more of them.

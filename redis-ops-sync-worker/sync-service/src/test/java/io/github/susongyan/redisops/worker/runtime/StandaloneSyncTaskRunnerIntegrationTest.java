@@ -418,6 +418,103 @@ class StandaloneSyncTaskRunnerIntegrationTest {
         }
     }
 
+    /**
+     * ADR-040 §3: the incremental batch size is the task row's (5 here), read again for every batch, so a
+     * row pushed through updateLimits (8) applies to the very next batch and a row without a size falls
+     * back to the worker default (100 here) without a restart. The cursor is written once per batch and
+     * nothing else in the window is a SET, so cursor writes count batches: forty INCRs queued while the
+     * applier is paused are eight batches of five, five of eight, then one of forty. The worker's own
+     * heartbeat on the source rides the same stream and is skipped, but it takes a slot in a batch, and a
+     * heartbeat that lands alone after the burst leaves a deferred cursor that the idle flush writes on
+     * its own, so every count allows for a heartbeat or two.
+     */
+    @Test
+    void incrementalBatchSizeComesFromTheTaskRowAndChangesApplyLive() throws Exception {
+        RedisClient sourceClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6390"));
+        RedisClient targetClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6391"));
+        try (var source = sourceClient.connect(); var target = targetClient.connect()) {
+            source.sync().flushall();
+            target.sync().flushall();
+            source.sync().set("base", "copied");
+            WorkerRedisConnectionProfilePort profiles = clusterId -> new WorkerRedisConnectionProfile(clusterId,
+                    WorkerClusterMode.STANDALONE, List.of("127.0.0.1:" + (clusterId == 1 ? 6390 : 6391)),
+                    null, null, "NONE", null);
+            var runner = runner(task(94, "epoch-batch", 5), false, profiles,
+                    "v1:" + Base64.getEncoder().encodeToString(new byte[32]));
+            try {
+                runner.prepare();
+                runner.leaseAcquired(runtime(94, 1));
+                runner.start();
+                await(() -> "copied".equals(target.sync().get("base"))
+                        && ("INCR_SYNCING".equals(runner.phase()) || "CAUGHT_UP".equals(runner.phase())), runner);
+                long applied = awaitAppliedPast(runner, -1);
+
+                Burst five = burst(runner, source, target, "five", applied);
+                assertTrue(five.cursorWrites() >= 8 && five.cursorWrites() <= 10, "batches of five: " + five);
+                // The platform's limits update reaches the runner as a new task row.
+                runner.updateLimits(task(94, "epoch-batch", 8));
+                Burst eight = burst(runner, source, target, "eight", five.applied());
+                assertTrue(eight.cursorWrites() >= 5 && eight.cursorWrites() <= 7, "batches of eight: " + eight);
+                // A row that names no size: the worker default of 100 applies from the next batch on.
+                runner.updateLimits(task(94, "epoch-batch", 0));
+                Burst workerDefault = burst(runner, source, target, "default", eight.applied());
+                assertTrue(workerDefault.cursorWrites() >= 1 && workerDefault.cursorWrites() <= 3,
+                        "one batch of forty: " + workerDefault);
+            } finally {
+                runner.close();
+            }
+        } finally {
+            sourceClient.shutdown();
+            targetClient.shutdown();
+        }
+    }
+
+    private record Burst(long cursorWrites, long applied) {
+        @Override
+        public String toString() {
+            return cursorWrites + " cursor writes, applied offset " + applied;
+        }
+    }
+
+    /**
+     * Pauses the applier, queues forty INCRs ({@code prefix}:0..39) behind whatever is queued already,
+     * resumes, and returns the cursor writes the burst needed - one per batch - with the offset the
+     * runner reached once the burst is in.
+     */
+    private static Burst burst(StandaloneSyncTaskRunner runner, StatefulRedisConnection<String, String> source,
+            StatefulRedisConnection<String, String> target, String prefix, long appliedAfter) throws Exception {
+        runner.pause();
+        for (int i = 0; i < 40; i++)
+            source.sync().incr(prefix + ":" + i);
+        awaitReceived(runner, source.sync().info("replication"));
+        long before = targetSets(target);
+        runner.resume();
+        long reached = awaitAppliedPast(runner, appliedAfter);
+        for (int i = 0; i < 40; i++)
+            assertEquals("1", target.sync().get(prefix + ":" + i), prefix + ":" + i + " must be copied once");
+        return new Burst(targetSets(target) - before, reached);
+    }
+
+    /** Waits until the reader has taken everything the source had replicated when {@code info} was read. */
+    private static void awaitReceived(StandaloneSyncTaskRunner runner, String info) throws Exception {
+        java.util.regex.Matcher offset = java.util.regex.Pattern.compile("master_repl_offset:(\\d+)").matcher(info);
+        assertTrue(offset.find(), info);
+        long target = Long.parseLong(offset.group(1));
+        long deadline = System.nanoTime() + Duration.ofSeconds(20).toNanos();
+        java.util.regex.Pattern progress = java.util.regex.Pattern.compile("received=(\\d+)");
+        while (true) {
+            java.util.regex.Matcher received = progress.matcher(runner.diagnostics());
+            assertTrue(received.find(), runner.diagnostics());
+            if (Long.parseLong(received.group(1)) >= target)
+                break;
+            if (System.nanoTime() >= deadline)
+                fail("timed out waiting for the reader; " + runner.diagnostics());
+            Thread.sleep(20);
+        }
+        // received advances just before the command is queued: let the reader finish that put.
+        Thread.sleep(200);
+    }
+
     /** The target cursor as the runner leaves it; the test's own session never writes. */
     private static TargetCheckpoint cursorOffset(TargetCommandSession cursor) {
         try {
@@ -525,13 +622,24 @@ class StandaloneSyncTaskRunnerIntegrationTest {
     }
 
     private static WorkerSyncTask task(long id, String epoch, String includes, String excludes, String policy) {
+        return task(id, epoch, includes, excludes, policy, 100);
+    }
+
+    /** {@code incrementalApplyPipelineSize} 0 stands for a row that names no size (worker default). */
+    private static WorkerSyncTask task(long id, String epoch, String includes, String excludes, String policy,
+            int incrementalApplyPipelineSize) {
         Instant now = Instant.now();
         return new WorkerSyncTask(id, "SYNC-IT-" + id, null, 1, 2, "MIGRATION", "FULL_AND_INCREMENTAL",
                 SyncContractStatus.STARTING, "NATIVE_JAVA", 0, 0,
                 includes, excludes, policy, "PRESERVE",
                 50_000,
-                100_000_000, 50 * 1024 * 1024, 4, 8, "START", true, "integration",
+                100_000_000, 50 * 1024 * 1024, 4, 8, incrementalApplyPipelineSize, "START", true, "integration",
                 null, epoch, null, null, 0, now, now, null);
+    }
+
+    private static WorkerSyncTask task(long id, String epoch, int incrementalApplyPipelineSize) {
+        return task(id, epoch, "[\"*\"]", "[]",
+                v3() ? "{\"policyVersion\":\"v3\",\"allowSafeSplit\":true}" : "{}", incrementalApplyPipelineSize);
     }
 
     private StandaloneSyncTaskRunner runner(WorkerSyncTask task, boolean recovery,
@@ -539,7 +647,7 @@ class StandaloneSyncTaskRunnerIntegrationTest {
         return new StandaloneSyncTaskRunner(task, recovery, profiles, mock(WorkerSyncExecutionPort.class),
                 mock(SyncRunnerStateReporter.class), new SpoolKeyProvider(keyRing),
                 new RedisDataEndpointResolver(5000), new ObjectMapper(),
-                dataDirectory, 1024 * 1024, Duration.ofSeconds(5), Duration.ofSeconds(10), 4, 32, 8,
+                dataDirectory, 1024 * 1024, Duration.ofSeconds(5), Duration.ofSeconds(10), 4, 32, 8, 100,
                 4 * 1024 * 1024L, 64 * 1024 * 1024L, Duration.ofSeconds(2), Duration.ofSeconds(1),
                 splitSettings(), new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
     }
@@ -550,7 +658,7 @@ class StandaloneSyncTaskRunnerIntegrationTest {
         return new StandaloneSyncTaskRunner(task, false, profiles, sync,
                 mock(SyncRunnerStateReporter.class), new SpoolKeyProvider(keyRing),
                 new RedisDataEndpointResolver(5000), new ObjectMapper(),
-                dataDirectory, 1024 * 1024, Duration.ofSeconds(5), Duration.ofSeconds(10), 4, 32, 8,
+                dataDirectory, 1024 * 1024, Duration.ofSeconds(5), Duration.ofSeconds(10), 4, 32, 8, 100,
                 4 * 1024 * 1024L, 64 * 1024 * 1024L, Duration.ofSeconds(2), Duration.ofSeconds(1),
                 split, new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
     }

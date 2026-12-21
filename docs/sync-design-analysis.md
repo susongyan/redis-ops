@@ -65,7 +65,7 @@ PSYNC ? -1 → FULLRESYNC ─▶ RDB 边收边写加密 spool ─▶ ACK ─▶ 
 1. **读**：半帧防御——SocketTimeout 时已消费字节则转 EOF，绝不推进 offset（`ReplicationCommandReader.java:39-48`）；每条命令带 `[startOffset,endOffset)`。
 2. **持久化先行**：`spool.append` 成功后才入队、才 ACK 源端——崩溃后总有完整重放材料。
 3. **事务组装**（v3 策略）：Assembler 管边界（MULTI/EXEC 配对，pending 上限 10,000 条/16MB，流内出现 DISCARD/WATCH 即 fail）→ Batcher 管去重与合批（`endOffset <= max(consumed, committed)` 丢弃重叠）→ Planner 管语义裁决（整单元先判：跨库/跨作用域/跨 slot/保留前缀，再逐命令规划）（`SourceTransactionPlanner.java:25-98`）。
-4. **应用**：批 100 条/1MB → `applyTarget` 一次在 `WATCH fence cursor` 之下的 `MULTI/EXEC`（业务命令与 cursor 同写，见 §6；ADR-040 之前是两段式提交）→ checkpoint 推进。全部命令被跳过的批次只在内存推进 offset，cursor 由下一个含目标命令的批次顺带写入，或空闲 5 秒、暂停、drain 前补写。
+4. **应用**：批 ≤ `incremental_apply_pipeline_size` 条（任务级配置，默认 1000；spool 回放另有 1MB 字节上限）→ `applyTarget` 一次在 `WATCH fence cursor` 之下的 `MULTI/EXEC`（业务命令与 cursor 同写，见 §6；ADR-040 之前是两段式提交）→ checkpoint 推进。全部命令被跳过的批次只在内存推进 offset，cursor 由下一个含目标命令的批次顺带写入，或空闲 5 秒、暂停、drain 前补写。
 5. **多 DB 过滤**：跟踪复制流中的 SELECT，仅 `sourceDb` 的命令落目标（其余 skip），实现多 DB 源 → 单 DB 目的映射。
 
 ## 6. 正确性内核（本设计最有价值的部分）

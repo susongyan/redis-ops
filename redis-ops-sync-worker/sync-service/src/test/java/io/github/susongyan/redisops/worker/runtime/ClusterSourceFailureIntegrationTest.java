@@ -275,7 +275,7 @@ class ClusterSourceFailureIntegrationTest {
             runner = new ClusterSyncTaskRunner(task(taskId), false, profiles,
                     port, reporter, new SpoolKeyProvider(keyRing()),
                     new RedisDataEndpointResolver(5000), new ObjectMapper(), dataDirectory, 1024 * 1024,
-                    Duration.ofSeconds(5), Duration.ofSeconds(10), 4, 32, 8, 4 * 1024 * 1024L,
+                    Duration.ofSeconds(5), Duration.ofSeconds(10), 4, 32, 8, 100, 4 * 1024 * 1024L,
                     64 * 1024 * 1024L, Duration.ofSeconds(2), Duration.ofMillis(200),
                     new SplitKeySettings(0, 64 * 1024, 128, 0, false), meters);
         }
@@ -558,7 +558,7 @@ class ClusterSourceFailureIntegrationTest {
         Instant now = Instant.now();
         return new WorkerSyncTask(id, "SYNC-CLUSTER-SOURCE-FAILURE-IT-" + id, null, 3, 2, "MIGRATION",
                 "FULL_AND_INCREMENTAL", SyncContractStatus.STARTING, "NATIVE_JAVA", 0, 0, "[\"*\"]", "[]", "{}",
-                "FLUSH", 50_000, 100_000_000, 64 * 1024 * 1024, 4, 8, "START", true,
+                "FLUSH", 50_000, 100_000_000, 64 * 1024 * 1024, 4, 8, 100, "START", true,
                 "cluster source failure integration", null, "epoch-source-failure-" + id, null, null, 0, now,
                 now, null);
     }

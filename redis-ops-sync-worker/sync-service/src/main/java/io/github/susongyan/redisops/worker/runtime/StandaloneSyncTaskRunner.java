@@ -50,6 +50,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     private final int fullApplyConcurrency;
     private final int fullApplyQueueCapacity;
     private final int fullApplyPipelineSize;
+    private final int incrementalApplyPipelineSize;
     private final long fullApplyTransactionMaxBytes;
     private final long fullApplyQueueMaxBytes;
     private final SplitKeySettings splitSettings;
@@ -116,7 +117,8 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             RedisDataEndpointResolver endpoints, ObjectMapper json,
             Path dataDirectory, long segmentBytes, Duration connectTimeout, Duration fullApplySocketTimeout,
             int fullApplyConcurrency,
-            int fullApplyQueueCapacity, int fullApplyPipelineSize, long fullApplyTransactionMaxBytes,
+            int fullApplyQueueCapacity, int fullApplyPipelineSize, int incrementalApplyPipelineSize,
+            long fullApplyTransactionMaxBytes,
             long fullApplyQueueMaxBytes, Duration leaseSafetyMargin, Duration metricInterval,
             SplitKeySettings splitSettings, io.micrometer.core.instrument.MeterRegistry meters) {
         this.originalTask = task;
@@ -134,6 +136,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         this.fullApplyConcurrency = fullApplyConcurrency;
         this.fullApplyQueueCapacity = fullApplyQueueCapacity;
         this.fullApplyPipelineSize = fullApplyPipelineSize;
+        this.incrementalApplyPipelineSize = incrementalApplyPipelineSize;
         this.fullApplyTransactionMaxBytes = fullApplyTransactionMaxBytes;
         this.fullApplyQueueMaxBytes = fullApplyQueueMaxBytes;
         this.leaseGuard = new LeaseGuard(leaseSafetyMargin);
@@ -608,10 +611,12 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
 
     private void replaySpool() throws IOException {
         leaseGuard.assertValid();
-        var batch = new java.util.ArrayList<ReplicationCommand>(100);
+        int batchSize = incrementalBatchSize();
+        var batch = new java.util.ArrayList<ReplicationCommand>(batchSize);
         long[] batchBytes = {0};
         spool.forEachCommandAfter(appliedOffset.get(), transactionBatcher == null ? Long.MAX_VALUE : 32L * 1024 * 1024,
                 command -> {
+                    // The byte cap stays: a spool batch is not bounded by the live queue's budget.
                     if (!batch.isEmpty() && batchBytes[0] + command.encodedBytes() > 1024 * 1024) {
                         applyBatchWhenAllowed(batch);
                         batch.clear();
@@ -619,7 +624,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                     }
                     batch.add(command);
                     batchBytes[0] += command.encodedBytes();
-                    if (batch.size() == 100) {
+                    if (batch.size() == batchSize) {
                         applyBatchWhenAllowed(batch);
                         batch.clear();
                         batchBytes[0] = 0;
@@ -643,9 +648,10 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             if (command == null)
                 flushDeferredCursorIfDue();
             if (command != null && command.endOffset() > appliedOffset.get()) {
-                var batch = new java.util.ArrayList<ReplicationCommand>(100);
+                int batchSize = incrementalBatchSize();
+                var batch = new java.util.ArrayList<ReplicationCommand>(batchSize);
                 batch.add(command);
-                applyQueue.drainTo(batch, 99);
+                applyQueue.drainTo(batch, batchSize - 1);
                 for (int i = 1; i < batch.size(); i++)
                     queueBudget.release(batch.get(i));
                 applyBatchWhenAllowed(batch);
@@ -680,7 +686,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         }
         final List<SourceTransactionAssembler.Unit> units;
         try {
-            units = transactionBatcher.accept(commands, appliedOffset.get());
+            units = transactionBatcher.accept(commands, appliedOffset.get(), incrementalBatchSize());
         } catch (IllegalStateException invalid) {
             throw new SyncBlockedException(invalid.getMessage(), "source transaction cannot be assembled");
         }
@@ -935,6 +941,16 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     private int taskFullApplyPipelineSize() {
         int configured = limits.fullApplyPipelineSize();
         return configured > 0 ? configured : fullApplyPipelineSize;
+    }
+
+    /**
+     * Commands per incremental target batch (ADR-040 §3), live and replay alike. Read on every batch, so a
+     * changed task row applies without a restart; a larger batch is one longer MULTI on the target and a
+     * larger replay window after an uncertain result.
+     */
+    private int incrementalBatchSize() {
+        int configured = limits.incrementalApplyPipelineSize();
+        return configured > 0 ? configured : incrementalApplyPipelineSize;
     }
 
     private void maybeWriteHeartbeat() throws IOException {

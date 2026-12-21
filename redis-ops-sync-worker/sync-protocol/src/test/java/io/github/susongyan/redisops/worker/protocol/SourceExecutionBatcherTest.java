@@ -35,6 +35,33 @@ class SourceExecutionBatcherTest {
         assertEquals(4, units.get(0).endOffset());
         assertDoesNotThrow(restarted::endOfInput);
     }
+    @Test
+    void ordinaryUnitsFollowTheGivenBatchSizeAndATransactionIsNeverSplitByIt() {
+        var batcher = new SourceExecutionBatcher();
+        var units = batcher.accept(ordinary(250), 0, 40);
+        assertEquals(7, units.size());
+        for (int i = 0; i < 6; i++) {
+            assertFalse(units.get(i).transaction());
+            assertEquals(40, units.get(i).commands().size());
+            assertEquals(40L * (i + 1), units.get(i).endOffset());
+        }
+        assertEquals(10, units.get(6).commands().size());
+        assertEquals(250, units.get(6).endOffset());
+        // No size given: the default of 1000. A size below 1 is one command per unit, never "never flush".
+        assertEquals(List.of(1000, 1000, 500), sizes(new SourceExecutionBatcher().accept(ordinary(2500), 0)));
+        assertEquals(List.of(1, 1, 1, 1), sizes(new SourceExecutionBatcher().accept(ordinary(4), 0, 0)));
+        var split = new SourceExecutionBatcher().accept(List.of(command(1, "INCR", "a"), command(2, "MULTI"),
+                command(3, "INCR", "b"), command(4, "INCR", "c"), command(5, "EXEC"), command(6, "INCR", "d")), 0, 2);
+        assertEquals(List.of(1, 2, 1), sizes(split));
+        assertTrue(split.get(1).transaction());
+    }
+    private List<Integer> sizes(List<SourceTransactionAssembler.Unit> units) {
+        return units.stream().map(unit -> unit.commands().size()).toList();
+    }
+    private List<ReplicationCommand> ordinary(int count) {
+        return java.util.stream.LongStream.rangeClosed(1, count).mapToObj(offset -> command(offset, "INCR", "a"))
+                .toList();
+    }
     private ReplicationCommand command(long offset, String... args) {
         return new ReplicationCommand(args[0],
                 Arrays.stream(args).map(a -> a.getBytes(StandardCharsets.US_ASCII)).toList(), offset, offset);

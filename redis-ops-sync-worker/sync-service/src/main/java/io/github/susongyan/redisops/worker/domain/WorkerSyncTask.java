@@ -10,7 +10,8 @@ public record WorkerSyncTask(Long id, String taskNo, Long relationId, long sourc
         String purpose, String syncMode, SyncContractStatus status, String toolType,
         int sourceDb, int targetDb, String includePatternsJson, String excludePatternsJson,
         String commandPolicyJson, String resetMode, long rateLimitOps, long bandwidthLimitBytesPerSecond,
-        long spoolLimitBytes, int fullApplyConcurrency, int fullApplyPipelineSize, String desiredAction,
+        long spoolLimitBytes, int fullApplyConcurrency, int fullApplyPipelineSize,
+        int incrementalApplyPipelineSize, String desiredAction,
         boolean writeFenced, String writeFenceNote, String blockedReason, String fullSyncEpoch, Long lastRpoSeconds,
         String lastError, long version, Instant createdAt, Instant updatedAt, Instant finishedAt) {
     public static final String RESET_MODE_PRESERVE = "PRESERVE";

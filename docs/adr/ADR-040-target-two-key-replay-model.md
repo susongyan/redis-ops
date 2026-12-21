@@ -100,7 +100,13 @@ flush，不增加往返）；回读值必须仍是本 runtime 的 fence，随后
 里进行——业务 `EXEC` 与 cursor 写入之间发生接管时，旧 Writer 的 cursor `EXEC` 返回 nil。
 保留 `MULTI`：一批内的业务效果原子，入队期错误时一条都不生效。
 
-批次大小（100 条 / 1 MiB）本文不改。
+批次大小是任务级配置，与全量的 pipeline 大小同一套机制：控制表 `sync_task` 行上的
+`incremental_apply_pipeline_size`（platform 建/改任务时写入，范围 1–10000），worker 每批读一次，
+`updateLimits` 推来的新任务行对下一批即生效；行值为 0 时用 worker 属性
+`sync.engine.incremental-apply-pipeline-size`（默认 1000，与全量 pipeline 的默认值一致）。它约束的是一批里的命令条数：单机是一个
+更长的 `MULTI`，集群是每个节点一条更长的 pipeline。spool 回放路径另有 1 MiB 字节上限，不随它
+变化；源端事务不会被它拆开。第 4 节的重放窗口与第 7 节旧 Writer 的排斥边界都按它计，调大即
+同比放大。
 
 ### 4. 语义：cursor 是批次效果的唯一事实
 
@@ -198,7 +204,8 @@ cursor 住在目标上，清库即失去恢复事实，不能靠重放补救。
 ## 后果
 
 - 往返：单机 18 → 3；集群 `S×18+6` → `N+2`（3 节点 100 条随机 key 命令约 1800 → 5）。
-  在 spool 逐命令 fsync 的天花板（约 1k–10k cmd/s）下协议不再是瓶颈；之后要提吞吐靠批大小。
+  在 spool 逐命令 fsync 的天花板（约 1k–10k cmd/s）下协议不再是瓶颈；之后要提吞吐靠批大小，
+  批大小是任务级配置（第 3 节），重放窗口随之放大。
 - 保留键：每通道最多 32768 把 → 2 把；新 slot 不再有首次发布的 6 次往返。
 - 删除：`PendingTargetBatch`、`watchPending`、按 slot 的 `ensureFence` / `publishedFences`、
   `applyTarget` 中依赖 pending 的重试分支、接管死循环。新增：IO 重发与错误分类
@@ -207,7 +214,7 @@ cursor 住在目标上，清库即失去恢复事实，不能靠重放补救。
   `BLOCKED_TARGET_COMMAND_REJECTED`；`BLOCKED_RESERVED_NAMESPACE` 多一种触发（本任务键里的
   值无法解析）。
 - 有意接受的边界：批次中间崩溃或被接管 → 重放，重复 ≤1 批/节点；毒丸批次恢复时已生效部分
-  重复一次；旧 Worker 在新 fence 后至多多写一批。
+  重复一次；旧 Worker 在新 fence 后至多多写一批。三者的"一批"都是当前配置的增量批大小。
 - 读侧瓶颈随之转移到 spool 的逐命令 fsync（`EncryptedSpool.append`），组提交另立 ADR。
 
 ## 替代方案与取舍
@@ -258,6 +265,11 @@ cursor 住在目标上，清库即失去恢复事实，不能靠重放补救。
   IO 异常推迟到下个周期并计数（第 6 节末段）；`ClusterSyncTaskRunner` / `StandaloneSyncTaskRunner`
   的手写心跳逻辑并入其中。
 - `SyncCapabilitiesInfoContributor`：`batchConfirmationVersion = 3`。
+- 增量批大小（第 3 节）：`WorkerSyncTask` 多一列 `incremental_apply_pipeline_size`；
+  `StandaloneSyncTaskRunnerFactory` 读 `sync.engine.incremental-apply-pipeline-size`（1–10000），
+  两个 runner 每批按 `limits` 行取值（行值 > 0 优先，否则 worker 默认），`applyLive` /
+  `replaySpool` 的切批与 `SourceExecutionBatcher.accept(commands, offset, batchSize)` 的
+  单元大小用同一个值，源端事务不拆。
 - 删除 `PendingTargetBatch`、`PendingTargetBatchTest`、`BLOCKED_TARGET_BATCH_UNCONFIRMED`。
 
 测试（改 Flyway/Mapper 不涉及；租约、fence、命令策略变更必须有测试）：
@@ -297,6 +309,12 @@ cursor 住在目标上，清库即失去恢复事实，不能靠重放补救。
   的 `.fullySkippedBatchesDeferTheChannelCursorUntilDrain`（通道上同一语义，drain 补写一次）；
   `ClusterTransactionExecutionTest.sourcePingDefersTheCursorUntilFlushed`（源端 PING 批次只在内存
   推进，spool 只裁剪到已持久化 offset，补写后裁剪到补写的 offset）。
+  增量批大小：`SourceExecutionBatcherTest`（单元大小跟随给定值、源端事务不被拆、默认 1000）；
+  `StandaloneTransactionExecutionTest`（任务行 40 → 250 条普通命令 7 个 MULTI / 7 次写 cursor，
+  行值 0 → 100 / 100 / 50）；`StandaloneSyncTaskRunnerIntegrationTest
+  .incrementalBatchSizeComesFromTheTaskRowAndChangesApplyLive` 与 `ClusterSyncTaskRunnerIntegrationTest
+  .channelBatchesFollowTheTaskRowIncrementalBatchSize`（真实 Redis：行值 5 → 8 批、`updateLimits`
+  推 8 → 下一波 5 批、推 0 → worker 默认一批）。
   集成用例 `ClusterSyncTaskRunnerIntegrationTest` / `ClusterSourceFailureIntegrationTest` 的一次性
   实例端口由 `SYNC_IT_CLUSTER_*` 环境变量给出。
 - 验证：`mvn clean verify`（含 spotless）。本机 Redis 5.0.7 上 `TargetBatchThroughputRedisTest`

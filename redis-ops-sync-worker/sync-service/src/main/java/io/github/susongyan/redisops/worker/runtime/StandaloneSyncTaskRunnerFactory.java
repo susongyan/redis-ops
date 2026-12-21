@@ -24,6 +24,7 @@ public class StandaloneSyncTaskRunnerFactory implements SyncTaskRunnerFactory {
     private final int fullApplyConcurrency;
     private final int fullApplyQueueCapacity;
     private final int fullApplyPipelineSize;
+    private final int incrementalApplyPipelineSize;
     private final long fullApplyTransactionMaxBytes;
     private final long fullApplyQueueMaxBytes;
     private final Duration leaseSafetyMargin;
@@ -40,7 +41,8 @@ public class StandaloneSyncTaskRunnerFactory implements SyncTaskRunnerFactory {
             @Value("${sync.engine.full-apply-socket-timeout-ms:300000}") long fullApplySocketTimeoutMillis,
             @Value("${sync.engine.full-apply-concurrency:4}") int fullApplyConcurrency,
             @Value("${sync.engine.full-apply-queue-capacity:2000}") int fullApplyQueueCapacity,
-            @Value("${sync.engine.full-apply-pipeline-size:100}") int fullApplyPipelineSize,
+            @Value("${sync.engine.full-apply-pipeline-size:1000}") int fullApplyPipelineSize,
+            @Value("${sync.engine.incremental-apply-pipeline-size:1000}") int incrementalApplyPipelineSize,
             @Value("${sync.engine.full-apply-transaction-max-bytes:4194304}") long fullApplyTransactionMaxBytes,
             @Value("${sync.engine.full-apply-queue-max-bytes:67108864}") long fullApplyQueueMaxBytes,
             SplitKeySettingsConfig splitConfig,
@@ -52,6 +54,8 @@ public class StandaloneSyncTaskRunnerFactory implements SyncTaskRunnerFactory {
             throw new IllegalArgumentException("full apply queue capacity must be at least the concurrency");
         if (fullApplyPipelineSize < 1 || fullApplyPipelineSize > 10_000)
             throw new IllegalArgumentException("full apply pipeline size must be between 1 and 10000");
+        if (incrementalApplyPipelineSize < 1 || incrementalApplyPipelineSize > 10_000)
+            throw new IllegalArgumentException("incremental apply pipeline size must be between 1 and 10000");
         if (fullApplyTransactionMaxBytes < 1024)
             throw new IllegalArgumentException("full apply transaction max bytes must be at least 1024");
         if (fullApplyQueueMaxBytes < 1024)
@@ -75,6 +79,7 @@ public class StandaloneSyncTaskRunnerFactory implements SyncTaskRunnerFactory {
         this.fullApplyConcurrency = fullApplyConcurrency;
         this.fullApplyQueueCapacity = fullApplyQueueCapacity;
         this.fullApplyPipelineSize = fullApplyPipelineSize;
+        this.incrementalApplyPipelineSize = incrementalApplyPipelineSize;
         this.fullApplyTransactionMaxBytes = fullApplyTransactionMaxBytes;
         this.fullApplyQueueMaxBytes = fullApplyQueueMaxBytes;
         this.leaseSafetyMargin = Duration.ofMillis(leaseSafetyMarginMillis);
@@ -107,13 +112,15 @@ public class StandaloneSyncTaskRunnerFactory implements SyncTaskRunnerFactory {
             if (source.mode() == WorkerClusterMode.CLUSTER || target.mode() == WorkerClusterMode.CLUSTER)
                 return new ClusterSyncTaskRunner(task, recovery, profiles, sync, reporter, spoolKeys, endpoints, json,
                         dataDirectory, segmentBytes, connectTimeout, fullApplySocketTimeout, fullApplyConcurrency,
-                        fullApplyQueueCapacity, fullApplyPipelineSize, fullApplyTransactionMaxBytes,
-                        fullApplyQueueMaxBytes, leaseSafetyMargin, metricInterval, splitSettings, meters);
+                        fullApplyQueueCapacity, fullApplyPipelineSize, incrementalApplyPipelineSize,
+                        fullApplyTransactionMaxBytes, fullApplyQueueMaxBytes, leaseSafetyMargin, metricInterval,
+                        splitSettings, meters);
         }
         return new StandaloneSyncTaskRunner(task, recovery, profiles, sync, reporter, spoolKeys, endpoints, json,
                 dataDirectory, segmentBytes, connectTimeout, fullApplySocketTimeout, fullApplyConcurrency,
-                fullApplyQueueCapacity, fullApplyPipelineSize, fullApplyTransactionMaxBytes, fullApplyQueueMaxBytes,
-                leaseSafetyMargin, metricInterval, splitSettings, meters);
+                fullApplyQueueCapacity, fullApplyPipelineSize, incrementalApplyPipelineSize,
+                fullApplyTransactionMaxBytes,
+                fullApplyQueueMaxBytes, leaseSafetyMargin, metricInterval, splitSettings, meters);
     }
     private void requireMultiKeyVersion(WorkerRedisConnectionProfile profile, int database, long taskId,
             io.github.susongyan.redisops.sync.contract.SyncCommandPolicy policy) {

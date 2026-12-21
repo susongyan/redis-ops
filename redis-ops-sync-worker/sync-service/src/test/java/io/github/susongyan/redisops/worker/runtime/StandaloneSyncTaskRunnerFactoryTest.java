@@ -88,6 +88,12 @@ class StandaloneSyncTaskRunnerFactoryTest {
     }
 
     @Test
+    void rejectsInvalidIncrementalPipelineSize() {
+        assertThrows(IllegalArgumentException.class, () -> factory(4, 10, 100, 0));
+        assertThrows(IllegalArgumentException.class, () -> factory(4, 10, 100, 10_001));
+    }
+
+    @Test
     void selectsClusterRunnerWhenEitherSideUsesClusterMode() {
         assertInstanceOf(ClusterSyncTaskRunner.class,
                 factory(profiles(WorkerClusterMode.CLUSTER, WorkerClusterMode.STANDALONE), 4, 10, 1)
@@ -102,15 +108,25 @@ class StandaloneSyncTaskRunnerFactoryTest {
 
     private static StandaloneSyncTaskRunnerFactory factory(int concurrency, int queueCapacity,
             int pipelineSize) {
-        return factory(null, concurrency, queueCapacity, pipelineSize);
+        return factory(null, concurrency, queueCapacity, pipelineSize, 100);
+    }
+
+    private static StandaloneSyncTaskRunnerFactory factory(int concurrency, int queueCapacity, int pipelineSize,
+            int incrementalPipelineSize) {
+        return factory(null, concurrency, queueCapacity, pipelineSize, incrementalPipelineSize);
     }
 
     private static StandaloneSyncTaskRunnerFactory factory(WorkerRedisConnectionProfilePort profiles,
             int concurrency, int queueCapacity, int pipelineSize) {
+        return factory(profiles, concurrency, queueCapacity, pipelineSize, 100);
+    }
+
+    private static StandaloneSyncTaskRunnerFactory factory(WorkerRedisConnectionProfilePort profiles,
+            int concurrency, int queueCapacity, int pipelineSize, int incrementalPipelineSize) {
         return new StandaloneSyncTaskRunnerFactory(profiles, null, null, null,
                 new RedisDataEndpointResolver(1000), new com.fasterxml.jackson.databind.ObjectMapper(),
                 new io.micrometer.core.instrument.simple.SimpleMeterRegistry(),
-                Path.of("data"), 1024, 1000, 300000, concurrency, queueCapacity, pipelineSize,
+                Path.of("data"), 1024, 1000, 300000, concurrency, queueCapacity, pipelineSize, incrementalPipelineSize,
                 4 * 1024 * 1024L, 64 * 1024 * 1024L,
                 new SplitKeySettingsConfig(0, 0, 128, 4 * 1024 * 1024L, 0, 0, "FAIL", 5000), 2000, 1000);
     }
@@ -127,7 +143,7 @@ class StandaloneSyncTaskRunnerFactoryTest {
         Instant now = Instant.now();
         return new WorkerSyncTask(1L, "SYNC-1", null, 1, 2, "MIGRATION", "FULL_AND_INCREMENTAL",
                 SyncContractStatus.STARTING, "NATIVE_JAVA", 0, 0,
-                "[\"*\"]", "[]", policy, "PRESERVE", 50_000, 100_000_000, 1024 * 1024, 4, 8, "START", true, "test",
+                "[\"*\"]", "[]", policy, "PRESERVE", 50_000, 100_000_000, 1024 * 1024, 4, 8, 8, "START", true, "test",
                 null, "epoch", null, null, 0, now, now, null);
     }
 }

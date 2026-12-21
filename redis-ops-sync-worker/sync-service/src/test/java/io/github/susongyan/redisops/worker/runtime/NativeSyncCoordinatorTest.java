@@ -523,7 +523,7 @@ class NativeSyncCoordinatorTest {
         Instant now = Instant.now();
         return new WorkerSyncTask(1L, "SYNC-T", null, 11, 22, "MIGRATION", "FULL_AND_INCREMENTAL",
                 status, "NATIVE_JAVA", 0, 0, "[\"*\"]", "[]", "{}", resetMode, 50_000,
-                100_000_000, 1024 * 1024, 4, 100, "START", true, "ticket", null, "epoch", null, null, version,
+                100_000_000, 1024 * 1024, 4, 100, 100, "START", true, "ticket", null, "epoch", null, null, version,
                 now, now, null);
     }
 }
