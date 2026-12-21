@@ -36,6 +36,7 @@ public class SyncController {
                         body.syncMode, body.sourceDb, body.targetDb, body.includePatterns, body.excludePatterns,
                         body.rateLimitOps, body.bandwidthLimitBytesPerSecond, body.spoolLimitBytes,
                         body.fullApplyConcurrency, body.fullApplyPipelineSize,
+                        body.incrementalApplyPipelineSize,
                         body.commandPolicy == null ? null : body.commandPolicy.allowDestructiveCommands,
                         body.commandPolicy == null ? null : body.commandPolicy.allowSafeSplit,
                         body.commandPolicy == null ? null : body.commandPolicy.additionalBlockedCommands,
@@ -181,7 +182,7 @@ public class SyncController {
             HttpServletRequest request) {
         return action(request, key, "SYNC_LIMITS", body, () -> service.updateLimits(id, version, body.rateLimitOps,
                 body.bandwidthLimitBytesPerSecond, body.spoolLimitBytes, body.fullApplyConcurrency,
-                body.fullApplyPipelineSize, operator(request), key));
+                body.fullApplyPipelineSize, body.incrementalApplyPipelineSize, operator(request), key));
     }
 
     @GetMapping("/api/v1/sync-tasks/{id}/runtime")
@@ -239,6 +240,7 @@ public class SyncController {
             @Positive Long spoolLimitBytes,
             @Min(1) @Max(64) Integer fullApplyConcurrency,
             @Min(1) @Max(10000) Integer fullApplyPipelineSize,
+            @Min(1) @Max(10000) Integer incrementalApplyPipelineSize,
             @Valid SyncCommandPolicyRequest commandPolicy, Boolean confirmFullKeyspace) {
         @AssertTrue(message = "full keyspace requires explicit confirmation")
         public boolean isFullKeyspaceConfirmed() {
@@ -275,7 +277,8 @@ public class SyncController {
     public record LimitRequest(@Positive long rateLimitOps, @Positive long bandwidthLimitBytesPerSecond,
             @Positive long spoolLimitBytes,
             @Min(1) @Max(64) Integer fullApplyConcurrency,
-            @Min(1) @Max(10000) Integer fullApplyPipelineSize) {
+            @Min(1) @Max(10000) Integer fullApplyPipelineSize,
+            @Min(1) @Max(10000) Integer incrementalApplyPipelineSize) {
     }
     public record TaskDetail(SyncTask task, List<SyncTaskEvent> events, long eventTotal, SyncRuntime runtime,
             List<SyncChannelCheckpoint> channels, SyncPrecheckReport precheck,

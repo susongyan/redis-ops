@@ -82,6 +82,17 @@ public class SyncService {
             Long rateLimitOps, Long bandwidthLimit, Long spoolLimit, Integer fullApplyConcurrency,
             Integer fullApplyPipelineSize, Boolean allowDestructiveCommands, Boolean allowSafeSplit,
             Set<String> additionalBlockedCommands, String policyVersion, String operator) {
+        return create(relationId, sourceId, targetId, purpose, mode, sourceDb, targetDb, includes, excludes,
+                rateLimitOps, bandwidthLimit, spoolLimit, fullApplyConcurrency, fullApplyPipelineSize, null,
+                allowDestructiveCommands, allowSafeSplit, additionalBlockedCommands, policyVersion, operator);
+    }
+
+    @Transactional
+    public SyncTask create(Long relationId, Long sourceId, Long targetId, SyncPurpose purpose, SyncMode mode,
+            Integer sourceDb, Integer targetDb, List<String> includes, List<String> excludes,
+            Long rateLimitOps, Long bandwidthLimit, Long spoolLimit, Integer fullApplyConcurrency,
+            Integer fullApplyPipelineSize, Integer incrementalApplyPipelineSize, Boolean allowDestructiveCommands,
+            Boolean allowSafeSplit, Set<String> additionalBlockedCommands, String policyVersion, String operator) {
         long source, target;
         SyncPurpose actualPurpose;
         if (relationId != null) {
@@ -117,6 +128,8 @@ public class SyncService {
                 1, 64, "fullApplyConcurrency");
         int pipelineSize = boundedOrDefault(fullApplyPipelineSize, SyncTask.DEFAULT_FULL_APPLY_PIPELINE_SIZE,
                 1, 10_000, "fullApplyPipelineSize");
+        int incrementalPipelineSize = boundedOrDefault(incrementalApplyPipelineSize,
+                SyncTask.DEFAULT_INCREMENTAL_APPLY_PIPELINE_SIZE, 1, 10_000, "incrementalApplyPipelineSize");
         var commandPolicy = new SyncCommandPolicy(Boolean.TRUE.equals(allowDestructiveCommands),
                 allowSafeSplit == null || allowSafeSplit, additionalBlockedCommands,
                 policyVersion == null || policyVersion.isBlank()
@@ -124,7 +137,7 @@ public class SyncService {
                         : policyVersion);
         var task = newTask(relationId, source, target, actualPurpose, actualSourceDb, actualTargetDb,
                 toJson(actualIncludes), toJson(actualExcludes), toJson(commandPolicy), ops, bandwidth, spool,
-                concurrency, pipelineSize);
+                concurrency, pipelineSize, incrementalPipelineSize);
         var saved = sync.saveTask(task, operator, "native Java sync task created");
         audits.append(operator, "SYNC_TASK_CREATE", "SYNC_TASK", saved.id().toString(), "SUCCESS",
                 AuditDetails.change("创建同步任务：" + saved.taskNo(), Map.of(), AuditDetails.sync(saved), null));
@@ -393,7 +406,8 @@ public class SyncService {
 
     @Transactional
     public SyncTask updateLimits(long id, long version, long rateLimit, long bandwidth, long spoolLimit,
-            Integer fullApplyConcurrency, Integer fullApplyPipelineSize, String operator, String requestKey) {
+            Integer fullApplyConcurrency, Integer fullApplyPipelineSize, Integer incrementalApplyPipelineSize,
+            String operator, String requestKey) {
         var old = get(id);
         long ops = positiveOrDefault(rateLimit, 0, "rateLimitOps");
         long bytes = positiveOrDefault(bandwidth, 0, "bandwidthLimitBytesPerSecond");
@@ -402,6 +416,10 @@ public class SyncService {
                 1, 64, "fullApplyConcurrency");
         int pipelineSize = boundedOrDefault(fullApplyPipelineSize, old.fullApplyPipelineSize(),
                 1, 10_000, "fullApplyPipelineSize");
+        // The incremental batch size is read from the task row on every batch, so it may change at any
+        // time; only the full-apply tuning is frozen once synchronization has started.
+        int incrementalPipelineSize = boundedOrDefault(incrementalApplyPipelineSize,
+                old.incrementalApplyPipelineSize(), 1, 10_000, "incrementalApplyPipelineSize");
         if ((concurrency != old.fullApplyConcurrency() || pipelineSize != old.fullApplyPipelineSize())
                 && running(old.status()))
             throw invalid("full apply tuning cannot be changed after synchronization has started");
@@ -410,7 +428,7 @@ public class SyncService {
                 old.purpose(), old.syncMode(), old.status(), old.toolType(), old.sourceDb(), old.targetDb(),
                 old.includePatternsJson(), old.excludePatternsJson(), old.commandPolicyJson(), old.resetMode(),
                 ops, bytes, spool,
-                concurrency, pipelineSize,
+                concurrency, pipelineSize, incrementalPipelineSize,
                 SyncAction.RATE_LIMIT.name(),
                 old.writeFenced(), old.writeFenceNote(), old.blockedReason(), old.assignedWorker(),
                 old.fullSyncEpoch(), old.lastRpoSeconds(),
@@ -419,7 +437,8 @@ public class SyncService {
         if (runnerActive(old.status()))
             enqueue(SyncAction.RATE_LIMIT, id, requestKey, Map.of("taskId", id, "rateLimitOps", ops,
                     "bandwidthLimitBytesPerSecond", bytes, "spoolLimitBytes", spool,
-                    "fullApplyConcurrency", concurrency, "fullApplyPipelineSize", pipelineSize));
+                    "fullApplyConcurrency", concurrency, "fullApplyPipelineSize", pipelineSize,
+                    "incrementalApplyPipelineSize", incrementalPipelineSize));
         return get(id);
     }
 
@@ -440,9 +459,11 @@ public class SyncService {
                     changed.excludePatternsJson(), changed.commandPolicyJson(), changed.resetMode(),
                     changed.rateLimitOps(), changed.bandwidthLimitBytesPerSecond(), changed.spoolLimitBytes(),
                     changed.fullApplyConcurrency(), changed.fullApplyPipelineSize(),
-                    changed.desiredAction(), changed.writeFenced(), changed.writeFenceNote(), changed.blockedReason(),
-                    changed.assignedWorker(), changed.fullSyncEpoch(), rpo, changed.lastError(), changed.version(),
-                    changed.createdAt(), changed.updatedAt(), changed.finishedAt());
+                    changed.incrementalApplyPipelineSize(),
+                    changed.desiredAction(), changed.writeFenced(), changed.writeFenceNote(),
+                    changed.blockedReason(), changed.assignedWorker(), changed.fullSyncEpoch(), rpo,
+                    changed.lastError(), changed.version(), changed.createdAt(), changed.updatedAt(),
+                    changed.finishedAt());
         update(changed, version, engine, message);
         if (target == SyncTaskStatus.FINISHED)
             completeDrain(id);
@@ -528,7 +549,8 @@ public class SyncService {
                 SyncPurpose.DISASTER_RECOVERY, oldTask.targetDb(), oldTask.sourceDb(), oldTask.includePatternsJson(),
                 oldTask.excludePatternsJson(), oldTask.commandPolicyJson(), oldTask.rateLimitOps(),
                 oldTask.bandwidthLimitBytesPerSecond(),
-                oldTask.spoolLimitBytes(), oldTask.fullApplyConcurrency(), oldTask.fullApplyPipelineSize()), operator,
+                oldTask.spoolLimitBytes(), oldTask.fullApplyConcurrency(), oldTask.fullApplyPipelineSize(),
+                oldTask.incrementalApplyPipelineSize()), operator,
                 "reverse full-sync task created; requires precheck and target flush confirmation");
         var done = new Switchover(sw.id(), sw.relationId(), sw.oldPrimaryClusterId(), sw.oldStandbyClusterId(),
                 sw.stoppedTaskId(), reverse.id(), SwitchoverStatus.CONFIRMED, sw.operator(),
@@ -602,7 +624,7 @@ public class SyncService {
 
     private SyncTask newTask(Long relationId, long source, long target, SyncPurpose purpose, int sourceDb, int targetDb,
             String includes, String excludes, String commandPolicy, long ops, long bandwidth, long spool,
-            int fullApplyConcurrency, int fullApplyPipelineSize) {
+            int fullApplyConcurrency, int fullApplyPipelineSize, int incrementalApplyPipelineSize) {
         var now = Instant.now();
         return new SyncTask(null,
                 "SYNC-" + UUID.randomUUID().toString().replace("-", "").substring(0, 20).toUpperCase(),
@@ -610,7 +632,7 @@ public class SyncService {
                 "NATIVE_JAVA",
                 sourceDb, targetDb, includes, excludes, commandPolicy, SyncTask.RESET_MODE_PRESERVE, ops, bandwidth,
                 spool, fullApplyConcurrency,
-                fullApplyPipelineSize, null, false, null, null, null,
+                fullApplyPipelineSize, incrementalApplyPipelineSize, null, false, null, null, null,
                 null, null, null, 0, now, now, null);
     }
 
@@ -621,7 +643,7 @@ public class SyncService {
                 old.includePatternsJson(), old.excludePatternsJson(), old.commandPolicyJson(), old.resetMode(),
                 old.rateLimitOps(),
                 old.bandwidthLimitBytesPerSecond(), old.spoolLimitBytes(), old.fullApplyConcurrency(),
-                old.fullApplyPipelineSize(), desired, fenced, fenceNote, blocked,
+                old.fullApplyPipelineSize(), old.incrementalApplyPipelineSize(), desired, fenced, fenceNote, blocked,
                 old.assignedWorker(),
                 epoch == null ? old.fullSyncEpoch() : epoch, old.lastRpoSeconds(), error, old.version(),
                 old.createdAt(),

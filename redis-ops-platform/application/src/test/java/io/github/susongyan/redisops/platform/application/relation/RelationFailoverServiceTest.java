@@ -45,7 +45,7 @@ class RelationFailoverServiceTest {
         Instant now = Instant.now();
         return new SyncTask(id, "SYNC-" + id, 3L, 11, 22, SyncPurpose.DISASTER_RECOVERY,
                 SyncMode.FULL_AND_INCREMENTAL, status, "NATIVE_JAVA", 0, 0, "[\"*\"]", "[]",
-                50_000, 100L * 1024 * 1024, 50L * 1024 * 1024 * 1024, 4, 100, null, false,
+                50_000, 100L * 1024 * 1024, 50L * 1024 * 1024 * 1024, 4, 100, 100, null, false,
                 null, null, "epoch", rpo, null, 2, now, now, null);
     }
 

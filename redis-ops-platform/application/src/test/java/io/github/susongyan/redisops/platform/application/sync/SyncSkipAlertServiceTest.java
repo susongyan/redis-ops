@@ -66,7 +66,7 @@ class SyncSkipAlertServiceTest {
                     io.github.susongyan.redisops.platform.domain.sync.SyncPurpose.DISASTER_RECOVERY,
                     io.github.susongyan.redisops.platform.domain.sync.SyncMode.FULL_AND_INCREMENTAL,
                     SyncTaskStatus.FULL_SYNCING, "NATIVE_JAVA", 0, 0, "[\"*\"]", "[]",
-                    50_000, 100 * 1024 * 1024L, 50L * 1024 * 1024 * 1024, 4, 100, null, true,
+                    50_000, 100 * 1024 * 1024L, 50L * 1024 * 1024 * 1024, 4, 100, 100, null, true,
                     "initial fence", null,
                     "epoch", 2L, null, 2, now, now, null);
         }

@@ -166,12 +166,13 @@ class SyncServiceTest {
         when(fixture.sync.updateTask(any(), eq(2L), eq("operator"), anyString())).thenReturn(true);
 
         fixture.service.updateLimits(8, 2, 60_000, 200 * 1024 * 1024L,
-                60L * 1024 * 1024 * 1024, 8, 250, "operator", "request-1");
+                60L * 1024 * 1024 * 1024, 8, 250, 400, "operator", "request-1");
 
         ArgumentCaptor<SyncTask> changed = ArgumentCaptor.forClass(SyncTask.class);
         verify(fixture.sync).updateTask(changed.capture(), eq(2L), eq("operator"), anyString());
         assertEquals(8, changed.getValue().fullApplyConcurrency());
         assertEquals(250, changed.getValue().fullApplyPipelineSize());
+        assertEquals(400, changed.getValue().incrementalApplyPipelineSize());
         verify(fixture.jobs, never()).enqueue(anyString(), anyLong(), anyString(), anyString());
     }
 
@@ -415,10 +416,58 @@ class SyncServiceTest {
 
         BusinessException error = assertThrows(BusinessException.class,
                 () -> fixture.service.updateLimits(8, 2, 50_000, 100 * 1024 * 1024L,
-                        50L * 1024 * 1024 * 1024, 8, 100, "operator", "request-1"));
+                        50L * 1024 * 1024 * 1024, 8, 100, null, "operator", "request-1"));
 
         assertEquals("INVALID_ARGUMENT", error.code());
         verify(fixture.sync, never()).updateTask(any(), anyLong(), anyString(), anyString());
+    }
+
+    @Test
+    void incrementalPipelineSizeDefaultsTo100AndRejectsValuesOutOfRange() {
+        Fixture fixture = new Fixture();
+        when(fixture.clusters.findById(11)).thenReturn(Optional.of(cluster(11, ClusterMode.STANDALONE)));
+        when(fixture.clusters.findById(22)).thenReturn(Optional.of(cluster(22, ClusterMode.STANDALONE)));
+        when(fixture.sync.saveTask(any(), anyString(), anyString()))
+                .thenReturn(fixture.task(SyncTaskStatus.CREATED));
+
+        for (Integer requested : new Integer[]{null, 1, 500, 10_000}) {
+            fixture.service.create(null, 11L, 22L, SyncPurpose.ADHOC, SyncMode.FULL_AND_INCREMENTAL, 0, 0,
+                    List.of("biz:*"), List.of(), null, null, null, null, null, requested, false, true,
+                    java.util.Set.of(), "v3", "operator");
+            ArgumentCaptor<SyncTask> saved = ArgumentCaptor.forClass(SyncTask.class);
+            verify(fixture.sync, atLeastOnce()).saveTask(saved.capture(), eq("operator"), anyString());
+            assertEquals(requested == null ? SyncTask.DEFAULT_INCREMENTAL_APPLY_PIPELINE_SIZE : requested,
+                    saved.getValue().incrementalApplyPipelineSize());
+        }
+
+        for (int requested : new int[]{0, 10_001}) {
+            BusinessException error = assertThrows(BusinessException.class,
+                    () -> fixture.service.create(null, 11L, 22L, SyncPurpose.ADHOC,
+                            SyncMode.FULL_AND_INCREMENTAL, 0, 0, List.of("biz:*"), List.of(),
+                            null, null, null, null, null, requested, false, true, java.util.Set.of(), "v3",
+                            "operator"));
+            assertEquals("INVALID_ARGUMENT", error.code());
+        }
+    }
+
+    @Test
+    void incrementalPipelineSizeChangesWhileTheTaskRunsAndReachesTheWorker() {
+        Fixture fixture = new Fixture();
+        when(fixture.sync.findTask(8)).thenReturn(Optional.of(fixture.task(SyncTaskStatus.INCR_SYNCING)));
+        when(fixture.sync.updateTask(any(), eq(2L), eq("operator"), anyString())).thenReturn(true);
+
+        fixture.service.updateLimits(8, 2, 50_000, 100 * 1024 * 1024L, 50L * 1024 * 1024 * 1024,
+                null, null, 400, "operator", "request-1");
+
+        // Unlike the full-apply tuning, the incremental size is read from the row on every batch,
+        // so a running task takes the new value and the worker is told to reload the row.
+        ArgumentCaptor<SyncTask> changed = ArgumentCaptor.forClass(SyncTask.class);
+        verify(fixture.sync).updateTask(changed.capture(), eq(2L), eq("operator"), anyString());
+        assertEquals(400, changed.getValue().incrementalApplyPipelineSize());
+        assertEquals(4, changed.getValue().fullApplyConcurrency());
+        assertEquals(100, changed.getValue().fullApplyPipelineSize());
+        verify(fixture.jobs).enqueue(eq("SYNC_RATE_LIMIT"), eq(8L), contains("\"incrementalApplyPipelineSize\":400"),
+                eq("sync:8:RATE_LIMIT:request-1"));
     }
 
     @Test
@@ -537,7 +586,7 @@ class SyncServiceTest {
             Instant now = Instant.now();
             return new SyncTask(8L, "SYNC-X", 3L, 11, 22, SyncPurpose.DISASTER_RECOVERY,
                     SyncMode.FULL_AND_INCREMENTAL, status, "NATIVE_JAVA", 0, 0, "[\"*\"]", "[]",
-                    50_000, 100 * 1024 * 1024L, 50L * 1024 * 1024 * 1024, 4, 100, null, true,
+                    50_000, 100 * 1024 * 1024L, 50L * 1024 * 1024 * 1024, 4, 100, 100, null, true,
                     "initial fence", null,
                     "epoch", 2L, null, 2, now, now, null);
         }

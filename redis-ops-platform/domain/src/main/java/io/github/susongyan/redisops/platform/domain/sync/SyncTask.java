@@ -6,7 +6,7 @@ public record SyncTask(Long id, String taskNo, Long relationId, long sourceClust
         int sourceDb, int targetDb, String includePatternsJson, String excludePatternsJson,
         String commandPolicyJson, String resetMode,
         long rateLimitOps, long bandwidthLimitBytesPerSecond, long spoolLimitBytes,
-        int fullApplyConcurrency, int fullApplyPipelineSize,
+        int fullApplyConcurrency, int fullApplyPipelineSize, int incrementalApplyPipelineSize,
         String desiredAction, boolean writeFenced, String writeFenceNote, String blockedReason,
         String assignedWorker, String fullSyncEpoch, Long lastRpoSeconds, String lastError, long version,
         Instant createdAt, Instant updatedAt, Instant finishedAt) {
@@ -17,6 +17,7 @@ public record SyncTask(Long id, String taskNo, Long relationId, long sourceClust
     public static final long DEFAULT_SPOOL_LIMIT = 50L * 1024 * 1024 * 1024;
     public static final int DEFAULT_FULL_APPLY_CONCURRENCY = 4;
     public static final int DEFAULT_FULL_APPLY_PIPELINE_SIZE = 100;
+    public static final int DEFAULT_INCREMENTAL_APPLY_PIPELINE_SIZE = 100;
 
     public SyncTask {
         resetMode = normalizeResetMode(resetMode);
@@ -26,7 +27,7 @@ public record SyncTask(Long id, String taskNo, Long relationId, long sourceClust
             SyncPurpose purpose, SyncMode syncMode, SyncTaskStatus status, String toolType,
             int sourceDb, int targetDb, String includePatternsJson, String excludePatternsJson,
             long rateLimitOps, long bandwidthLimitBytesPerSecond, long spoolLimitBytes,
-            int fullApplyConcurrency, int fullApplyPipelineSize,
+            int fullApplyConcurrency, int fullApplyPipelineSize, int incrementalApplyPipelineSize,
             String desiredAction, boolean writeFenced, String writeFenceNote, String blockedReason,
             String fullSyncEpoch, Long lastRpoSeconds, String lastError, long version,
             Instant createdAt, Instant updatedAt, Instant finishedAt) {
@@ -36,8 +37,9 @@ public record SyncTask(Long id, String taskNo, Long relationId, long sourceClust
                         + "\"additionalBlockedCommands\":[],\"policyVersion\":\"v3\"}",
                 RESET_MODE_PRESERVE,
                 rateLimitOps, bandwidthLimitBytesPerSecond, spoolLimitBytes, fullApplyConcurrency,
-                fullApplyPipelineSize, desiredAction, writeFenced, writeFenceNote, blockedReason, null,
-                fullSyncEpoch, lastRpoSeconds, lastError, version, createdAt, updatedAt, finishedAt);
+                fullApplyPipelineSize, incrementalApplyPipelineSize, desiredAction, writeFenced, writeFenceNote,
+                blockedReason, null, fullSyncEpoch, lastRpoSeconds, lastError, version, createdAt, updatedAt,
+                finishedAt);
     }
 
     public SyncTask withStatus(SyncTaskStatus target, String desired, String blocked, String error, Long rpo) {
@@ -46,8 +48,8 @@ public record SyncTask(Long id, String taskNo, Long relationId, long sourceClust
                 toolType,
                 sourceDb, targetDb, includePatternsJson, excludePatternsJson, commandPolicyJson, resetMode,
                 rateLimitOps, bandwidthLimitBytesPerSecond,
-                spoolLimitBytes, fullApplyConcurrency, fullApplyPipelineSize, desired, writeFenced,
-                writeFenceNote, blocked, assignedWorker, fullSyncEpoch,
+                spoolLimitBytes, fullApplyConcurrency, fullApplyPipelineSize, incrementalApplyPipelineSize,
+                desired, writeFenced, writeFenceNote, blocked, assignedWorker, fullSyncEpoch,
                 rpo == null ? lastRpoSeconds : rpo, error, version, createdAt, now, target.terminal() ? now : null);
     }
 
@@ -55,16 +57,18 @@ public record SyncTask(Long id, String taskNo, Long relationId, long sourceClust
         return new SyncTask(id, taskNo, relationId, sourceClusterId, targetClusterId, purpose, syncMode, status,
                 toolType, sourceDb, targetDb, includePatternsJson, excludePatternsJson, commandPolicyJson, mode,
                 rateLimitOps, bandwidthLimitBytesPerSecond, spoolLimitBytes, fullApplyConcurrency,
-                fullApplyPipelineSize, desiredAction, writeFenced, writeFenceNote, blockedReason, assignedWorker,
-                fullSyncEpoch, lastRpoSeconds, lastError, version, createdAt, updatedAt, finishedAt);
+                fullApplyPipelineSize, incrementalApplyPipelineSize, desiredAction, writeFenced, writeFenceNote,
+                blockedReason, assignedWorker, fullSyncEpoch, lastRpoSeconds, lastError, version, createdAt,
+                updatedAt, finishedAt);
     }
 
     public SyncTask withAssignedWorker(String worker) {
         return new SyncTask(id, taskNo, relationId, sourceClusterId, targetClusterId, purpose, syncMode, status,
-                toolType, sourceDb, targetDb, includePatternsJson, excludePatternsJson, commandPolicyJson, resetMode,
-                rateLimitOps, bandwidthLimitBytesPerSecond, spoolLimitBytes, fullApplyConcurrency,
-                fullApplyPipelineSize, desiredAction, writeFenced, writeFenceNote, blockedReason, worker,
-                fullSyncEpoch, lastRpoSeconds, lastError, version, createdAt, updatedAt, finishedAt);
+                toolType, sourceDb, targetDb, includePatternsJson, excludePatternsJson, commandPolicyJson,
+                resetMode, rateLimitOps, bandwidthLimitBytesPerSecond, spoolLimitBytes, fullApplyConcurrency,
+                fullApplyPipelineSize, incrementalApplyPipelineSize, desiredAction, writeFenced, writeFenceNote,
+                blockedReason, worker, fullSyncEpoch, lastRpoSeconds, lastError, version, createdAt, updatedAt,
+                finishedAt);
     }
 
     private static String normalizeResetMode(String value) {

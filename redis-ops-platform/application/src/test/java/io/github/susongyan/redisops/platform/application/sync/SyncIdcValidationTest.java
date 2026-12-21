@@ -31,7 +31,7 @@ class SyncIdcValidationTest {
         when(clusters.findById(2)).thenReturn(Optional.of(cluster(2, targetIdc, targetStatus)));
         var result = new SyncTask(9L, "SYNC-IDC", null, 1, 2, SyncPurpose.ADHOC,
                 SyncMode.FULL_AND_INCREMENTAL, SyncTaskStatus.CREATED, "NATIVE_JAVA", 0, 0, "[\"*\"]", "[]",
-                50_000, 100 * 1024 * 1024L, 50L * 1024 * 1024 * 1024, 4, 100, null, true,
+                50_000, 100 * 1024 * 1024L, 50L * 1024 * 1024 * 1024, 4, 100, 100, null, true,
                 "initial fence", null, "epoch", 2L, null, 0, Instant.now(), Instant.now(), null);
         when(sync.saveTask(any(), anyString(), anyString())).thenReturn(result);
         var dr = new ClusterRelation(3L, "dr", RelationType.DISASTER_RECOVERY, 1, 2, RelationStatus.ACTIVE,
