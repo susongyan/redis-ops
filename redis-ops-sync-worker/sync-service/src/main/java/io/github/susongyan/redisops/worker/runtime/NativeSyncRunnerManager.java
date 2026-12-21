@@ -130,6 +130,15 @@ public class NativeSyncRunnerManager {
         if (managed == null) {
             prepare(task, owner, leaseSeconds, true);
             managed = required(task.id());
+        } else if (!managed.runner().resumableInPlace()) {
+            // A blocked/failed runner stays managed so the resume finds it, but its workers are
+            // already terminated and its stop flags are never reset - resubmitting into it either
+            // throws RejectedExecutionException (cluster) or resumes as a silent no-op
+            // (standalone), and both fail the task. Discard it and rebuild through the same
+            // recovery path lease takeover uses: checkpoint plus spool replay on a fresh runner.
+            remove(managed, "BLOCKED", "rebuilding torn-down runner for resume", false);
+            prepare(task, owner, leaseSeconds, true);
+            managed = required(task.id());
         }
         resumePrepared(managed);
     }

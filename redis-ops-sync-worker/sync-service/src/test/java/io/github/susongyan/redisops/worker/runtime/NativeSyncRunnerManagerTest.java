@@ -8,7 +8,9 @@ import io.github.susongyan.redisops.worker.persistence.WorkerSyncStatePort;
 import org.junit.jupiter.api.Test;
 
 import java.time.Instant;
+import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -191,6 +193,39 @@ class NativeSyncRunnerManagerTest {
         manager.cancel(1);
     }
 
+    @Test
+    void resumeRebuildsTornDownRunnerThroughRecoveryPath() {
+        WorkerSyncStatePort sync = mock(WorkerSyncStatePort.class);
+        stubRuntimeClaim(sync);
+        when(sync.renewRuntime(anyLong(), anyString(), anyLong(), anyString(), anyLong())).thenReturn(true);
+        FakeRunner poisoned = new FakeRunner();
+        FakeRunner rebuilt = new FakeRunner();
+        AtomicInteger created = new AtomicInteger();
+        List<Boolean> recoveryFlags = new CopyOnWriteArrayList<>();
+        NativeSyncRunnerManager manager = new NativeSyncRunnerManager(sync, (task, recovery) -> {
+            recoveryFlags.add(recovery);
+            return created.getAndIncrement() == 0 ? poisoned : rebuilt;
+        }, 1);
+
+        manager.prepare(task(1), "worker-1", 30, false);
+        // channelFailed(): the runner reports BLOCKED but stays managed so the resume finds it.
+        poisoned.phase = "BLOCKED";
+
+        manager.resume(task(1), "worker-1", 30);
+
+        // The torn-down instance is closed without being resumed; the replacement is created in
+        // recovery mode, re-claims the runtime lease, and is the only one resumed.
+        assertTrue(poisoned.closed.get());
+        assertEquals(0, poisoned.resumed.get());
+        assertEquals(1, rebuilt.prepared.get());
+        assertEquals(1, rebuilt.resumed.get());
+        assertEquals(List.of(false, true), recoveryFlags);
+        verify(sync, times(2)).claimRuntime(eq(1L), anyString(), eq("worker-1"), eq(30L));
+        verify(sync).releaseRuntime(1L, "worker-1", "BLOCKED", "rebuilding torn-down runner for resume");
+        assertEquals(1, manager.activeCount());
+        manager.cancel(1);
+    }
+
     private static WorkerSyncTask task(long id) {
         Instant now = Instant.now();
         return new WorkerSyncTask(id, "SYNC-" + id, null, 11, 22, "ADHOC", "FULL_AND_INCREMENTAL",
@@ -287,6 +322,11 @@ class NativeSyncRunnerManagerTest {
         @Override
         public String phase() {
             return phase;
+        }
+
+        @Override
+        public boolean resumableInPlace() {
+            return !"BLOCKED".equals(phase) && !"FAILED".equals(phase);
         }
 
         @Override

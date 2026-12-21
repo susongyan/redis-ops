@@ -32,6 +32,9 @@ import java.util.concurrent.locks.LockSupport;
 final class ClusterSyncTaskRunner implements SyncTaskRunner {
     private static final TypeReference<List<String>> STRING_LIST = new TypeReference<>() {
     };
+    // channelFailed() tears down the channel workers but keeps the managed entry warm so the
+    // resume finds it; these phases can only continue through a fresh recovery runner.
+    private static final Set<String> TORN_DOWN_PHASES = Set.of("BLOCKED", "FAILED", "CANCELLED", "FINISHED");
     private final WorkerSyncTask task;
     private final boolean recovery;
     private final WorkerRedisConnectionProfilePort profiles;
@@ -224,6 +227,11 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         phase = "RESUMING";
         for (Channel channel : channels)
             channel.start(true);
+    }
+
+    @Override
+    public boolean resumableInPlace() {
+        return !TORN_DOWN_PHASES.contains(phase);
     }
 
     @Override
@@ -715,6 +723,14 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             while (!cancelled.get() && !stopped.get()) {
                 try {
                     leaseGuard.assertValid();
+                    // Finishing exits at the first quiet boundary - empty queue, no open
+                    // transaction - rather than waiting for a 1s stream silence that a busy
+                    // source never hits. The top-of-loop placement matters: right after a put
+                    // the queue is never empty, but during the next sub-second read gap the
+                    // apply side drains it and this check fires. Never cuts MULTI...EXEC.
+                    if (finishing && queue.isEmpty()
+                            && (transactionBatcher == null || !transactionBatcher.hasOpenTransaction()))
+                        return;
                     ReplicationCommand command = source.readCommand(transactionBatcher != null);
                     queueBudget.acquire(command);
                     try {
@@ -1031,6 +1047,23 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             try {
                 if (source != null)
                     source.readTimeout(Duration.ofSeconds(1));
+                // A busy source never idles for the full 1s read timeout, so the reader only
+                // observes it once traffic stops on its own. Give the drain a short grace window,
+                // then force the reader out by closing the source: readLoop's finishing branch
+                // returns on the resulting error, commands are spooled before received advances,
+                // and the applied<received check below still guards completeness.
+                Future<?> readerFuture = reader;
+                if (readerFuture != null) {
+                    try {
+                        readerFuture.get(3, TimeUnit.SECONDS);
+                    } catch (TimeoutException graceExpired) {
+                        closeQuietly(source);
+                    } catch (ExecutionException | InterruptedException readerFailure) {
+                        // The reader ended on its own; the pipeline wait below reports it.
+                        if (readerFailure instanceof InterruptedException)
+                            Thread.currentThread().interrupt();
+                    }
+                }
                 if (pipeline != null)
                     pipeline.get(60, TimeUnit.SECONDS);
                 if (applied.get() < received.get())

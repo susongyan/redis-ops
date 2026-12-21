@@ -60,6 +60,15 @@ public interface SyncTaskRunner extends AutoCloseable {
     void resume();
 
     /**
+     * Whether this live instance can serve resume() in place. A runner torn down by a failure keeps
+     * its managed entry so the resume finds it quickly, but its workers are already terminated and
+     * resubmitting into them fails the task; such phases must be rebuilt through the recovery path.
+     */
+    default boolean resumableInPlace() {
+        return true;
+    }
+
+    /**
      * Drain every source channel to its final offset and stop normally.
      */
     void finish();

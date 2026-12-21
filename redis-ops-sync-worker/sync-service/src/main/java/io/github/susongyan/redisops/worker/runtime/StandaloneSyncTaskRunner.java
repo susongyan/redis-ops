@@ -20,6 +20,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -29,6 +30,10 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     private static final String CHANNEL = "standalone";
     private static final TypeReference<List<String>> STRING_LIST = new TypeReference<>() {
     };
+    // fail() stops the pipeline (stoppedByFailure is never reset) but keeps the managed entry
+    // warm so the resume finds it; these phases can only continue through a fresh recovery runner.
+    private static final Set<String> TORN_DOWN_PHASES = Set.of("BLOCKED", "FAILED", "CANCELLED", "FINISHED",
+            "LEASE_LOST");
 
     private final WorkerSyncTask originalTask;
     private final boolean recovery;
@@ -264,6 +269,11 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     }
 
     @Override
+    public boolean resumableInPlace() {
+        return !TORN_DOWN_PHASES.contains(phase);
+    }
+
+    @Override
     public void finish() {
         finishing = true;
         SourceReplicationSession current = source;
@@ -272,6 +282,23 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                 current.readTimeout(Duration.ofSeconds(1));
             } catch (IOException error) {
                 throw new UncheckedIOException(error);
+            }
+        }
+        // A busy source never idles for the full 1s read timeout, so the reader only observes
+        // finishing once traffic pauses on its own. Give the drain a short grace window, then
+        // force the reader out by closing the source: readLoop's finishing branch returns on
+        // the resulting error, commands are spooled before received advances, and the offset
+        // check below still guards completeness.
+        Future<?> pipelineFuture = pipeline;
+        if (pipelineFuture != null) {
+            try {
+                pipelineFuture.get(3, TimeUnit.SECONDS);
+            } catch (TimeoutException graceExpired) {
+                closeSource();
+            } catch (Exception endedOnItsOwn) {
+                // The pipeline ended (or the wait was interrupted); waitForPipeline below reports it.
+                if (endedOnItsOwn instanceof InterruptedException)
+                    Thread.currentThread().interrupt();
             }
         }
         waitForPipeline(Duration.ofSeconds(60));
@@ -485,6 +512,14 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                 if (currentSource == null)
                     return;
                 leaseGuard.assertValid();
+                // Finishing exits at the first quiet boundary - empty queue, no open
+                // transaction - rather than waiting for a 1s stream silence that a busy
+                // source never hits. Top-of-loop placement: during the sub-second read
+                // gap the apply side drains the queue and this check fires. Never cuts
+                // MULTI...EXEC mid-flight.
+                if (finishing && applyQueue.isEmpty()
+                        && (transactionBatcher == null || !transactionBatcher.hasOpenTransaction()))
+                    return;
                 ReplicationCommand command = currentSource.readCommand(transactionBatcher != null);
                 leaseGuard.assertValid();
                 queueBudget.acquire(command);
