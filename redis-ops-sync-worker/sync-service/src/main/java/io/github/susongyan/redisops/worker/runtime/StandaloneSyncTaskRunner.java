@@ -259,6 +259,18 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     }
 
     @Override
+    public boolean drain(Duration timeout) {
+        // A torn-down runner has nothing in flight a cancel could cut: finish() drains on its own
+        // and a failure already closed the source.
+        if (cancelled.get() || finishing || TORN_DOWN_PHASES.contains(phase))
+            return true;
+        synchronized (applyGate) {
+            paused.set(true);
+        }
+        return awaitIdleApplies(timeout);
+    }
+
+    @Override
     public void resume() {
         requirePrepared();
         paused.set(false);
@@ -1004,12 +1016,19 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     }
 
     private void waitForApplyToStop() {
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        if (!awaitIdleApplies(Duration.ofSeconds(30)))
+            throw new IllegalStateException("timed out waiting for target checkpoint");
+    }
+
+    /** Waits for in-flight target applies to finish; false when the timeout passed first. */
+    private boolean awaitIdleApplies(Duration timeout) {
+        long deadline = System.nanoTime() + timeout.toNanos();
         while (activeApplies.get() > 0) {
             if (System.nanoTime() >= deadline)
-                throw new IllegalStateException("timed out waiting for target checkpoint");
+                return false;
             LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
         }
+        return true;
     }
 
     private void waitForApplyPermission() {
@@ -1078,12 +1097,18 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                             + " generation=" + generation + " reason=" + blocked.reason());
             reporter.transition(originalTask.id(), SyncContractStatus.BLOCKED, null, blocked.reason(),
                     safe(error), "sync runner blocked");
-        } else {
-            phase = "FAILED";
-            reporter.transition(originalTask.id(), SyncContractStatus.FAILED, null, null, safe(error),
-                    "sync runner failed");
+            // BLOCKED keeps its keys for resume/restart-full.
+            closeSource();
+            return;
         }
+        phase = "FAILED";
+        reporter.transition(originalTask.id(), SyncContractStatus.FAILED, null, null, safe(error),
+                "sync runner failed");
         closeSource();
+        // The source is closed so no new batch starts; give an apply still in flight a moment to
+        // land its checkpoint before the purge, so it cannot write one behind the purge.
+        awaitIdleApplies(Duration.ofSeconds(5));
+        reporter.purgeTargetIfTerminal(originalTask.id());
     }
 
     String lastFailure() {

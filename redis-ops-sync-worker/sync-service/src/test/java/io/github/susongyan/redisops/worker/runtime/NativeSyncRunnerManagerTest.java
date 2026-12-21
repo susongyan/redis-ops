@@ -7,10 +7,12 @@ import io.github.susongyan.redisops.worker.domain.WorkerSyncTask;
 import io.github.susongyan.redisops.worker.persistence.WorkerSyncStatePort;
 import org.junit.jupiter.api.Test;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -26,7 +28,7 @@ class NativeSyncRunnerManagerTest {
         WorkerSyncStatePort sync = mock(WorkerSyncStatePort.class);
         stubRuntimeClaim(sync);
         when(sync.renewRuntime(anyLong(), anyString(), anyLong(), anyString(), anyLong())).thenReturn(true);
-        FakeRunner runner = new FakeRunner();
+        FakeRunner runner = new FakeRunner(null);
         NativeSyncRunnerManager manager = new NativeSyncRunnerManager(sync, (task, recovery) -> runner, 1);
         WorkerSyncTask task = task(1);
 
@@ -55,8 +57,8 @@ class NativeSyncRunnerManagerTest {
     void enforcesWorkerConcurrencyLimit() {
         WorkerSyncStatePort sync = mock(WorkerSyncStatePort.class);
         stubRuntimeClaim(sync);
-        FakeRunner first = new FakeRunner();
-        FakeRunner second = new FakeRunner();
+        FakeRunner first = new FakeRunner(null);
+        FakeRunner second = new FakeRunner(null);
         AtomicInteger created = new AtomicInteger();
         NativeSyncRunnerManager manager = new NativeSyncRunnerManager(sync,
                 (task, recovery) -> created.getAndIncrement() == 0 ? first : second, 1);
@@ -78,7 +80,7 @@ class NativeSyncRunnerManagerTest {
         WorkerSyncStatePort sync = mock(WorkerSyncStatePort.class);
         stubRuntimeClaim(sync);
         when(sync.renewRuntime(anyLong(), anyString(), anyLong(), anyString(), anyLong())).thenReturn(false);
-        FakeRunner runner = new FakeRunner();
+        FakeRunner runner = new FakeRunner(null);
         NativeSyncRunnerManager manager = new NativeSyncRunnerManager(sync, (task, recovery) -> runner, 1);
 
         manager.prepare(task(1), "worker", 30, false);
@@ -122,7 +124,7 @@ class NativeSyncRunnerManagerTest {
         WorkerSyncStatePort sync = mock(WorkerSyncStatePort.class);
         stubRuntimeClaim(sync);
         when(sync.renewRuntime(anyLong(), anyString(), anyLong(), anyString(), anyLong())).thenReturn(false);
-        FakeRunner runner = new FakeRunner();
+        FakeRunner runner = new FakeRunner(null);
         NativeSyncRunnerManager manager = new NativeSyncRunnerManager(sync, (task, recovery) -> runner, 1);
         manager.prepare(task(1), "worker", 30, false);
 
@@ -138,9 +140,9 @@ class NativeSyncRunnerManagerTest {
     void releasesCapacityWhenRunnerPreparationFails() {
         WorkerSyncStatePort sync = mock(WorkerSyncStatePort.class);
         stubRuntimeClaim(sync);
-        FakeRunner broken = new FakeRunner();
+        FakeRunner broken = new FakeRunner(null);
         broken.prepareError = new IllegalStateException("cannot connect source");
-        FakeRunner healthy = new FakeRunner();
+        FakeRunner healthy = new FakeRunner(null);
         AtomicInteger created = new AtomicInteger();
         NativeSyncRunnerManager manager = new NativeSyncRunnerManager(sync,
                 (task, recovery) -> created.getAndIncrement() == 0 ? broken : healthy, 1);
@@ -158,7 +160,7 @@ class NativeSyncRunnerManagerTest {
     void reportsARuntimeLeasedElsewhereAsSuchAndFreesTheSlot() {
         WorkerSyncStatePort sync = mock(WorkerSyncStatePort.class);
         when(sync.claimRuntime(anyLong(), anyString(), anyString(), anyLong())).thenReturn(false);
-        FakeRunner runner = new FakeRunner();
+        FakeRunner runner = new FakeRunner(null);
         NativeSyncRunnerManager manager = new NativeSyncRunnerManager(sync, (task, recovery) -> runner, 1);
 
         SyncRuntimeLeasedException error = assertThrows(SyncRuntimeLeasedException.class,
@@ -176,7 +178,7 @@ class NativeSyncRunnerManagerTest {
     void shutdownParksTheLeaseInsteadOfReleasingIt() {
         WorkerSyncStatePort sync = mock(WorkerSyncStatePort.class);
         stubRuntimeClaim(sync);
-        FakeRunner runner = new FakeRunner();
+        FakeRunner runner = new FakeRunner(null);
         NativeSyncRunnerManager manager = new NativeSyncRunnerManager(sync, (task, recovery) -> runner, 1);
         manager.prepare(task(1), "worker-1", 30, false);
 
@@ -197,7 +199,7 @@ class NativeSyncRunnerManagerTest {
         stubRuntimeClaim(sync);
         when(sync.renewRuntime(anyLong(), anyString(), anyLong(), anyString(), anyLong())).thenReturn(true);
         AtomicBoolean recovery = new AtomicBoolean();
-        FakeRunner runner = new FakeRunner();
+        FakeRunner runner = new FakeRunner(null);
         NativeSyncRunnerManager manager = new NativeSyncRunnerManager(sync, (task, recovering) -> {
             recovery.set(recovering);
             return runner;
@@ -216,8 +218,8 @@ class NativeSyncRunnerManagerTest {
         WorkerSyncStatePort sync = mock(WorkerSyncStatePort.class);
         stubRuntimeClaim(sync);
         when(sync.renewRuntime(anyLong(), anyString(), anyLong(), anyString(), anyLong())).thenReturn(true);
-        FakeRunner poisoned = new FakeRunner();
-        FakeRunner rebuilt = new FakeRunner();
+        FakeRunner poisoned = new FakeRunner(null);
+        FakeRunner rebuilt = new FakeRunner(null);
         AtomicInteger created = new AtomicInteger();
         List<Boolean> recoveryFlags = new CopyOnWriteArrayList<>();
         NativeSyncRunnerManager manager = new NativeSyncRunnerManager(sync, (task, recovery) -> {
@@ -249,7 +251,7 @@ class NativeSyncRunnerManagerTest {
         WorkerSyncStatePort sync = mock(WorkerSyncStatePort.class);
         stubRuntimeClaim(sync);
         when(sync.renewRuntime(anyLong(), anyString(), anyLong(), anyString(), anyLong())).thenReturn(true);
-        FakeRunner runner = new FakeRunner();
+        FakeRunner runner = new FakeRunner(null);
         NativeSyncRunnerManager manager = new NativeSyncRunnerManager(sync, (task, recovery) -> runner, 1);
 
         manager.prepare(task(1), "worker-1", 30, false);
@@ -316,6 +318,97 @@ class NativeSyncRunnerManagerTest {
         });
     }
 
+    @Test
+    void shutdownDrainsInFlightAppliesBeforeRevokingTheLease() {
+        WorkerSyncStatePort sync = mock(WorkerSyncStatePort.class);
+        stubRuntimeClaim(sync);
+        List<String> trace = new CopyOnWriteArrayList<>();
+        doAnswer(invocation -> {
+            trace.add("park");
+            return null;
+        }).when(sync).parkRuntime(anyLong(), anyString(), anyString(), any());
+        FakeRunner runner = new FakeRunner(trace);
+        NativeSyncRunnerManager manager = new NativeSyncRunnerManager(sync, (task, recovery) -> runner, 1, 10_000);
+        manager.prepare(task(1), "worker-1", 30, false);
+
+        manager.shutdown();
+
+        assertEquals(1, runner.drained.get());
+        assertTrue(runner.drainTimeouts.get(0).toMillis() <= 10_000);
+        // Nothing is revoked, cancelled or closed until the drain had its chance: a batch cut
+        // between its prepare and its confirm EXEC leaves a pending checkpoint on the target.
+        assertEquals(List.of("drain", "revoke", "cancel", "revoke", "park", "close"), trace);
+        assertEquals(1, runner.cancelled.get());
+        assertTrue(runner.closed.get());
+        assertEquals(0, manager.activeCount());
+        verify(sync, never()).releaseRuntime(anyLong(), anyString(), anyString(), any());
+    }
+
+    @Test
+    void shutdownDrainBudgetIsSharedAcrossRunners() {
+        WorkerSyncStatePort sync = mock(WorkerSyncStatePort.class);
+        stubRuntimeClaim(sync);
+        FakeRunner first = new FakeRunner(null);
+        first.drainMillis = 200;
+        FakeRunner second = new FakeRunner(null);
+        AtomicInteger created = new AtomicInteger();
+        NativeSyncRunnerManager manager = new NativeSyncRunnerManager(sync,
+                (task, recovery) -> created.getAndIncrement() == 0 ? first : second, 2, 300);
+        manager.prepare(task(1), "worker-1", 30, false);
+        manager.prepare(task(2), "worker-1", 30, false);
+
+        manager.shutdown();
+
+        // One budget for the whole shutdown: whichever runner drains second only gets what the
+        // first left (300 ms budget - 200 ms slept = about 100 ms).
+        long firstBudget = first.drainTimeouts.get(0).toNanos();
+        long secondBudget = second.drainTimeouts.get(0).toNanos();
+        long budget = TimeUnit.MILLISECONDS.toNanos(300);
+        assertTrue(Math.min(firstBudget, secondBudget) < budget,
+                "drain budgets " + firstBudget + "ns/" + secondBudget + "ns");
+        assertTrue(Math.max(firstBudget, secondBudget) <= budget);
+        assertTrue(Math.min(firstBudget, secondBudget) >= 0);
+        assertEquals(0, manager.activeCount());
+    }
+
+    @Test
+    void shutdownStillParksWhenTheDrainBudgetRunsOut() {
+        WorkerSyncStatePort sync = mock(WorkerSyncStatePort.class);
+        stubRuntimeClaim(sync);
+        FakeRunner runner = new FakeRunner(null);
+        runner.drainResult = false;
+        NativeSyncRunnerManager manager = new NativeSyncRunnerManager(sync, (task, recovery) -> runner, 1, 0);
+        manager.prepare(task(1), "worker-1", 30, false);
+
+        manager.shutdown();
+
+        assertTrue(runner.drainTimeouts.get(0).isZero());
+        assertEquals(1, runner.cancelled.get());
+        assertTrue(runner.closed.get());
+        assertEquals(0, manager.activeCount());
+        verify(sync).parkRuntime(1L, "worker-1", "SHUTDOWN", null);
+        verify(sync, never()).releaseRuntime(anyLong(), anyString(), anyString(), any());
+    }
+
+    @Test
+    void shutdownStillParksWhenTheDrainThrows() {
+        WorkerSyncStatePort sync = mock(WorkerSyncStatePort.class);
+        stubRuntimeClaim(sync);
+        FakeRunner runner = new FakeRunner(null);
+        runner.drainError = new IllegalStateException("target connection lost");
+        NativeSyncRunnerManager manager = new NativeSyncRunnerManager(sync, (task, recovery) -> runner, 1, 1_000);
+        manager.prepare(task(1), "worker-1", 30, false);
+
+        manager.shutdown();
+
+        assertEquals(1, runner.drained.get());
+        assertEquals(1, runner.cancelled.get());
+        assertTrue(runner.closed.get());
+        assertEquals(0, manager.activeCount());
+        verify(sync).parkRuntime(1L, "worker-1", "SHUTDOWN", null);
+        verify(sync, never()).releaseRuntime(anyLong(), anyString(), anyString(), any());
+    }
+
     private static final class FakeRunner implements SyncTaskRunner {
         private final AtomicInteger prepared = new AtomicInteger();
         private final AtomicInteger started = new AtomicInteger();
@@ -324,9 +417,19 @@ class NativeSyncRunnerManagerTest {
         private final AtomicInteger finished = new AtomicInteger();
         private final AtomicInteger cancelled = new AtomicInteger();
         private final AtomicInteger limitUpdates = new AtomicInteger();
+        private final AtomicInteger drained = new AtomicInteger();
+        private final List<Duration> drainTimeouts = new CopyOnWriteArrayList<>();
         private final AtomicBoolean closed = new AtomicBoolean();
+        private final List<String> trace;
         private RuntimeException prepareError;
+        private volatile boolean drainResult = true;
+        private volatile RuntimeException drainError;
+        private volatile long drainMillis;
         private String phase = "PREPARED";
+
+        private FakeRunner(List<String> trace) {
+            this.trace = trace;
+        }
 
         @Override
         public void prepare() {
@@ -363,6 +466,32 @@ class NativeSyncRunnerManagerTest {
         public void cancel() {
             cancelled.incrementAndGet();
             phase = "CANCELLED";
+            if (trace != null)
+                trace.add("cancel");
+        }
+
+        @Override
+        public boolean drain(Duration timeout) {
+            drained.incrementAndGet();
+            drainTimeouts.add(timeout);
+            if (trace != null)
+                trace.add("drain");
+            if (drainError != null)
+                throw drainError;
+            if (drainMillis > 0) {
+                try {
+                    Thread.sleep(drainMillis);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            return drainResult;
+        }
+
+        @Override
+        public void revokeLease() {
+            if (trace != null)
+                trace.add("revoke");
         }
 
         @Override
@@ -388,6 +517,8 @@ class NativeSyncRunnerManagerTest {
         @Override
         public void close() {
             closed.set(true);
+            if (trace != null)
+                trace.add("close");
         }
     }
 }

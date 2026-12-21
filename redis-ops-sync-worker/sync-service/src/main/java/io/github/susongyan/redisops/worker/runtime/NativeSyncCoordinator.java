@@ -16,16 +16,18 @@ public class NativeSyncCoordinator {
     private final SyncPrecheckExecutor prechecks;
     private final TargetResetter resetter;
     private final NativeSyncRunnerManager runners;
+    private final SyncReservedKeyJanitor janitor;
     private final String instanceId;
     private final long leaseSeconds;
     public NativeSyncCoordinator(WorkerSyncStatePort service, SyncPrecheckExecutor prechecks, TargetResetter resetter,
-            NativeSyncRunnerManager runners,
+            NativeSyncRunnerManager runners, SyncReservedKeyJanitor janitor,
             @Value("${sync.engine.instance-id:local-sync}") String instanceId,
             @Value("${sync.engine.lease-seconds:30}") long leaseSeconds) {
         this.service = service;
         this.prechecks = prechecks;
         this.resetter = resetter;
         this.runners = runners;
+        this.janitor = janitor;
         this.instanceId = instanceId + "-" + UUID.randomUUID();
         this.leaseSeconds = leaseSeconds;
     }
@@ -155,13 +157,17 @@ public class NativeSyncCoordinator {
     public void finish(long taskId) {
         WorkerSyncTask task = service.get(taskId);
         // Late or duplicate delivery after an earlier attempt already closed the task: ack quietly
-        // instead of throwing "no active runner" on every retry.
+        // instead of throwing "no active runner" on every retry. The purge still runs: the attempt
+        // that closed the task may have died before it could clean its target keys.
         if (task.status() == SyncContractStatus.FINISHED || task.status() == SyncContractStatus.FAILED
-                || task.status() == SyncContractStatus.CANCELLED)
+                || task.status() == SyncContractStatus.CANCELLED) {
+            janitor.purgeIfTerminal(taskId);
             return;
+        }
         try {
             runners.finish(taskId);
             transition(taskId, SyncContractStatus.FINISHED, "final source offset applied");
+            janitor.purgeIfTerminal(taskId);
         } catch (RuntimeException error) {
             // A channel that cannot drain must fail the task closed. runners.finish already removed
             // the runner and released its lease, so without this the task would sit in STOPPING
@@ -172,7 +178,10 @@ public class NativeSyncCoordinator {
         }
     }
     public void cancel(long taskId) {
+        // The platform marks the task CANCELLED before the job is even claimed, so the runner is
+        // gone and the keys are stale as soon as cancel() returns, whatever the runner did.
         runners.cancel(taskId);
+        janitor.purgeIfTerminal(taskId);
     }
     public void limits(long taskId) {
         runners.updateLimits(service.get(taskId));
@@ -210,6 +219,9 @@ public class NativeSyncCoordinator {
                 && service.canTransitionTo(taskId, SyncContractStatus.FAILED))
             service.engineTransition(taskId, current.version(), SyncContractStatus.FAILED, null, null, safe(error),
                     message, "sync:" + instanceId);
+        // Purges only when the task did become FAILED; a task left recoverable keeps the keys its
+        // takeover resumes from.
+        janitor.purgeIfTerminal(taskId);
     }
     private static String safe(Throwable error) {
         String value = error.getMessage();

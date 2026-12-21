@@ -32,6 +32,8 @@ public final class TargetCommandSession implements AutoCloseable {
 
     private static final java.util.Set<String> RESERVED_KEY_TYPES = java.util.Set.of("ckpt", "hb", "fence", "cursor",
             "full_progress");
+    /** DEL commands in flight per pipelined chunk of deleteKeys. */
+    private static final int DELETE_PIPELINE = 1000;
 
     public TargetCommandSession(WorkerRedisConnectionProfile profile, int database, long taskId,
             Duration connectTimeout, Duration socketTimeout)
@@ -234,15 +236,21 @@ public final class TargetCommandSession implements AutoCloseable {
 
     public long deleteKeys(List<byte[]> keys) throws IOException {
         long deleted = 0;
-        for (byte[] key : keys) {
-            // One DEL per key: a cluster target rejects a multi-key DEL whose keys hash to
-            // different slots (CROSSSLOT), and reserved keys rarely share a hash tag.
-            RespValue response = command(bytes("DEL"), key);
-            failOnError(response, "DEL");
-            if (response instanceof RespValue.IntegerValue value)
-                deleted += value.value();
-            else
-                throw new RespProtocolException("DEL returned an unexpected response");
+        // Pipelined in chunks, one DEL per key: a cluster target rejects a multi-key DEL whose
+        // keys hash to different slots (CROSSSLOT), and reserved keys rarely share a hash tag.
+        for (int start = 0; start < keys.size(); start += DELETE_PIPELINE) {
+            List<byte[]> chunk = keys.subList(start, Math.min(keys.size(), start + DELETE_PIPELINE));
+            for (byte[] key : chunk)
+                codec.writeCommandBuffered(bytes("DEL"), key);
+            codec.flush();
+            for (int i = 0; i < chunk.size(); i++) {
+                RespValue response = codec.read();
+                failOnError(response, "DEL");
+                if (response instanceof RespValue.IntegerValue value)
+                    deleted += value.value();
+                else
+                    throw new RespProtocolException("DEL returned an unexpected response");
+            }
         }
         return deleted;
     }

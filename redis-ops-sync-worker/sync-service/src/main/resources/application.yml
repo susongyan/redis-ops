@@ -61,6 +61,12 @@ sync:
     lease-renew-interval-ms: ${SYNC_ENGINE_LEASE_RENEW_INTERVAL_MS:5000}
     lease-safety-margin-ms: ${SYNC_ENGINE_LEASE_SAFETY_MARGIN_MS:2000}
     recovery-scan-interval-ms: ${SYNC_ENGINE_RECOVERY_SCAN_INTERVAL_MS:2000}
+    # Graceful shutdown budget for in-flight target batches: applies are paused and every runner
+    # waits (one budget shared by all tasks) for its batches to confirm their checkpoints before
+    # the lease is parked and the connections close. A batch cut in between leaves a pending
+    # checkpoint on the target, and the takeover after the restart blocks with
+    # BLOCKED_TARGET_BATCH_UNCONFIRMED. Keep below the pod's terminationGracePeriodSeconds.
+    shutdown-drain-ms: ${SYNC_ENGINE_SHUTDOWN_DRAIN_MS:10000}
     metric-interval-ms: ${SYNC_ENGINE_METRIC_INTERVAL_MS:1000}
     max-concurrent-tasks: ${SYNC_ENGINE_MAX_CONCURRENT_TASKS:2}
     data-dir: ${SYNC_ENGINE_DATA_DIR:./data/sync}

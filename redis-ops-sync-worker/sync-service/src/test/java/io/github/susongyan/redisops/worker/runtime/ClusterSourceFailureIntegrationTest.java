@@ -46,8 +46,10 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 
 /**
@@ -89,6 +91,8 @@ class ClusterSourceFailureIntegrationTest {
             signalCaughtUp(fixture.runner);
             assertEquals("BLOCKED", fixture.runner.phase());
             assertFalse(fixture.runner.resumableInPlace());
+            // A blocked task resumes from its reserved keys: they stay.
+            verify(reporter, never()).purgeTargetIfTerminal(anyLong());
         }
     }
 
@@ -106,6 +110,9 @@ class ClusterSourceFailureIntegrationTest {
             awaitWorkersReleased(fixture.taskId);
             signalCaughtUp(fixture.runner);
             assertEquals("FAILED", fixture.runner.phase());
+            // Once its channels are closed, a runner that failed the task asks for its target keys
+            // to be removed (the reporter purges only if the control tables agree it ended).
+            verify(reporter).purgeTargetIfTerminal(fixture.taskId);
         }
     }
 

@@ -156,22 +156,8 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
      * writes. Recovery must never clean - it continues the current attempt.
      */
     private void clearSupersededTargetState() throws IOException {
-        if (targetProfile.mode() == WorkerClusterMode.CLUSTER) {
-            java.util.Set<RedisEndpoint> masters = new java.util.LinkedHashSet<>();
-            for (RedisDataEndpointResolver.ClusterMaster master : endpoints.resolveClusterMasters(targetProfile))
-                masters.add(master.endpoint());
-            for (RedisEndpoint master : masters)
-                try (TargetCommandSession session = TargetCommandSession.clusterSlot(targetProfile, master,
-                        task.id(), connectTimeout, fullApplySocketTimeout, "cleanup", 0)) {
-                    session.deleteOwnReservedKeys();
-                }
-            return;
-        }
-        try (TargetCommandSession session = new TargetCommandSession(targetProfile,
-                endpoints.resolvePrimary(targetProfile), task.targetDb(), task.id(), connectTimeout,
-                fullApplySocketTimeout)) {
-            session.deleteOwnReservedKeys();
-        }
+        SyncReservedKeyJanitor.deleteOwnReservedKeys(targetProfile, task, endpoints, connectTimeout,
+                fullApplySocketTimeout);
     }
 
     @Override
@@ -219,6 +205,18 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         phase = "PAUSING";
         waitForApplies();
         phase = "PAUSED";
+    }
+
+    @Override
+    public boolean drain(Duration timeout) {
+        // A torn-down or finishing runner has nothing in flight a cancel could cut: finish() drains
+        // on its own and a failure already closed the channels.
+        if (cancelled.get() || finishing || TORN_DOWN_PHASES.contains(phase))
+            return true;
+        synchronized (applyGate) {
+            paused.set(true);
+        }
+        return awaitIdleApplies(timeout);
     }
 
     @Override
@@ -328,12 +326,19 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
     }
 
     private void waitForApplies() {
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        if (!awaitIdleApplies(Duration.ofSeconds(30)))
+            throw new IllegalStateException("timed out waiting for Cluster target applies");
+    }
+
+    /** Waits for in-flight target applies to finish; false when the timeout passed first. */
+    private boolean awaitIdleApplies(Duration timeout) {
+        long deadline = System.nanoTime() + timeout.toNanos();
         while (activeApplies.get() > 0) {
             if (System.nanoTime() >= deadline)
-                throw new IllegalStateException("timed out waiting for Cluster target applies");
+                return false;
             LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
         }
+        return true;
     }
 
     private void beforeApply() {
@@ -420,6 +425,10 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         for (Channel value : channels)
             if (value != channel)
                 value.close();
+        // Only a failed task is over: BLOCKED keeps its keys for resume/restart-full. After the
+        // channels are closed no apply can leave a pending checkpoint behind the purge.
+        if (!(error instanceof SyncBlockedException))
+            reporter.purgeTargetIfTerminal(task.id());
     }
 
     private static String safe(Throwable error) {

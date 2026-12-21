@@ -78,6 +78,19 @@ public interface SyncTaskRunner extends AutoCloseable {
      */
     void cancel();
 
+    /**
+     * Stop taking new target applies and wait, within the budget, for the in-flight ones to commit
+     * their checkpoints. The lease, the status and the spool stay untouched so the task can be
+     * parked and taken over later; cancel() is still the caller's job. Returns false when an apply
+     * was still in flight as the budget ran out. A batch cut between its prepare and its confirm
+     * EXEC leaves an unresolved checkpoint on the target, and a takeover then blocks with
+     * BLOCKED_TARGET_BATCH_UNCONFIRMED - which is what this gives nothing to cut.
+     */
+    default boolean drain(Duration timeout) {
+        // Optional for runners without in-flight target applies.
+        return true;
+    }
+
     void updateLimits(WorkerSyncTask task);
 
     String phase();

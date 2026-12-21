@@ -28,29 +28,40 @@ public class NativeSyncRunnerManager {
     private final Map<Long, ManagedRunner> active = new ConcurrentHashMap<>();
     private final Semaphore capacity;
     private final long renewIntervalMillis;
+    private final long shutdownDrainMillis;
     private ScheduledExecutorService renewScheduler;
 
     @Autowired
     public NativeSyncRunnerManager(WorkerSyncStatePort sync, SyncTaskRunnerFactory runners,
             @Value("${sync.engine.max-concurrent-tasks:2}") int maxConcurrentTasks,
-            @Value("${sync.engine.lease-renew-interval-ms:5000}") long renewIntervalMillis) {
+            @Value("${sync.engine.lease-renew-interval-ms:5000}") long renewIntervalMillis,
+            @Value("${sync.engine.shutdown-drain-ms:10000}") long shutdownDrainMillis) {
         if (maxConcurrentTasks < 1)
             throw new IllegalArgumentException("maxConcurrentTasks must be positive");
         if (renewIntervalMillis < 1)
             throw new IllegalArgumentException("renewIntervalMillis must be positive");
+        if (shutdownDrainMillis < 0)
+            throw new IllegalArgumentException("shutdownDrainMillis cannot be negative");
         this.sync = sync;
         this.runners = runners;
         this.capacity = new Semaphore(maxConcurrentTasks);
         this.renewIntervalMillis = renewIntervalMillis;
+        this.shutdownDrainMillis = shutdownDrainMillis;
     }
 
     NativeSyncRunnerManager(WorkerSyncStatePort sync, SyncTaskRunnerFactory runners, int maxConcurrentTasks) {
+        this(sync, runners, maxConcurrentTasks, 0);
+    }
+
+    NativeSyncRunnerManager(WorkerSyncStatePort sync, SyncTaskRunnerFactory runners, int maxConcurrentTasks,
+            long shutdownDrainMillis) {
         if (maxConcurrentTasks < 1)
             throw new IllegalArgumentException("maxConcurrentTasks must be positive");
         this.sync = sync;
         this.runners = runners;
         this.capacity = new Semaphore(maxConcurrentTasks);
         this.renewIntervalMillis = 0;
+        this.shutdownDrainMillis = shutdownDrainMillis;
     }
 
     @PostConstruct
@@ -233,6 +244,21 @@ public class NativeSyncRunnerManager {
 
     @PreDestroy
     public void shutdown() {
+        // Let in-flight target batches land their checkpoints before anything is revoked or
+        // closed: a batch cut between its prepare and its confirm EXEC leaves a pending checkpoint
+        // on the target, and the takeover after the restart blocks with
+        // BLOCKED_TARGET_BATCH_UNCONFIRMED. One budget is shared by all runners; the lease is
+        // still renewed meanwhile so no other worker claims a task mid-drain.
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(shutdownDrainMillis);
+        for (ManagedRunner managed : new ArrayList<>(active.values())) {
+            try {
+                if (!managed.runner().drain(Duration.ofNanos(Math.max(0, deadline - System.nanoTime()))))
+                    log.warn("sync task {} runner still had a target batch in flight when the shutdown drain"
+                            + " ended", managed.taskId());
+            } catch (RuntimeException error) {
+                log.warn("sync task {} runner could not be drained before shutdown", managed.taskId(), error);
+            }
+        }
         if (renewScheduler != null)
             renewScheduler.shutdownNow();
         for (ManagedRunner managed : new ArrayList<>(active.values())) {
