@@ -66,7 +66,13 @@ public final class EncryptedSpool implements AutoCloseable {
     private static final int CIPHER_STREAM_CHUNK_BYTES = 64 * 1024;
     private static final int READ_BUFFER_BYTES = 256 * 1024;
     public static final long DEFAULT_FSYNC_INTERVAL_MILLIS = 200;
-    public static final long DEFAULT_FSYNC_BATCH_BYTES = 1024 * 1024;
+    /**
+     * The batch rule is a backstop behind the timer: it only bites once more than this arrives within one
+     * interval, or when the timer falls behind a stalled disk, and it then bounds what a channel holds
+     * unflushed. At 1 MiB it fdatasync-ed every MiB of a big-value stream, which on a disk that takes
+     * milliseconds per force capped the reader (ADR-048, revision of 2026-12-18).
+     */
+    public static final long DEFAULT_FSYNC_BATCH_BYTES = 64L * 1024 * 1024;
     private static final long PRUNE_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(1);
     /**
      * One thread for every spool of the process: a record nobody appends behind is made durable by the

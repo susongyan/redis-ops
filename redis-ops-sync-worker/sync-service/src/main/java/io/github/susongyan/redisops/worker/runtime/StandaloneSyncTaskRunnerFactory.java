@@ -46,7 +46,7 @@ public class StandaloneSyncTaskRunnerFactory implements SyncTaskRunnerFactory {
             @Value("${sync.engine.data-dir:./data/sync}") Path dataDirectory,
             @Value("${sync.engine.segment-bytes:268435456}") long segmentBytes,
             @Value("${sync.engine.fsync-interval-ms:200}") long fsyncIntervalMillis,
-            @Value("${sync.engine.fsync-batch-bytes:1048576}") long fsyncBatchBytes,
+            @Value("${sync.engine.fsync-batch-bytes:67108864}") long fsyncBatchBytes,
             @Value("${sync.engine.connect-timeout-ms:10000}") long connectTimeoutMillis,
             @Value("${sync.engine.full-apply-socket-timeout-ms:300000}") long fullApplySocketTimeoutMillis,
             @Value("${sync.engine.full-apply-concurrency:4}") int fullApplyConcurrency,

@@ -203,6 +203,22 @@ class EncryptedSpoolTest {
     }
 
     @Test
+    void theDefaultBatchLeavesAFastStreamToTheTimer(@TempDir Path path) throws Exception {
+        // The timer is the regular flush and the batch rule a backstop behind it (ADR-048, revision of
+        // 2026-12-18): two MiB in one burst stay in the page cache, where the former 1 MiB rule made the
+        // reader wait for a fdatasync on every MiB of a big-value stream.
+        try (EncryptedSpool spool = plain(path, 51, 8 * 1024 * 1024)) {
+            spool.fsyncPolicy(Integer.MAX_VALUE, EncryptedSpool.DEFAULT_FSYNC_BATCH_BYTES);
+            spool.prepare();
+            byte[] value = new byte[256 * 1024];
+            for (int i = 1; i <= 8; i++) {
+                spool.append(command("SET", "big", i, i, value));
+                assertEquals(-1, spool.durableEndOffset(), "record " + i);
+            }
+        }
+    }
+
+    @Test
     void theTimerFlushesTheTrailingRecords(@TempDir Path path) throws Exception {
         try (EncryptedSpool spool = plain(path, 48, 1024 * 1024)) {
             spool.fsyncPolicy(20, Long.MAX_VALUE); // by the timer only

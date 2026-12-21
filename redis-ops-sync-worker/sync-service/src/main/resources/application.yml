@@ -98,11 +98,13 @@ sync:
     spool-retention-seconds: ${SYNC_ENGINE_SPOOL_RETENTION_SECONDS:86400}
     spool-sweep-interval-ms: ${SYNC_ENGINE_SPOOL_SWEEP_INTERVAL_MS:30000}
     segment-bytes: ${SYNC_ENGINE_SEGMENT_BYTES:268435456}
-    # Spool durability (ADR-048): appended records are fdatasync-ed every fsync-interval-ms, or as
-    # soon as fsync-batch-bytes are appended without one; the source is acknowledged no further than
-    # what is on disk. An interval of 0 is a fdatasync per record (about 1k commands/s on a 1ms disk).
+    # Spool durability (ADR-048): appended records are fdatasync-ed every fsync-interval-ms. The batch
+    # rule is a backstop that also forces once fsync-batch-bytes are appended without a flush, so it
+    # only bites above 320 MiB/s per channel or behind a stalled disk; the source is acknowledged no
+    # further than what is on disk. An interval of 0 is a fdatasync per record (about 1k commands/s on
+    # a 1ms disk).
     fsync-interval-ms: ${SYNC_ENGINE_FSYNC_INTERVAL_MS:200}
-    fsync-batch-bytes: ${SYNC_ENGINE_FSYNC_BATCH_BYTES:1048576}
+    fsync-batch-bytes: ${SYNC_ENGINE_FSYNC_BATCH_BYTES:67108864}
     connect-timeout-ms: ${SYNC_ENGINE_CONNECT_TIMEOUT_MS:10000}
     full-apply-concurrency: ${SYNC_ENGINE_FULL_APPLY_CONCURRENCY:4}
     full-apply-queue-capacity: ${SYNC_ENGINE_FULL_APPLY_QUEUE_CAPACITY:2000}
