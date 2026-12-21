@@ -208,6 +208,27 @@ class CommandPlannerTest {
     }
 
     @Test
+    void adr044ScriptCacheMaintenanceIsSkippedOnEveryPolicyVersionAndTopology() {
+        // The master puts SCRIPT LOAD / SCRIPT FLUSH into the stream verbatim (Redis 5+); the target
+        // never depends on the script cache, so none of its subcommands is forwarded.
+        for (String version : List.of("v1", "v2", "v3"))
+            for (boolean cluster : new boolean[]{false, true}) {
+                var planner = new CommandPlanner(new KeyFilter(List.of("*"), List.of()), cluster,
+                        new SyncCommandPolicy(true, true, Set.of("SCRIPT"), version));
+                for (String[] args : List.of(new String[]{"SCRIPT", "LOAD", "return 42"},
+                        new String[]{"SCRIPT", "FLUSH"}, new String[]{"SCRIPT", "FLUSH", "ASYNC"},
+                        new String[]{"SCRIPT", "EXISTS", "0"}, new String[]{"SCRIPT"})) {
+                    CommandPlan plan = planner.plan(command(args));
+                    assertEquals(CommandPlan.Disposition.SKIP, plan.disposition(), String.join(" ", args));
+                    assertTrue(plan.commands().isEmpty());
+                }
+                assertEquals(CommandPlan.Disposition.APPLY, planner.plan(command("SET", "k", "v")).disposition());
+                assertEquals(CommandPlan.Disposition.BLOCK,
+                        planner.plan(command("EVAL", "return 42", "0")).disposition());
+            }
+    }
+
+    @Test
     void adr044ExplicitRejectionsAndSflushAreBlocked() {
         var planner = new CommandPlanner(new KeyFilter(List.of("*"), List.of()), false,
                 new SyncCommandPolicy(true, true, Set.of(), "v3"), 0, true);

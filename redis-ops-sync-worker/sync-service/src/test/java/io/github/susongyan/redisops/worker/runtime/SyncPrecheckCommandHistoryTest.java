@@ -178,6 +178,26 @@ class SyncPrecheckCommandHistoryTest {
         assertTrue(((String) passed.get(0).get("message")).contains("已退回内置 Redis 5.0-8.4 写/复制命令静态清单"));
     }
 
+    @Test
+    void adr044ScriptCacheMaintenanceInTheHistoryIsNotARisk() {
+        var executor = executor(WorkerClusterMode.CLUSTER);
+        Map<String, Long> calls = new LinkedHashMap<>();
+        calls.put("SCRIPT LOAD", 4000L);
+        calls.put("SCRIPT FLUSH", 12L);
+        calls.put("SCRIPT EXISTS", 90000L);
+        calls.put("SET", 10L);
+        // Live COMMAND that flags script|load / script|flush as replicating, then the static fallback,
+        // which never listed SCRIPT.
+        var live = new java.util.HashSet<>(SyncPrecheckExecutor.STATIC_REPLICATING_COMMANDS);
+        live.addAll(List.of("SCRIPT LOAD", "SCRIPT FLUSH"));
+        List<Map<String, Object>> checks = new ArrayList<>();
+        for (var replicating : List.of(Set.copyOf(live), Set.<String>of()))
+            executor.commandHistoryRisk(checks, task("{\"policyVersion\":\"v3\",\"allowSafeSplit\":true}"),
+                    new SyncPrecheckExecutor.SourceCommands(calls, replicating, replicating.isEmpty(), null));
+        assertEquals(2, checks.size());
+        checks.forEach(check -> assertEquals("PASSED", check.get("status"), check.toString()));
+    }
+
     private static RespValue.Array cmdInfo6(String name, List<String> flags) {
         return array(bulk(name), new RespValue.IntegerValue(2),
                 array(flags.stream().map(RespValue.Simple::new).toArray(RespValue[]::new)),

@@ -1,13 +1,13 @@
 # ADR-044：补齐命令表缺口，并收口预检查的历史命令风险
 
-- 状态：Accepted（2026-12-08 完成 5.0.7 – 8.4 源码核对后转入实施）
-- 日期：2026-12-08
+- 状态：Accepted（2026-12-08 完成 5.0.7 – 8.4 源码核对后转入实施；2026-12-15 第 8 节补漏 `SCRIPT`）
+- 日期：2026-12-08（2026-12-15 修订）
 - 决策者：susongyan
 - 关联契约：ADR-040（阻塞后不跳过，只能重新全量）、ADR-041（第 1 节末的命令表缺口）、
   ADR-042（第 2、5 节；`DOWNGRADE_RISK` 与本文联动）、ADR-039（事件与日志不带值）、
   ADR-045（降级增量 A 类改写）、`CONTRACT.md` 契约 1（平台先升、worker 后升）
-- 涉及仓库：`redis-ops-sync-contract`（0.3.2 → 0.3.3）、`redis-ops-platform`、
-  `redis-ops-sync`（前端不改）
+- 涉及仓库：`redis-ops-sync-contract`（0.3.2 → 0.3.3；第 8 节 0.3.3 → 0.3.4）、
+  `redis-ops-platform`、`redis-ops-sync`（前端不改）
 
 ## 背景
 
@@ -186,6 +186,62 @@ ADR-041 第 1 节末与 ADR-042 第 5 节列出了一批命令表缺口：这些
   （契约 10 为增量批大小，与命令表无关）。
 - 按 `CONTRACT.md` 契约 1，部署顺序为：先升级并重启平台（读新契约、展示新命令分类），再升级
   worker；前端沿用既有分类枚举，无需改动。
+
+### 8. 修订（2026-12-15）：补漏 `SCRIPT`（契约 0.3.3 → 0.3.4）
+
+测试环境任务 82（源端 Redis 5.0.7）在增量阶段 `BLOCKED`，事件记录是
+`SCRIPT at offset 761006728831 (2 arguments)`，即应用发出的 `SCRIPT FLUSH`。第 1 – 4 节的清点
+只看带写标志的命令；`SCRIPT` 不带写标志却会进复制流，于是既不在 `SINGLE_KEY` 等集合里，也不在
+`HARD_BLOCKED` / `SKIPPED` 里：事务外落到 `CommandPlanner.plan` 的最后一行按未知命令报
+`BLOCKED_UNSUPPORTED_COMMAND`，事务内被 `SourceTransactionPlanner` 的第一轮校验同样拒绝。
+
+2026-12-15 在一次性 Redis 5.0.7 实例上以 replica 协议抓流实测：
+
+- `SCRIPT LOAD <脚本体>`（3 参，脚本体原样）与 `SCRIPT FLUSH`（2 参）原样进入复制流；
+  `SCRIPT EXISTS` 不进流。
+- 带写入的 `EVAL` 以效果传播（`MULTI / SET … / EXEC`），复制流里不出现 `EVAL` / `EVALSHA`
+  （`lua-replicate-commands` 默认 `yes`；只有显式配成 `no` 的源端才原样复制脚本，那仍是
+  `HARD_BLOCKED`，见 `redis5VerbatimScriptsRemainBlockedWithoutTargetEffects` 的专用夹具）。
+- 结论：目标端不依赖脚本缓存。`SCRIPT LOAD` / `FLUSH` 对目标数据没有任何效果，原样转发反而
+  有害——源端一次 `SCRIPT FLUSH` 会把目标端自己预加载的脚本清掉。
+
+决策：
+
+- `SCRIPT` 记入 `SKIPPED`（与 `SELECT` / `PING` / `REPLCONF` 同列）：规划器跳过，不受任务策略
+  `additionalBlockedCommands` 影响（与同列命令一致，`skipped` 判定先于策略屏蔽）。
+- `classify` 对 `SCRIPT` 本身与任何 `SCRIPT <子命令>` 的历史键名（`SCRIPT LOAD` /
+  `SCRIPT FLUSH`）归 `IGNORED`（不可配置、不阻塞），判定由 `SyncCommandCapabilities.script(String)`
+  暴露；`SCRIPT KILL` / `SCRIPT DEBUG` 不进复制流，即使将来进入，整名跳过同样正确（只影响脚本
+  缓存与调试，不带数据）。
+- `SourceTransactionPlanner` 在两轮循环里把 `SyncCommandCapabilities.skipped(命令名)` 的命令与
+  `SELECT` 同样跳过：`MULTI; SET …; SCRIPT LOAD …; EXEC` 只把 `SET` 发往目标，只含 `SCRIPT`
+  的事务整组跳过（此前 `PING` / `REPLCONF` 在事务内同样会 `BLOCKED_UNSUPPORTED_COMMAND`，一并收口）。
+- `EVAL` / `EVALSHA` 的 `HARD_BLOCKED` 不动；预检查 `SOURCE_COMMAND_HISTORY` 的代码不动：
+  `COMMAND` 若不带写标志则 `script|load` 不进评估集合，带标志的版本经 `classify` 得 `IGNORED`，
+  两种情况都不再列为风险（静态回退清单与 `ALWAYS_EVALUATED_HISTORY_COMMANDS` 本就不含 `SCRIPT`）。
+- 契约版本 0.3.3 → 0.3.4；不改 `policyVersion`（仍为 `v3`）；`CONTRACT.md` 不动（能力表接口的
+  形状不变，只多一行 `IGNORED`）；部署顺序同第 7 节：先发布契约、升级平台，再升级 worker。
+
+后果：
+
+- 停在 `SCRIPT FLUSH` 偏移上的 `BLOCKED` 任务（如任务 82）升级后 RESUME：ADR-052 先探测续传，
+  源端 backlog 仍覆盖该偏移则越过它继续，否则 `BLOCKED_REQUIRES_FULL_RESYNC` → 重新全量。
+- 目标端的脚本缓存从此与源端无关（worker 从不向目标加载源端脚本，写入只以效果落地）；迁移
+  后若应用要靠 `EVALSHA` 读目标端，须由应用自己 `SCRIPT LOAD`，这与升级前一致。
+
+取舍：不选"原样转发 `SCRIPT LOAD`（比照 `FUNCTION LOAD`）"——要让缓存一致就得连 `SCRIPT FLUSH`
+一起转发，而转发 FLUSH 会清掉目标端自己预加载的脚本，脚本体还得进 ADR-039 的脱敏体系，换来
+的却是一个复制流里永远不会用到的缓存（没有 `EVALSHA` 会被转发）；也不选"记入 `HARD_BLOCKED`"，
+那等于维持今天的阻塞。
+
+落地与验证：
+
+1. `redis-ops-sync-contract` 0.3.4：`SyncCommandCapabilities`（`SKIPPED`、`script`、`classify`）与单测。
+2. `redis-ops-sync`：`SourceTransactionPlanner` 两处循环；单测（`CommandPlannerTest`、
+   `SourceTransactionPlannerTest`、`SyncPrecheckCommandHistoryTest`）；一次性实例集成测试（单机与
+   集群：CAUGHT_UP 后源端 `SCRIPT LOAD` + 带写入的 `EVAL` + `SCRIPT FLUSH`，任务保持 CAUGHT_UP、
+   Lua 写入落地、目标端预加载的脚本仍在、源端的脚本不在目标端）。
+3. `redis-ops-platform`：契约属性升至 0.3.4，无代码改动。
 
 ## 后果
 

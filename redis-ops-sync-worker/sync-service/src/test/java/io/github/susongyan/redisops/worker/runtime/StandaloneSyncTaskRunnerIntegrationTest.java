@@ -12,6 +12,7 @@ import io.lettuce.core.LMoveArgs;
 import io.lettuce.core.LettuceFutures;
 import io.lettuce.core.Range;
 import io.lettuce.core.RedisClient;
+import io.lettuce.core.RedisCommandExecutionException;
 import io.lettuce.core.RedisFuture;
 import io.lettuce.core.RedisURI;
 import io.lettuce.core.RestoreArgs;
@@ -1225,6 +1226,62 @@ class StandaloneSyncTaskRunnerIntegrationTest {
     }
 
     /**
+     * ADR-044 §8: a master puts {@code SCRIPT LOAD} / {@code SCRIPT FLUSH} into the replication
+     * stream verbatim (Redis 5+). The runner skips them: the task stays CAUGHT_UP, a script's writes
+     * land on the target as their effects, and the target keeps its own script cache — a script
+     * pre-loaded on the target survives the source's FLUSH and the source's script is never loaded
+     * there.
+     */
+    @Test
+    void adr044ScriptLoadAndFlushAreSkippedWhileScriptWritesReplicate() throws Exception {
+        RedisClient sourceClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6390"));
+        RedisClient targetClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6391"));
+        try (var source = sourceClient.connect(); var target = targetClient.connect()) {
+            source.sync().flushall();
+            target.sync().flushall();
+            source.sync().set("adr:script", "ready");
+            String targetOnly = loadScript(target, "return 'target-only'");
+
+            var runner = wired(210, "epoch-adr044-script", "{\"policyVersion\":\"v3\",\"allowSafeSplit\":true}")
+                    .runner();
+            try {
+                runner.prepare();
+                runner.leaseAcquired(runtime(210, 1));
+                runner.start();
+                await(() -> "ready".equals(target.sync().get("adr:script")) && "CAUGHT_UP".equals(runner.phase()),
+                        runner);
+
+                String sourceSha = loadScript(source, "return 42");
+                Long written = source.sync().eval(
+                        "redis.replicate_commands() redis.call('SET', KEYS[1], ARGV[1]) return 1",
+                        io.lettuce.core.ScriptOutputType.INTEGER, new String[]{"adr:lua"}, "from-lua");
+                source.sync().dispatch(RawKeyword.SCRIPT, new StatusOutput<>(StringCodec.UTF8),
+                        new CommandArgs<String, String>(StringCodec.UTF8).add("FLUSH"));
+                source.sync().set("adr:after-flush", "yes");
+
+                await(() -> "yes".equals(target.sync().get("adr:after-flush")) && "CAUGHT_UP".equals(runner.phase()),
+                        runner);
+                assertEquals(1L, written);
+                assertEquals("from-lua", target.sync().get("adr:lua"));
+                assertEquals("target-only",
+                        target.sync().evalsha(targetOnly, io.lettuce.core.ScriptOutputType.VALUE));
+                assertThrows(RedisCommandExecutionException.class,
+                        () -> target.sync().evalsha(sourceSha, io.lettuce.core.ScriptOutputType.VALUE));
+            } finally {
+                runner.close();
+            }
+        } finally {
+            sourceClient.shutdown();
+            targetClient.shutdown();
+        }
+    }
+
+    private static String loadScript(StatefulRedisConnection<String, String> connection, String script) {
+        return connection.sync().dispatch(RawKeyword.SCRIPT, new ValueOutput<>(StringCodec.UTF8),
+                new CommandArgs<String, String>(StringCodec.UTF8).add("LOAD").add(script));
+    }
+
+    /**
      * ADR-044 §3: when the source is Redis 7.0+ and the target is older than 7.0, a replicated
      * {@code FUNCTION LOAD} blocks before reaching the target with
      * {@code BLOCKED_UNSUPPORTED_REDIS_VERSION}, and script source never appears in any record.
@@ -1279,7 +1336,7 @@ class StandaloneSyncTaskRunnerIntegrationTest {
 
     /** Commands this Lettuce has no typed method for or needs raw argument layout for. */
     private enum RawKeyword implements ProtocolKeyword {
-        XSETID, GEORADIUS, GEOSEARCHSTORE, ZRANGESTORE, FUNCTION, FCALL;
+        XSETID, GEORADIUS, GEOSEARCHSTORE, ZRANGESTORE, FUNCTION, FCALL, SCRIPT;
 
         @Override
         public byte[] getBytes() {

@@ -85,6 +85,29 @@ class SyncCommandPolicyTest {
     }
 
     @Test
+    void adr044ScriptCacheMaintenanceIsIgnoredOnEveryTopologyAndPolicyVersion() {
+        for (String version : Set.of("v1", "v2", "v3"))
+            for (boolean cluster : new boolean[]{false, true})
+                for (String command : Set.of("SCRIPT", "SCRIPT LOAD", "SCRIPT FLUSH", "SCRIPT FLUSH ASYNC")) {
+                    // A policy cannot block it: like SELECT / PING / REPLCONF it never reaches the target.
+                    var policy = new SyncCommandPolicy(true, true, Set.of("SCRIPT"), version);
+                    var capability = SyncCommandCapabilities.classify(command, cluster, policy);
+                    assertEquals("IGNORED", capability.category(), command);
+                    assertFalse(capability.currentlyBlocked(), command);
+                    assertFalse(capability.configurable(), command);
+                }
+        assertTrue(SyncCommandCapabilities.skipped("SCRIPT"));
+        assertTrue(SyncCommandCapabilities.script("SCRIPT"));
+        assertTrue(SyncCommandCapabilities.script("SCRIPT LOAD"));
+        assertFalse(SyncCommandCapabilities.script("SCRIPTS"));
+        assertFalse(SyncCommandCapabilities.script("EVAL"));
+        assertTrue(SyncCommandCapabilities.all(true, SyncCommandPolicy.strict()).stream()
+                .map(SyncCommandCapability::command)
+                .collect(java.util.stream.Collectors.toSet())
+                .contains("SCRIPT"));
+    }
+
+    @Test
     void unknownCommandsFailClosed() {
         var capability = SyncCommandCapabilities.classify("FUTURECMD", false, SyncCommandPolicy.strict());
         assertTrue(capability.currentlyBlocked());

@@ -47,6 +47,8 @@ public final class SourceTransactionPlanner {
                 continue;
             }
             String name = command.name();
+            if (SyncCommandCapabilities.skipped(name))
+                continue;
             if (policy.additionallyBlocks(name))
                 return blocked("BLOCKED_COMMAND_POLICY", initialDatabase);
             if (!(SyncCommandCapabilities.singleKey(name) || SyncCommandCapabilities.safeSplit(name)
@@ -85,7 +87,7 @@ public final class SourceTransactionPlanner {
         var planner = new CommandPlanner(filter, cluster, policy, taskDatabase);
         var planned = new ArrayList<CommandPlan.PlannedCommand>();
         for (var command : unit.commands()) {
-            if (command.name().equals("SELECT"))
+            if (command.name().equals("SELECT") || SyncCommandCapabilities.skipped(command.name()))
                 continue;
             var result = planner.plan(command);
             if (result.disposition() == CommandPlan.Disposition.BLOCK)

@@ -51,6 +51,26 @@ class SourceTransactionPlannerTest {
                 command("INCR", "__redis_ops_sync_ckpt__:x"), command("SELECT", "-1")))
             assertEquals(CommandPlan.Disposition.BLOCK, planner.plan(unit(command), 1).plan().disposition());
     }
+    @Test
+    void skipsScriptCacheMaintenanceInsideATransactionAndAppliesTheRest() {
+        // MULTI / SET / SCRIPT LOAD / SCRIPT FLUSH / EXEC in the stream: only the SET reaches the target.
+        for (boolean cluster : new boolean[]{false, true}) {
+            var planner = planner(cluster);
+            var mixed = planner.plan(unit(command("SET", "{biz}:a", "1"), command("SCRIPT", "LOAD", "return 1"),
+                    command("SCRIPT", "FLUSH"), command("INCR", "{biz}:a")), 0);
+            assertEquals(CommandPlan.Disposition.APPLY, mixed.plan().disposition());
+            assertEquals(List.of("SET", "INCR"), mixed.plan().commands().stream()
+                    .map(CommandPlan.PlannedCommand::commandName).toList());
+            var onlyScript = planner.plan(unit(command("SCRIPT", "LOAD", "return 1")), 0);
+            assertEquals(CommandPlan.Disposition.SKIP, onlyScript.plan().disposition());
+        }
+        // A policy block on SCRIPT changes nothing, like the other SKIPPED names.
+        var blockedByPolicy = new SourceTransactionPlanner(new KeyFilter(List.of("{biz}:*"), List.of()), false,
+                new SyncCommandPolicy(false, true, Set.of("SCRIPT"), "v3"), 0);
+        assertEquals(CommandPlan.Disposition.APPLY, blockedByPolicy
+                .plan(unit(command("INCR", "{biz}:a"), command("SCRIPT", "FLUSH")), 0).plan().disposition());
+    }
+
     private SourceTransactionPlanner planner(boolean cluster) {
         return new SourceTransactionPlanner(new KeyFilter(List.of("{biz}:*"), List.of()), cluster, policy, 0);
     }

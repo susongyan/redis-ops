@@ -18,7 +18,7 @@
     </modules>
     <properties>
         <java.version>21</java.version>
-        <redis-ops.sync-contract.version>0.3.3</redis-ops.sync-contract.version>
+        <redis-ops.sync-contract.version>0.3.4</redis-ops.sync-contract.version>
         <mybatis-spring-boot.version>3.0.4</mybatis-spring-boot.version>
         <apollo-client.version>2.2.0</apollo-client.version>
         <spotless-maven-plugin.version>2.46.1</spotless-maven-plugin.version>

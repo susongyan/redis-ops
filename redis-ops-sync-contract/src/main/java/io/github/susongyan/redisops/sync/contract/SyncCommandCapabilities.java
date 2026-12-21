@@ -26,7 +26,7 @@ public final class SyncCommandCapabilities {
             "SUNIONSTORE", "SINTERSTORE", "SDIFFSTORE", "ZUNIONSTORE", "ZINTERSTORE", "ZDIFFSTORE", "ZRANGESTORE",
             "GEOSEARCHSTORE", "GEORADIUS", "GEORADIUSBYMEMBER", "SMOVE", "LMOVE", "RPOPLPUSH", "COPY", "PFMERGE");
     private static final Set<String> KEYLESS_FORWARD = Set.of("PUBLISH", "FUNCTION LOAD");
-    private static final Set<String> SKIPPED = Set.of("SELECT", "PING", "REPLCONF");
+    private static final Set<String> SKIPPED = Set.of("SELECT", "PING", "REPLCONF", "SCRIPT");
 
     private SyncCommandCapabilities() {
     }
@@ -56,6 +56,17 @@ public final class SyncCommandCapabilities {
 
     public static boolean skipped(String command) {
         return SKIPPED.contains(command);
+    }
+
+    /**
+     * ADR-044 §8: {@code SCRIPT} itself and the {@code SCRIPT <subcommand>} names the history
+     * records. A master propagates {@code SCRIPT LOAD} / {@code SCRIPT FLUSH} verbatim, but they
+     * only maintain the script cache, which the target never depends on (a script with writes
+     * replicates as its effects; a verbatim {@code EVAL} / {@code EVALSHA} stays blocked), so
+     * they are neither data nor a risk.
+     */
+    public static boolean script(String command) {
+        return "SCRIPT".equals(command) || command.startsWith("SCRIPT ");
     }
 
     public static SyncCommandCapability classify(String command, boolean clusterTarget, SyncCommandPolicy policy) {
@@ -92,6 +103,10 @@ public final class SyncCommandCapabilities {
             return new SyncCommandCapability(command, "HARD_BLOCKED", "无法保证等价转换或原子性", false, true);
         if (destructive(command))
             return new SyncCommandCapability(command, "HARD_BLOCKED", "增量清空会删除同步恢复状态，始终阻塞", false, true);
+        if (script(command))
+            return new SyncCommandCapability(command, "IGNORED",
+                    "脚本缓存维护命令（SCRIPT LOAD / FLUSH），不改数据；脚本写入按效果复制，目标端不依赖脚本缓存，不写入目标",
+                    false, false);
         if (skipped(command))
             return new SyncCommandCapability(command, "IGNORED", "复制协议控制命令，不写入目标", false, false);
         if (policy.additionallyBlocks(command))

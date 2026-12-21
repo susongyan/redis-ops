@@ -14,6 +14,7 @@ import io.lettuce.core.LMoveArgs;
 import io.lettuce.core.LettuceFutures;
 import io.lettuce.core.Range;
 import io.lettuce.core.RedisClient;
+import io.lettuce.core.RedisCommandExecutionException;
 import io.lettuce.core.RedisFuture;
 import io.lettuce.core.RedisURI;
 import io.lettuce.core.RestoreArgs;
@@ -52,6 +53,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
@@ -1445,6 +1447,94 @@ class ClusterSyncTaskRunnerIntegrationTest {
         }
     }
 
+    /**
+     * ADR-044 §8 on Redis Cluster: {@code SCRIPT LOAD} / {@code SCRIPT FLUSH} on every source
+     * master are skipped by its channel, a script's writes land as their effects, and every target
+     * master keeps its own script cache.
+     */
+    @Test
+    void adr044ScriptLoadAndFlushAreSkippedOnEveryChannel() throws Exception {
+        flushMasters(SOURCE_PORTS);
+        flushMasters(TARGET_PORTS);
+        RedisClusterClient sourceClient = clusterClient(SOURCE_PORTS);
+        RedisClusterClient targetClient = clusterClient(TARGET_PORTS);
+        try (var source = sourceClient.connect(); var target = targetClient.connect()) {
+            var sourceCommands = source.sync();
+            var targetCommands = target.sync();
+            sourceCommands.set("{adr}:script", "ready");
+            String targetSha = loadScript(TARGET_PORTS.get(0), "return 'target-only'");
+            for (int port : TARGET_PORTS)
+                loadScript(port, "return 'target-only'");
+
+            WorkerSyncTask task = task(212, 1, 2, "epoch-cluster-adr044-script",
+                    "{\"policyVersion\":\"v3\",\"allowSafeSplit\":true}", "[\"*\"]", 0);
+            ClusterSyncTaskRunner runner = runner(task, false, clusterProfiles(), keyRing());
+            try {
+                runner.prepare();
+                runner.leaseAcquired(runtime(task.id(), 1));
+                runner.start();
+                await(() -> "ready".equals(targetCommands.get("{adr}:script")) && "CAUGHT_UP".equals(runner.phase()),
+                        runner);
+
+                String sourceSha = loadScript(SOURCE_PORTS.get(0), "return 42");
+                for (int port : SOURCE_PORTS)
+                    loadScript(port, "return 42");
+                Long written = sourceCommands.eval(
+                        "redis.replicate_commands() redis.call('SET', KEYS[1], ARGV[1]) return 1",
+                        io.lettuce.core.ScriptOutputType.INTEGER, new String[]{"{adr}:lua"}, "from-lua");
+                flushScripts(SOURCE_PORTS);
+                sourceCommands.set("{adr}:after-flush", "yes");
+
+                await(() -> "yes".equals(targetCommands.get("{adr}:after-flush")) && "CAUGHT_UP".equals(runner.phase()),
+                        runner);
+                assertEquals(1L, written);
+                assertEquals("from-lua", targetCommands.get("{adr}:lua"));
+                for (int port : TARGET_PORTS) {
+                    assertEquals("target-only", evalshaOn(port, targetSha));
+                    assertThrows(RedisCommandExecutionException.class, () -> evalshaOn(port, sourceSha));
+                }
+            } finally {
+                runner.close();
+            }
+        } finally {
+            sourceClient.shutdown();
+            targetClient.shutdown();
+        }
+    }
+
+    /** {@code SCRIPT LOAD <script>} on one node; the reply is the script's sha on every version. */
+    private static String loadScript(int port, String script) {
+        RedisClient client = RedisClient.create("redis://127.0.0.1:" + port);
+        try (var connection = client.connect()) {
+            return connection.sync().dispatch(ClusterRawKeyword.SCRIPT, new ValueOutput<>(StringCodec.UTF8),
+                    new CommandArgs<String, String>(StringCodec.UTF8).add("LOAD").add(script));
+        } finally {
+            client.shutdown();
+        }
+    }
+
+    private static void flushScripts(List<Integer> ports) {
+        for (int port : ports) {
+            RedisClient client = RedisClient.create("redis://127.0.0.1:" + port);
+            try (var connection = client.connect()) {
+                connection.sync().dispatch(ClusterRawKeyword.SCRIPT, new StatusOutput<>(StringCodec.UTF8),
+                        new CommandArgs<String, String>(StringCodec.UTF8).add("FLUSH"));
+            } finally {
+                client.shutdown();
+            }
+        }
+    }
+
+    /** {@code EVALSHA} of a key-less script on one node: NOSCRIPT when the node's cache lacks it. */
+    private static String evalshaOn(int port, String sha) {
+        RedisClient client = RedisClient.create("redis://127.0.0.1:" + port);
+        try (var connection = client.connect()) {
+            return connection.sync().evalsha(sha, io.lettuce.core.ScriptOutputType.VALUE);
+        } finally {
+            client.shutdown();
+        }
+    }
+
     private static void flushFunctions(List<Integer> ports) {
         for (int port : ports) {
             RedisClient client = RedisClient.create("redis://127.0.0.1:" + port);
@@ -1458,7 +1548,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
     }
 
     private enum ClusterRawKeyword implements ProtocolKeyword {
-        GEORADIUS, FUNCTION, FCALL;
+        GEORADIUS, FUNCTION, FCALL, SCRIPT;
 
         @Override
         public byte[] getBytes() {
