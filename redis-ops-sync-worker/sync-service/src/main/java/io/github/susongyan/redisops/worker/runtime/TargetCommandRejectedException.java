@@ -11,11 +11,16 @@ import java.util.List;
 /**
  * A target Redis answered a command of an incremental batch with an error reply (ADR-040 §6).
  * {@link #errorClass()} decides between one resend and blocking the task. The raw error text is
- * not kept on purpose: the task event carries the key name and the error word only.
+ * not kept on purpose: the task event carries the key name, the command name and the error word
+ * only. The message and the log line carry the command name too, but not the key: which command
+ * was refused tells a newer source's form an older target does not know from a real poison pill.
  */
 final class TargetCommandRejectedException extends RuntimeException {
+    private static final int MAX_COMMAND_NAME = 32;
+
     private final int index;
     private final String key;
+    private final String command;
     private final String errorWord;
     private final TargetErrorClass errorClass;
     private final int rejected;
@@ -23,12 +28,14 @@ final class TargetCommandRejectedException extends RuntimeException {
     /** Target Cluster node that answered (host:port); null for a standalone target. */
     private final String node;
 
-    private TargetCommandRejectedException(int index, String key, String errorWord, int rejected,
-            boolean partial, String node) {
-        super("target rejected command at index " + index + " (" + errorWord + ", "
-                + (partial ? "after other commands took effect" : "nothing applied") + ")");
+    private TargetCommandRejectedException(int index, String key, String command, String errorWord,
+            int rejected, boolean partial, String node) {
+        super("target rejected " + command + " at index " + index + " (" + errorWord + ", "
+                + (partial ? "after other commands took effect" : "nothing applied")
+                + (node == null ? ")" : ", node " + node + ")"));
         this.index = index;
         this.key = key;
+        this.command = command;
         this.errorWord = errorWord;
         this.errorClass = TargetErrorClass.of(errorWord);
         this.rejected = rejected;
@@ -39,27 +46,44 @@ final class TargetCommandRejectedException extends RuntimeException {
     /** The target refused to queue the command; nothing of the batch was applied. */
     static TargetCommandRejectedException queueTime(int index, CommandPlan.PlannedCommand command,
             RespValue reply) {
-        return new TargetCommandRejectedException(index, keyOf(command), errorWord(reply), 1, false, null);
+        return new TargetCommandRejectedException(index, keyOf(command), commandOf(command), errorWord(reply),
+                1, false, null);
     }
 
-    /** The command failed at execution; the other commands of the batch took effect. */
+    /**
+     * The command failed at execution. Whether the other commands of the batch took effect is for
+     * the caller to say, which has read every reply: {@link #beside}.
+     */
     static TargetCommandRejectedException execTime(int index, CommandPlan.PlannedCommand command,
             RespValue reply) {
-        return new TargetCommandRejectedException(index, keyOf(command), errorWord(reply), 1, true, null);
+        return new TargetCommandRejectedException(index, keyOf(command), commandOf(command), errorWord(reply),
+                1, true, null);
     }
 
     TargetCommandRejectedException withRejected(int count) {
-        return new TargetCommandRejectedException(index, key, errorWord, count, partial, node);
+        return new TargetCommandRejectedException(index, key, command, errorWord, count, partial, node);
+    }
+
+    /**
+     * The same rejection beside {@code applied} commands of its batch that went through: beside
+     * any it is partial; alone, or in a batch where everything was refused, it left nothing
+     * behind. A standalone target answers a syntax error at EXEC, not at queue time, so a
+     * one-command batch of a form the target does not know is not partial.
+     */
+    TargetCommandRejectedException beside(int applied) {
+        return new TargetCommandRejectedException(index, key, command, errorWord, rejected, applied > 0, node);
     }
 
     /** The same rejection at another batch index: a Cluster node pipeline is only part of a batch. */
     TargetCommandRejectedException atIndex(int batchIndex) {
-        return new TargetCommandRejectedException(batchIndex, key, errorWord, rejected, partial, node);
+        return new TargetCommandRejectedException(batchIndex, key, command, errorWord, rejected, partial,
+                node);
     }
 
     /** The same rejection attributed to the Cluster node that answered it. */
     TargetCommandRejectedException onNode(String address) {
-        return new TargetCommandRejectedException(index, key, errorWord, rejected, partial, address);
+        return new TargetCommandRejectedException(index, key, command, errorWord, rejected, partial,
+                address);
     }
 
     /** Batch index of the first rejected command. */
@@ -76,6 +100,11 @@ final class TargetCommandRejectedException extends RuntimeException {
         return errorWord;
     }
 
+    /** Name of the refused command as the source propagated it; {@code ?} when it is not a plain word. */
+    String command() {
+        return command;
+    }
+
     TargetErrorClass errorClass() {
         return errorClass;
     }
@@ -85,15 +114,26 @@ final class TargetCommandRejectedException extends RuntimeException {
         return rejected;
     }
 
-    /** True when other commands of the same batch may have taken effect. */
+    /** True when other commands of the same batch took effect. */
     boolean partial() {
         return partial;
     }
 
-    /** The task event line (ADR-039 allows the key name; no value, no server message). */
+    /** The task event line (ADR-039 allows the key name; no arguments, no value, no server message). */
     String eventLine() {
-        return "TARGET_COMMAND_REJECTED key=" + key + " error=" + errorWord + " index=" + index
-                + " rejected=" + rejected + (node == null ? "" : " node=" + node);
+        return "TARGET_COMMAND_REJECTED key=" + key + " command=" + command + " error=" + errorWord
+                + " index=" + index + " rejected=" + rejected + (node == null ? "" : " node=" + node);
+    }
+
+    /** The command name only when it is a plain word: never an argument, never an unreadable byte. */
+    private static String commandOf(CommandPlan.PlannedCommand command) {
+        List<byte[]> arguments = command.arguments();
+        if (arguments.isEmpty() || arguments.get(0).length == 0 || arguments.get(0).length > MAX_COMMAND_NAME)
+            return "?";
+        for (byte b : arguments.get(0))
+            if (b < 0x21 || b > 0x7E)
+                return "?";
+        return new String(arguments.get(0), StandardCharsets.US_ASCII);
     }
 
     private static String errorWord(RespValue reply) {

@@ -256,11 +256,14 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
         }
 
         private final List<Indexed> pending;
+        /** Size of the whole batch: with {@code pending} it tells how many were confirmed already. */
+        private final int batchSize;
 
         private ClusterBatch(List<CommandPlan.PlannedCommand> commands) {
             this.pending = new ArrayList<>();
             for (int i = 0; i < commands.size(); i++)
                 pending.add(new Indexed(i, commands.get(i)));
+            this.batchSize = commands.size();
         }
 
         @Override
@@ -302,7 +305,11 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
                     // the resend groups against a fresh one.
                     if (rejected.errorClass() == TargetErrorClass.TRANSIENT)
                         refreshTopology();
-                    throw rejected.atIndex(group.get(0).index() + rejected.index()).onNode(node.address());
+                    // The nodes before this one were confirmed; on this node every command the
+                    // target did not refuse went through, a pipeline being no transaction.
+                    int applied = batchSize - pending.size() + group.size() - rejected.rejected();
+                    throw rejected.atIndex(group.get(0).index() + rejected.index()).beside(applied)
+                            .onNode(node.address());
                 }
                 pending.removeAll(group);
             }

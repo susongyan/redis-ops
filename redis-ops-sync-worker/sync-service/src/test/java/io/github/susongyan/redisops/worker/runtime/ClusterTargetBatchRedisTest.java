@@ -27,6 +27,11 @@ class ClusterTargetBatchRedisTest extends TargetBatchRedisTest {
     }
 
     @Override
+    String heartbeatKey() {
+        return "__redis_ops_sync_hb__:{" + ClusterSlotKeyspace.tag(0) + "}:" + taskId + ":fixture";
+    }
+
+    @Override
     String key(String suffix) {
         return "batch-fixture:{" + ClusterSlotKeyspace.tag(0) + "}:" + taskId + ":" + suffix;
     }

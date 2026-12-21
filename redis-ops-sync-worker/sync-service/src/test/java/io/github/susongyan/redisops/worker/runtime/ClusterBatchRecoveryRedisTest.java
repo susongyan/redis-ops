@@ -139,7 +139,8 @@ class ClusterBatchRecoveryRedisTest {
             assertFalse(blocked.getMessage().contains(invalidKey), blocked.getMessage());
             assertEquals(0, router.checkpoint().orElseThrow().appliedOffset());
         }
-        assertEquals(List.of("TARGET_COMMAND_REJECTED key=" + invalidKey + " error=WRONGTYPE index=2 rejected=1"
+        assertEquals(List.of("TARGET_COMMAND_REJECTED key=" + invalidKey + " command=INCR error=WRONGTYPE"
+                + " index=2 rejected=1"
                 + " node=" + nodes.get(1).host() + ":" + nodes.get(1).port()), events);
         // Both pipelines before the refusal landed; the refused node's other command did too.
         assertEquals("1", value(call(nodes.get(0), "GET", key(first, "counter"))));
@@ -156,6 +157,64 @@ class ClusterBatchRecoveryRedisTest {
         assertEquals("2", value(call(nodes.get(0), "GET", key(first, "counter"))));
         assertEquals("2", value(call(nodes.get(1), "GET", key(second, "counter"))));
         assertEquals("1", value(call(nodes.get(1), "GET", invalidKey)));
+    }
+
+    @Test
+    void refusedCommandIsPartialOnlyBesideCommandsThatTookEffect() throws Exception {
+        var masters = resolver.resolveClusterMasters(profile);
+        int first = masters.get(0).slotStart();
+        int second = masters.get(1).slotStart();
+        String firstInvalid = key(first, "invalid");
+        String firstOther = key(first, "other");
+        String firstCounter = key(first, "counter");
+        String secondInvalid = key(second, "invalid");
+        String secondCounter = key(second, "counter");
+        String firstNode = nodes.get(0).host() + ":" + nodes.get(0).port();
+        String secondNode = nodes.get(1).host() + ":" + nodes.get(1).port();
+        call(nodes.get(0), "SADD", firstInvalid, "member");
+        call(nodes.get(0), "SADD", firstOther, "member");
+        call(nodes.get(1), "SADD", secondInvalid, "member");
+        String refused = "the target kept refusing a command of the batch: target rejected INCR at index ";
+        // Every command of the first node refused, and the second node's never sent: a batch of
+        // three in which nothing took effect.
+        try (var router = router()) {
+            router.publishFences(ALL, fence, guard);
+            router.initializeFullCheckpoint(ALL, checkpoint(0, 1), fence, guard);
+            var blocked = assertThrows(SyncBlockedException.class,
+                    () -> router.apply(List.of(planned(first, "INCR", firstInvalid),
+                            planned(first, "INCR", firstOther), planned(second, "INCR", secondCounter)),
+                            checkpoint(100, 1), fence, guard));
+            assertEquals("BLOCKED_TARGET_COMMAND_REJECTED", blocked.reason());
+            assertEquals(refused + "0 (WRONGTYPE, nothing applied, node " + firstNode + ")",
+                    blocked.getMessage());
+        }
+        assertEquals(List.of("TARGET_COMMAND_REJECTED key=" + firstInvalid + " command=INCR error=WRONGTYPE"
+                + " index=0 rejected=2 node=" + firstNode), events);
+        assertEquals(RespValue.NullValue.INSTANCE, call(nodes.get(1), "GET", secondCounter));
+        // Two commands on two nodes, the first refused: the second node's command is never sent.
+        events.clear();
+        try (var router = router()) {
+            router.publishFences(ALL, fence, guard);
+            var blocked = assertThrows(SyncBlockedException.class,
+                    () -> router.apply(List.of(planned(first, "INCR", firstInvalid),
+                            planned(second, "INCR", secondCounter)), checkpoint(100, 1), fence, guard));
+            assertEquals(refused + "0 (WRONGTYPE, nothing applied, node " + firstNode + ")",
+                    blocked.getMessage());
+        }
+        assertEquals(RespValue.NullValue.INSTANCE, call(nodes.get(1), "GET", secondCounter));
+        // The first node's command went through before the second node refused.
+        events.clear();
+        try (var router = router()) {
+            router.publishFences(ALL, fence, guard);
+            var blocked = assertThrows(SyncBlockedException.class,
+                    () -> router.apply(List.of(planned(first, "INCR", firstCounter),
+                            planned(second, "INCR", secondInvalid)), checkpoint(100, 1), fence, guard));
+            assertEquals(refused + "1 (WRONGTYPE, after other commands took effect, node " + secondNode + ")",
+                    blocked.getMessage());
+        }
+        assertEquals(List.of("TARGET_COMMAND_REJECTED key=" + secondInvalid + " command=INCR error=WRONGTYPE"
+                + " index=1 rejected=1 node=" + secondNode), events);
+        assertEquals("1", value(call(nodes.get(0), "GET", firstCounter)));
     }
 
     @Test
@@ -189,7 +248,8 @@ class ClusterBatchRecoveryRedisTest {
             assertEquals(100, router.apply(batch, checkpoint(100, 1), fence, guard).appliedOffset());
             assertEquals(100, router.checkpoint().orElseThrow().appliedOffset());
         }
-        assertEquals(List.of("TARGET_COMMAND_REJECTED key=" + thirdKey + " error=MOVED index=1 rejected=1"
+        assertEquals(List.of("TARGET_COMMAND_REJECTED key=" + thirdKey + " command=INCR error=MOVED"
+                + " index=1 rejected=1"
                 + " node=" + nodes.get(1).host() + ":" + nodes.get(1).port(),
                 "TARGET_BATCH_RESENT commands=1 nodes=1 reason=transient"), events);
         assertEquals("1", value(call(nodes.get(0), "GET", key(first, "counter"))));

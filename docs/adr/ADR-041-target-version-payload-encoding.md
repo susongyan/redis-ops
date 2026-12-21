@@ -1,6 +1,6 @@
 # ADR-041：全量负载按目标端版本编码，失败原因完整记录
 
-- 状态：Accepted（实施中：本记录先于代码提交，落地记录见文末）
+- 状态：Accepted（已实施，落地记录见文末）
 - 日期：2026-12-07
 - 决策者：susongyan
 - 关联契约：ADR-040（全量应用路径；本文扩展其第 6 节对失败的记录规则）、ADR-039（任务事件与
@@ -111,7 +111,57 @@ list 不受影响。2026-12-07 一次性实例 7.0.10 上的 IT 暴露了它，�
 要过重编码器，解不开就带键名失败，不再交给目标端碰运气。`skipUnsupportedTypes` 仍只管模块
 类型。
 
-目标端版本只在全量开始时读一次，留在 runner 的这次全量里；增量阶段走命令，与版本无关。
+目标端版本只在全量开始时读一次，留在 runner 的这次全量里。
+
+**增量阶段与版本有关（2026-12-07 修正；此前这里写的是"增量阶段走命令，与版本无关"，不对）。**
+增量阶段 worker 不改写业务命令（只按槽拆 `MSET` / `DEL`、去掉 `COPY` 的 db 参数），源端传播什么就
+往目标端发什么；而新版本源端会先把一些命令改写成旧版本目标端不认识的形式再传播。2026-12-07 在
+一次性实例上把 7.0.10 的真实复制流逐条回放到 5.0.7，再用一次性集群逐项复核。5.0.7 拒绝的：
+
+| 源端上的写入 | 7.0.10 传播的形式 | 5.0.7 目标端的回复 |
+|---|---|---|
+| `SET … EX/PX`、`SETEX`、`PSETEX` | `SET k v PXAT <毫秒>`（`PXAT` 6.2 起） | `ERR syntax error` |
+| `INCRBYFLOAT`（有没有 TTL 都一样） | `SET k <新值> KEEPTTL` | `ERR syntax error` |
+| `SET k v KEEPTTL`（6.0 起） | 原样 | `ERR syntax error` |
+| `EXPIRE k n NX/XX/GT/LT`（7.0 起） | `PEXPIREAT k <毫秒> NX` 等 | 参数个数错误 |
+| `ZADD k GT/LT …`（6.2 起） | 原样 | `ERR syntax error` |
+| `LPOP/RPOP k n`（6.2 起）、`LMPOP`（7.0 起） | `LPOP k n`、`LPOP a 1` | 参数个数错误 |
+| `LMOVE`、`COPY`（6.2 起） | 原样 | unknown command |
+| `RESTORE k 0 <DUMP>` | 原样 | `ERR DUMP payload version or checksum are wrong` |
+| `XADD k NOMKSTREAM * f v`（7.0 起） | 原样（5.0 把它当成 ID） | `ERR Invalid stream ID …` |
+
+5.0.7 接受的：`SET … GET`、`GETSET` 传成 `SET k v`；`GETDEL`（6.2 起）传成 `DEL k`；
+`GETEX k EX n`、`GETEX k PERSIST`（6.2 起）传成 `PEXPIREAT k <毫秒>`、`PERSIST k`；`EXPIRE`、
+`PEXPIRE`、`EXPIREAT` 传成 `PEXPIREAT k <毫秒>`；`HINCRBYFLOAT` 传成 `HSET h f <新值>`；`SPOP s`、
+`SPOP s n`（n 6.2 起）传成若干 `SREM`（带个数时包在 `MULTI` / `EXEC` 里）；`GEOADD` 传成小写的
+`zadd`；`RPOPLPUSH` 原样。什么也不传播的写入（目标端不变）：键已存在时的 `SET … NX`、`SETNX`、
+`HSETNX`、`ZADD … NX`，位没有变化的 `SETBIT`，不带选项的 `GETEX`，删一个不存在的 ID 的 `XDEL`。
+集群模式的源端不传播 `PUBLISH`（单机源端传播 `[PUBLISH, 频道, 消息]`）。
+
+`MULTI` / `EXEC` 与 `EVAL` 传播的是效果：`MULTI`、每条语句各自的传播形式、`EXEC`。其中一条被拒时，
+5.0.7 在 `EXEC` 的回复里对那一项回错误，其余各项照常生效：`MULTI { SETEX k 600 v; SET k2 v2 } EXEC`
+与一段只有 `SETEX` 加 `SET` 的脚本，目标端都落下 `k2` 而没有 `k`。
+
+各选项自哪个版本起，读自 6.0.20 / 6.2.24 / 7.0.10 的 RELEASENOTES。worker 认识的命令（`SET`、
+`ZADD`、`PEXPIREAT`、`LPOP`、`RESTORE`、`XADD`、`LMOVE`、`COPY`）原样发出后被目标端拒绝，按
+ADR-040 第 6 节转 `BLOCKED_TARGET_COMMAND_REJECTED`，事件带键名、命令名、错误类与节点。worker
+不认识的命令更早一步按命令策略 `BLOCKED_UNSUPPORTED_COMMAND`，事件只有命令名与偏移
+（`Cluster channel blocked: … (CAUGHT_UP): SETRANGE at offset 49391419: unsupported replication
+command: SETRANGE`），没有键名。两者都阻塞并保留键，不丢数据，也不跳过：阻塞后 cursor 不前进，
+恢复时从同一条重放、再次阻塞，只能重新全量。所以 7.x 源端到更低版本的目标端，只在业务写入本身
+不涉及这些命令与参数时走得通；目标端不低于 6.2 时认 `PXAT`、`KEEPTTL`、`ZADD GT/LT`、`LPOP k n`、
+`LMOVE`、`COPY`，只有 7.0 起的命令与参数会阻塞。在 worker 里改写业务命令（如把 `SET … PXAT` 拆成
+`SET` 加 `PEXPIREAT`；`EXPIRE … NX`、`COPY` 各有自己的改写）是另一个决定，涉及命令策略与语义，
+本文不做。worker 自己的心跳原本是一条 `SET hb … PX`，已按 ADR-040 第 6 节改成 `SET` 加
+`PEXPIRE`——它每秒一次、每个任务都有，不改的话 7.x 源端到 6.2 以下的目标端在全量之后的第一批
+增量上必然阻塞，与业务写入无关。
+
+**与源端版本无关的命令表缺口。** 另一些写入与降级无关：worker 的命令表
+（`SyncCommandCapabilities`）里没有它传播的动词，同版本同步一样阻塞。2026-12-07 逐个实测，都是
+`BLOCKED_UNSUPPORTED_COMMAND`：`SETRANGE`；`ZPOPMIN` / `ZPOPMAX`（5.0 起）；`ZMPOP`（7.0 起，传播
+`ZPOPMIN k n`）；`ZRANGESTORE`（6.2 起）；`GEORADIUS … STORE`、`GEOSEARCHSTORE`（6.2 起）；`XCLAIM`
+——`XREADGROUP … >` 读到新消息时就会传播它，5.0.7 源端也一样；`FUNCTION LOAD`（7.0 起，原样传播）；
+单机源端的 `PUBLISH`。是否补命令表另行决定。
 
 ### 2. 失败原因完整记录
 
@@ -129,6 +179,7 @@ list 不受影响。2026-12-07 一次性实例 7.0.10 上的 IT 暴露了它，�
 | 目标端连不上、超时 | 每次尝试的端点与异常，共尝试了几次 |
 | 拆分大值失败 | 键名加原因链（原来只有指纹） |
 | runner 失败或阻塞 | `ERROR` 日志带堆栈：任务、通道、阶段、已收与已应用偏移、原因链 |
+| 增量批次里业务命令被目标拒绝 | 键名、命令名、错误类、批内序号、节点（ADR-040 第 6 节） |
 | 增量批次目标会话丢失 | 每次丢失与重建打 `WARN`；预算用尽打 `ERROR` 并阻塞，原因链带最后一次丢失 |
 | fence 发布、会话重开失败 | 阻塞异常保留原因，事件与 `last_error` 是原因链（原来只有一句结论） |
 | 控制动作失败 | `ERROR` 日志带堆栈；事件与 `last_error` 都带状态与原因链 |
@@ -149,7 +200,7 @@ list 不受影响。2026-12-07 一次性实例 7.0.10 上的 IT 暴露了它，�
 - 键名按 ADR-039 的约定放在行尾（`key=<键名>`），要截断只截到键名，不截原因。值永远不进
   记录。
 - 回复原文只记目标端对 worker 自己发起的 `RESTORE` 的拒绝：它是目标端对负载的判词，不含
-  业务数据。业务命令的毒丸事件仍按 ADR-040 第 6 节，只记错误类，不记原文，不记键值。
+  业务数据。业务命令的毒丸事件仍按 ADR-040 第 6 节，记键名、命令名与错误类，不记原文，不记参数。
 - `FullRestorePool` 对每个失败的尝试打一条 `WARN`（任务、lane、批内首个键、第几次尝试、
   原因）。永久类拒绝（`TargetErrorClass.PERMANENT`，如负载版本或格式错误）不再重试 3 次，
   第一次就失败；瞬时类拒绝与 IO 异常照旧 3 次，最终的消息列出每一次尝试的端点与原因。
@@ -162,9 +213,14 @@ list 不受影响。2026-12-07 一次性实例 7.0.10 上的 IT 暴露了它，�
 
 - 经平台下发的任务本来就被预检查拦住，这次改动不改变平台日常可见的行为；受益的是不经平台
   直接驱动 runner 的场景（IT、初始化 harness，以及以后若放宽预检查）。
-- 7.x 源端到 5.x / 6.x 目标端：string 与 set 原样落地；list、hash、zset 以普通编码落地，目标
-  端按自己的配置重建紧凑编码，`OBJECT ENCODING` 可能与源端不同，语义相同。带 stream 的键和
-  Function 库仍然失败，但原因明确。7.x 源端到 7.x 及以上的目标端没有变化。
+- 7.x 源端到 5.x / 6.x 目标端：全量的 string 与 set 原样落地；list、hash、zset 以普通编码落地，
+  目标端按自己的配置重建紧凑编码，`OBJECT ENCODING` 可能与源端不同，语义相同。带 stream 的键和
+  Function 库仍然失败，但原因明确。增量阶段是否走得通取决于业务写入（第 1 节末的表）：只写
+  5.x 就有的命令与参数时正常；用到 `SET … EX/PX`、`SETEX`、`INCRBYFLOAT` 等时任务 `BLOCKED`，事件
+  与日志写明命令名，目标端拒绝的还带键名与错误类。7.x 源端到 7.x 及以上的目标端没有变化。
+- worker 发往源端的心跳改为 `SET` 加 `PEXPIRE` 两条命令（所有任务，所有源端版本）：复制流、
+  spool 与目标端每秒每通道多一条命令，目标端上的心跳键与过期时间不变。两条先后到达时可能
+  落成两批，各写一次 cursor。
 - 源端 RDB 版本不低于 10 时多一次目标端 `INFO server`；此刻读不到目标端版本，全量失败。
 - 拆分路径在 7.x 源端上重建的 list 不再是坏的（第 1 节的既有缺陷）；5.x / 6.x 源端逐字节不变。
 - 任务事件、`last_error` 和 worker 日志里会出现键名（ADR-039 的范围）与目标端对 worker
@@ -184,4 +240,90 @@ list 不受影响。2026-12-07 一次性实例 7.0.10 上的 IT 暴露了它，�
 
 ## 落地与验证
 
-（实施中，完成后补：提交、单测、一次性实例 7.0.10 → 5.0.7 的 IT 结果。）
+拆分仓 `redis-ops-sync` 的 `feature/develop`（2026-12-07）：先有本文，再逐步落地，每步一个提交。
+
+- `616c130`：本文；更正 ADR-040 落地记录里"预检查不比对版本"的说法。
+- `14cc0d8`：`RdbTarget`、`RdbLegacyEncoder`、`RdbPrefixReader`——尾部版本取较低者，四种
+  listpack / quicklist2 编码重编码。
+- `9696159`：拆分路径的紧凑 hash / zset 按成对元素下发（`big-key-split-design.md` 同步）。
+- `59499c0`：`RdbTypes`——记录里可读的类型名、尾部版本与键名标签。
+- `885628b`：`TargetEncodingResolver`（读目标端 `INFO server`，取最低版本）与 `FailureDetail`。
+- `d6094dc`：第 2 节，失败原因完整记录。
+- `88a2d1f`：quicklist2 容器常量写反的既有缺陷（第 1 节）。
+- `eca02e6`：毒丸记录带命令名、心跳改写与"增量阶段与版本有关"的更正。
+- `87076c1`：毒丸事件带命令名（ADR-040 第 6 节）。
+- `1ed7225`：源端心跳改为 `SET` 加 `PEXPIRE`；集群 runner 的降级 IT。
+- `36051f5`：单机 runner 的降级 IT；真实目标端拒绝 `RESTORE` 的记录。
+- `5366bc2`：心跳用例按会话取键，集群槽位会话下也能跑。
+- `5e3cdc1`：被拒记录按批内实际生效的命令说明其余命令是否生效；7.x 源端到旧目标端的 IT。
+- `3850f8d`：本节，连同 ADR-040 落地记录里的心跳一段。
+- 本提交：增量阶段的表按实测补全与更正（第 1 节），打包后 jar 的端到端验证记录（下文）。
+
+单测（不开 IT 环境）：`sync-protocol` 148 个、`sync-service` 368 个（其中 102 个 IT 按前置条件
+跳过），没有失败与错误；`spotless:check` 通过。`5e3cdc1` 时 `mvn verify` 没有在 `sync-service`
+上跑（本机联调的 worker 正运行在它的 `target/` 里，只跑了 `mvn -o test -pl sync-service -am`，
+格式检查单独跑过）。2026-12-07 傍晚停掉它之后在仓根跑了 `mvn -o clean verify`，数字同上，打出的
+jar 就是下面端到端验证用的那一个。
+
+一次性实例上的 IT（本机，跑完即停；细节与用例名记在 ADR-040 落地记录）：
+
+- 7.0.10 集群加 7.0.10 单机 → 5.0.7 集群加 5.0.7 单机：`ClusterSyncTaskRunnerIntegrationTest`
+  12 个全绿，`ClusterSourceFailureIntegrationTest` 5 个、`ClusterBatchRecoveryRedisTest`
+  9 个全绿。
+- 5.0.7 集群加 7.0.10 单机 → 5.0.7 集群加 5.0.7 单机：同上三个类，12 个、5 个、9 个全绿。
+- 7.0.10 单机 → 5.0.7 单机：`StandaloneSyncTaskRunnerIntegrationTest` 14 个（11 个全绿，
+  3 个跳过）；`TargetBatchRedisTest` 与 `ClusterTargetBatchRedisTest` 各 20 个（18 个全绿，
+  2 个跳过）；`FullRestoreRejectionRedisTest` 1 个全绿。
+- 7.0.10 单机 → 7.0.10 单机：单机 runner IT、`FencePublicationRedisTest`、
+  `SourceReplicationSessionDisklessTest`、`SyncPrecheckSamplingRedisTest`、`TargetBatchRedisTest`、
+  `FullRestoreRejectionRedisTest` 共 40 个，34 个全绿、6 个跳过。
+
+单机 runner 跳过的三个：Lua 与 ACL 各需要一个专用实例，流一个——7.0.10 → 5.0.7 遇到 stream
+按第 1 节失败，由 `aStreamFailsADowngradeWithItsKeyAndTypeInTheRecord` 覆盖。降级 IT
+（`reEncodesTheFullRdbForATargetOlderThan7` 及集群版）断言五种类型的值与 TTL 相同，旧语法的
+增量命令继续落地，并断言目标端按自己的配置重建了紧凑编码：list 是 quicklist，小 hash 与小
+zset 是 ziplist，大的是 hashtable 与 skiplist，整数 set 是 intset。
+
+实测到的事实（一次性实例）：
+
+- 5.0.7 拒绝尾部版本 10 的字符串负载（14 字节），记录为
+  `target rejected RESTORE with "ERR DUMP payload version or checksum are wrong" (PERMANENT):
+  RDB type 0 (string), 14 payload bytes, footer RDB version 10, batch item 1 of 1`。
+- 重编码后 string、list、hash、zset、set 在 5.0.7 上落地；带 stream 的键全量失败，记录为
+  `cannot deliver RDB type 19 (stream) to target Redis 5.0 (RDB version 9): the worker cannot
+  re-encode it`，事件带键名。
+- 7.0.10 源端的 `SETEX` 传播成 `SET … PXAT`，5.0.7 目标端在 `EXEC` 里回 `ERR syntax error`，
+  记录为 `the target kept refusing a command of the batch: target rejected SET at index 0 (ERR,
+  nothing applied)`，阻塞原因码 `BLOCKED_TARGET_COMMAND_REJECTED`，目标端没有这个键。
+- worker 自己的心跳原先是 `SET … PX`，7.0.10 源端把它改写成 `SET … PXAT` 再传播，低于 6.2 的
+  目标端拒绝，任务在全量之后的第一批增量上阻塞；改成 `SET` 加 `PEXPIRE` 之后单机与集群的
+  降级 IT 都走完了增量。
+
+打包后的 jar 直驱 runner 的端到端验证（2026-12-07 晚；一次性集群 7.0.10 三主 → 5.0.7 三主，
+不经平台与 MySQL：runner 用打包后的类，平台端口用桩代替，清库的 janitor 不在其中）：
+
+- 全量：61,791 个 `e2e` 键 6.0 s 追平，负载按 RDB 9 重编码；随后 4 万条命令的突发、暂停与恢复、
+  64 个 Lua 脚本的效果，逐键 `DUMP` 加 `PTTL` 比对都是 0 差异；`FINISH` 后 `FINISHED`。全程没有
+  `WARN` / `ERROR`。
+- 拆分阈值 256 KiB：6 个大值（7,190,721 字节，list、hash、zset、set 各有）逐元素重建，
+  63,526 个键 0 差异。
+- 27 种写入各起一个任务，每种在全量追平之后写一次：20 种 `BLOCKED`、7 种追平，与第 1 节的表逐项
+  一致；阻塞在写入后的第一次轮询（600 ms）时就已落地，之后的写入不再到达目标端。
+  - 13 种 `BLOCKED_TARGET_COMMAND_REJECTED`（`SETEX`、`INCRBYFLOAT`、`SET … KEEPTTL`、
+    `EXPIRE … NX`、`ZADD … GT`、`LPOP k 2`、`LMPOP`、`LMOVE`、`COPY`、带 `SETEX` 的事务与脚本、
+    `XADD … NOMKSTREAM`），各有 `TARGET_COMMAND_REJECTED` 事件，带键名、命令名、错误类与节点。
+  - 7 种 `BLOCKED_UNSUPPORTED_COMMAND`（`SETRANGE`、`ZPOPMIN`、`ZRANGESTORE`、`ZMPOP`、
+    `GEORADIUS … STORE`、`FUNCTION LOAD`、`XREADGROUP … >`），只有状态迁移事件。
+  - 7 种追平：`SPOP s 2`、`GEOADD`、`RPOPLPUSH`、`HINCRBYFLOAT`、`GETDEL`、`GETEX k EX 600`，以及
+    集群源端的 `PUBLISH`（不传播）。
+  - 事务与脚本在目标端部分生效：`k2` 落地、`k` 没有，事件写明 `after other commands took effect`。
+- 源端留有 stream 键或 Function 库时，下一次全量 `FAILED`：前者记录带键名与 RDB 类型，后者记录
+  `the source carries a Redis Function library, which target Redis 5.0 (RDB version 9) does not
+  support: Functions need Redis 7.0`。
+
+未做与遗留：
+
+- 增量阶段的业务命令不改写（第 1 节末）。放宽预检查之前，经平台的任务到不了这里。
+- worker 不认识的命令阻塞时，事件不带键名；命令表的缺口（第 1 节末）没有补。
+- stream 与带字段 TTL 的 hash 不转码。
+- 单机 runner 的心跳键常量与会话写的不一致（ADR-040 落地记录的遗留），本次没改。

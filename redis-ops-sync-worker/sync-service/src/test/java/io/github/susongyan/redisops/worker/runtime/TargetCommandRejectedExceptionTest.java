@@ -24,12 +24,12 @@ class TargetCommandRejectedExceptionTest {
     void eventLineCarriesKeyWordIndexAndCountButNoServerText() {
         var wrongtype = TargetCommandRejectedException.execTime(1, command("INCR", "counter"),
                 new RespValue.Error("WRONGTYPE Operation against a key holding the wrong kind of value"));
-        assertEquals("TARGET_COMMAND_REJECTED key=counter error=WRONGTYPE index=1 rejected=1",
+        assertEquals("TARGET_COMMAND_REJECTED key=counter command=INCR error=WRONGTYPE index=1 rejected=1",
                 wrongtype.eventLine());
         assertTrue(wrongtype.partial());
         assertEquals(TargetErrorClass.PERMANENT, wrongtype.errorClass());
         assertFalse(wrongtype.getMessage().contains("wrong kind"), wrongtype.getMessage());
-        assertEquals("TARGET_COMMAND_REJECTED key=counter error=WRONGTYPE index=1 rejected=3",
+        assertEquals("TARGET_COMMAND_REJECTED key=counter command=INCR error=WRONGTYPE index=1 rejected=3",
                 wrongtype.withRejected(3).eventLine());
     }
 
@@ -39,7 +39,7 @@ class TargetCommandRejectedExceptionTest {
                 new RespValue.Error("READONLY You can't write against a read only replica."));
         assertFalse(readonly.partial());
         assertEquals(TargetErrorClass.TRANSIENT, readonly.errorClass());
-        assertEquals("target rejected command at index 0 (READONLY, nothing applied)", readonly.getMessage());
+        assertEquals("target rejected INCR at index 0 (READONLY, nothing applied)", readonly.getMessage());
         // An error code the table has never seen fails closed as permanent.
         var unknown = TargetCommandRejectedException.execTime(0, command("SET", "k", "v"),
                 new RespValue.Error("SOMETHINGNEW no table knows this"));
@@ -48,11 +48,61 @@ class TargetCommandRejectedExceptionTest {
     }
 
     @Test
+    void messageAndEventNameTheCommandAsTheSourcePropagatedItAndTheNodeThatAnswered() {
+        // A 7.0 source turns SETEX into SET ... PXAT; an older target's refusal names SET, the one
+        // clue that the form, not the data, is what the target does not know (ADR-040 §6).
+        var pxat = TargetCommandRejectedException.execTime(0, command("SET", "k", "v", "PXAT", "1796627543135"),
+                new RespValue.Error("ERR syntax error"));
+        assertEquals("SET", pxat.command());
+        assertEquals("target rejected SET at index 0 (ERR, after other commands took effect)", pxat.getMessage());
+        assertEquals("TARGET_COMMAND_REJECTED key=k command=SET error=ERR index=0 rejected=1", pxat.eventLine());
+        // A Cluster node pipeline attributes the refusal to its node: in the event and in the message.
+        var onNode = pxat.onNode("127.0.0.1:7511");
+        assertEquals("target rejected SET at index 0 (ERR, after other commands took effect, node 127.0.0.1:7511)",
+                onNode.getMessage());
+        assertEquals("TARGET_COMMAND_REJECTED key=k command=SET error=ERR index=0 rejected=1"
+                + " node=127.0.0.1:7511", onNode.eventLine());
+        assertEquals("SET", pxat.atIndex(4).withRejected(2).command());
+        // Beside commands that went through it is partial; alone, or where every command of the
+        // batch was refused, nothing took effect.
+        assertFalse(pxat.beside(0).partial());
+        assertEquals("target rejected SET at index 0 (ERR, nothing applied)", pxat.beside(0).getMessage());
+        assertTrue(pxat.beside(1).partial());
+        assertEquals("target rejected SET at index 0 (ERR, after other commands took effect)",
+                pxat.beside(2).getMessage());
+        // Lower case as some sources propagate Lua effects: kept, it is what the stream said.
+        assertEquals("set", TargetCommandRejectedException.execTime(0, command("set", "k", "v"),
+                new RespValue.Error("ERR x")).command());
+    }
+
+    @Test
+    void aCommandNameThatIsNotAPlainWordIsReportedAsAQuestionMark() {
+        // Only the name goes into records, never arguments: anything that is not a short printable
+        // word (binary, a blank, a very long first argument) is not repeated.
+        assertEquals("?", name("x".repeat(33), "k"));
+        assertEquals("?", name("SET k v", "k"));
+        assertEquals("?", name("SET\u0000", "k"));
+        assertEquals("?", name("命令", "k"));
+        assertEquals("?", name(""));
+        assertEquals("HINCRBYFLOAT", name("HINCRBYFLOAT", "k"));
+        var odd = TargetCommandRejectedException.execTime(0,
+                command(new String(new byte[]{(byte) 0xC3, (byte) 0xA9}, StandardCharsets.UTF_8), "k"),
+                new RespValue.Error("ERR x"));
+        assertEquals("target rejected ? at index 0 (ERR, after other commands took effect)", odd.getMessage());
+        assertEquals("TARGET_COMMAND_REJECTED key=k command=? error=ERR index=0 rejected=1", odd.eventLine());
+    }
+
+    @Test
     void longKeyNamesAreTruncatedForTheEvent() {
         String longKey = "k".repeat(300);
         String reported = key("SET", longKey, "v");
         assertEquals(201, reported.length());
         assertTrue(reported.endsWith("…"));
+    }
+
+    private static String name(String... args) {
+        return TargetCommandRejectedException.execTime(0, command(args), new RespValue.Error("ERR x"))
+                .command();
     }
 
     private static String key(String... args) {

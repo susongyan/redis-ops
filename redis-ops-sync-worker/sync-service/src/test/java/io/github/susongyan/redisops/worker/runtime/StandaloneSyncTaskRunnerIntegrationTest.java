@@ -32,9 +32,14 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.ArgumentMatchers.startsWith;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 
 @EnabledIfEnvironmentVariable(named = "REDIS_SYNC_IT", matches = "true")
@@ -213,6 +218,11 @@ class StandaloneSyncTaskRunnerIntegrationTest {
         RedisClient sourceClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6390"));
         RedisClient targetClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6391"));
         try (var source = sourceClient.connect(); var target = targetClient.connect()) {
+            String sourceVersion = infoField(source.sync().info("server"), "redis_version");
+            String targetVersion = infoField(target.sync().info("server"), "redis_version");
+            // The stream in this data cannot be re-encoded for a target older than 7.0 (ADR-041 §1).
+            assumeTrue(major(sourceVersion) < 7 || major(targetVersion) >= 7,
+                    "a 7.x source needs a 7.x target here, not " + sourceVersion + " -> " + targetVersion);
             source.sync().flushall();
             target.sync().flushall();
             source.sync().set("name", "redis-ops");
@@ -354,6 +364,261 @@ class StandaloneSyncTaskRunnerIntegrationTest {
             sourceClient.shutdown();
             targetClient.shutdown();
         }
+    }
+
+    /**
+     * ADR-041 §1: a source on 7.0 or newer hands the full sync's RDB in version 10 or newer, its
+     * small collections in listpack encodings; a target older than 7.0 knows neither. The worker
+     * re-encodes every value for the target, so the five plain types land with their TTLs, the
+     * target rebuilds its own compact encodings, and incremental commands of the old syntax go on
+     * on top. Disposable instances only (source 6390 on 7.x, target 6391 below 7.0).
+     */
+    @Test
+    void reEncodesTheFullRdbForATargetOlderThan7() throws Exception {
+        RedisClient sourceClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6390"));
+        RedisClient targetClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6391"));
+        try (var source = sourceClient.connect(); var target = targetClient.connect()) {
+            String sourceVersion = infoField(source.sync().info("server"), "redis_version");
+            String targetVersion = infoField(target.sync().info("server"), "redis_version");
+            assumeTrue(major(sourceVersion) >= 7 && major(targetVersion) < 7,
+                    "a 7.x source and a pre-7.0 target are needed, not " + sourceVersion + " -> " + targetVersion);
+            source.sync().flushall();
+            target.sync().flushall();
+            // Strings in both RDB forms — an integer and raw bytes — and one the RDB stores compressed.
+            source.sync().set("dg:int", "1234567");
+            source.sync().setex("dg:ttl", 600, "with a ttl");
+            source.sync().set("dg:raw", "x".repeat(200));
+            source.sync().set("dg:compressed", "c".repeat(100_000));
+            // Small collections (listpack on 7.x) and large ones (plain containers), with TTLs.
+            source.sync().rpush("dg:list:small", "a", "b", "c");
+            source.sync().expire("dg:list:small", 600);
+            for (int i = 0; i < 300; i++)
+                source.sync().rpush("dg:list:big", "item:" + i);
+            source.sync().hset("dg:hash:small", "field", "value");
+            source.sync().expire("dg:hash:small", 600);
+            Map<String, String> bigHash = new HashMap<>();
+            for (int i = 0; i < 600; i++)
+                bigHash.put("field:" + i, "value:" + i);
+            source.sync().hset("dg:hash:big", bigHash);
+            source.sync().zadd("dg:zset:small", 1.5, "one");
+            source.sync().expire("dg:zset:small", 600);
+            for (int i = 0; i < 200; i++)
+                source.sync().zadd("dg:zset:big", i * 0.25, "member:" + i);
+            source.sync().sadd("dg:set:small", "x", "y");
+            source.sync().expire("dg:set:small", 600);
+            for (int i = 0; i < 600; i++)
+                source.sync().sadd("dg:set:big", "member:" + i);
+            source.sync().sadd("dg:set:intset", "1", "2", "3");
+
+            WorkerSyncTask task = task(197, "epoch-downgrade");
+            WorkerRedisConnectionProfilePort profiles = clusterId -> new WorkerRedisConnectionProfile(clusterId,
+                    WorkerClusterMode.STANDALONE, List.of("127.0.0.1:" + (clusterId == 1 ? 6390 : 6391)),
+                    null, null, "NONE", null);
+            byte[] masterKey = new byte[32];
+            java.util.Arrays.fill(masterKey, (byte) 9);
+            String keyRing = "v1:" + Base64.getEncoder().encodeToString(masterKey);
+            var runner = runner(task, false, profiles, keyRing);
+            try {
+                runner.prepare();
+                runner.leaseAcquired(runtime(task.id(), 1));
+                runner.start();
+
+                await(() -> "INCR_SYNCING".equals(runner.phase()) || "CAUGHT_UP".equals(runner.phase()), runner);
+                for (String key : List.of("dg:int", "dg:ttl", "dg:raw", "dg:compressed"))
+                    assertEquals(source.sync().get(key), target.sync().get(key), key);
+                assertEquals(source.sync().lrange("dg:list:small", 0, -1),
+                        target.sync().lrange("dg:list:small", 0, -1));
+                assertEquals(source.sync().lrange("dg:list:big", 0, -1), target.sync().lrange("dg:list:big", 0, -1));
+                assertEquals(source.sync().hgetall("dg:hash:small"), target.sync().hgetall("dg:hash:small"));
+                assertEquals(source.sync().hgetall("dg:hash:big"), target.sync().hgetall("dg:hash:big"));
+                assertEquals(source.sync().zrangeWithScores("dg:zset:small", 0, -1),
+                        target.sync().zrangeWithScores("dg:zset:small", 0, -1));
+                assertEquals(source.sync().zrangeWithScores("dg:zset:big", 0, -1),
+                        target.sync().zrangeWithScores("dg:zset:big", 0, -1));
+                assertEquals(source.sync().smembers("dg:set:small"), target.sync().smembers("dg:set:small"));
+                assertEquals(source.sync().smembers("dg:set:big"), target.sync().smembers("dg:set:big"));
+                assertEquals(source.sync().smembers("dg:set:intset"), target.sync().smembers("dg:set:intset"));
+                for (String key : List.of("dg:ttl", "dg:list:small", "dg:hash:small", "dg:zset:small",
+                        "dg:set:small")) {
+                    assertTrue(target.sync().pttl(key) > 0, key + " lost its TTL");
+                    assertTrue(target.sync().pttl(key) <= 600_000, key + " got the wrong TTL");
+                }
+                // The target rebuilt the compact encodings its own configuration asks for: a list
+                // is a quicklist on 5.x whatever its size, a hash and a zset stay ziplist while
+                // small, and a set that arrives as plain integers is loaded as an intset again.
+                assertEquals("quicklist", target.sync().objectEncoding("dg:list:small"));
+                assertEquals("quicklist", target.sync().objectEncoding("dg:list:big"));
+                assertEquals("ziplist", target.sync().objectEncoding("dg:hash:small"));
+                assertEquals("hashtable", target.sync().objectEncoding("dg:hash:big"));
+                assertEquals("ziplist", target.sync().objectEncoding("dg:zset:small"));
+                assertEquals("skiplist", target.sync().objectEncoding("dg:zset:big"));
+                assertEquals("intset", target.sync().objectEncoding("dg:set:intset"));
+
+                // The incremental stream goes on as commands, as the source propagated them: these
+                // read the same on every version. A newer source rewrites some commands into syntax
+                // an older target refuses (ADR-041 §1); the next tests take that case.
+                source.sync().rpush("dg:list:small", "d");
+                source.sync().hset("dg:hash:small", "field2", "value2");
+                source.sync().zadd("dg:zset:small", 2.5, "two");
+                source.sync().sadd("dg:set:small", "z");
+                source.sync().incr("dg:counter");
+                await(() -> List.of("a", "b", "c", "d").equals(target.sync().lrange("dg:list:small", 0, -1))
+                        && "value2".equals(target.sync().hget("dg:hash:small", "field2"))
+                        && "1".equals(target.sync().get("dg:counter")), runner);
+                assertEquals(source.sync().zrangeWithScores("dg:zset:small", 0, -1),
+                        target.sync().zrangeWithScores("dg:zset:small", 0, -1));
+                assertEquals(source.sync().smembers("dg:set:small"), target.sync().smembers("dg:set:small"));
+            } finally {
+                runner.close();
+            }
+        } finally {
+            sourceClient.shutdown();
+            targetClient.shutdown();
+        }
+    }
+
+    /**
+     * ADR-041 §1 / §2: a stream has no re-encoding for a target older than 7.0. The task fails on
+     * it, and the record names the key and the type — not the target's verdict on a payload.
+     * Disposable instances only (source 6390 on 7.x, target 6391 below 7.0).
+     */
+    @Test
+    void aStreamFailsADowngradeWithItsKeyAndTypeInTheRecord() throws Exception {
+        RedisClient sourceClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6390"));
+        RedisClient targetClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6391"));
+        try (var source = sourceClient.connect(); var target = targetClient.connect()) {
+            String sourceVersion = infoField(source.sync().info("server"), "redis_version");
+            String targetVersion = infoField(target.sync().info("server"), "redis_version");
+            assumeTrue(major(sourceVersion) >= 7 && major(targetVersion) < 7,
+                    "a 7.x source and a pre-7.0 target are needed, not " + sourceVersion + " -> " + targetVersion);
+            source.sync().flushall();
+            target.sync().flushall();
+            source.sync().set("plain", "copied");
+            source.sync().xadd("events", Map.of("type", "created"));
+            WorkerSyncTask task = task(198, "epoch-stream");
+            WorkerRedisConnectionProfilePort profiles = clusterId -> new WorkerRedisConnectionProfile(clusterId,
+                    WorkerClusterMode.STANDALONE, List.of("127.0.0.1:" + (clusterId == 1 ? 6390 : 6391)),
+                    null, null, "NONE", null);
+            byte[] masterKey = new byte[32];
+            java.util.Arrays.fill(masterKey, (byte) 9);
+            String keyRing = "v1:" + Base64.getEncoder().encodeToString(masterKey);
+            SyncRunnerStateReporter reporter = mock(SyncRunnerStateReporter.class);
+            var runner = new StandaloneSyncTaskRunner(task, false, profiles, mock(WorkerSyncExecutionPort.class),
+                    reporter, new SpoolKeyProvider(keyRing), new RedisDataEndpointResolver(5000),
+                    new ObjectMapper(), dataDirectory, 1024 * 1024, Duration.ofSeconds(5), Duration.ofSeconds(10),
+                    4, 32, 8, 100, 4 * 1024 * 1024L, 64 * 1024 * 1024L, Duration.ofSeconds(2),
+                    Duration.ofSeconds(1), splitSettings(),
+                    new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
+            try {
+                runner.prepare();
+                runner.leaseAcquired(runtime(task.id(), 1));
+                runner.start();
+
+                long deadline = System.nanoTime() + Duration.ofSeconds(20).toNanos();
+                while (!"FAILED".equals(runner.phase()) && System.nanoTime() < deadline)
+                    Thread.sleep(50);
+                assertEquals("FAILED", runner.phase(), runner.diagnostics());
+                // Streams are type 19 up to 7.1 and type 21 from 7.2.
+                String stream = "cannot deliver RDB type "
+                        + (major(sourceVersion) == 7 && minor(sourceVersion) < 2 ? 19 : 21) + " (stream)";
+                String targetName = "to target Redis " + major(targetVersion) + "." + minor(targetVersion)
+                        + " (RDB version 9)";
+                // last_error names the phase, the type and the key; the event carries the same chain.
+                assertTrue(runner.lastFailure().startsWith("FULL_SYNCING: "), runner.lastFailure());
+                assertTrue(runner.lastFailure().contains(stream), runner.lastFailure());
+                assertTrue(runner.lastFailure().contains(targetName), runner.lastFailure());
+                assertTrue(runner.lastFailure().contains("; key=events"), runner.lastFailure());
+                verify(reporter).transition(eq(task.id()), eq(SyncContractStatus.FAILED), isNull(), isNull(),
+                        eq(runner.lastFailure()),
+                        startsWith("sync runner failed (FULL_SYNCING): " + stream));
+                // A failed task is over: the runner asks for its target keys to be purged (the
+                // janitor does it behind the reporter, mocked here).
+                verify(reporter, timeout(10_000)).purgeTargetIfTerminal(task.id());
+            } finally {
+                runner.close();
+            }
+        } finally {
+            sourceClient.shutdown();
+            targetClient.shutdown();
+        }
+    }
+
+    /**
+     * ADR-041 §1: the worker forwards business commands as the source propagated them. A 7.x master
+     * rewrites {@code SETEX} into {@code SET key value PXAT <ms>} before it travels, and
+     * {@code PXAT} exists from 6.2 only, so an older target refuses the command. The task blocks on
+     * it: the blocked reason, {@code last_error} and the poison event name the key, the command as
+     * the source propagated it and the error word, and the value never reaches the target.
+     * Disposable instances only (source 6390 on 7.x, target 6391 before 6.2).
+     */
+    @Test
+    void aSetexA7xSourceRewroteBlocksATargetWithoutPxatWithTheRecord() throws Exception {
+        RedisClient sourceClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6390"));
+        RedisClient targetClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6391"));
+        try (var source = sourceClient.connect(); var target = targetClient.connect()) {
+            String sourceVersion = infoField(source.sync().info("server"), "redis_version");
+            String targetVersion = infoField(target.sync().info("server"), "redis_version");
+            assumeTrue(major(sourceVersion) >= 7 && olderThan(targetVersion, 6, 2),
+                    "a 7.x source and a target before 6.2 are needed, not " + sourceVersion + " -> "
+                            + targetVersion);
+            source.sync().flushall();
+            target.sync().flushall();
+            source.sync().set("plain", "copied");
+            WorkerSyncTask task = task(199, "epoch-pxat");
+            WorkerRedisConnectionProfilePort profiles = clusterId -> new WorkerRedisConnectionProfile(clusterId,
+                    WorkerClusterMode.STANDALONE, List.of("127.0.0.1:" + (clusterId == 1 ? 6390 : 6391)),
+                    null, null, "NONE", null);
+            SyncRunnerStateReporter reporter = mock(SyncRunnerStateReporter.class);
+            WorkerSyncExecutionPort sync = mock(WorkerSyncExecutionPort.class);
+            var runner = new StandaloneSyncTaskRunner(task, false, profiles, sync, reporter,
+                    new SpoolKeyProvider("v1:" + Base64.getEncoder().encodeToString(new byte[32])),
+                    new RedisDataEndpointResolver(5000), new ObjectMapper(), dataDirectory, 1024 * 1024,
+                    Duration.ofSeconds(5), Duration.ofSeconds(10), 4, 32, 8, 100, 4 * 1024 * 1024L,
+                    64 * 1024 * 1024L, Duration.ofSeconds(2), Duration.ofSeconds(1), splitSettings(),
+                    new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
+            try {
+                runner.prepare();
+                runner.leaseAcquired(runtime(task.id(), 1));
+                runner.start();
+                await(() -> "copied".equals(target.sync().get("plain")), runner);
+
+                source.sync().setex("dg:ttl", 600, "with a ttl");
+                await(() -> "BLOCKED".equals(runner.phase()), runner);
+                // The batch holds that one command, so nothing of it was applied. last_error is the
+                // phase and the chain; the reason is the contract's; the poison event carries the
+                // key, the command name as the source propagated it and the error word.
+                String refusal = "the target kept refusing a command of the batch: "
+                        + "target rejected SET at index 0 (ERR, nothing applied)";
+                assertTrue(runner.lastFailure().endsWith(": " + refusal), runner.lastFailure());
+                verify(reporter).transition(eq(task.id()), eq(SyncContractStatus.BLOCKED), isNull(),
+                        eq("BLOCKED_TARGET_COMMAND_REJECTED"), eq(runner.lastFailure()),
+                        startsWith("sync runner blocked ("));
+                verify(sync).appendTaskEvent(eq(task.id()), anyString(),
+                        eq("TARGET_COMMAND_REJECTED key=dg:ttl command=SET error=ERR index=0 rejected=1"));
+                verify(sync).appendTaskEvent(eq(task.id()), anyString(), startsWith("BLOCKED generation="));
+                assertNull(target.sync().get("dg:ttl"), "the refused command must not take effect");
+                assertEquals("with a ttl", source.sync().get("dg:ttl"));
+            } finally {
+                runner.close();
+            }
+        } finally {
+            sourceClient.shutdown();
+            targetClient.shutdown();
+        }
+    }
+
+    /** The major version of a {@code redis_version} value such as {@code 7.0.10}. */
+    private static int major(String redisVersion) {
+        return Integer.parseInt(redisVersion.substring(0, redisVersion.indexOf('.')));
+    }
+
+    private static int minor(String redisVersion) {
+        return Integer.parseInt(redisVersion.substring(redisVersion.indexOf('.') + 1, redisVersion.lastIndexOf('.')));
+    }
+
+    /** Whether a {@code redis_version} is older than {@code major.minor}, such as {@code 6.2}. */
+    private static boolean olderThan(String redisVersion, int atMajor, int atMinor) {
+        return major(redisVersion) < atMajor || major(redisVersion) == atMajor && minor(redisVersion) < atMinor;
     }
 
     /**

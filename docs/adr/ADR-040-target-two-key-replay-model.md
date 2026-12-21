@@ -6,7 +6,8 @@
   replId、同偏移的 FULLRESYNC 时丢弃 RDB 继续而非阻塞，部分重同步之后的空闲链路不再每秒重连；
   2026-12-05 修订第 5 节：续传遇源端同 replId、更大偏移的 FULLRESYNC 时按下一字节重新 PSYNC，
   不再阻塞；2026-12-07 修订第 5 节：diskless 全量之后按 100 ms 轮询补发 ACK，首批命令不再等一个
-  读超时）
+  读超时；2026-12-07 修订第 6 节：源端心跳改为 `SET` 加 `PEXPIRE`，被拒记录按批内条数说明其余命令
+  是否生效）
 - 日期：2026-12-03（修订 2026-12-04、2026-12-05、2026-12-07）
 - 决策者：susongyan
 - 关联契约：ADR-002（目标 fence 的排斥边界，本文修订）、ADR-004（失败关闭，保持）、
@@ -224,8 +225,18 @@ cron 周期无关。实现不区分源端版本。
 - 瞬时类（`OOM`、`READONLY`、`CLUSTERDOWN`、`MISCONF`、`LOADING`、`MOVED`/`ASK`）：等 1 秒
   （集群目标先重建会话刷新拓扑），按第 3 节"读校验 → 发送"重发一次；仍被拒绝转
   `BLOCKED_TARGET_COMMAND_REJECTED`。这几类失败时命令本身未执行，重发不产生重复。
-- 任务事件 `TARGET_COMMAND_REJECTED`：`key=<键名> error=<错误类>` 加批内序号；不带 Redis
-  错误原文、不带 value。ADR-039 允许任务事件携带 Key 名，排障页面据此定位。
+- 任务事件 `TARGET_COMMAND_REJECTED`：`key=<键名> command=<命令名> error=<错误类>` 加批内
+  序号；不带 Redis 错误原文、不带 value。ADR-039 允许任务事件携带 Key 名，排障页面据此定位。
+  命令名是该命令在复制流里的第一个参数（2026-12-07 修订）：只记命令名，不记参数；不是 1–32 个
+  可见 ASCII 字符时记 `?`。阻塞异常的消息（也就是 `BLOCKED_TARGET_COMMAND_REJECTED` 的原因链，
+  任务事件与 `last_error` 用的都是它）和 worker 日志同样带命令名与批内序号。括号里说明批内是否
+  有别的命令已生效（2026-12-07 修订）：有记 `after other commands took effect`，没有——批内只有
+  这一条，或整批都被拒——记 `nothing applied`。单机 `MULTI` 对 `SET … PXAT` 这类语法错误到
+  `EXEC` 才回，入队期不拦，实测前单命令批也记成前者；集群侧按此前已确认的节点和本节点未被拒的
+  命令算。起因是 ADR-041 落地时
+  实测到的：7.0 源端把 `SETEX` 传播成 `SET key value PXAT <毫秒>`，5.0.7 目标端回
+  `ERR syntax error`，而记录只有"index 0、ERR"，看不出被拒的是哪条命令——命令名正是判断"目标
+  版本不认识这个参数"的线索；键名只在事件里，日志与 `last_error` 的原因链里没有它。
 - 恢复路径：人工修掉原因（删除目标上类型不符的旧 key、扩大 maxmemory）后点恢复，从 cursor
   重放这批，已生效部分重复一次（第 4 节的边界内）；原因未修会再次阻塞。不自动跳过，本文
   不提供按 key / 按命令的跳过清单。
@@ -238,6 +249,20 @@ cron 周期无关。实现不区分源端版本。
 端点解析被阻塞（`BLOCKED_CLUSTER_TOPOLOGY*`）照旧 BLOCKED。起因是真实数据初始化时实测到：源
 集群一个 master 卡顿超过 `cluster-node-timeout` 即对全部写回 `CLUSTERDOWN`，几秒后自愈，复制
 链路并未中断，旧实现却在第二次心跳失败时把任务判成 FAILED。
+
+心跳写的形式（2026-12-07 修订）：`SET hb <毫秒时间戳>` 与 `PEXPIRE hb 60000`，同一次写里先后发出、
+各读回一个回复；原来是一条 `SET hb <时间戳> PX 60000`。心跳写会进复制流，集群 runner 把它原样
+应用到目标端（`CommandPlanner` 放行本任务自己的心跳键），而 Redis 7.0 起把一切带过期时间的 `SET`（含
+`SETEX` / `PSETEX`）改写成 `SET key value PXAT <绝对毫秒>` 再传播（7.0.10 `src/t_string.c`）；
+`PXAT` 自 6.2 才有，低于 6.2 的目标端对每秒一次的心跳回 `ERR syntax error`——永久类，任务在全量之后
+的第一批增量上就 `BLOCKED_TARGET_COMMAND_REJECTED`。2026-12-07 在一次性实例 7.0.10 → 5.0.7 上实测：
+没有任何业务写入的用例也全部这样阻塞。不带选项的 `SET` 与 `PEXPIRE` 自 2.6 起就有：7.0 把 `PEXPIRE`
+改写成 `PEXPIREAT hb <毫秒>`（`src/expire.c`，绝对时间按源端自己的时钟算），5.x / 6.x 原样传播，两种
+形式 5.0.7 都接受（实测：键值一致，TTL 约 60 秒）。过期时间按相对时间给，也是为了这个——worker 与
+源端的时钟差不会让心跳刚写就过期。代价是复制流、spool 与目标端每秒多一条命令；两条命令先后到达时
+可能落成两批，各自是一次承载批、各写一次 cursor；runner 读水位只取 `SET hb <时间戳>` 的第三个参数，
+不受影响。worker 自己的写必须是这种各版本源端传播出去、各版本目标端都认的形式；业务命令不这样
+改写（ADR-041 第 1 节末）。
 
 ### 7. 旧 Writer 的排斥边界（修订 ADR-002）
 
@@ -372,7 +397,7 @@ cursor 住在目标上，清库即失去恢复事实，不能靠重放补救。
   INCR 恰好多一次；连续空批次后空闲 → cursor 一次性推进到最新 offset、目标无业务写入；
   apply 后 cursor 写丢失 → 重连只补写 cursor、不重发；pipeline 中途断连 →
   重发该节点、已收齐节点不重发；连续失败 → `BLOCKED_TARGET_UNREACHABLE` 且保留键；
-  永久类错误 → 无重试、`BLOCKED_TARGET_COMMAND_REJECTED`、事件含 key 与错误类；
+  永久类错误 → 无重试、`BLOCKED_TARGET_COMMAND_REJECTED`、事件含 key、命令名与错误类；
   瞬时类错误 → 重发一次成功后继续；新 fence 发布后旧 Writer 的锚点写 EXEC 为 nil；
   新 Owner 推进 cursor 后旧 Writer 不能写回旧值；FLUSH 仍阻塞；集群部分节点失败 → cursor
   不动、恢复后整体重放；v2 布局的键存在时 v3 接管 → fence CAS 成功、读 cursor、旧键不读。
@@ -547,6 +572,60 @@ cursor 住在目标上，清库即失去恢复事实，不能靠重放补救。
     这里当时写的"预检查不比对版本"是错的：预检查的 `VERSION_COMPATIBILITY` 一项本来就拦新到旧
     的迁移，平台启动任务还要求十分钟内通过的预检查报告，上面的失败是 IT 直接驱动 runner 才出现
     的。处理与更正见 ADR-041。
+- 源端心跳被自己阻塞（2026-12-07 修订第 6 节）。ADR-041 的转码落地之后，一次性实例
+  7.0.10 → 5.0.7 上集群 runner IT 的全量都能落地，随后每个用例都在第一批增量上 `BLOCKED`；目标端
+  MONITOR 里每秒一条 `SET __redis_ops_sync_hb__:{…} <时间戳> PXAT <毫秒>` 回 `ERR syntax error`
+  ——worker 自己的心跳。改成 `SET` 加 `PEXPIRE` 之后（均为一次性实例）：
+  - 7.0.10 集群（7521–7523）加 7.0.10 单机源端（6390）→ 5.0.7 集群（7511–7513）加 5.0.7 单机
+    目标端（6392）：`ClusterSyncTaskRunnerIntegrationTest` 12 个用例全绿（加第 12 个用例之前
+    是 11 个，也全绿），`ClusterSourceFailureIntegrationTest` 5 个、`ClusterBatchRecoveryRedisTest`
+    9 个全绿；单机 runner 7.0.10（6390）→ 5.0.7（6391）14 个用例里 11 个执行全绿、
+    3 个按前置条件跳过（Lua / ACL 专用实例两个，流一个）。
+  - 5.0.7 集群（7501–7503 → 7511–7513）加 7.0.10 单机源端（6391）→ 5.0.7 单机目标端
+    （6392）：同上 12 + 5 + 9 个用例全绿。
+  - 单机同版本 7.0.10 → 7.0.10：`StandaloneSyncTaskRunnerIntegrationTest`、
+    `FencePublicationRedisTest`、`SourceReplicationSessionDisklessTest`、
+    `SyncPrecheckSamplingRedisTest`、`TargetBatchRedisTest`、`FullRestoreRejectionRedisTest`
+    共 40 个用例，34 个全绿、6 个按前置条件跳过。
+  `TargetBatchRedisTest` 的
+  `heartbeatIsAPlainSetAndARelativeExpireThatNoSourceHasToRewriteForAnOlderTarget`
+  在 5.0.7 与 7.0.10 的目标端上各通过；集群槽位会话（`ClusterTargetBatchRedisTest`）里这条用例
+  起初把心跳键写死成单机形式而失败，改成按会话取键（`5366bc2`）。心跳是两条命令，先后到达时
+  可能落成两批（`fullySkippedBatchesDeferTheChannelCursorUntilDrain` 撞上过一次：多出一次
+  cursor 写，101 字节），该用例改为等通道消费完 master 当前偏移再开测量窗口；worker 不改。
+- 被拒记录的口径（2026-12-07 修订第 6 节）。单机 runner 上一条只含 `SET … PXAT` 的批次，目标端
+  在 `EXEC` 里才拒绝，记录却是 `after other commands took effect`；现在按批内实际生效的命令数记，
+  没有别的命令生效（单命令批，或整批都被拒）是 `nothing applied`。用例：
+  `TargetCommandRejectedExceptionTest`（`beside`）、`TargetBatchRedisTest` 的
+  `aRefusedCommandIsPartialOnlyBesideCommandsThatTookEffect` 与 `ClusterBatchRecoveryRedisTest` 的
+  `refusedCommandIsPartialOnlyBesideCommandsThatTookEffect`（各三种排布，集群的消息带节点）、
+  `StandaloneSyncTaskRunnerIntegrationTest` 的
+  `aSetexA7xSourceRewroteBlocksATargetWithoutPxatWithTheRecord`（7.0.10 → 5.0.7：`last_error`
+  以 `INCR_SYNCING: the target kept refusing a command of the batch: target rejected SET at
+  index 0 (ERR, nothing applied)` 结尾，阻塞原因码 `BLOCKED_TARGET_COMMAND_REJECTED`，事件
+  `TARGET_COMMAND_REJECTED key=dg:ttl command=SET error=ERR index=0 rejected=1`，目标端上没有
+  这个键）；集群侧端到端是 `ClusterSyncTaskRunnerIntegrationTest` 的
+  `aSetexA7xSourceRewroteBlocksAClusterTargetBefore62WithTheNodeInTheRecord`（事件带 `node=`，
+  `last_error` 以通道的那条细节链结尾）。
+- 用例的两个坑（2026-12-07）。其一，"源端静止"不成立：只要有副本挂着，master 每
+  `repl-ping-slave-period`（默认 10 秒）经 `replicationFeedSlaves` 向 backlog 写一个 `PING`
+  （14 字节），`master_repl_offset` 随之前移；7.x 默认 diskless 的全量还要先等
+  `repl-diskless-sync-delay`（默认 5 秒）才 fork，第一个 runner 挂着的这几秒足以收进一个 PING。
+  `recoversChannelsTheSourceWroteToWhileTheTaskWasDown` 的三次尝试因此全败
+  （`repl_backlog_histlen:14`，MONITOR 里没有心跳写）；现在 `primeChannelsAtRest` 在第一个
+  runner 期间把源端的 `repl-ping-slave-period` 调到 3600，之后恢复。worker 不需要为此改动：
+  真实副本的行为相同，worker 记的偏移最多落后 master 14 字节，部分重同步照常处理。其二，探针
+  留在实例上的东西会进 IT：`compat` 探针在 6390 上 `FUNCTION LOAD` 过一个库，之后两个用例报
+  "the source carries a Redis Function library"，`FUNCTION DELETE` 之后恢复。
+- 遗留（未改，待定）：单机 runner 的心跳键常量是 `__redis_ops_sync_hb__:<任务号>:standalone`（没有
+  `{}`，自初始提交起），而会话写的是 `__redis_ops_sync_hb__:{<任务号>}:standalone`；`CommandPlanner`
+  因而当内部键把它跳过——心跳不到目标端（无害），`heartbeatTimestamp` 也取不到，单机任务的
+  `timestampLag` 恒为空。改它会改变到达目标端的命令，需要连同相关用例一起定。
+- 打包后的 jar 直驱 runner 的降级端到端（2026-12-07 晚，一次性集群 7.0.10 三主 → 5.0.7 三主：全量、
+  增量、暂停恢复、`FINISH`、27 种被拒的写入，结果在 ADR-041 落地与验证）里看到一处观测上的偏差
+  （未改）：通道行的 `received` / `applied` 每秒最多上报一次，读循环在命令入队之后、应用之前先
+  上报，应用之后的那次被节流挡掉；追平后的空闲任务上，多数采样的已应用偏移比已收到少一个心跳
+  （96 字节）。checkpoint 与指标不受影响（指标按实时计数器算差值），只是通道行看起来总差一点。
 - 验证：`mvn clean verify`（含 spotless）。本机 Redis 5.0.7 上 `TargetBatchThroughputRedisTest`
   （`SYNC_BATCH_BENCHMARK_REDIS`）：v3 `apply` 与手写的"只有成功事务"路径持平（100 批
   17–31 ms，ratio 0.65–1.0），即每批约 3 次往返、不再有 pending 的额外往返。

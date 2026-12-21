@@ -95,11 +95,12 @@ class TargetBatchApplierFailureTest {
                 () -> applier(() -> {
                 }).apply(batch, NEXT, FENCE, leaseGuard));
         assertEquals("BLOCKED_TARGET_COMMAND_REJECTED", blocked.reason());
-        assertEquals("the target kept refusing a command of the batch: target rejected command at index 0 "
+        assertEquals("the target kept refusing a command of the batch: target rejected INCR at index 0 "
                 + "(WRONGTYPE, nothing applied)", FailureDetail.describe(blocked));
         assertFalse(blocked.getMessage().contains("counter"), blocked.getMessage());
         assertFalse(blocked.getMessage().contains("wrong kind"), blocked.getMessage());
-        assertEquals(List.of("TARGET_COMMAND_REJECTED key=counter error=WRONGTYPE index=0 rejected=1"), events);
+        assertEquals(List.of("TARGET_COMMAND_REJECTED key=counter command=INCR error=WRONGTYPE index=0 "
+                + "rejected=1"), events);
         assertTrue(waits.isEmpty(), "a permanent refusal is not waited out");
     }
 

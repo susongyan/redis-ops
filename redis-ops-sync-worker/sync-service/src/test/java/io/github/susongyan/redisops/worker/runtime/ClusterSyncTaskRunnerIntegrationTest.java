@@ -15,6 +15,7 @@ import io.lettuce.core.api.StatefulRedisConnection;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.io.TempDir;
+import org.mockito.ArgumentCaptor;
 import org.mockito.invocation.Invocation;
 
 import java.io.IOException;
@@ -32,12 +33,15 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.ArgumentMatchers.startsWith;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockingDetails;
 import static org.mockito.Mockito.never;
@@ -182,6 +186,185 @@ class ClusterSyncTaskRunnerIntegrationTest {
         }
     }
 
+    /**
+     * ADR-041 §1 / §2 on a Cluster target: the full RDB of a 7.x source is encoded for the version
+     * its masters name, each value lands on its slot's master with its TTL, incremental commands of
+     * the old syntax go on on top, and a value with no re-encoding fails the task naming the key
+     * and the type. Disposable instances only (standalone source on 7.x, Cluster target below 7.0).
+     */
+    @Test
+    void reEncodesTheFullRdbForAClusterTargetOlderThan7() throws Exception {
+        flushStandalone(STANDALONE_SOURCE);
+        flushMasters(TARGET_PORTS);
+        RedisClient sourceClient = RedisClient.create("redis://127.0.0.1:" + STANDALONE_SOURCE);
+        RedisClusterClient targetClient = clusterClient(TARGET_PORTS);
+        try (var source = sourceClient.connect(); var target = targetClient.connect()) {
+            var sourceCommands = source.sync();
+            var targetCommands = target.sync();
+            String sourceVersion = infoField(sourceCommands.info("server"), "redis_version");
+            assumeTrue(major(sourceVersion) >= 7, "a 7.x source is needed, not " + sourceVersion);
+            String targetVersion = null;
+            for (int port : TARGET_PORTS) {
+                String nodeVersion = nodeVersion(port);
+                assumeTrue(major(nodeVersion) < 7,
+                        "a target master below 7.0 is needed, not " + nodeVersion + " on " + port);
+                assertTrue(targetVersion == null || targetVersion.equals(nodeVersion),
+                        "the masters of the fixture differ: " + targetVersion + " and " + nodeVersion);
+                targetVersion = nodeVersion;
+            }
+            // A tag per type, so the values spread over the masters; and one key without a tag.
+            sourceCommands.set("{a}:str", "plain");
+            sourceCommands.setex("{a}:ttl", 600, "with a ttl");
+            sourceCommands.rpush("{b}:list", "a", "b", "c");
+            sourceCommands.expire("{b}:list", 600);
+            sourceCommands.hset("{c}:hash", "field", "value");
+            sourceCommands.expire("{c}:hash", 600);
+            sourceCommands.zadd("{d}:zset", 1.5, "one");
+            sourceCommands.sadd("{e}:set", "x", "y");
+            sourceCommands.sadd("dg:plain:set", "1", "2", "3");
+            sourceCommands.set("dg:plain:str", "x".repeat(200));
+
+            WorkerSyncTask task = task(198, 3, 2, "epoch-standalone-cluster-downgrade");
+            ClusterSyncTaskRunner runner = runner(task, false, mixedProfiles(), keyRing());
+            try {
+                runner.prepare();
+                runner.leaseAcquired(runtime(task.id(), 1));
+                runner.start();
+
+                await(() -> "plain".equals(targetCommands.get("{a}:str")), runner);
+                List<String> keys = List.of("{a}:str", "{a}:ttl", "{b}:list", "{c}:hash", "{d}:zset", "{e}:set",
+                        "dg:plain:set", "dg:plain:str");
+                assertEquals(List.of("string", "string", "list", "hash", "zset", "set", "set", "string"),
+                        keys.stream().map(targetCommands::type).toList());
+                assertEquals(sourceCommands.get("{a}:str"), targetCommands.get("{a}:str"));
+                assertEquals("x".repeat(200), targetCommands.get("dg:plain:str"));
+                assertEquals(List.of("a", "b", "c"), targetCommands.lrange("{b}:list", 0, -1));
+                assertEquals(Map.of("field", "value"), targetCommands.hgetall("{c}:hash"));
+                assertEquals(sourceCommands.zrangeWithScores("{d}:zset", 0, -1),
+                        targetCommands.zrangeWithScores("{d}:zset", 0, -1));
+                assertEquals(sourceCommands.smembers("{e}:set"), targetCommands.smembers("{e}:set"));
+                assertEquals(sourceCommands.smembers("dg:plain:set"), targetCommands.smembers("dg:plain:set"));
+                for (String key : List.of("{a}:ttl", "{b}:list", "{c}:hash")) {
+                    assertTrue(targetCommands.pttl(key) > 0, key + " lost its TTL");
+                    assertTrue(targetCommands.pttl(key) <= 600_000, key + " got the wrong TTL");
+                }
+                // The target rebuilt the compact encodings of a 5.x server.
+                assertEquals("quicklist", targetCommands.objectEncoding("{b}:list"));
+                assertEquals("ziplist", targetCommands.objectEncoding("{c}:hash"));
+                assertEquals("ziplist", targetCommands.objectEncoding("{d}:zset"));
+                assertEquals("intset", targetCommands.objectEncoding("dg:plain:set"));
+
+                sourceCommands.rpush("{b}:list", "d");
+                sourceCommands.hset("{c}:hash", "field2", "value2");
+                sourceCommands.incr("dg:plain:counter");
+                await(() -> List.of("a", "b", "c", "d").equals(targetCommands.lrange("{b}:list", 0, -1))
+                        && "value2".equals(targetCommands.hget("{c}:hash", "field2"))
+                        && "1".equals(targetCommands.get("dg:plain:counter")), runner);
+            } finally {
+                runner.close();
+            }
+
+            // A stream has no re-encoding for a target below 7.0: the task fails on it and the
+            // record names the key and the type. Streams are type 19 up to 7.1 and type 21 from 7.2.
+            sourceCommands.xadd("{f}:events", Map.of("type", "created"));
+            WorkerSyncTask streamTask = task(199, 3, 2, "epoch-standalone-cluster-stream");
+            SyncRunnerStateReporter reporter = mock(SyncRunnerStateReporter.class);
+            ClusterSyncTaskRunner failing = runner(streamTask, false, mixedProfiles(), keyRing(),
+                    mock(WorkerSyncExecutionPort.class), reporter, new RedisDataEndpointResolver(5000));
+            try {
+                failing.prepare();
+                failing.leaseAcquired(runtime(streamTask.id(), 1));
+                failing.start();
+                awaitPhase(failing, "FAILED");
+                String stream = "cannot deliver RDB type "
+                        + (major(sourceVersion) == 7 && minor(sourceVersion) < 2 ? 19 : 21) + " (stream)";
+                // last_error is the phase and the chain; the event names the channel in front, and
+                // the runner's own record its source.
+                assertTrue(failing.lastFailure().contains("source (RedisEndpoint[host=127.0.0.1, port="
+                        + STANDALONE_SOURCE + "], RDB "), failing.lastFailure());
+                assertTrue(failing.lastFailure().contains(stream), failing.lastFailure());
+                ArgumentCaptor<String> lastError = ArgumentCaptor.forClass(String.class);
+                verify(reporter).transition(eq(streamTask.id()), eq(SyncContractStatus.FAILED), isNull(), isNull(),
+                        lastError.capture(), startsWith("Cluster channel failed: source (FULL_SYNCING): " + stream));
+                assertTrue(lastError.getValue().startsWith("FULL_SYNCING: "), lastError.getValue());
+                assertTrue(lastError.getValue().contains("to target Redis " + major(targetVersion) + "."
+                        + minor(targetVersion) + " (RDB version 9)"), lastError.getValue());
+                assertTrue(lastError.getValue().contains("; key={f}:events"), lastError.getValue());
+            } finally {
+                failing.close();
+            }
+        } finally {
+            sourceClient.shutdown();
+            targetClient.shutdown();
+        }
+    }
+
+    /**
+     * ADR-041 §1 on a Cluster target: a 7.x master propagates {@code SETEX} as
+     * {@code SET key value PXAT <ms>}, and {@code PXAT} exists from 6.2 only. The worker forwards
+     * the command as it travelled, the master that owns the key refuses it, and the channel blocks
+     * with the key, the command name as the source propagated it, the error word and the node in
+     * the record. Disposable instances only (standalone source on 7.x, Cluster target before 6.2).
+     */
+    @Test
+    void aSetexA7xSourceRewroteBlocksAClusterTargetBefore62WithTheNodeInTheRecord() throws Exception {
+        flushStandalone(STANDALONE_SOURCE);
+        flushMasters(TARGET_PORTS);
+        RedisClient sourceClient = RedisClient.create("redis://127.0.0.1:" + STANDALONE_SOURCE);
+        RedisClusterClient targetClient = clusterClient(TARGET_PORTS);
+        try (var source = sourceClient.connect(); var target = targetClient.connect()) {
+            var sourceCommands = source.sync();
+            var targetCommands = target.sync();
+            String sourceVersion = infoField(sourceCommands.info("server"), "redis_version");
+            assumeTrue(major(sourceVersion) >= 7, "a 7.x source is needed, not " + sourceVersion);
+            for (int port : TARGET_PORTS)
+                assumeTrue(olderThan(nodeVersion(port), 6, 2),
+                        "a target master before 6.2 is needed, not " + port);
+            sourceCommands.set("{a}:str", "plain");
+            WorkerSyncTask task = task(202, 3, 2, "epoch-standalone-cluster-pxat");
+            SyncRunnerStateReporter reporter = mock(SyncRunnerStateReporter.class);
+            WorkerSyncExecutionPort sync = mock(WorkerSyncExecutionPort.class);
+            ClusterSyncTaskRunner runner = runner(task, false, mixedProfiles(), keyRing(), sync, reporter,
+                    new RedisDataEndpointResolver(5000));
+            try {
+                runner.prepare();
+                runner.leaseAcquired(runtime(task.id(), 1));
+                runner.start();
+                await(() -> "plain".equals(targetCommands.get("{a}:str"))
+                        && "CAUGHT_UP".equals(runner.phase()), runner);
+
+                sourceCommands.setex("{a}:ttl", 600, "with a ttl");
+                awaitPhase(runner, "BLOCKED");
+                // The channel's own heartbeat may share the batch with the refused command, so the
+                // index and what took effect ahead of it vary; the node is always named.
+                ArgumentCaptor<String> events = ArgumentCaptor.forClass(String.class);
+                verify(sync, atLeastOnce()).appendTaskEvent(eq(task.id()), anyString(), events.capture());
+                String poison = events.getAllValues().stream()
+                        .filter(line -> line.startsWith("TARGET_COMMAND_REJECTED ")).findFirst()
+                        .orElseThrow(() -> new AssertionError(
+                                "no TARGET_COMMAND_REJECTED event among " + events.getAllValues()));
+                assertTrue(poison.matches("TARGET_COMMAND_REJECTED key=\\{a}:ttl command=SET error=ERR "
+                        + "index=\\d+ rejected=\\d+ node=127\\.0\\.0\\.1:75\\d\\d"), poison);
+                // The reporter gets the chain as the blocked reason's detail; last_error names the
+                // channel and its source in front of it.
+                ArgumentCaptor<String> detail = ArgumentCaptor.forClass(String.class);
+                verify(reporter).transition(eq(task.id()), eq(SyncContractStatus.BLOCKED), isNull(),
+                        eq("BLOCKED_TARGET_COMMAND_REJECTED"), detail.capture(),
+                        startsWith("Cluster channel blocked: "));
+                assertTrue(detail.getValue().matches(".+: the target kept refusing a command of the batch: "
+                        + "target rejected SET at index \\d+ \\(ERR, (nothing applied|after other commands "
+                        + "took effect), node 127\\.0\\.0\\.1:75\\d\\d\\)"), detail.getValue());
+                assertTrue(runner.lastFailure().endsWith("): " + detail.getValue()), runner.lastFailure());
+                assertNull(targetCommands.get("{a}:ttl"), "the refused command must not take effect");
+            } finally {
+                runner.close();
+            }
+        } finally {
+            sourceClient.shutdown();
+            targetClient.shutdown();
+        }
+    }
+
     @Test
     void mergesClusterMasterChannelsIntoStandalone() throws Exception {
         flushMasters(SOURCE_PORTS);
@@ -296,8 +479,9 @@ class ClusterSyncTaskRunnerIntegrationTest {
      * ADR-040 §3 on a Cluster target: a channel whose batch is entirely skipped (keys outside the
      * include patterns) advances in memory only, and a drain writes the deferred anchor cursor —
      * once — before it returns. The channel's own heartbeat key sits on its anchor slot and is a
-     * carrying batch once a second, so the test works in the second right after one of them; the
-     * five-second idle flush is covered by the standalone runner, whose heartbeat is skipped.
+     * carrying batch once a second (one or two: the heartbeat is a SET and its PEXPIREAT), so the
+     * test works in the second right after one of them; the five-second idle flush is covered by
+     * the standalone runner, whose heartbeat is skipped.
      */
     @Test
     @EnabledIfEnvironmentVariable(named = "SYNC_IT_POLICY_VERSION", matches = "v3")
@@ -339,11 +523,16 @@ class ClusterSyncTaskRunnerIntegrationTest {
                     long before = channelCursor(anchor, task.id(), channel, anchorSlot).appliedOffset();
                     assertTrue(before > 0, "the carrying batch must have written the cursor");
 
-                    // The next heartbeat batch writes the cursor again; right after it the channel
+                    // The next heartbeat writes the cursor again. It is two commands (SET and its
+                    // PEXPIREAT) that may land in two batches a few milliseconds apart, each
+                    // writing the cursor; the window opens once the channel has consumed
+                    // everything the master has propagated - right after one of them the channel
                     // sees nothing but this test's traffic for a second.
                     long heartbeat = before;
                     await(() -> channelCursor(anchor, task.id(), channel, anchorSlot).appliedOffset() > heartbeat,
                             runner);
+                    await(() -> channelCursor(anchor, task.id(), channel, anchorSlot)
+                            .appliedOffset() >= masterOffset(sourceNode), runner);
                     long carried = channelCursor(anchor, task.id(), channel, anchorSlot).appliedOffset();
                     long writes = sets(anchor);
 
@@ -695,7 +884,11 @@ class ClusterSyncTaskRunnerIntegrationTest {
     /**
      * One full sync from masters without a backlog, so that the backlog every channel gets is
      * created at its own full resync and holds nothing; the runner is closed as soon as the data is
-     * on the target and the task caught up. Returns whether no source moved its offset meanwhile.
+     * on the target and the task caught up. Returns whether no source moved its offset meanwhile,
+     * with the masters' own periodic PING silenced: it travels through the replication stream and
+     * moves the offset of a master that has a replica attached, and the first runner is attached for
+     * its whole full sync - five seconds on a 7.x source with default settings, which waits that
+     * long for more replicas to join before the fork.
      */
     private boolean primeChannelsAtRest(WorkerSyncTask task, WorkerRedisConnectionProfilePort profiles,
             io.lettuce.core.cluster.api.sync.RedisAdvancedClusterCommands<String, String> sourceCommands,
@@ -704,19 +897,40 @@ class ClusterSyncTaskRunnerIntegrationTest {
         flushMasters(SOURCE_PORTS);
         flushMasters(TARGET_PORTS);
         releaseReplicationBacklogs(SOURCE_PORTS);
-        sourceCommands.set("{quiet}:full", "copied");
-        List<Long> before = masterOffsets(SOURCE_PORTS);
-        ClusterSyncTaskRunner first = runner(task, false, profiles, keyRing());
+        String pingPeriod = setSourcePingPeriod("3600");
         try {
-            first.prepare();
-            first.leaseAcquired(runtime(task.id(), 1));
-            first.start();
-            await(() -> "copied".equals(targetCommands.get("{quiet}:full"))
-                    && "CAUGHT_UP".equals(first.phase()), first);
+            sourceCommands.set("{quiet}:full", "copied");
+            List<Long> before = masterOffsets(SOURCE_PORTS);
+            ClusterSyncTaskRunner first = runner(task, false, profiles, keyRing());
+            try {
+                first.prepare();
+                first.leaseAcquired(runtime(task.id(), 1));
+                first.start();
+                await(() -> "copied".equals(targetCommands.get("{quiet}:full"))
+                        && "CAUGHT_UP".equals(first.phase()), first);
+            } finally {
+                first.close();
+            }
+            return before.equals(masterOffsets(SOURCE_PORTS));
         } finally {
-            first.close();
+            setSourcePingPeriod(pingPeriod);
         }
-        return before.equals(masterOffsets(SOURCE_PORTS));
+    }
+
+    /** Sets {@code repl-ping-slave-period} on every source master; returns the period they had. */
+    private static String setSourcePingPeriod(String period) throws Exception {
+        String previous = null;
+        for (int port : SOURCE_PORTS) {
+            RedisClient client = RedisClient.create("redis://127.0.0.1:" + port);
+            try (var connection = client.connect()) {
+                var commands = connection.sync();
+                previous = commands.configGet("repl-ping-slave-period").get("repl-ping-slave-period");
+                commands.configSet("repl-ping-slave-period", period);
+            } finally {
+                client.shutdown();
+            }
+        }
+        return previous;
     }
 
     /**
@@ -785,6 +999,28 @@ class ClusterSyncTaskRunnerIntegrationTest {
         String value = node.sync().get(key);
         assertNotNull(value, "channel cursor missing on the anchor node");
         return TargetCheckpoint.decode(value.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+    }
+
+    private static String nodeVersion(int port) {
+        RedisClient client = RedisClient.create("redis://127.0.0.1:" + port);
+        try (var connection = client.connect()) {
+            return infoField(connection.sync().info("server"), "redis_version");
+        } finally {
+            client.shutdown();
+        }
+    }
+
+    private static int major(String redisVersion) {
+        return Integer.parseInt(redisVersion.substring(0, redisVersion.indexOf('.')));
+    }
+
+    private static int minor(String redisVersion) {
+        return Integer.parseInt(redisVersion.substring(redisVersion.indexOf('.') + 1, redisVersion.lastIndexOf('.')));
+    }
+
+    /** Whether a {@code redis_version} is older than {@code major.minor}, such as {@code 6.2}. */
+    private static boolean olderThan(String redisVersion, int atMajor, int atMinor) {
+        return major(redisVersion) < atMajor || major(redisVersion) == atMajor && minor(redisVersion) < atMinor;
     }
 
     /** The source master's replication offset: what the channel has to consume to be current. */
@@ -893,6 +1129,17 @@ class ClusterSyncTaskRunnerIntegrationTest {
                         + runner.lastFailure());
             Thread.sleep(50);
         }
+    }
+
+    /** Standalone {@code 3} as the source and Cluster {@code 2} as the target, both disposable. */
+    private static WorkerRedisConnectionProfilePort mixedProfiles() {
+        return clusterId -> {
+            if (clusterId == 3)
+                return new WorkerRedisConnectionProfile(clusterId, WorkerClusterMode.STANDALONE,
+                        List.of("127.0.0.1:" + STANDALONE_SOURCE), null, null, "NONE", null);
+            return new WorkerRedisConnectionProfile(clusterId, WorkerClusterMode.CLUSTER, endpoints(TARGET_PORTS),
+                    null, null, "NONE", null);
+        };
     }
 
     private static WorkerRedisConnectionProfilePort clusterProfiles() {

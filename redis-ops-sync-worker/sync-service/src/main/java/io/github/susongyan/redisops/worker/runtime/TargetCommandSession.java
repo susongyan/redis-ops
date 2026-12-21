@@ -566,9 +566,27 @@ public final class TargetCommandSession implements AutoCloseable, SourceHeartbea
     record KeyProbe(String type, Long memoryBytes) {
     }
 
+    /** TTL of the heartbeat key, in milliseconds: long enough that a few missed ticks do not clear it. */
+    static final long HEARTBEAT_TTL_MILLIS = 60_000L;
+
+    /**
+     * {@code SET hb <timestamp>} then {@code PEXPIRE hb 60000}, one round trip. The write lands in
+     * the source's replication stream and the runner applies it to the target as it is, so it may
+     * not use an option an older Redis lacks (ADR-040 §6): a 7.x source rewrites {@code SET … PX}
+     * into {@code SET … PXAT}, which a target before 6.2 refuses. Every source propagates a plain
+     * {@code SET} and turns {@code PEXPIRE} into a {@code PEXPIREAT} of its own clock, and every
+     * target accepts both. The expiry stays relative for that reason: a skewed worker clock must
+     * not be able to expire the heartbeat the moment it is written.
+     */
     public void writeHeartbeat(long timestampMillis) throws IOException {
-        expectOk(command(bytes("SET"), heartbeatKey, bytes(Long.toString(timestampMillis)),
-                bytes("PX"), bytes("60000")), "SET heartbeat");
+        codec.writeCommandBuffered(bytes("SET"), heartbeatKey, bytes(Long.toString(timestampMillis)));
+        codec.writeCommandBuffered(bytes("PEXPIRE"), heartbeatKey, bytes(Long.toString(HEARTBEAT_TTL_MILLIS)));
+        codec.flush();
+        expectOk(codec.read(), "SET heartbeat");
+        RespValue expiry = codec.read();
+        failOnError(expiry, "PEXPIRE heartbeat");
+        if (!(expiry instanceof RespValue.IntegerValue))
+            throw new RespProtocolException("PEXPIRE heartbeat returned an unexpected response");
     }
 
     public void deleteHeartbeat() throws IOException {
@@ -739,8 +757,9 @@ public final class TargetCommandSession implements AutoCloseable, SourceHeartbea
             if (failed == null)
                 failed = TargetCommandRejectedException.execTime(i, commands.get(i), reply);
         }
+        // EXEC answers each command on its own: the ones not refused took effect, MULTI or not.
         if (failed != null)
-            throw failed.withRejected(failedCount);
+            throw failed.beside(commands.size() - failedCount).withRejected(failedCount);
     }
 
     /**
