@@ -55,7 +55,10 @@ public final class EncryptedSpool implements AutoCloseable {
     /**
      * Files of this prefix in the epoch directory are sidecars of the stream, written with
      * {@link #writeSidecar}: the receive-time index of ADR-053. Outside the spool's limit, and
-     * invisible to a worker of an earlier release.
+     * invisible to a worker of an earlier release. The index is written behind each flush of the
+     * timer ({@link #onTimerFlush}), so that it is never much behind the records the timer made
+     * durable: what a kill -9 loses of it is a stretch of one flush, and that stretch is dated by
+     * {@link #lastAppendMillis()} at the next start.
      */
     static final String SIDECAR_PREFIX = "receive-times.";
     /** [startOffset][endOffset][crc32][respLen] ahead of the RESP bytes of a plain record. */
@@ -116,9 +119,25 @@ public final class EncryptedSpool implements AutoCloseable {
     private long fsyncIntervalMillis = DEFAULT_FSYNC_INTERVAL_MILLIS;
     private long fsyncBatchBytes = DEFAULT_FSYNC_BATCH_BYTES;
     private ScheduledFuture<?> fsyncTimer;
+    /**
+     * Run on the timer's thread behind each of its flushes (ADR-053): the receive-time index writes
+     * itself there, so that it is as fresh as the records the timer made durable, and the last notes
+     * of an idle tail do not wait for a command that may not come. Never delays the timer for long:
+     * its flushes are shared by every spool of the process.
+     */
+    private volatile Runnable timerFlushListener;
     /** End offset of the last record appended, and of the last one known to be on disk: -1 until one is. */
     private long appendedEndOffset = -1;
     private volatile long durableEndOffset = -1;
+    /**
+     * When the previous owner of this directory appended its last record, in the local clock's
+     * milliseconds: the newest modification time of the segments it left, read at {@link #prepare()}
+     * before the tail check touches them. -1 when it left none. After a kill -9 that is the page
+     * cache's time, exact to the kernel's clock granularity; behind an fdatasync it is the disk's,
+     * for the size it changes goes with the inode. A directory copied or restored without its times
+     * has a later one, which is harmless: whoever dates by it never goes past the source's clock now.
+     */
+    private long lastAppendMillis = -1;
     /** Bytes appended and bytes of those fdatasync-ed so far, over every segment of this process. */
     private long appendedBytes;
     private long syncedBytes;
@@ -214,6 +233,8 @@ public final class EncryptedSpool implements AutoCloseable {
         }
         try {
             wipeFreshEpochDirectory();
+            // Before the tail check: a truncate and the force behind it stamp the last segment with now.
+            lastAppendMillis = lastAppendMillis(existingSegments());
             Path marker = directory.resolve(CLEAN_CLOSE_MARKER);
             if (Files.exists(marker)) {
                 durableEndOffset = cleanCloseEnd(marker);
@@ -570,6 +591,28 @@ public final class EncryptedSpool implements AutoCloseable {
      */
     public long durableEndOffset() {
         return durableEndOffset;
+    }
+
+    /**
+     * When the previous owner of this directory appended its last record, in the local clock's
+     * milliseconds; -1 when it left no segment. Read at {@link #prepare()}, never of this run's own
+     * appends.
+     */
+    public long lastAppendMillis() {
+        return lastAppendMillis;
+    }
+
+    /**
+     * What runs on the timer's thread behind each of its flushes, for as long as this spool lives.
+     * The timer is armed by {@link #prepare()}, so this is set before it.
+     */
+    void onTimerFlush(Runnable listener) {
+        timerFlushListener = listener;
+    }
+
+    /** Set by {@link #close()}: a sidecar written behind it is sealed for no one, and refused. */
+    boolean isClosed() {
+        return closed;
     }
 
     public List<ReplicationCommand> commandsAfter(long appliedOffset) throws IOException {
@@ -1231,9 +1274,11 @@ public final class EncryptedSpool implements AutoCloseable {
 
     /**
      * The timer's flush: a failed one is logged and the next tick tries again; the acknowledgements wait where the disk
-     * is.
+     * is. Behind it, what listens in is run, and a failure of its own is logged and swallowed: the
+     * timer is one thread for every spool of the process, and it must see the next tick. Called by
+     * the tests as the tick itself.
      */
-    private void flushOnTimer() {
+    void flushOnTimer() {
         try {
             flushDurable();
         } catch (ClosedChannelException closed) {
@@ -1245,6 +1290,19 @@ public final class EncryptedSpool implements AutoCloseable {
                 log.error(
                         "Sync spool task {}: appended records could not be made durable, the source is acknowledged no further than {} until they are: {}",
                         taskId, durableEndOffset, error.toString());
+            }
+        }
+        Runnable listener = timerFlushListener;
+        if (listener == null)
+            return;
+        try {
+            listener.run();
+        } catch (RuntimeException failure) {
+            long now = System.nanoTime();
+            if (now - flushFailureLoggedNanos >= TimeUnit.SECONDS.toNanos(10)) {
+                flushFailureLoggedNanos = now;
+                log.warn("Sync spool task {}: what listens for the timer's flush failed: {}", taskId,
+                        failure.toString());
             }
         }
     }
@@ -1637,6 +1695,14 @@ public final class EncryptedSpool implements AutoCloseable {
             return paths.filter(x -> x.getFileName().toString().matches("commands-\\d{8}\\.p?seg"))
                     .sorted().toList();
         }
+    }
+
+    /** The newest modification time of the segments, -1 when there are none: when the last append was. */
+    private static long lastAppendMillis(List<Path> segments) throws IOException {
+        long latest = -1;
+        for (Path path : segments)
+            latest = Math.max(latest, Files.getLastModifiedTime(path).toMillis());
+        return latest;
     }
 
     private Path segmentPath(int number) {

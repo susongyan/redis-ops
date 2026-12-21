@@ -40,8 +40,15 @@ import java.util.function.LongSupplier;
  * exactly; any other is noted at most four times a second, which is what bounds how late a decimated
  * sample can be. Only what the applier has not written is kept, so that the ring holds the unapplied
  * stretch of the stream: nearly nothing when caught up. The index is written to a sidecar of the
- * spool's directory every few seconds and at {@link #close()}, and read back by the next process over
- * the directory, so that a replay after a restart keeps its absolute TTLs.
+ * spool's directory behind each flush of the spool's fsync timer, every few seconds from the reader
+ * besides, and pinned at {@link #close()}, and read back by the next process over the directory, so
+ * that a replay after a restart keeps its absolute TTLs.
+ * <p>
+ * A process killed with -9 takes the notes of its last flush with it: the commands are on disk, their
+ * notes are not, and the source does not send them again. That stretch of the stream, behind the
+ * newest note the sidecar kept and up to what the spool holds durably, is dated at the next start by
+ * the previous owner's last append instead — a late bound of one flush, where the source's clock now
+ * used to be, a late bound of the whole downtime.
  */
 final class IncrementalInbox {
     /** Segment bytes handed out by one read of the spool, as in the replay after a full sync. */
@@ -57,7 +64,10 @@ final class IncrementalInbox {
      * whatever the stream.
      */
     static final long CLOCK_TICK_NANOS = TimeUnit.MILLISECONDS.toNanos(250);
-    /** The index goes to its sidecar at most this often while the reader goes on (ADR-053). */
+    /**
+     * The least time between two writes of the index from the reader's thread (ADR-053). Behind the
+     * spool's fsync timer there is none: each of its flushes is followed by whatever notes are new.
+     */
     static final long SNAPSHOT_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(5);
     /** The sidecar the index is kept in across a restart, in the spool's epoch directory. */
     static final String RECEIVE_TIMES_FILE = EncryptedSpool.SIDECAR_PREFIX + "bin";
@@ -86,12 +96,37 @@ final class IncrementalInbox {
     private int clockHead;
     private int clockCount;
     private long lastSampleNanos;
-    /** Whether notes were taken since the index was last written, or read, as a whole. Guarded by {@link #lock}. */
-    private boolean notesUnwritten;
+    /**
+     * Raised at every note: the sidecar is behind while it is ahead of {@link #writtenNotes}. Guarded by {@link #lock}.
+     */
+    private long notedVersion;
+    /** The version the sidecar was last written with, whichever thread wrote it; it only goes up. */
+    private volatile long writtenVersion;
+    /**
+     * The stretch of the stream the process before spooled beyond the newest note its index kept:
+     * its commands are on disk, their notes are not, and the source sends nothing of it again, for it
+     * resumes from the spool's durable end. From {@link #lostFrom} exclusive to
+     * {@link #lostThrough} inclusive; dated by {@link #lostNoteTimeLocked()}. Empty at -1. Guarded by
+     * {@link #lock}.
+     */
+    private long lostFrom = -1;
+    private long lostThrough = -1;
+    /**
+     * The noted time of the newest sample the sidecar held, as the ring keeps it; nothing when {@link #lostFloorKept}
+     * is false.
+     */
+    private boolean lostFloorKept;
+    private long lostFloor;
+    /** When the previous owner of the directory appended its last record (local milliseconds); -1 unknown. */
+    private long lostAppendMillis = -1;
     private volatile long lastSnapshotNanos;
     private volatile long lastFailureReportNanos;
     /** Set by {@link #close()}; the reader then notes nothing more and writes no more. */
     private volatile boolean closed;
+    /**
+     * Held by every writer of the sidecar, the closing one included: the last write is never overtaken by an older one.
+     */
+    private final Object sidecarWrite = new Object();
     /** Whether the stream, as far as published, stands inside a MULTI. */
     private volatile boolean insideTransaction;
     /** The applier's place in the spool; moved by the applier only, without the lock. */
@@ -137,6 +172,9 @@ final class IncrementalInbox {
         this.clocked = clocked;
         this.sourceMinusLocal = sourceMinusLocal;
         this.journalFailed = journalFailed;
+        // Behind each flush of the spool's timer the index is written if notes are new: as fresh as
+        // the records the flush made durable, and kept for an idle tail that no publish follows.
+        spool.onTimerFlush(this::snapshotOnTimer);
     }
 
     /**
@@ -179,9 +217,13 @@ final class IncrementalInbox {
         if (clockCount > 0) {
             int newest = (clockHead + clockCount - 1) % CLOCK_SAMPLES;
             if (endOffset < sampleOffsets[newest]) {
-                // Another source, from further back: nothing of the old stream is looked up.
+                // Another source, from further back: nothing of the old stream is looked up, and the
+                // source sends the stretch the process before lost the notes of again, noted anew.
                 clockHead = 0;
                 clockCount = 0;
+                lostFrom = -1;
+                lostThrough = -1;
+                lostFloorKept = false;
             } else if (endOffset == sampleOffsets[newest]) {
                 return;
             } else if (!exact && now - lastSampleNanos < CLOCK_TICK_NANOS) {
@@ -197,7 +239,7 @@ final class IncrementalInbox {
         sampleOffsets[index] = endOffset;
         sampleMillis[index] = noteLocked();
         clockCount++;
-        notesUnwritten = true;
+        notedVersion++;
     }
 
     /** Drops the notes up to and including {@code appliedThrough}: no command there is looked up again. */
@@ -237,38 +279,61 @@ final class IncrementalInbox {
     /**
      * The source's wall clock when the command ending at {@code endOffset} was received, in
      * milliseconds since the epoch (ADR-053); {@code -1} when nothing is known of it. A late bound:
-     * the note of the first sample taken at or after the command, and the source's clock now for a
-     * command newer than every note. Older than the oldest note kept there is nothing — a replay
-     * from before this process received anything, unless the process before left its index.
+     * the command's own note, else the first sample taken at or after it, and the source's clock now
+     * for a command newer than every note. A command of the lost stretch — spooled by the process
+     * before beyond the newest note its index kept — is dated by that owner's last append, whatever
+     * the notes taken behind the restart say, for those are of a resend. Older than the oldest note
+     * kept there is nothing — a replay from before this process received anything, unless the process
+     * before left its index.
      */
     long sourceTimeMillis(long endOffset) {
         lock.lock();
         try {
-            if (clockCount == 0)
-                return -1;
-            int newest = (clockHead + clockCount - 1) % CLOCK_SAMPLES;
-            if (endOffset > sampleOffsets[newest])
-                return sourceNowLocked();
-            if (endOffset < sampleOffsets[clockHead])
-                return -1;
-            // The first note at or after the command.
-            int low = 0;
-            int high = clockCount - 1;
-            while (low < high) {
-                int middle = (low + high) >>> 1;
-                if (sampleOffsets[(clockHead + middle) % CLOCK_SAMPLES] >= endOffset)
-                    high = middle;
-                else
-                    low = middle + 1;
+            int low = -1;
+            if (clockCount > 0 && endOffset >= sampleOffsets[clockHead]) {
+                int newest = (clockHead + clockCount - 1) % CLOCK_SAMPLES;
+                if (endOffset <= sampleOffsets[newest]) {
+                    low = firstNoteAtOrAfterLocked(endOffset);
+                    if (sampleOffsets[(clockHead + low) % CLOCK_SAMPLES] == endOffset)
+                        return datedLocked(low);
+                }
             }
-            long noted = sampleMillis[(clockHead + low) % CLOCK_SAMPLES];
-            if (noted >= 0)
-                return noted;
-            long reading = sourceMinusLocal.getAsLong();
-            return reading == SourceOffsetWatermark.NO_READING ? -1 : -(noted + 2) + reading;
+            if (lostThrough >= 0 && endOffset > lostFrom && endOffset <= lostThrough)
+                return lostNoteTimeLocked();
+            if (low >= 0)
+                return datedLocked(low);
+            if (clockCount == 0 || endOffset <= sampleOffsets[clockHead])
+                return -1;
+            return sourceNowLocked();
         } finally {
             lock.unlock();
         }
+    }
+
+    /**
+     * The first note at or after {@code endOffset}, which is neither behind the oldest nor ahead of the newest: 0 is
+     * the oldest.
+     */
+    private int firstNoteAtOrAfterLocked(long endOffset) {
+        int low = 0;
+        int high = clockCount - 1;
+        while (low < high) {
+            int middle = (low + high) >>> 1;
+            if (sampleOffsets[(clockHead + middle) % CLOCK_SAMPLES] >= endOffset)
+                high = middle;
+            else
+                low = middle + 1;
+        }
+        return low;
+    }
+
+    /**
+     * The source's clock as noted at ring position {@code low} (0 = the oldest): the source's own
+     * time when the reader's reading of it was at hand, else the local time by the reading at hand
+     * now; {@code -1} when there is none.
+     */
+    private long datedLocked(int low) {
+        return datedValue(sampleMillis[(clockHead + low) % CLOCK_SAMPLES], sourceMinusLocal.getAsLong());
     }
 
     /** The source's clock now; {@code -1} before its difference to the local one was read. */
@@ -278,62 +343,118 @@ final class IncrementalInbox {
     }
 
     /**
-     * Writes the index to its sidecar when {@link #SNAPSHOT_INTERVAL_NANOS} passed since the last
-     * write and notes were taken since. Reader's thread, after the lock: half a MiB at most, left to
-     * the page cache — the last seconds before a crash are cut from the spool as well. A failure costs
-     * the index of a restart, nothing else.
+     * The source's clock for a command of the lost stretch: never later than the source's clock now,
+     * never earlier than the newest note the index did keep, and in between, when the previous owner's
+     * last append is known, the time of that append. The notes of the last flush went with their
+     * process, and that append is within one flush of them: a late bound of one flush where the clock
+     * now was, a late bound of the whole downtime. A command that ended an idle stream has its own
+     * time to the kernel's clock. Without that time the clock now, as before this stretch was known
+     * for what it is.
      */
-    private void snapshotIfDue() {
+    private long lostNoteTimeLocked() {
+        long reading = sourceMinusLocal.getAsLong();
+        if (reading == SourceOffsetWatermark.NO_READING)
+            return -1;
+        long now = epochMillis.getAsLong() + reading;
+        long estimate = lostAppendMillis < 0 ? now : lostAppendMillis + reading;
+        if (lostFloorKept)
+            estimate = Math.max(estimate, datedValue(lostFloor, reading));
+        return Math.min(estimate, now);
+    }
+
+    /** A noted value in the source's clock by a reading at hand; {@code -1} without one. */
+    private static long datedValue(long noted, long reading) {
+        if (noted >= 0)
+            return noted;
+        return reading == SourceOffsetWatermark.NO_READING ? -1 : -(noted + 2) + reading;
+    }
+
+    /**
+     * Writes the index to its sidecar when {@code intervalNanos} passed since the last write and
+     * notes were taken since the last that got there. From the reader's thread after a publish with
+     * {@link #SNAPSHOT_INTERVAL_NANOS}; from the spool's fsync timer behind each of its flushes with
+     * none, so that the index is as fresh as the records the flush made durable and the last notes
+     * of an idle tail do not wait for a command that may not come. Half a MiB at most, left to the
+     * page cache — the last moments before a power loss are cut from the spool as well, and what a
+     * kill -9 loses of it is dated by the previous owner's last append at the next start. A failure
+     * leaves the notes unwritten for the next turn, and costs the index of a restart if none comes.
+     */
+    private void snapshot(long intervalNanos) {
         if (closed)
             return;
         long now = nanoTime.getAsLong();
-        if (now - lastSnapshotNanos < SNAPSHOT_INTERVAL_NANOS)
+        if (now - lastSnapshotNanos < intervalNanos)
             return;
-        byte[] snapshot;
+        long version;
+        byte[] bytes;
         lock.lock();
         try {
-            if (closed || !notesUnwritten || now - lastSnapshotNanos < SNAPSHOT_INTERVAL_NANOS)
+            if (closed || notedVersion == writtenVersion || now - lastSnapshotNanos < intervalNanos)
                 return;
-            snapshot = ReceiveTimeJournal.encode(sampleOffsets, sampleMillis, clockHead, clockCount);
-            notesUnwritten = false;
+            version = notedVersion;
             lastSnapshotNanos = now;
+            bytes = ReceiveTimeJournal.encode(sampleOffsets, sampleMillis, clockHead, clockCount);
         } finally {
             lock.unlock();
         }
-        write(snapshot, false);
+        write(bytes, false, version);
+    }
+
+    private void snapshotIfDue() {
+        snapshot(SNAPSHOT_INTERVAL_NANOS);
+    }
+
+    /** Behind each flush of the spool's timer: whatever notes are new, whatever the interval. */
+    private void snapshotOnTimer() {
+        snapshot(0);
     }
 
     /**
      * The last write of the index, pinned: what the reader noted up to the end survives the restart.
      * Idempotent, from any thread, never throws; a publish after it notes nothing and writes nothing.
-     * Called before the spool is closed, which zeroes the key the sidecar is sealed with.
+     * Waits for a write that began earlier to end, then writes what is still unwritten: the sidecar
+     * is never left with an older index behind a newer one. Called before the spool is closed, which
+     * zeroes the key the sidecar is sealed with.
      */
     void close() {
-        byte[] snapshot = null;
-        lock.lock();
-        try {
-            if (closed)
-                return;
-            closed = true;
-            if (notesUnwritten) {
-                snapshot = ReceiveTimeJournal.encode(sampleOffsets, sampleMillis, clockHead, clockCount);
-                notesUnwritten = false;
+        synchronized (sidecarWrite) {
+            byte[] bytes = null;
+            long version = 0;
+            lock.lock();
+            try {
+                if (closed)
+                    return;
+                closed = true;
+                if (notedVersion != writtenVersion) {
+                    version = notedVersion;
+                    bytes = ReceiveTimeJournal.encode(sampleOffsets, sampleMillis, clockHead, clockCount);
+                }
+            } finally {
+                lock.unlock();
             }
-        } finally {
-            lock.unlock();
+            if (bytes != null)
+                write(bytes, true, version);
         }
-        if (snapshot != null)
-            write(snapshot, true);
     }
 
     /**
      * What the process before left in the sidecar, as far as the spool holds durably: beyond that the
      * source sends the stream again, and a note ahead of what it resends would clear the ring.
-     * Whatever cannot be trusted there is had as nothing.
+     * Whatever cannot be trusted there is had as nothing. Behind the newest note read back lies the
+     * lost stretch, as far as the spool's durable end, whether or not there was an index to read.
      */
     void load() {
         if (spool.directory() == null)
             return;
+        lock.lock();
+        try {
+            lostFrom = -1;
+            lostThrough = spool.durableEndOffset();
+            lostFloorKept = false;
+            lostAppendMillis = spool.lastAppendMillis();
+        } finally {
+            lock.unlock();
+        }
         byte[] plain;
         try {
             plain = spool.readSidecar(RECEIVE_TIMES_FILE);
@@ -360,17 +481,40 @@ final class IncrementalInbox {
                 sampleMillis[clockCount] = entries[i + 1];
                 clockCount++;
             }
-            notesUnwritten = false;
+            writtenVersion = notedVersion;
+            if (clockCount > 0) {
+                lostFrom = sampleOffsets[clockCount - 1];
+                lostFloorKept = true;
+                lostFloor = sampleMillis[clockCount - 1];
+            }
         } finally {
             lock.unlock();
         }
     }
 
-    private void write(byte[] snapshot, boolean durable) {
-        try {
-            spool.writeSidecar(RECEIVE_TIMES_FILE, snapshot, durable);
-        } catch (IOException | RuntimeException failure) {
-            journalUnusable(failure);
+    /**
+     * One writer of the sidecar at a time, the closing included: a write that began earlier ends
+     * before the closing decides what is still unwritten, and one that began before the closing
+     * writes nothing behind it. A failure is had as nothing written — the notes stay unwritten for
+     * the next turn — and counted, unless there is nobody left to keep them for: the spool closed
+     * under the index, its key gone.
+     */
+    private void write(byte[] bytes, boolean durable, long version) {
+        synchronized (sidecarWrite) {
+            if (closed && !durable)
+                return;
+            // Another writer got this version there while this one waited: nothing new to say.
+            if (!durable && version <= writtenVersion)
+                return;
+            try {
+                spool.writeSidecar(RECEIVE_TIMES_FILE, bytes, durable);
+            } catch (IOException | RuntimeException failure) {
+                if (!durable && spool.isClosed())
+                    return;
+                journalUnusable(failure);
+                return;
+            }
+            writtenVersion = Math.max(writtenVersion, version);
         }
     }
 

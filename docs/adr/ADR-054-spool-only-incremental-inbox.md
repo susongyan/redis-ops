@@ -117,9 +117,10 @@ spool 前面的一层内存预读缓存，不是绕盘旁路；它能省下的�
 - `StandaloneTransactionExecutionTest` 改 3 参构造器；`SourceExecutionBatcherTest` 的一条注释改写。
 - 两条 IT `spillsABurstIntoTheSpoolWhileTheApplierIsRateLimited`（Cluster / Standalone）删掉事件断言，
   改以行为证明 ADR-049 的点：burst 之后 `received − applied` 仍大于半个 burst、目标 `dbsize` 仍落后，
-  随后 ≥4 s 的限速追平；Cluster 版另经 `upsertChannel` 的检查点证明收到侧已到 burst 尾。**活体留到发版
-  前**在私有实例上跑（见 `local-it-redis-ports` 的配方），与 ADR-053 的 PTTL/重启回放、64 MiB fsync 批量
-  下的大 value 读入、高速率 kill -9 后续传一起做。
+  随后 ≥4 s 的限速追平；Cluster 版另经 `upsertChannel` 的检查点证明收到侧已到 burst 尾。**2026-12-19
+  活体已过**：私有 177xx/277xx 实例、detached worktree 叠加 ADR-053 kill -9 修订的 4 个文件（`run-tree.sh`），
+  Cluster 1 run / 0 failures / 8.569 s，Standalone（端口在 worktree 里临时改成 17721/17722）1 run /
+  0 failures / 8.526 s。64 MiB fsync 批量下的大 value 读入、高速率 kill -9 后续传见 ADR-053 的活体节。
 - 本机单测（JDK 21，`mvn test -DREDIS_SYNC_IT=false -DREDIS_SYNC_CLUSTER_IT=false`）：sync-protocol
   198 条、sync-service 574 条（128 条 IT 按门控跳过）全绿；过滤 `spotless:apply` 改了 4 个文件
   （两个 runner 与两个 IT 的换行、`IncrementalInboxTest` 的格式），无过滤 `spotless:check` 绿。

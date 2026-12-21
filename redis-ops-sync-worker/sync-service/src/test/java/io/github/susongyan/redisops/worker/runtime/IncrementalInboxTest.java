@@ -10,6 +10,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -548,6 +549,199 @@ class IncrementalInboxTest {
     }
 
     @Test
+    void theFsyncTimerWritesTheIndexBehindItsFlushSoTheLastNotesOfAnIdleTailAreKept(@TempDir Path directory)
+            throws Exception {
+        for (SpoolEncryption mode : MODES) {
+            try (Clocked clocked = new Clocked(forMode(directory, mode), mode)) {
+                clocked.reading.set(0);
+                Path sidecar = clocked.sidecar();
+                clocked.publishExpiring(0, 1);
+                // The reader's own snapshot is not due for five seconds, and no command follows: without
+                // the timer the note would wait for a publish that may never come.
+                assertFalse(Files.exists(sidecar), mode + ": not due from the reader");
+                assertEquals(-1, clocked.spool.durableEndOffset(), mode + ": nothing flushed yet");
+
+                clocked.spool.flushOnTimer();
+
+                assertEquals(1, clocked.spool.durableEndOffset(), mode + ": flushed by the tick");
+                assertArrayEquals(ReceiveTimeJournal.encode(new long[]{1, Clocked.T0}),
+                        clocked.spool.readSidecar(IncrementalInbox.RECEIVE_TIMES_FILE),
+                        mode + ": written behind the flush");
+
+                // Nothing noted since: the next tick writes nothing.
+                Files.delete(sidecar);
+                clocked.spool.flushOnTimer();
+                assertFalse(Files.exists(sidecar), mode + ": nothing new to write");
+
+                // Within the five seconds the reader would have waited: as fresh as the data.
+                clocked.epoch.set(Clocked.T0 + 1);
+                clocked.publishExpiring(1, 2);
+                clocked.spool.flushOnTimer();
+                assertArrayEquals(ReceiveTimeJournal.encode(new long[]{1, Clocked.T0, 2, Clocked.T0 + 1}),
+                        clocked.spool.readSidecar(IncrementalInbox.RECEIVE_TIMES_FILE),
+                        mode + ": as fresh as the data");
+
+                // Behind the closing nothing is written: the last, pinned write stands.
+                clocked.epoch.set(Clocked.T0 + 2);
+                clocked.publishExpiring(2, 3);
+                clocked.inbox.close();
+                byte[] pinned = Files.readAllBytes(sidecar);
+                clocked.spool.flushOnTimer();
+                assertArrayEquals(pinned, Files.readAllBytes(sidecar),
+                        mode + ": closed, nothing behind the pinned write");
+
+                // The crash behind that tick: the sidecar held every note there was.
+                clocked.reopen(true);
+                assertEquals(3, clocked.spool.durableEndOffset(), mode.name());
+                assertEquals(Clocked.T0 + 2, clocked.inbox.sourceTimeMillis(3), mode.name());
+                assertTrue(clocked.journalFailures.isEmpty(), mode.name());
+            }
+        }
+    }
+
+    @Test
+    void aSnapshotThatCouldNotBeWrittenIsTriedAgainBehindTheNextFlushAndPinnedAtClose(@TempDir Path directory)
+            throws Exception {
+        try (Clocked clocked = new Clocked(directory)) {
+            clocked.reading.set(0);
+            Path sidecar = clocked.sidecar();
+            // The temporary file the sidecar is written through is in the way.
+            Path inTheWay = clocked.spool.directory().resolve(IncrementalInbox.RECEIVE_TIMES_FILE + ".tmp");
+            Files.createDirectory(inTheWay);
+            clocked.publishExpiring(0, 1);
+            clocked.spool.flushOnTimer();
+
+            assertEquals(List.of(1L), clocked.journalFailures, "counted, never thrown");
+            assertFalse(Files.exists(sidecar), "not written");
+
+            // The notes stayed unwritten: the next flush tries again.
+            Files.delete(inTheWay);
+            clocked.spool.flushOnTimer();
+            assertArrayEquals(ReceiveTimeJournal.encode(new long[]{1, Clocked.T0}), Files.readAllBytes(sidecar));
+            assertEquals(List.of(1L), clocked.journalFailures, "counted once");
+
+            // The reader's own snapshot, due, fails the same way; the closing writes what is still unwritten.
+            Files.createDirectory(inTheWay);
+            clocked.epoch.set(Clocked.T0 + 1);
+            clocked.publishExpiring(1, 2);
+            clocked.nanos.set(TimeUnit.SECONDS.toNanos(10));
+            clocked.publishExpiring(2, 3);
+            assertEquals(List.of(1L, 1L), clocked.journalFailures);
+            Files.delete(inTheWay);
+            clocked.inbox.close();
+            assertArrayEquals(ReceiveTimeJournal.encode(new long[]{1, Clocked.T0, 2, Clocked.T0 + 1, 3,
+                    Clocked.T0 + 1}), Files.readAllBytes(sidecar));
+        }
+    }
+
+    @Test
+    void aCommandWhoseNoteDiedWithTheProcessIsDatedByTheLastAppendNotByTheClockAtTheRestart(
+            @TempDir Path directory) throws Exception {
+        try (Clocked clocked = crashedAfterNotes(directory, Clocked.T0 + 4)) {
+            assertEquals(4, clocked.spool.durableEndOffset());
+            assertEquals(Clocked.T0 + 4, clocked.spool.lastAppendMillis());
+            clocked.epoch.set(Clocked.T0 + 15_000);
+            assertEquals(Clocked.T0, clocked.inbox.sourceTimeMillis(1), "kept: its own note");
+            assertEquals(Clocked.T0 + 1, clocked.inbox.sourceTimeMillis(2), "kept: its own note");
+            assertEquals(Clocked.T0 + 4, clocked.inbox.sourceTimeMillis(3),
+                    "lost: the last append, a second late — not the clock at the restart, twelve seconds late");
+            assertEquals(Clocked.T0 + 4, clocked.inbox.sourceTimeMillis(4), "lost: the last append, its own time");
+            // Beyond the durable end the source sends its stream again, noted by the reader behind the restart.
+            clocked.epoch.set(Clocked.T0 + 16_000);
+            clocked.publishExpiring(4, 5);
+            assertEquals(Clocked.T0 + 16_000, clocked.inbox.sourceTimeMillis(5));
+            // Whose notes are no date for the lost stretch.
+            assertEquals(Clocked.T0 + 4, clocked.inbox.sourceTimeMillis(3));
+            assertEquals(Clocked.T0 + 4, clocked.inbox.sourceTimeMillis(4));
+            // Nor for anything else the process before spooled: only what lies beyond its newest kept note.
+            clocked.epoch.set(Clocked.T0 + 17_000);
+            assertEquals(Clocked.T0 + 17_000, clocked.inbox.sourceTimeMillis(6), "newer than every note: now");
+        }
+    }
+
+    @Test
+    void theLostStretchIsDatedNoLaterThanTheClockNowAndNoEarlierThanTheNewestKeptNote(@TempDir Path directory)
+            throws Exception {
+        // The segments' time later than any clock, as of a directory copied without its times: the clock now.
+        try (Clocked clocked = crashedAfterNotes(Files.createDirectories(directory.resolve("later")),
+                Clocked.T0 + 3_600_000)) {
+            clocked.epoch.set(Clocked.T0 + 15_000);
+            assertEquals(Clocked.T0 + 15_000, clocked.inbox.sourceTimeMillis(3), "no later than now");
+            assertEquals(Clocked.T0 + 15_000, clocked.inbox.sourceTimeMillis(4));
+        }
+        // Their time earlier than the newest kept note, the clocks apart: that note.
+        try (Clocked clocked = crashedAfterNotes(Files.createDirectories(directory.resolve("earlier")),
+                Clocked.T0 - 1)) {
+            clocked.epoch.set(Clocked.T0 + 15_000);
+            assertEquals(Clocked.T0 + 1, clocked.inbox.sourceTimeMillis(3), "no earlier than the newest note");
+            assertEquals(Clocked.T0 + 1, clocked.inbox.sourceTimeMillis(4));
+        }
+        // No reading of the source's clock at the lookup: nothing, as of any note.
+        try (Clocked clocked = crashedAfterNotes(Files.createDirectories(directory.resolve("unread")),
+                Clocked.T0 + 4)) {
+            clocked.reading.set(SourceOffsetWatermark.NO_READING);
+            assertEquals(-1, clocked.inbox.sourceTimeMillis(3));
+        }
+    }
+
+    @Test
+    void withoutAnIndexTheCommandsOfTheProcessBeforeAreDatedByItsLastAppend(@TempDir Path directory)
+            throws Exception {
+        try (Clocked clocked = new Clocked(directory)) {
+            clocked.reading.set(0);
+            // Noted in memory only: the process died before any write of the index.
+            clocked.publishExpiring(0, 1);
+            clocked.epoch.set(Clocked.T0 + 1);
+            clocked.publishExpiring(1, 2);
+            assertFalse(Files.exists(clocked.sidecar()));
+            clocked.lastAppendAt(Clocked.T0 + 1);
+            clocked.reopen(true);
+
+            clocked.reading.set(SourceOffsetWatermark.NO_READING);
+            assertEquals(-1, clocked.inbox.sourceTimeMillis(2), "no reading yet: nothing");
+            clocked.reading.set(0);
+            clocked.epoch.set(Clocked.T0 + 15_000);
+            assertEquals(Clocked.T0 + 1, clocked.inbox.sourceTimeMillis(1), "no index, no note of its own");
+            assertEquals(Clocked.T0 + 1, clocked.inbox.sourceTimeMillis(2));
+            // Beyond what the spool holds durably, with nothing noted: as before.
+            assertEquals(-1, clocked.inbox.sourceTimeMillis(3));
+        }
+    }
+
+    @Test
+    void aStreamThatStartsOverDropsTheLostStretch(@TempDir Path directory) throws Exception {
+        try (Clocked clocked = crashedAfterNotes(directory, Clocked.T0 + 4)) {
+            clocked.epoch.set(Clocked.T0 + 15_000);
+            assertEquals(Clocked.T0 + 4, clocked.inbox.sourceTimeMillis(3));
+            // The source sends the stream again from further back: everything from there is noted anew.
+            clocked.publishExpiring(0, 1);
+            assertEquals(Clocked.T0 + 15_000, clocked.inbox.sourceTimeMillis(1), "noted anew, at the resend");
+            assertEquals(Clocked.T0 + 15_000, clocked.inbox.sourceTimeMillis(3),
+                    "no longer dated by the previous owner: the clock now, as of anything unnoted");
+        }
+    }
+
+    /**
+     * Commands 1 and 2 noted and written behind a flush, 3 and 4 noted in memory only; the segments
+     * stamped with {@code lastAppend}; the process after started over the image of a kill -9.
+     */
+    private static Clocked crashedAfterNotes(Path directory, long lastAppend) throws IOException {
+        Clocked clocked = new Clocked(directory);
+        clocked.reading.set(0);
+        clocked.publishExpiring(0, 1);
+        clocked.epoch.set(Clocked.T0 + 1);
+        clocked.publishExpiring(1, 2);
+        clocked.spool.flushOnTimer();
+        clocked.epoch.set(Clocked.T0 + 3);
+        clocked.publishExpiring(2, 3);
+        clocked.epoch.set(Clocked.T0 + 4);
+        clocked.publishExpiring(3, 4);
+        clocked.lastAppendAt(lastAppend);
+        clocked.reopen(true);
+        return clocked;
+    }
+
+    @Test
     void aNoteBeyondWhatTheSpoolHoldsDurablyIsNotReadBack(@TempDir Path directory) throws Exception {
         try (Clocked clocked = new Clocked(directory)) {
             clocked.reading.set(0);
@@ -706,16 +900,39 @@ class IncrementalInboxTest {
         }
 
         private EncryptedSpool openSpool() {
-            return new EncryptedSpool(dataDirectory, 7, null, new byte[32], mode, 1024L * MIB, 64L * MIB);
+            EncryptedSpool spool = new EncryptedSpool(dataDirectory, 7, null, new byte[32], mode, 1024L * MIB,
+                    64L * MIB);
+            // Neither the timer's interval nor the batch rule bites: a test ticks the timer by hand.
+            spool.fsyncPolicy(Integer.MAX_VALUE, Long.MAX_VALUE);
+            return spool;
         }
 
         /** What the process after finds: the spool closed and reopened over the same directory, the index read. */
         void reopen() throws IOException {
+            reopen(false);
+        }
+
+        /**
+         * {@code crash}: the image a kill -9 leaves — no clean-close marker, so the next start checks
+         * the tail, and whatever notes were not written to the sidecar are gone with the process.
+         */
+        void reopen(boolean crash) throws IOException {
             spool.close();
+            if (crash)
+                Files.deleteIfExists(spool.directory().resolve(".clean"));
             spool = openSpool();
             spool.prepare();
             inbox = newInbox();
             inbox.load();
+        }
+
+        /** Stamps the segments with the time of the previous owner's last append, as the kernel does. */
+        void lastAppendAt(long millis) throws IOException {
+            try (var paths = Files.list(spool.directory())) {
+                for (Path path : paths.filter(file -> file.getFileName().toString().startsWith("commands-"))
+                        .toList())
+                    Files.setLastModifiedTime(path, FileTime.fromMillis(millis));
+            }
         }
 
         IncrementalInbox newInbox() {

@@ -85,9 +85,12 @@ platform/前端不动；混部安全（旧 worker 只是继续有偏移，不会
    - `ReceiveTimeJournal`（runtime 包，只管记录格式）：`RDT1` + int 数量 + N × (long endOffset, long
      时刻)，只写环里的 `clockCount` 条。加载校验：数量 ≤ 环容量、offset 严格递增、时刻 ≠ −1；魔数不对、
      解封失败、任何不符 → 当作空并计数。
-   - **周期快照**：`publish()` 解锁后，距上次落盘 ≥ 5 s 且有新样本 → 锁内编码、锁外 `writeSidecar(…,
-     false)`（读线程，≤ 512 KiB 进 page cache，不 fsync）。进程被 kill -9 不丢 page cache；只有机器掉电
-     或内核崩溃才丢最后几秒的样本。
+   - **周期快照**（2026-12-19 修订）：边车跟 spool 的 **fsync 定时器**走——`EncryptedSpool.flushOnTimer()`
+     在每次 fdatasync 之后调监听器，收件箱有新样本就锁内编码、锁外 `writeSidecar(…, false)`（≤ 512 KiB
+     进 page cache，不 fsync）；读线程 `publish()` 解锁后另有 ≥ 5 s 一次的兜底（`fsync-interval-ms: 0`
+     没有定时器、或定时器卡住时仍有 5 s 的界）。索引因此和定时器刚做成持久的数据一样新，空闲尾巴的最后
+     几条样本也不必等下一条命令。写失败不算已写：下一拍重试、`close()` 补写；三个写方（读线程、定时器、
+     关闭）由 `sidecarWrite` 监视器串行，关闭先等在途的写结束再定"还没写的"，关闭后的非持久写直接放弃。
    - **停机** `inbox.close()`（幂等、任何线程可调、绝不抛）：锁内置 `closed`（之后 `publish` 不采样、不
      落盘）并编码，锁外 `writeSidecar(…, true)`。调用点在两个 runner 的 `closeQuietly(spool)` **之前**
      ——`spool.close()` 把密钥清零，而清零的密钥仍能封出文件，只是谁也打不开；所以 `writeSidecar` 在
@@ -95,8 +98,17 @@ platform/前端不动；混部安全（旧 worker 只是继续有偏移，不会
    - **加载** `inbox.load()`：集群在 `initialize()` 的 `spool.prepare()` 之后，单机在 `openSpool()` 的
      `newInbox()` 之后；只保留 `offset ≤ spool.durableEndOffset()`（≥ 0 时）的样本——kill -9 未刷盘的
      尾巴会被截掉、源端从 durableEnd 重发，样本若越过它会触发倒退清环。
-   - 失败只计 `sync_receive_time_journal_failed_total{channel}` + WARN（每分钟至多一条），不影响任务：
-     丢的只是重启后那一段的精度，退回第一阶段的相对。
+   - **丢失段（2026-12-19 修订）**：读回的最新样本之后到 durableEnd 之间，是上一个进程落了盘、没来得及
+     写进边车就被 kill -9 带走的命令（源端从 durableEnd 续传，不会再发这一段）。这一段不再按"重启时的
+     源端时钟"定，而按**上一个进程最后一次 append 的时刻**（`EncryptedSpool.lastAppendMillis()`：
+     `prepare()` 在截残尾**之前**读各段文件的 mtime——截断会把它盖成 now；kill -9 后 mtime 在页缓存里，
+     fdatasync 过的在盘上，因为 append 改 i_size、inode 随数据一起落）。它是这一段每条命令接收时刻的
+     **晚界**（段里最后一条是它自己的时刻，早几条最多晚一个 flush 的时长），再夹在 [边车最新样本的时刻,
+     源端时钟 now] 之间：段文件时间比 now 还晚（目录被不带时间属性地拷贝过）→ now；比最新样本还早
+     （时钟被步进）→ 最新样本；无读数 → −1；段文件时间未知 → now（原行为）。有精确样本的命令仍用
+     自己的样本；倒退清环时一并清掉；没有边车（旧版本留下的积压）时整段都按它定，也比 now 准。
+   - 失败只计 `sync_receive_time_journal_failed_total{channel}` + WARN（每分钟至多一条），不影响任务；
+     下一拍重试，只有一直写不进才丢重启后那一段的精度（按丢失段处理，见上）。
 
 5. **接入**：两个 runner 在 `prepare()` 解析目标方言后构造 runner 级改写器（`TargetDialect` 新增第三
    分量 `targetSupportsSetAbsoluteTtl` = 最低版本目标 master ≥ 6.2）；四个计划层调用点各加一行：
@@ -139,8 +151,12 @@ platform/前端不动；混部安全（旧 worker 只是继续有偏移，不会
   → 相对，`sync_absolute_expiry_unavailable_total` 可见。
 - 读线程自身落后（spool ≥ 90% 背压、源端输出缓冲）时，误差 = 读线程的落后量。
 - 已偏移的存量键不修复（等过期或重做全量；"目标 PTTL 对账"另议）。
-- 机器掉电 / 内核崩溃丢最后 ≤ 5 s 的样本（进程被 kill 不丢）；本机时钟被 NTP 步进后、下一次 `TIME`
-  （≤ 60 s）之前记的样本带步进量的误差。
+- **kill -9 / 掉电的最后一段**（2026-12-19 修订后）：定时器每拍先 fdatasync 再写边车，所以进程被 kill -9
+  丢的只是"这一拍 fdatasync 与边车写之间"那几微秒里的样本，加上边车写不进 / `fsync-interval-ms: 0`
+  （读线程 5 s 兜底）/ 机器掉电（边车没 fsync）时最多一拍的样本；这一段按上一个进程最后一次 append 的
+  时刻定（晚界 ≤ 一拍 = 200 ms，默认配置下），不再是"重启时的 now"（本机活体实测原为 +16.5 s）。
+  边车每次定时器落盘**不** fsync：`FSYNC_TIMER` 是全进程一根线程，多一个 fsync 会把有效周期拉长，
+  掉电的那一拍由上面的晚界兜住。本机时钟被 NTP 步进后、下一次 `TIME`（≤ 60 s）之前记的样本带步进量的误差。
 
 ## 替代方案与取舍
 
@@ -152,8 +168,9 @@ platform/前端不动；混部安全（旧 worker 只是继续有偏移，不会
 6. 每条 TTL 命令发一次 `TIME`：读线程上每条一次往返，源端 QPS 与读线程延迟都翻倍；差值以 ppm 漂移，
    60 s 一次足够。
 7. 边车明文：加密目录里不留明文的 offset/时间；与段同一把密钥封装不额外管密钥。
-8. 边车每次落盘都 fsync：每几秒一次额外 fsync，只换来 kill -9 下的最后 5 s——而 kill -9 本就不丢
-   page cache。
+8. 边车每次落盘都 fsync：每几秒一次额外 fsync，只换来掉电下的最后 5 s——而 kill -9 本就不丢
+   page cache。（2026-12-19 起边车跟 fsync 定时器每拍写，更不该再加 fsync：全进程只有一根定时器线程，
+   多通道下每拍多出的 fsync 会把有效周期拉长；掉电丢的那一拍按"丢失段"定。）
 
 ## 落地与验证
 
@@ -166,9 +183,87 @@ platform/前端不动；混部安全（旧 worker 只是继续有偏移，不会
   （`TIME` 解析与非 TIME 回复）；`IncrementalInboxTest`（TTL 命令逐条精确、其他按节拍、两个样本之间
   归后一个、早于最老 → −1、对折仍是晚界、倒退清环、无读数样本由现读数补、按 `applied` 截头、5 s 落盘
   / 重开读回 / 按 durableEnd 截尾 / `close()` 落盘幂等 / 坏文件当作空并计数 / 写不进只计数 / 开关关
-  全 −1）；`ReceiveTimeJournalTest`（新：往返、只写 count 条、残缺/坏魔数/乱序 → 空）；
-  `EncryptedSpoolTest` +2（边车密封或明文、不计 spool 限额）；`TargetEncodingResolverTest`（第三分量）；
+  全 −1；**2026-12-19 +6**：定时器每拍落盘与空闲尾巴 / 写不进下一拍重试、关闭补写 / 丢失段按最后
+  append 定而不按重启时的 now / 夹在 [最新样本, now] 之间、无读数 −1 / 没有边车整段按它 / 倒退清环
+  连丢失段一起清）；`ReceiveTimeJournalTest`（新：往返、只写 count 条、残缺/坏魔数/乱序 → 空）；
+  `EncryptedSpoolTest` +2（边车密封或明文、不计 spool 限额；**2026-12-19 再 +2**：定时器监听器在每次
+  flush 之后跑、监听器抛异常不拖停定时器；`lastAppendMillis` 在截残尾之前读、全新目录 −1、干净关闭照读）；
+  `TargetEncodingResolverTest`（第三分量）；
   `StandaloneSyncTaskRunnerFactoryTest`（开关透传两个 runner、默认开）。
-- 集成验证（PTTL 对比；暂停→重启→RESUME 后回放保持绝对）在发版前于测试环境做：暂停期间写
-  `SET … EX` 后 RESUME，追平后源/目标 `PTTL` 差 ≤ 1.5 s；开关关上作反向对照。
+- 集成验证（PTTL 对比；暂停→重启→RESUME 后回放保持绝对）：2026-12-19 本机活体（Redis 5→5、5→7、
+  7→5、7→7 回环）结果见下文"活体"节；测试环境的发版前验证仍是：暂停期间写 `SET … EX` 后 RESUME，
+  追平后源/目标 `PTTL` 差 ≤ 1.5 s；开关关上作反向对照。
 - 发版：零 DDL；只升级 worker，须全量升级；开关可随时关回。
+
+## 修订 2026-12-19：kill -9 残留
+
+**Why:** 本机活体（下面的 S5）量到：worker 被 kill -9 后，停前最后几秒写的键在目标上多活 +16.5 s——
+那几条命令的样本只在上一个进程的内存里（边车 5 s 才写一次），重启回放时查不到样本，按"源端时钟 now"
+定，于是晚了一个停机时长。
+
+**做了两件事**（`IncrementalInbox` / `EncryptedSpool`，零格式变更、零 DDL、新旧 worker 可混部）：
+
+- **A. 边车跟 fsync 定时器走**：`flushOnTimer()` 的 fdatasync 之后调监听器，收件箱有新样本就写边车
+  （page cache，不 fsync）；读线程的 5 s 节拍保留为兜底。写失败不算已写（`notedVersion`/`writtenVersion`
+  计数），下一拍重试、`close()` 补写；`sidecarWrite` 监视器串行三个写方，关闭后的写直接放弃，`freshFullOnResume`
+  里 spool 先关不再误计失败。代价：环满（未应用的样本 ≥ 32,768 条）时每通道每拍写 ≤ 512 KiB 进 page
+  cache（12 通道 ≈ 30 MiB/s 的写放大，与 spool 本身相比可忽略；AES_GCM 下本机无 AES-NI 封一次 ≈ 11 ms，
+  多通道会占定时器线程，线上有 AES-NI 可忽略）。
+- **B. 丢失段按最后一次 append 定**：`load()` 记下 (边车最新样本, durableEnd] 为丢失段；查询落在其中
+  时按 `EncryptedSpool.lastAppendMillis()`（`prepare()` 截残尾之前读的段文件 mtime）定，夹在
+  [最新样本时刻, now] 之间（见上文第 4 节）。没选"按更早的那条样本定"：空闲流里单独一条 TTL 命令、
+  几秒内被 kill，按更早样本定会早几小时 → 目标上的键被提前删掉；mtime 是安全的晚界。
+
+**效果**：kill -9 后残留 = 一拍（200 ms）以内的晚度，停机期间源端写的键仍多活一个停机时长（固有）。
+
+**活体（2026-12-19，本机回环，runner 级 harness，`logs/` 在 `/home/pc/workspace/bench/live054`）**：
+
+| 场景 | 目标 PTTL − 源 PTTL（Redis 5 源 → 5 目标） |
+|---|---|
+| S1 追平态 | +0…+7 ms |
+| S2 积压 10 s（2000/s）后追平 | +157…+161 ms |
+| S3 PAUSE 15 s 后 RESUME | +71…+73 ms |
+| S4 优雅停机 15 s（停前 g / 停机期间 d） | +85…+88 / +15,030 |
+| S5 kill -9（修订前；c1 = 停前 6 s、c2 = kill 前 1.5 s、c3 = 停机期间） | −1…+0 / **+16,551…+16,570** / +15,035…+15,037 |
+| S5' 真 kill -9（修订后；c1 = 停前 6 s、c2 = kill 前 0.18 s、cz = kill 前 17 ms、c3 = 停机期间），默认 200 ms 拍，kill 前那一拍落在 c2 之后 | +2…+6 / −2…0 / **+1…+4** / +16,283…+16,286 |
+| S5' 同上，默认拍，那一拍没赶上（最近一拍在 c2 之前、下一拍在 kill 之后） | +0…+8 / **+162…+165** / **−1…+2** / +16,236…+16,239 |
+| S5' 同上，fsync 拍调到 2000 ms | +8…+9 / **+155…+157** / **−1…0** / +16,248…+16,254 |
+| S6 开关关掉（反向对照） | ≈ 积压时长 +9.8…+10 s |
+
+Redis 7 源的传播流本就是绝对时间（`rewritten=0`，全 ≈0）。
+
+**S5' 的做法与读法**：worker 跑在子 JVM 里（`LiveChild`，runner 级、不接平台），控制文件在 = PAUSE
+（写线程停、读线程照读进 spool）；c1 写完 6 s 后写 c2、再过 17 ms 写 cz，随即 `kill -9`（退出码 137；边车
+的最后一次 append 落在 kill 前 ≈20 ms），停机 16 s 期间写 c3，第二个子 JVM 在同一目录 `resume`：
+`RECOVERING_PSYNC`（`sync_partial_ok` +1、`sync_full` 不变）→ `RECOVERING_SPOOL` 回放丢失段。
+
+- 默认 200 ms 拍、kill 前那一拍落在 c2 之后（边车 22 个样本，最新一个就是 c2 的最后一条 TTL 命令，
+  kill 前 183 ms 记的）：c2 用自己的样本（−2…0），cz 的样本随进程丢了 → 按最后一次 append 定：
+  **+1…+4 ms**（修订前 +16.5 s）。
+- 默认拍、那一拍没赶上（最近一拍在 c2 之前、下一拍在 kill 之后；边车只有 12 个样本、最新在 c1 里）：
+  c2 也落在丢失段里，按 cz 的 append 定 → **晚 162–165 ms = 这两条命令的间隔**；cz 按自己的 append
+  定（−1…+2 ms）。两种情况都在一拍以内：一条 TTL 命令的样本要么在下一拍落盘，要么按丢失段里它
+  之后那条命令的 append 定——最多晚到下一拍。
+- 拍调到 2000 ms：边车只写到 c1（最新样本在 kill 前 6.2 s），c2 与 cz 都落在丢失段里。cz 按自己的
+  append 定（−1…0 ms）；c2 按 cz 的 append 定 → **晚 155–157 ms**，同上；段文件 mtime 比真实 append
+  早 ≤ 一个内核时钟拍（本机 HZ=250 → 4 ms）。
+- 以上都是 B 的晚界在起作用：宁可让目标上的键多活这几十到两百毫秒，也不按"更早的样本"定而提前删键。
+- c3 与 `SET … NX`（< 6.2 目标不改写）仍晚一个停机时长：固有，不在这两件事的范围内。
+
+**高速率下 kill -9 → 续传**（生产默认：段 256 MiB、fsync 200 ms / 64 MiB 批、限速 50k ops/s、spool
+限额 8 GiB）：50 万个底数键全量之后以 ≈50 万条/s 灌 `hr:*`，读线程收到 32.5 MB、写线程应用到 7.1 MB
+（spool 47.9 MB）时 `kill -9`，源端再写 2 s（共 246.5 万条、master 偏移 148.3 MB）；随后起第二个
+子 JVM，kill 后 ≈3.9 s 从 **32,559,263** 续传（被杀进程日志里最后一个收到偏移之后 2,360 字节，即
+durableEnd），`RECOVERING_PSYNC` → `RECOVERING_SPOOL`：从 backlog 重发 110.3 MB（71.7 MB 是 kill
+之后写的、38.6 MB 是 kill 时读线程还没取走的），读线程 7.9 s 取完（≈14.6 MB/s），写线程按限速回放
+141.2 MB，kill 后 ≈51 s 追平（`sync_full` 2→2 不变、`sync_partial_ok` 1→2）；spool 峰值 ≈227 MB
+（继承的 50 MB 段 + 新段 177 MB），继承段应用过后降到 176.9 MB；目标 296.5 万键 = 源，抽样 3,500
+个值 0 个不一致。这是一轮的数字；另一轮同量级（从 33,453,762 续传、重发 112.1 MB、读线程 8.2 s
+取完、kill 后 ≈52 s 追平、301 万键一致）。
+
+**顺带发现的一个产品侧隐患（未修，待定）**：同一测试第一次跑时 harness 把 spool 限额照抄成 64 MiB，
+读线程在 90% 背压处（`spool.bytes() ≥ 0.9 × 限额`）永久暂停、既不失败也不出事件——空间只由 prune 删
+**已关闭**的段释放，而活动段只在下一条记录放不下时才轮转（默认 256 MiB），所以限额 < 284 MiB（= 256
+MiB ÷ 0.9）时活动段能独自越过 90% 线。生产默认 50 GiB 不会碰到；platform 侧任何正数都收。修法二选一：
+暂停时把活动段封掉（保持用户设的限额，多一次 fdatasync），或把有效限额的下限抬到 ⌈段大小 ÷ 0.9⌉
+（与 cluster runner 现有的 `max(segmentBytes, …)` 下限同一思路）。

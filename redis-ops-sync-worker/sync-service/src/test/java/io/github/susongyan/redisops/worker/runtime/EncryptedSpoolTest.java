@@ -12,10 +12,12 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.FileTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.LongSupplier;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -229,6 +231,66 @@ class EncryptedSpoolTest {
             spool.append(command("INCR", "counter", 4, 4));
             spool.append(command("INCR", "counter", 5, 5));
             awaitDurable(spool, 5);
+        }
+    }
+
+    @Test
+    void whatListensForTheTimerRunsBehindEachOfItsFlushesAndKeepsTheTimerGoing(@TempDir Path path)
+            throws Exception {
+        AtomicInteger flushes = new AtomicInteger();
+        AtomicInteger seen = new AtomicInteger(-1);
+        try (EncryptedSpool spool = plain(path, 57, 1024 * 1024)) {
+            spool.fsyncPolicy(20, Long.MAX_VALUE); // by the timer only
+            spool.onTimerFlush(() -> {
+                // The first tick's listener dies, as a bug in what listens might: the timer goes on.
+                if (flushes.incrementAndGet() == 1)
+                    throw new IllegalStateException("the index is not kept");
+                seen.set((int) spool.durableEndOffset());
+            });
+            spool.prepare();
+            for (int i = 1; i <= 3; i++)
+                spool.append(command("INCR", "counter", i, i));
+            awaitDurable(spool, 3);
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (seen.get() < 3 && System.nanoTime() < deadline)
+                Thread.sleep(5);
+            // Behind the flush: what it made durable is found as such.
+            assertEquals(3, seen.get(), "the durable end as the listener finds it behind the flush");
+            assertTrue(flushes.get() >= 2, "at every tick, past its own failure");
+        }
+    }
+
+    @Test
+    void theTimeOfTheLastAppendIsTheSegmentsAsThePreviousOwnerLeftThem(@TempDir Path path) throws Exception {
+        long stamped = 1_700_000_000_000L;
+        Path directory = path.resolve("58");
+        try (EncryptedSpool spool = plain(path, 58, 1024 * 1024)) {
+            spool.fsyncPolicy(Integer.MAX_VALUE, Long.MAX_VALUE); // nothing durable before the close
+            spool.prepare();
+            assertEquals(-1, spool.lastAppendMillis(), "a directory nobody appended to");
+            for (int i = 1; i <= 3; i++)
+                spool.append(command("INCR", "counter", i, i));
+        }
+        // A clean close: the marker vouches for the tail, and the segments keep the time of the last append.
+        Path segment = directory.resolve("commands-00000000.pseg");
+        try (EncryptedSpool spool = plain(path, 58, 1024 * 1024)) {
+            spool.fsyncPolicy(Integer.MAX_VALUE, Long.MAX_VALUE);
+            spool.prepare();
+            assertEquals(3, spool.durableEndOffset());
+            assertEquals(Files.getLastModifiedTime(segment).toMillis(), spool.lastAppendMillis());
+        }
+        // It died instead, with a torn tail: the next start cuts it and forces it, which stamps the
+        // segment with now. The time read is the one before any of that.
+        Files.deleteIfExists(directory.resolve(".clean"));
+        Files.write(segment, new byte[64], StandardOpenOption.APPEND);
+        Files.setLastModifiedTime(segment, FileTime.fromMillis(stamped));
+        try (EncryptedSpool spool = plain(path, 58, 1024 * 1024)) {
+            spool.fsyncPolicy(Integer.MAX_VALUE, Long.MAX_VALUE);
+            spool.prepare();
+            assertEquals(3, spool.durableEndOffset(), "the torn tail is cut");
+            assertEquals(stamped, spool.lastAppendMillis(),
+                    "as the previous owner left it, not as the tail check found it");
+            assertTrue(Files.getLastModifiedTime(segment).toMillis() > stamped, "the cut stamped it with now");
         }
     }
 
