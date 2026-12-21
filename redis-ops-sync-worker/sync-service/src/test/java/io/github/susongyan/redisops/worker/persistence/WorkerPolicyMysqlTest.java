@@ -79,9 +79,9 @@ class WorkerPolicyMysqlTest {
         var tasks = session.getMapper(WorkerSyncMapper.class);
         var jobs = session.getMapper(WorkerControlJobMapper.class);
         assertEquals(List.of(100L), tasks.findExpiredRecoverableTasks(50).stream().map(WorkerSyncTask::id).toList());
-        assertEquals(1, jobs.claim("SYNC_START", "job-owner", 30, "me", 60));
+        assertEquals(1, jobs.claim("SYNC_START", "job-owner", 30, "me", 60, true));
         assertEquals(100, jobs.findClaimed("job-owner").taskId());
-        assertEquals(0, jobs.claim("SYNC_START", "another-job-owner", 30, "me", 60));
+        assertEquals(0, jobs.claim("SYNC_START", "another-job-owner", 30, "me", 60, true));
         for (int i = 0; i < incompatible.size(); i++)
             assertEquals(0, tasks.claimRuntime(i + 1, "new-runtime", "worker", 30, "127.0.0.1"));
         assertEquals(1, tasks.claimRuntime(100, "new-runtime", "worker", 30, "127.0.0.1"));
@@ -89,6 +89,10 @@ class WorkerPolicyMysqlTest {
         assertEquals(1, jobs.claimRouted("SYNC_RESUME", "routed", "worker", 30, true));
         assertEquals(100, jobs.findClaimed("routed").taskId());
         assertEquals(0, jobs.claimRouted("SYNC_RESUME", "another-route", "worker", 30, true));
+        // S4: an expired RUNNING routed job must be reclaimable just like claim().
+        execute("UPDATE async_job SET lease_until=DATE_SUB(CURRENT_TIMESTAMP(3),INTERVAL 1 MINUTE) WHERE id=100");
+        assertEquals(1, jobs.claimRouted("SYNC_RESUME", "reclaimed-route", "worker", 30, true));
+        assertEquals(100, jobs.findClaimed("reclaimed-route").taskId());
     }
     @Test
     void missingNullAndEmptyVersionsKeepLegacyV1Admission() throws Exception {
@@ -97,37 +101,39 @@ class WorkerPolicyMysqlTest {
                 "{\"policyVersion\":\"v2\"}", "{\"policyVersion\":\"v3\"}");
         for (int i = 0; i < legacy.size(); i++) {
             insert(i + 1, legacy.get(i));
-            assertEquals(1, jobs.claim("SYNC_START", "legacy-" + i, 30, "me", 60));
+            assertEquals(1, jobs.claim("SYNC_START", "legacy-" + i, 30, "me", 60, true));
             assertEquals(i + 1, jobs.findClaimed("legacy-" + i).taskId());
         }
     }
     @Test
     void assignmentRestrictsClaimingToTheAssignedWorkerUnlessItIsDead() throws Exception {
         var jobs = session.getMapper(WorkerControlJobMapper.class);
-        // NULL assignment -> any worker.
+        // NULL assignment -> any worker when allowUnassigned=true, skipped when full (allowUnassigned=false).
         insert(1, "{\"policyVersion\":\"v1\"}");
-        assertEquals(1, jobs.claim("SYNC_START", "any-worker", 30, "me", 60));
+        assertEquals(0, jobs.claim("SYNC_START", "full-worker", 30, "me", 60, false));
+        assertEquals(1, jobs.claim("SYNC_START", "any-worker", 30, "me", 60, true));
         assertEquals(1, jobs.findClaimed("any-worker").taskId());
         execute("UPDATE async_job SET status='PENDING',lease_owner=NULL,lease_until=NULL WHERE id=1");
         // Assigned to a live other worker -> not claimable.
         execute("INSERT INTO sync_worker_registry(instance_name,heartbeat_at) VALUES ('other',CURRENT_TIMESTAMP(3))");
         execute("UPDATE sync_task SET assigned_worker='other' WHERE id=1");
-        assertEquals(0, jobs.claim("SYNC_START", "me", 30, "me", 60));
-        // Assigned to me -> claimable.
+        assertEquals(0, jobs.claim("SYNC_START", "me", 30, "me", 60, true));
+        // Assigned to me -> claimable even when allowUnassigned=false.
         execute("UPDATE sync_task SET assigned_worker='me' WHERE id=1");
-        assertEquals(1, jobs.claim("SYNC_START", "me", 30, "me", 60));
+        assertEquals(1, jobs.claim("SYNC_START", "me", 30, "me", 60, false));
         assertEquals(1, jobs.findClaimed("me").taskId());
         execute("UPDATE async_job SET status='PENDING',lease_owner=NULL,lease_until=NULL WHERE id=1");
-        // Assignee heartbeat stale -> escape hatch allows claiming.
+        // Assignee heartbeat stale -> escape hatch allows claiming only when allowUnassigned=true.
         execute("UPDATE sync_task SET assigned_worker='other' WHERE id=1");
         execute("UPDATE sync_worker_registry SET heartbeat_at=DATE_SUB(CURRENT_TIMESTAMP(3),INTERVAL 10 MINUTE)"
                 + " WHERE instance_name='other'");
-        assertEquals(1, jobs.claim("SYNC_START", "third", 30, "third", 60));
+        assertEquals(0, jobs.claim("SYNC_START", "full-third", 30, "third", 60, false));
+        assertEquals(1, jobs.claim("SYNC_START", "third", 30, "third", 60, true));
         assertEquals(1, jobs.findClaimed("third").taskId());
         execute("UPDATE async_job SET status='PENDING',lease_owner=NULL,lease_until=NULL WHERE id=1");
         // Assignee with no registry row at all -> claimable (no deadlock on registry wipes).
         execute("UPDATE sync_task SET assigned_worker='ghost' WHERE id=1");
-        assertEquals(1, jobs.claim("SYNC_START", "fourth", 30, "fourth", 60));
+        assertEquals(1, jobs.claim("SYNC_START", "fourth", 30, "fourth", 60, true));
         assertEquals(1, jobs.findClaimed("fourth").taskId());
     }
     private void insert(long id, String policy) throws Exception {

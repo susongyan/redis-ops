@@ -69,6 +69,13 @@ sync:
     shutdown-drain-ms: ${SYNC_ENGINE_SHUTDOWN_DRAIN_MS:10000}
     metric-interval-ms: ${SYNC_ENGINE_METRIC_INTERVAL_MS:1000}
     max-concurrent-tasks: ${SYNC_ENGINE_MAX_CONCURRENT_TASKS:2}
+    # Deferral delay (seconds) when a control job hits benign backpressure (worker at capacity or
+    # another worker still holds the runtime lease). Defers do not consume retry attempts (ADR-050).
+    capacity-defer-seconds: ${SYNC_ENGINE_CAPACITY_DEFER_SECONDS:5}
+    # How long a full worker keeps a torn-down zombie's runtime lease on SYNC_RESUME to preserve
+    # local spool affinity before releasing it for another worker to pick up (ADR-050).
+    # -1 disables automatic handover; 0 hands over immediately.
+    slot-handover-seconds: ${SYNC_ENGINE_SLOT_HANDOVER_SECONDS:300}
     data-dir: ${SYNC_ENGINE_DATA_DIR:./data/sync}
     spool-encryption: ${SYNC_ENGINE_SPOOL_ENCRYPTION:NONE}
     # Terminal tasks (FINISHED/CANCELLED/FAILED) keep their local spool directory for this long

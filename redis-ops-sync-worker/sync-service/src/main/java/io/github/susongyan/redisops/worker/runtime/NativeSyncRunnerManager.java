@@ -10,15 +10,14 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
-import java.time.Duration;
 
 @Component
 public class NativeSyncRunnerManager {
@@ -27,7 +26,10 @@ public class NativeSyncRunnerManager {
     private final WorkerSyncStatePort sync;
     private final SyncTaskRunnerFactory runners;
     private final Map<Long, ManagedRunner> active = new ConcurrentHashMap<>();
-    private final Semaphore capacity;
+    private final int maxConcurrentTasks;
+    private final Object slotLock = new Object();
+    private int preparingSlots;
+    private final Set<ManagedRunner> closing = ConcurrentHashMap.newKeySet();
     private final long renewIntervalMillis;
     private final long shutdownDrainMillis;
     private ScheduledExecutorService renewScheduler;
@@ -45,7 +47,7 @@ public class NativeSyncRunnerManager {
             throw new IllegalArgumentException("shutdownDrainMillis cannot be negative");
         this.sync = sync;
         this.runners = runners;
-        this.capacity = new Semaphore(maxConcurrentTasks);
+        this.maxConcurrentTasks = maxConcurrentTasks;
         this.renewIntervalMillis = renewIntervalMillis;
         this.shutdownDrainMillis = shutdownDrainMillis;
     }
@@ -60,7 +62,7 @@ public class NativeSyncRunnerManager {
             throw new IllegalArgumentException("maxConcurrentTasks must be positive");
         this.sync = sync;
         this.runners = runners;
-        this.capacity = new Semaphore(maxConcurrentTasks);
+        this.maxConcurrentTasks = maxConcurrentTasks;
         this.renewIntervalMillis = 0;
         this.shutdownDrainMillis = shutdownDrainMillis;
     }
@@ -82,14 +84,17 @@ public class NativeSyncRunnerManager {
     public synchronized void prepare(WorkerSyncTask task, String owner, long leaseSeconds, boolean recovery) {
         if (leaseSeconds < 1)
             throw new IllegalArgumentException("leaseSeconds must be positive");
-        ManagedRunner existing = active.get(task.id());
-        if (existing != null) {
-            if (existing.owner().equals(owner))
-                return;
-            throw new IllegalStateException("sync task is already managed by another runner");
+        synchronized (slotLock) {
+            ManagedRunner existing = active.get(task.id());
+            if (existing != null) {
+                if (existing.owner().equals(owner))
+                    return;
+                throw new IllegalStateException("sync task is already managed by another runner");
+            }
+            if (occupiedSlotsLocked() >= maxConcurrentTasks)
+                throw new SyncCapacityException();
+            preparingSlots++;
         }
-        if (!capacity.tryAcquire())
-            throw new IllegalStateException("sync worker concurrency limit reached");
 
         SyncTaskRunner runner = null;
         boolean installed = false;
@@ -107,15 +112,23 @@ public class NativeSyncRunnerManager {
                 throw new IllegalStateException("claimed sync runtime owner changed");
             runner.leaseAcquired(runtime);
             ManagedRunner managed = new ManagedRunner(task.id(), owner, leaseSeconds, runner);
-            if (active.putIfAbsent(task.id(), managed) != null)
-                throw new IllegalStateException("sync task was concurrently prepared");
-            installed = true;
+            synchronized (slotLock) {
+                if (active.putIfAbsent(task.id(), managed) != null)
+                    throw new IllegalStateException("sync task was concurrently prepared");
+                preparingSlots--;
+                installed = true;
+            }
         } finally {
             if (!installed) {
-                if (claimed)
-                    sync.releaseRuntime(task.id(), owner, terminalPhase(runner), "runner initialization failed");
-                closeQuietly(runner);
-                capacity.release();
+                try {
+                    if (claimed)
+                        sync.releaseRuntime(task.id(), owner, terminalPhase(runner), "runner initialization failed");
+                } finally {
+                    closeQuietly(runner);
+                    synchronized (slotLock) {
+                        preparingSlots--;
+                    }
+                }
             }
         }
     }
@@ -137,10 +150,29 @@ public class NativeSyncRunnerManager {
         renewOrLose(managed);
     }
 
+    /**
+     * Ensures a resumable runner is prepared for {@code task} without touching the task's database
+     * status yet (ADR-050). An in-place resumable runner ({@code PAUSED}) reuses its existing slot
+     * even when the worker is at capacity; a torn-down zombie or unmanaged task checks capacity
+     * <em>before</em> discarding the local zombie so its runtime lease and spool affinity survive
+     * while waiting for a free slot.
+     */
+    public synchronized void prepareForResume(WorkerSyncTask task, String owner, long leaseSeconds) {
+        ManagedRunner existing = active.get(task.id());
+        if (existing != null && existing.runner().resumableInPlace()) {
+            if (existing.owner().equals(owner))
+                return;
+            throw new IllegalStateException("sync task is already managed by another runner");
+        }
+        if (atCapacity())
+            throw new SyncCapacityException();
+        if (existing != null)
+            discardTornDown(task.id(), "rebuilding torn-down runner for resume");
+        prepare(task, owner, leaseSeconds, true);
+    }
+
     public void resume(WorkerSyncTask task, String owner, long leaseSeconds) {
-        discardTornDown(task.id(), "rebuilding torn-down runner for resume");
-        if (!isManaged(task.id()))
-            prepare(task, owner, leaseSeconds, true);
+        prepareForResume(task, owner, leaseSeconds);
         resumePrepared(required(task.id()));
     }
 
@@ -226,6 +258,37 @@ public class NativeSyncRunnerManager {
         return active.size();
     }
 
+    /** Number of live, preparing, or closing runners currently holding concurrency slots (ADR-050). */
+    public int occupiedSlots() {
+        synchronized (slotLock) {
+            return occupiedSlotsLocked();
+        }
+    }
+
+    private int occupiedSlotsLocked() {
+        int live = 0;
+        for (ManagedRunner managed : active.values()) {
+            if (managed.runner().occupiesSlot())
+                live++;
+        }
+        return preparingSlots + closing.size() + live;
+    }
+
+    public boolean atCapacity() {
+        synchronized (slotLock) {
+            return occupiedSlotsLocked() >= maxConcurrentTasks;
+        }
+    }
+
+    public boolean hasFreeSlot() {
+        return !atCapacity();
+    }
+
+    public boolean occupiesSlot(long taskId) {
+        ManagedRunner managed = active.get(taskId);
+        return managed != null && managed.runner().occupiesSlot();
+    }
+
     public void renewLeases() {
         for (ManagedRunner managed : new ArrayList<>(active.values())) {
             try {
@@ -287,14 +350,27 @@ public class NativeSyncRunnerManager {
      * findExpiredRecoverableTasks and stranded running tasks on every worker restart.
      */
     private void removeParked(ManagedRunner managed) {
-        if (!active.remove(managed.taskId(), managed))
-            return;
+        boolean trackedClosing;
+        synchronized (slotLock) {
+            if (!active.remove(managed.taskId(), managed))
+                return;
+            trackedClosing = managed.runner().occupiesSlot();
+            if (trackedClosing)
+                closing.add(managed);
+        }
         try {
             managed.runner().revokeLease();
             sync.parkRuntime(managed.taskId(), managed.owner(), "SHUTDOWN", null);
         } finally {
-            closeQuietly(managed.runner());
-            capacity.release();
+            try {
+                closeQuietly(managed.runner());
+            } finally {
+                if (trackedClosing) {
+                    synchronized (slotLock) {
+                        closing.remove(managed);
+                    }
+                }
+            }
         }
     }
 
@@ -352,15 +428,28 @@ public class NativeSyncRunnerManager {
     }
 
     private void remove(ManagedRunner managed, String phase, String error, boolean leaseAlreadyLost) {
-        if (!active.remove(managed.taskId(), managed))
-            return;
+        boolean trackedClosing;
+        synchronized (slotLock) {
+            if (!active.remove(managed.taskId(), managed))
+                return;
+            trackedClosing = managed.runner().occupiesSlot();
+            if (trackedClosing)
+                closing.add(managed);
+        }
         try {
             managed.runner().revokeLease();
             if (!leaseAlreadyLost)
                 sync.releaseRuntime(managed.taskId(), managed.owner(), phase, error);
         } finally {
-            closeQuietly(managed.runner());
-            capacity.release();
+            try {
+                closeQuietly(managed.runner());
+            } finally {
+                if (trackedClosing) {
+                    synchronized (slotLock) {
+                        closing.remove(managed);
+                    }
+                }
+            }
         }
     }
 

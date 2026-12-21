@@ -42,4 +42,13 @@ public interface WorkerSyncStatePort {
     List<Long> findSpoolPurgeTaskIds(java.util.Collection<Long> taskIds, long graceSeconds);
 
     void zeroRuntimeSpoolBytes(long taskId);
+
+    /**
+     * True when the task's latest precheck report is not {@code PASSED} or its {@code valid_until}
+     * has elapsed on the database clock. Absent reports return {@code false} so fixtures without a
+     * precheck row stay startable (ADR-050).
+     */
+    default boolean isPrecheckExpired(long taskId) {
+        return false;
+    }
 }

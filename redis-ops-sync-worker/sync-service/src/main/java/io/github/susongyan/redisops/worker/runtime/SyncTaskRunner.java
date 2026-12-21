@@ -69,6 +69,17 @@ public interface SyncTaskRunner extends AutoCloseable {
     }
 
     /**
+     * Whether this runner still holds live replication resources and counts against the worker's
+     * {@code max-concurrent-tasks} concurrency cap (ADR-050). Implementations whose failure path
+     * flips {@link #phase()} before closing channels/sockets must keep returning {@code true} until
+     * all channels and in-flight applies have actually closed, so a new task is never admitted
+     * before the failed runner finishes tearing down.
+     */
+    default boolean occupiesSlot() {
+        return resumableInPlace();
+    }
+
+    /**
      * Drain every source channel to its final offset and stop normally.
      */
     void finish();

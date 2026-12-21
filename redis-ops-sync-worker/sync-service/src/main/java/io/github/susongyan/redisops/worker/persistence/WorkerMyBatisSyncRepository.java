@@ -168,6 +168,11 @@ public class WorkerMyBatisSyncRepository implements WorkerSyncStatePort, WorkerS
     }
 
     @Override
+    public boolean isPrecheckExpired(long taskId) {
+        return Integer.valueOf(1).equals(mapper.latestPrecheckExpired(taskId));
+    }
+
+    @Override
     public WorkerSyncPrecheckReport savePrecheck(WorkerSyncPrecheckReport report) {
         WorkerSyncMapper.PrecheckRow row = WorkerSyncMapper.PrecheckRow.from(report);
         mapper.insertPrecheck(row);

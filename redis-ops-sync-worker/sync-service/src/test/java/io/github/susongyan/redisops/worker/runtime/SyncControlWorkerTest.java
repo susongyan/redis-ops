@@ -35,14 +35,17 @@ class SyncControlWorkerTest {
         WorkerControlJobPort jobs = mock(WorkerControlJobPort.class);
         NativeSyncCoordinator coordinator = mock(NativeSyncCoordinator.class);
         when(coordinator.instanceId()).thenReturn("worker-1");
-        when(jobs.claim(anyString(), anyString(), any(), anyString(), anyLong())).thenReturn(Optional.empty());
+        when(jobs.claim(anyString(), anyString(), any(), anyString(), anyLong(), anyBoolean()))
+                .thenReturn(Optional.empty());
         when(jobs.claimForRuntime(anyString(), anyString(), anyString(), any(), anyBoolean()))
                 .thenReturn(Optional.empty());
 
         new SyncControlWorker(jobs, coordinator, identity("worker-1"), 60).poll();
 
-        verify(jobs).claim(eq("SYNC_PRECHECK"), anyString(), eq(Duration.ofSeconds(30)), eq("worker-1"), eq(60L));
-        verify(jobs).claim(eq("SYNC_START"), anyString(), eq(Duration.ofSeconds(30)), eq("worker-1"), eq(60L));
+        verify(jobs).claim(eq("SYNC_PRECHECK"), anyString(), eq(Duration.ofSeconds(30)), eq("worker-1"), eq(60L),
+                eq(true));
+        verify(jobs).claim(eq("SYNC_START"), anyString(), eq(Duration.ofSeconds(30)), eq("worker-1"), eq(60L),
+                eq(true));
         verify(jobs).claimForRuntime(eq("SYNC_RESUME"), anyString(), eq("worker-1"),
                 eq(Duration.ofSeconds(30)), eq(true));
         verify(jobs).claimForRuntime(eq("SYNC_RESTART_FULL"), anyString(), eq("worker-1"),
@@ -54,7 +57,109 @@ class SyncControlWorkerTest {
         verify(jobs).claimForRuntime(eq("SYNC_FINISH"), anyString(), eq("worker-1"),
                 eq(Duration.ofSeconds(30)), eq(true));
         verify(jobs).claimForRuntime(eq("SYNC_RATE_LIMIT"), anyString(), eq("worker-1"),
+                eq(Duration.ofSeconds(30)), eq(true));
+    }
+
+    @Test
+    void restrictsStartAndResumeClaimsToOwnedTasksWhenAtCapacity() {
+        WorkerControlJobPort jobs = mock(WorkerControlJobPort.class);
+        NativeSyncCoordinator coordinator = mock(NativeSyncCoordinator.class);
+        when(coordinator.instanceId()).thenReturn("worker-1");
+        when(coordinator.isAtCapacity()).thenReturn(true);
+        when(jobs.claim(anyString(), anyString(), any(), anyString(), anyLong(), anyBoolean()))
+                .thenReturn(Optional.empty());
+        when(jobs.claimForRuntime(anyString(), anyString(), anyString(), any(), anyBoolean()))
+                .thenReturn(Optional.empty());
+
+        new SyncControlWorker(jobs, coordinator, identity("worker-1"), 60).poll();
+
+        // Precheck does not occupy a sync slot; START/RESUME/RESTART_FULL only claim jobs already
+        // assigned to or leased by this worker so unowned jobs stay available for free workers.
+        verify(jobs).claim(eq("SYNC_PRECHECK"), anyString(), eq(Duration.ofSeconds(30)), eq("worker-1"), eq(60L),
+                eq(true));
+        verify(jobs).claim(eq("SYNC_START"), anyString(), eq(Duration.ofSeconds(30)), eq("worker-1"), eq(60L),
+                eq(false));
+        verify(jobs).claimForRuntime(eq("SYNC_RESUME"), anyString(), eq("worker-1"),
                 eq(Duration.ofSeconds(30)), eq(false));
+        verify(jobs).claimForRuntime(eq("SYNC_RESTART_FULL"), anyString(), eq("worker-1"),
+                eq(Duration.ofSeconds(30)), eq(false));
+        // Stop/cancel/rate-limit remain claimable even without a free slot.
+        verify(jobs).claimForRuntime(eq("SYNC_CANCEL"), anyString(), eq("worker-1"),
+                eq(Duration.ofSeconds(30)), eq(true));
+        verify(jobs).claimForRuntime(eq("SYNC_FINISH"), anyString(), eq("worker-1"),
+                eq(Duration.ofSeconds(30)), eq(true));
+        verify(jobs).claimForRuntime(eq("SYNC_RATE_LIMIT"), anyString(), eq("worker-1"),
+                eq(Duration.ofSeconds(30)), eq(true));
+    }
+
+    @Test
+    void defersJobWithoutBurningAttemptsOnCapacityOrLeaseBackpressure() {
+        WorkerControlJobPort jobs = mock(WorkerControlJobPort.class);
+        NativeSyncCoordinator coordinator = mock(NativeSyncCoordinator.class);
+        when(coordinator.instanceId()).thenReturn("worker-1");
+        WorkerControlJob startJob = new WorkerControlJob(7L, "SYNC_START", 1L, "lease-start");
+        WorkerControlJob resumeJob = new WorkerControlJob(8L, "SYNC_RESUME", 2L, "lease-resume");
+        WorkerControlJob restartJob = new WorkerControlJob(9L, "SYNC_RESTART_FULL", 3L, "lease-restart");
+        when(jobs.claim(eq("SYNC_START"), anyString(), any(), anyString(), anyLong(), anyBoolean()))
+                .thenReturn(Optional.of(startJob));
+        when(jobs.claimForRuntime(eq("SYNC_RESUME"), anyString(), anyString(), any(), anyBoolean()))
+                .thenReturn(Optional.of(resumeJob));
+        when(jobs.claimForRuntime(eq("SYNC_RESTART_FULL"), anyString(), anyString(), any(), anyBoolean()))
+                .thenReturn(Optional.of(restartJob));
+        doThrow(new SyncCapacityException()).when(coordinator).start(1L);
+        doThrow(SyncCapacityException.immediateHandover("handed over")).when(coordinator).resume(2L);
+        doThrow(new SyncRuntimeLeasedException()).when(coordinator).restartFull(3L);
+
+        new SyncControlWorker(jobs, coordinator, identity("worker-1"), 60, 5).poll();
+
+        verify(jobs).defer(eq(7L), eq("lease-start"), eq(Duration.ofSeconds(5)), contains("concurrency limit"));
+        verify(coordinator).recordWaitEventThrottled(eq(1L), eq("WAITING_FOR_SLOT"), contains("concurrency limit"));
+        // Immediate handover defers 1s and skips redundant WAITING_FOR_SLOT event.
+        verify(jobs).defer(eq(8L), eq("lease-resume"), eq(Duration.ofSeconds(1)), contains("handed over"));
+        verify(coordinator, never()).recordWaitEventThrottled(eq(2L), anyString(), anyString());
+        verify(jobs).defer(eq(9L), eq("lease-restart"), eq(Duration.ofSeconds(5)), contains("already leased"));
+        verify(coordinator).recordWaitEventThrottled(eq(3L), eq("WAITING_FOR_LEASE"), contains("already leased"));
+        verify(jobs, never()).retryOrFail(anyLong(), anyString(), anyString());
+        verify(jobs, never()).complete(anyLong(), anyString());
+    }
+
+    @Test
+    void recordsExhaustedEventWhenBringUpJobReachesTerminalFailure() {
+        WorkerControlJobPort jobs = mock(WorkerControlJobPort.class);
+        NativeSyncCoordinator coordinator = mock(NativeSyncCoordinator.class);
+        when(coordinator.instanceId()).thenReturn("worker-1");
+        WorkerControlJob startJob = new WorkerControlJob(7L, "SYNC_START", 1L, "lease-start");
+        WorkerControlJob pauseJob = new WorkerControlJob(8L, "SYNC_PAUSE", 2L, "lease-pause");
+        when(jobs.claim(eq("SYNC_START"), anyString(), any(), anyString(), anyLong(), anyBoolean()))
+                .thenReturn(Optional.of(startJob));
+        when(jobs.claimForRuntime(eq("SYNC_PAUSE"), anyString(), anyString(), any(), anyBoolean()))
+                .thenReturn(Optional.of(pauseJob));
+        doThrow(new IllegalStateException("source unreachable")).when(coordinator).start(1L);
+        doThrow(new IllegalStateException("pause failed")).when(coordinator).pause(2L);
+        when(jobs.retryOrFail(eq(7L), eq("lease-start"), anyString())).thenReturn(true);
+        when(jobs.retryOrFail(eq(8L), eq("lease-pause"), anyString())).thenReturn(true);
+
+        new SyncControlWorker(jobs, coordinator, identity("worker-1"), 60, 5).poll();
+
+        verify(coordinator).recordControlJobExhausted(eq(1L), eq("SYNC_START"), contains("source unreachable"));
+        verify(coordinator, never()).recordControlJobExhausted(eq(2L), anyString(), anyString());
+    }
+
+    @Test
+    void pollContinuesRemainingActionTypesWhenOneClaimThrows() {
+        WorkerControlJobPort jobs = mock(WorkerControlJobPort.class);
+        NativeSyncCoordinator coordinator = mock(NativeSyncCoordinator.class);
+        when(coordinator.instanceId()).thenReturn("worker-1");
+        when(jobs.claim(eq("SYNC_PRECHECK"), anyString(), any(), anyString(), anyLong(), anyBoolean()))
+                .thenThrow(new RuntimeException("transient db error"));
+        WorkerControlJob cancelJob = new WorkerControlJob(11L, "SYNC_CANCEL", 4L, "lease-cancel");
+        when(jobs.claimForRuntime(eq("SYNC_CANCEL"), anyString(), anyString(), any(), anyBoolean()))
+                .thenReturn(Optional.of(cancelJob));
+
+        new SyncControlWorker(jobs, coordinator, identity("worker-1"), 60, 5).poll();
+
+        verify(coordinator).cancel(4L);
+        verify(jobs).complete(11L, "lease-cancel");
     }
 
     @Test

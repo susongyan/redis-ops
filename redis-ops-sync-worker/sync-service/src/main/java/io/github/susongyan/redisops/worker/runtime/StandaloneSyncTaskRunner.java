@@ -75,6 +75,8 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
 
     private volatile WorkerSyncTask limits;
     private volatile String phase = "CREATED";
+    /** Flips true only after the source session and in-flight applies have finished closing (ADR-050). */
+    private volatile boolean channelsClosed;
     private volatile boolean finishing;
     private volatile long generation;
     private volatile TargetFence targetFence;
@@ -330,6 +332,11 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     }
 
     @Override
+    public boolean occupiesSlot() {
+        return !channelsClosed;
+    }
+
+    @Override
     public void finish() {
         finishing = true;
         SourceReplicationSession current = source;
@@ -407,16 +414,20 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
 
     @Override
     public void close() {
-        leaseGuard.revoke();
-        cancelled.set(true);
-        closeSource();
-        workers.shutdownNow();
-        closeQuietly(target);
-        if (watermark != null)
-            watermark.close();
-        closeQuietly(spool);
-        closeQuietly(sourceProfile);
-        closeQuietly(targetProfile);
+        try {
+            leaseGuard.revoke();
+            cancelled.set(true);
+            closeSource();
+            workers.shutdownNow();
+            closeQuietly(target);
+            if (watermark != null)
+                watermark.close();
+            closeQuietly(spool);
+            closeQuietly(sourceProfile);
+            closeQuietly(targetProfile);
+        } finally {
+            channelsClosed = true;
+        }
     }
 
     private void runFullPipeline(ReplicationReply.FullResync full) {
@@ -1200,38 +1211,61 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                 || error instanceof LeaseGuard.LeaseLostException) {
             phase = "LEASE_LOST";
             leaseGuard.revoke();
-            sync.updateRuntimeObservation(new WorkerRuntimeObservation(originalTask.id(),
-                    targetFence == null ? "" : targetFence.workerId(), "LEASE_LOST",
-                    targetFence == null ? null : targetFence.generation(),
-                    targetFence == null ? null : targetFence.publishedAt(), null, safe(error)));
-            sync.appendTaskEvent(originalTask.id(), "sync:runner",
-                    "OLD_WORKER_REJECTED generation=" + generation + " reason=" + safe(error));
-            closeSource();
+            try {
+                sync.updateRuntimeObservation(new WorkerRuntimeObservation(originalTask.id(),
+                        targetFence == null ? "" : targetFence.workerId(), "LEASE_LOST",
+                        targetFence == null ? null : targetFence.generation(),
+                        targetFence == null ? null : targetFence.publishedAt(), null, safe(error)));
+                sync.appendTaskEvent(originalTask.id(), "sync:runner",
+                        "OLD_WORKER_REJECTED generation=" + generation + " reason=" + safe(error));
+            } finally {
+                closeSourceAndReleaseSlot();
+            }
             return;
         }
         if (blocked) {
             SyncBlockedException reason = (SyncBlockedException) error;
             SyncCommandObservations.blocked();
             phase = "BLOCKED";
-            sync.updateRuntimeObservation(new WorkerRuntimeObservation(originalTask.id(), targetFence.workerId(),
-                    "BLOCKED", targetFence.generation(), targetFence.publishedAt(), reason.reason(), safe(error)));
-            sync.appendTaskEvent(originalTask.id(), "sync:" + targetFence.workerId(),
-                    ("BLOCKED_REQUIRES_FULL_RESYNC".equals(reason.reason()) ? "FULL_RESYNC_REQUIRED" : "BLOCKED")
-                            + " generation=" + generation + " reason=" + reason.reason());
-            reporter.transition(originalTask.id(), SyncContractStatus.BLOCKED, null, reason.reason(),
-                    lastFailure, FailureDetail.event("sync runner blocked (" + failedIn + "): ", error));
-            // BLOCKED keeps its keys for resume/restart-full.
-            closeSource();
+            try {
+                sync.updateRuntimeObservation(new WorkerRuntimeObservation(originalTask.id(), targetFence.workerId(),
+                        "BLOCKED", targetFence.generation(), targetFence.publishedAt(), reason.reason(), safe(error)));
+                sync.appendTaskEvent(originalTask.id(), "sync:" + targetFence.workerId(),
+                        ("BLOCKED_REQUIRES_FULL_RESYNC".equals(reason.reason()) ? "FULL_RESYNC_REQUIRED" : "BLOCKED")
+                                + " generation=" + generation + " reason=" + reason.reason());
+                reporter.transition(originalTask.id(), SyncContractStatus.BLOCKED, null, reason.reason(),
+                        lastFailure, FailureDetail.event("sync runner blocked (" + failedIn + "): ", error));
+            } finally {
+                // BLOCKED keeps its keys for resume/restart-full; release the slot only once the
+                // source and any in-flight applies have actually closed (ADR-050).
+                closeSourceAndReleaseSlot();
+            }
             return;
         }
         phase = "FAILED";
-        reporter.transition(originalTask.id(), SyncContractStatus.FAILED, null, null, lastFailure,
-                FailureDetail.event("sync runner failed (" + failedIn + "): ", error));
-        closeSource();
-        // The source is closed so no new batch starts; give an apply still in flight a moment to
-        // land its checkpoint before the purge, so it cannot write one behind the purge.
-        awaitIdleApplies(Duration.ofSeconds(5));
-        reporter.purgeTargetIfTerminal(originalTask.id());
+        try {
+            reporter.transition(originalTask.id(), SyncContractStatus.FAILED, null, null, lastFailure,
+                    FailureDetail.event("sync runner failed (" + failedIn + "): ", error));
+        } finally {
+            try {
+                closeSource();
+                // The source is closed so no new batch starts; give an apply still in flight a moment to
+                // land its checkpoint before the purge, so it cannot write one behind the purge.
+                awaitIdleApplies(Duration.ofSeconds(5));
+                reporter.purgeTargetIfTerminal(originalTask.id());
+            } finally {
+                channelsClosed = true;
+            }
+        }
+    }
+
+    private void closeSourceAndReleaseSlot() {
+        try {
+            closeSource();
+            awaitIdleApplies(Duration.ofSeconds(5));
+        } finally {
+            channelsClosed = true;
+        }
     }
 
     String lastFailure() {

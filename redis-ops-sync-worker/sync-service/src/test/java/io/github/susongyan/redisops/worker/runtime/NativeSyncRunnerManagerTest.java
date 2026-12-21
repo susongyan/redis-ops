@@ -12,6 +12,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -461,6 +462,129 @@ class NativeSyncRunnerManagerTest {
         verify(sync, never()).releaseRuntime(anyLong(), anyString(), anyString(), any());
     }
 
+    @Test
+    void tornDownZombieReleasesSlotOnlyAfterChannelsCloseWhileKeepingLease() {
+        WorkerSyncStatePort sync = mock(WorkerSyncStatePort.class);
+        stubRuntimeClaim(sync);
+        when(sync.renewRuntime(anyLong(), anyString(), anyLong(), anyString(), anyLong())).thenReturn(true);
+        FakeRunner first = new FakeRunner(null);
+        FakeRunner second = new FakeRunner(null);
+        AtomicInteger created = new AtomicInteger();
+        NativeSyncRunnerManager manager = new NativeSyncRunnerManager(sync,
+                (task, recovery) -> created.getAndIncrement() == 0 ? first : second, 1);
+
+        manager.prepare(task(1), "worker-1", 30, false);
+        // S3: phase flipped to BLOCKED while channels are still closing — must keep occupying slot.
+        first.phase = "BLOCKED";
+        first.occupiesSlotOverride = Boolean.TRUE;
+        assertFalse(manager.resumableInPlace(1));
+        assertTrue(manager.occupiesSlot(1));
+        assertTrue(manager.atCapacity());
+        assertThrows(SyncCapacityException.class, () -> manager.prepare(task(2), "worker-1", 30, false));
+
+        // Channels finished closing: slot is freed, yet zombie stays managed and keeps renewing lease.
+        first.occupiesSlotOverride = Boolean.FALSE;
+        assertFalse(manager.occupiesSlot(1));
+        assertEquals(0, manager.occupiedSlots());
+        assertEquals(1, manager.activeCount());
+        assertFalse(manager.atCapacity());
+
+        manager.prepare(task(2), "worker-1", 30, false);
+        assertEquals(2, manager.activeCount());
+        assertEquals(1, manager.occupiedSlots());
+        assertTrue(manager.atCapacity());
+
+        manager.renewLeases();
+        verify(sync).renewRuntime(eq(1L), eq("worker-1"), eq(30L), eq("BLOCKED"), eq(12L));
+        verify(sync).renewRuntime(eq(2L), eq("worker-1"), eq(30L), eq("PREPARED"), eq(12L));
+        manager.cancel(1);
+        manager.cancel(2);
+    }
+
+    @Test
+    void prepareForResumeReusesPausedRunnerAtCapacityAndKeepsZombieLeaseWhenFull() {
+        WorkerSyncStatePort sync = mock(WorkerSyncStatePort.class);
+        stubRuntimeClaim(sync);
+        when(sync.renewRuntime(anyLong(), anyString(), anyLong(), anyString(), anyLong())).thenReturn(true);
+        FakeRunner first = new FakeRunner(null);
+        FakeRunner second = new FakeRunner(null);
+        FakeRunner rebuilt = new FakeRunner(null);
+        AtomicInteger created = new AtomicInteger();
+        NativeSyncRunnerManager manager = new NativeSyncRunnerManager(sync, (task, recovery) -> switch (created
+                .getAndIncrement()) {
+            case 0 -> first;
+            case 1 -> second;
+            default -> rebuilt;
+        }, 1);
+
+        // Live PAUSED runner already occupies the single slot -> prepareForResume succeeds at capacity.
+        manager.prepare(task(1), "worker-1", 30, false);
+        manager.pause(1);
+        assertTrue(manager.atCapacity());
+        manager.prepareForResume(task(1), "worker-1", 30);
+        assertEquals(1, created.get());
+
+        // Task 1 enters BLOCKED (frees slot) and task 2 takes the single slot.
+        first.phase = "BLOCKED";
+        manager.prepare(task(2), "worker-1", 30, false);
+        assertTrue(manager.atCapacity());
+
+        // S1: prepareForResume on task 1 while full must throw SyncCapacityException WITHOUT
+        // discarding task 1's zombie entry or releasing its runtime lease (preserving spool affinity).
+        assertThrows(SyncCapacityException.class, () -> manager.prepareForResume(task(1), "worker-1", 30));
+        assertTrue(manager.isManaged(1));
+        assertFalse(first.closed.get());
+        verify(sync, never()).releaseRuntime(eq(1L), anyString(), anyString(), any());
+
+        // Once task 2 finishes and frees the slot, task 1 rebuilds cleanly in recovery mode.
+        manager.cancel(2);
+        manager.prepareForResume(task(1), "worker-1", 30);
+        assertTrue(first.closed.get());
+        assertEquals(1, rebuilt.prepared.get());
+        verify(sync).releaseRuntime(1L, "worker-1", "BLOCKED", "rebuilding torn-down runner for resume");
+        manager.cancel(1);
+    }
+
+    @Test
+    void removeHoldsSlotUntilRunnerCloseCompletes() throws Exception {
+        WorkerSyncStatePort sync = mock(WorkerSyncStatePort.class);
+        stubRuntimeClaim(sync);
+        CountDownLatch enteredClose = new CountDownLatch(1);
+        CountDownLatch allowCloseToFinish = new CountDownLatch(1);
+        FakeRunner first = new FakeRunner(null);
+        first.onClose = () -> {
+            enteredClose.countDown();
+            try {
+                allowCloseToFinish.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        };
+        FakeRunner second = new FakeRunner(null);
+        AtomicInteger created = new AtomicInteger();
+        NativeSyncRunnerManager manager = new NativeSyncRunnerManager(sync,
+                (task, recovery) -> created.getAndIncrement() == 0 ? first : second, 1);
+
+        manager.prepare(task(1), "worker-1", 30, false);
+        Thread cancelling = new Thread(() -> manager.cancel(1), "cancel-1");
+        cancelling.start();
+        assertTrue(enteredClose.await(5, TimeUnit.SECONDS));
+
+        // While close() is still running, the slot must not be handed out to task 2.
+        assertEquals(0, manager.activeCount());
+        assertEquals(1, manager.occupiedSlots());
+        assertTrue(manager.atCapacity());
+        assertThrows(SyncCapacityException.class, () -> manager.prepare(task(2), "worker-1", 30, false));
+
+        allowCloseToFinish.countDown();
+        cancelling.join(5_000);
+        assertEquals(0, manager.occupiedSlots());
+        assertFalse(manager.atCapacity());
+        manager.prepare(task(2), "worker-1", 30, false);
+        assertEquals(1, manager.occupiedSlots());
+        manager.cancel(2);
+    }
+
     private static final class FakeRunner implements SyncTaskRunner {
         private final AtomicInteger prepared = new AtomicInteger();
         private final AtomicInteger started = new AtomicInteger();
@@ -478,6 +602,8 @@ class NativeSyncRunnerManagerTest {
         private volatile RuntimeException drainError;
         private volatile long drainMillis;
         private String phase = "PREPARED";
+        private volatile Boolean occupiesSlotOverride;
+        private volatile Runnable onClose;
         private String phaseAfterLease;
         private RuntimeException leaseError;
 
@@ -572,12 +698,19 @@ class NativeSyncRunnerManagerTest {
         }
 
         @Override
+        public boolean occupiesSlot() {
+            return occupiesSlotOverride != null ? occupiesSlotOverride : resumableInPlace();
+        }
+
+        @Override
         public long spoolBytes() {
             return 12;
         }
 
         @Override
         public void close() {
+            if (onClose != null)
+                onClose.run();
             closed.set(true);
             if (trace != null)
                 trace.add("close");

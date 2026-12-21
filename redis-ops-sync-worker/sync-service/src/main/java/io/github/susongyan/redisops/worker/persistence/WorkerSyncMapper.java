@@ -178,6 +178,15 @@ public interface WorkerSyncMapper {
     @org.apache.ibatis.annotations.Options(useGeneratedKeys = true, keyProperty = "id")
     void insertPrecheck(PrecheckRow row);
 
+    @Select("""
+            SELECT CASE WHEN status<>'PASSED' OR valid_until IS NULL OR valid_until<=CURRENT_TIMESTAMP(3)
+              THEN 1 ELSE 0 END
+            FROM sync_precheck_report
+            WHERE task_id=#{taskId}
+            ORDER BY id DESC LIMIT 1
+            """)
+    Integer latestPrecheckExpired(@Param("taskId") long taskId);
+
     @Insert("""
             INSERT INTO sync_channel_checkpoint(task_id,channel_id,source_node_id,slot_ranges,replication_id,
               received_offset,applied_offset,status,last_heartbeat_at)

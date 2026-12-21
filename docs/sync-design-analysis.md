@@ -38,9 +38,9 @@ Platform ──写──▶ async_job / sync_task ──轮询──▶ SyncCont
 
 ## 3. 任务生命周期（控制面）
 
-- **指令通道**：`async_job` 7 类 job_type（PRECHECK/START/RESUME/PAUSE/FINISH/CANCEL/RATE_LIMIT），claim 规则区分全局抢占（START）与 owner 路由（PAUSE/FINISH），失败指数退避 `LEAST(60,POW(2,attempts))` 后转 FAILED（`WorkerControlJobMapper.java:39-44`）。
+- **指令通道**：`async_job` 8 类 job_type（PRECHECK/START/RESUME/RESTART_FULL/PAUSE/FINISH/CANCEL/RATE_LIMIT），claim 规则区分指派认领（START，满槽时不抢无主作业）与 owner 路由（`claimRouted` 同步回收过期 `RUNNING`，满槽时 RESUME/RESTART_FULL 仅认领本机持租约任务）；满槽或租约暂被占用走 `defer` 延后（`capacity-defer-seconds`，默认 5s，不消耗 `attempts`，节流写 `WAITING_FOR_SLOT`/`WAITING_FOR_LEASE`）；真失败指数退避 `LEAST(60,POW(2,attempts))` 后转 FAILED，拉起类作业耗尽时追加 `CONTROL_JOB_EXHAUSTED` 任务事件（ADR-050，`WorkerControlJobMapper.java`）。
 - **状态机**：15 态（`SyncContractStatus`），`WorkerSyncTransitionPolicy` 白名单约束 + `sync_task.version` 乐观锁写入，终态不可出；CAUGHT_UP 必须携带 rpoSeconds（`WorkerMyBatisSyncRepository.java:98`）。
-- **并发治理**：`Semaphore(max-concurrent-tasks=2)` + 单线程 MAX_PRIORITY 租约续期线程（5s 周期）；`NativeSyncRecoveryWorker` 每 2s 扫描租约过期的可恢复任务发起接管。
+- **并发治理**：槽位账本（`max-concurrent-tasks=2`，统计在建、关闭中及 `occupiesSlot()` 为真的活跃 runner）与租约解耦——`BLOCKED`/`FAILED` 僵尸在关完连接与在途写批次后释放并发槽、仅留 `active` 继续续租保住本地 spool 亲和，满槽等待 `RESUME` 超过 `slot-handover-seconds`（默认 300s，`RESTART_FULL` 立即）后释放租约移交空闲 worker（ADR-050）；单线程 MAX_PRIORITY 租约续期线程（5s 周期）；`NativeSyncRecoveryWorker` 每 2s 扫描租约过期的可恢复任务发起接管（本机满槽时跳过）。
 - **启动副作用**：START 时由 coordinator 对目标逐节点 FLUSHALL/FLUSHDB（`TargetResetter`，每节点记 TARGET_FLUSH 事件）——目标库被清空是设计内行为，靠 precheck 的 DISTINCT_CLUSTERS 防误配。
 
 ## 4. 全量同步链路

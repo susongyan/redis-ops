@@ -73,6 +73,8 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
     private final AtomicLong lastRpoMirrorNanos = new AtomicLong();
     private volatile WorkerSyncTask limits;
     private volatile String phase = "CREATED";
+    /** Flips true only after all channels and in-flight applies have finished closing (ADR-050). */
+    private volatile boolean channelsClosed;
     private volatile TargetFence fence;
     private volatile long generation;
     private volatile boolean finishing;
@@ -264,6 +266,11 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
     }
 
     @Override
+    public boolean occupiesSlot() {
+        return !channelsClosed;
+    }
+
+    @Override
     public void finish() {
         finishing = true;
         for (Channel channel : channels)
@@ -333,12 +340,16 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
 
     @Override
     public void close() {
-        leaseGuard.revoke();
-        cancelled.set(true);
-        for (Channel channel : channels)
-            channel.close();
-        closeQuietly(sourceProfile);
-        closeQuietly(targetProfile);
+        try {
+            leaseGuard.revoke();
+            cancelled.set(true);
+            for (Channel channel : channels)
+                channel.close();
+            closeQuietly(sourceProfile);
+            closeQuietly(targetProfile);
+        } finally {
+            channelsClosed = true;
+        }
     }
 
     private List<SourceSpec> sourceSpecs() throws IOException {
@@ -453,17 +464,16 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             lastFailure = channel.spec.channel() + " (" + channel.sourceEndpoint + "): " + detail;
             log.warn("Cluster sync task {} channel {} lost the target fence or lease in {}: {}", task.id(),
                     channel.spec.channel(), failedIn, detail);
-            sync.updateRuntimeObservation(new WorkerRuntimeObservation(task.id(),
-                    fence == null ? "" : fence.workerId(), "LEASE_LOST",
-                    fence == null ? null : fence.generation(), fence == null ? null : fence.publishedAt(), null,
-                    detail));
-            sync.appendTaskEvent(task.id(), "sync:runner",
-                    "OLD_WORKER_REJECTED generation=" + generation + " reason=" + detail);
-            cancelled.set(true);
-            channel.abandon();
-            for (Channel value : channels)
-                if (value != channel)
-                    value.close();
+            try {
+                sync.updateRuntimeObservation(new WorkerRuntimeObservation(task.id(),
+                        fence == null ? "" : fence.workerId(), "LEASE_LOST",
+                        fence == null ? null : fence.generation(), fence == null ? null : fence.publishedAt(), null,
+                        detail));
+                sync.appendTaskEvent(task.id(), "sync:runner",
+                        "OLD_WORKER_REJECTED generation=" + generation + " reason=" + detail);
+            } finally {
+                teardownChannelsAfterFailure(channel);
+            }
             return;
         }
         channel.fullProgress.failed();
@@ -474,27 +484,49 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                 channel.received.get(), channel.applied.get(), error);
         String outcome = "Cluster channel " + (blocked ? "blocked: " : "failed: ") + channel.spec.channel()
                 + " (" + failedIn + "): ";
-        if (blocked) {
-            SyncCommandObservations.blocked();
-            phase = "BLOCKED";
-            reporter.transition(task.id(), SyncContractStatus.BLOCKED, null,
-                    ((SyncBlockedException) error).reason(), detail, FailureDetail.event(outcome, error));
-        } else {
-            phase = "FAILED";
-            reporter.transition(task.id(), SyncContractStatus.FAILED, null, null, detail,
-                    FailureDetail.event(outcome, error));
+        try {
+            if (blocked) {
+                SyncCommandObservations.blocked();
+                phase = "BLOCKED";
+                reporter.transition(task.id(), SyncContractStatus.BLOCKED, null,
+                        ((SyncBlockedException) error).reason(), detail, FailureDetail.event(outcome, error));
+            } else {
+                phase = "FAILED";
+                reporter.transition(task.id(), SyncContractStatus.FAILED, null, null, detail,
+                        FailureDetail.event(outcome, error));
+            }
+        } finally {
+            try {
+                // The runner stays managed until the task leaves BLOCKED/FAILED, so nothing of the
+                // failed channel may be left open behind it; channelsClosed flips only after all
+                // channels and in-flight applies have closed (ADR-050).
+                cancelled.set(true);
+                channel.abandon();
+                for (Channel value : channels)
+                    if (value != channel)
+                        value.close();
+                awaitIdleApplies(Duration.ofSeconds(5));
+                // Only a failed task is over: BLOCKED keeps its keys for resume/restart-full. After
+                // the channels are closed no apply can write a cursor behind the purge.
+                if (!blocked)
+                    reporter.purgeTargetIfTerminal(task.id());
+            } finally {
+                channelsClosed = true;
+            }
         }
-        cancelled.set(true);
-        // The runner stays managed until the task leaves BLOCKED/FAILED, so nothing of the failed
-        // channel may be left open behind it.
-        channel.abandon();
-        for (Channel value : channels)
-            if (value != channel)
-                value.close();
-        // Only a failed task is over: BLOCKED keeps its keys for resume/restart-full. After the
-        // channels are closed no apply can write a cursor behind the purge.
-        if (!blocked)
-            reporter.purgeTargetIfTerminal(task.id());
+    }
+
+    private void teardownChannelsAfterFailure(Channel failedChannel) {
+        try {
+            cancelled.set(true);
+            failedChannel.abandon();
+            for (Channel value : channels)
+                if (value != failedChannel)
+                    value.close();
+            awaitIdleApplies(Duration.ofSeconds(5));
+        } finally {
+            channelsClosed = true;
+        }
     }
 
     /** The failure's cause chain, outer message first (ADR-041 §2). */

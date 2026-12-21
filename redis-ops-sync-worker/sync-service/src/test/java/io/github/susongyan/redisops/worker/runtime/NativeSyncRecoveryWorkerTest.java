@@ -39,6 +39,32 @@ class NativeSyncRecoveryWorkerTest {
         verify(coordinator).recover(second);
     }
 
+    @Test
+    void skipsRecoveryScanWhenWorkerIsAtCapacity() {
+        WorkerSyncStatePort sync = mock(WorkerSyncStatePort.class);
+        NativeSyncCoordinator coordinator = mock(NativeSyncCoordinator.class);
+        when(coordinator.isAtCapacity()).thenReturn(true);
+
+        new NativeSyncRecoveryWorker(sync, coordinator).recoverExpiredRuntimes();
+
+        verify(sync, never()).findExpiredRecoverableTasks(anyInt());
+        verify(coordinator, never()).recover(any());
+    }
+
+    @Test
+    void continuesScanningAfterUnexpectedRuntimeException() {
+        WorkerSyncStatePort sync = mock(WorkerSyncStatePort.class);
+        NativeSyncCoordinator coordinator = mock(NativeSyncCoordinator.class);
+        WorkerSyncTask first = task(1);
+        WorkerSyncTask second = task(2);
+        when(sync.findExpiredRecoverableTasks(10)).thenReturn(List.of(first, second));
+        doThrow(new RuntimeException("transient db hiccup")).when(coordinator).recover(first);
+
+        new NativeSyncRecoveryWorker(sync, coordinator).recoverExpiredRuntimes();
+
+        verify(coordinator).recover(second);
+    }
+
     private static WorkerSyncTask task(long id) {
         Instant now = Instant.now();
         return new WorkerSyncTask(id, "SYNC-" + id, null, 1, 2, "ADHOC", "FULL_AND_INCREMENTAL",

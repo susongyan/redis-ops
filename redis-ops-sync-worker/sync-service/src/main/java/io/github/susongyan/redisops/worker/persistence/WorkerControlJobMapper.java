@@ -12,21 +12,22 @@ interface WorkerControlJobMapper {
               AND (lease_until IS NULL OR lease_until<CURRENT_TIMESTAMP(3))
               AND EXISTS (SELECT 1 FROM sync_task capability_task WHERE capability_task.id=async_job.biz_id AND
             """ + WorkerPolicySql.SUPPORTED + """
-              AND (capability_task.assigned_worker IS NULL
-                OR capability_task.assigned_worker=#{instanceName}
-                OR NOT EXISTS (SELECT 1 FROM sync_worker_registry assigned
-                     WHERE assigned.instance_name=capability_task.assigned_worker
-                       AND assigned.heartbeat_at>=DATE_SUB(CURRENT_TIMESTAMP(3),INTERVAL #{staleSeconds} SECOND))))
+              AND (capability_task.assigned_worker=#{instanceName}
+                OR (#{allowUnassigned}=TRUE AND (capability_task.assigned_worker IS NULL
+                  OR NOT EXISTS (SELECT 1 FROM sync_worker_registry assigned
+                       WHERE assigned.instance_name=capability_task.assigned_worker
+                         AND assigned.heartbeat_at>=DATE_SUB(CURRENT_TIMESTAMP(3),INTERVAL #{staleSeconds} SECOND))))))
             ORDER BY id LIMIT 1""")
     int claim(@Param("type") String type, @Param("owner") String owner, @Param("leaseSeconds") long leaseSeconds,
-            @Param("instanceName") String instanceName, @Param("staleSeconds") long staleSeconds);
+            @Param("instanceName") String instanceName, @Param("staleSeconds") long staleSeconds,
+            @Param("allowUnassigned") boolean allowUnassigned);
 
     @Update("""
             UPDATE async_job SET status='RUNNING',lease_owner=#{owner},
               lease_until=DATE_ADD(CURRENT_TIMESTAMP(3),INTERVAL #{leaseSeconds} SECOND),attempts=attempts+1
             WHERE id=(SELECT candidate.id FROM (SELECT j.id FROM async_job j LEFT JOIN sync_runtime r ON r.task_id=j.biz_id
               JOIN sync_task capability_task ON capability_task.id=j.biz_id
-              WHERE j.job_type=#{type} AND j.status IN ('PENDING','RETRY') AND j.next_run_at<=CURRENT_TIMESTAMP(3)
+              WHERE j.job_type=#{type} AND j.status IN ('PENDING','RETRY','RUNNING') AND j.next_run_at<=CURRENT_TIMESTAMP(3)
                 AND (j.lease_until IS NULL OR j.lease_until<CURRENT_TIMESTAMP(3))
                 AND (r.lease_owner=#{runtimeOwner} OR (#{allowExpiredRuntime}=TRUE AND
                   (r.task_id IS NULL OR r.lease_owner IS NULL OR r.lease_until<CURRENT_TIMESTAMP(3))))
@@ -42,6 +43,15 @@ interface WorkerControlJobMapper {
 
     @Update("UPDATE async_job SET status='SUCCEEDED',lease_owner=NULL,lease_until=NULL WHERE id=#{id} AND lease_owner=#{owner} AND status='RUNNING'")
     int complete(@Param("id") long id, @Param("owner") String owner);
+
+    @Update("""
+            UPDATE async_job SET status='PENDING',lease_owner=NULL,lease_until=NULL,
+              attempts=GREATEST(attempts-1,0),last_error=#{error},
+              next_run_at=DATE_ADD(CURRENT_TIMESTAMP(3),INTERVAL #{delaySeconds} SECOND)
+            WHERE id=#{id} AND lease_owner=#{owner} AND status='RUNNING'
+            """)
+    int defer(@Param("id") long id, @Param("owner") String owner, @Param("delaySeconds") long delaySeconds,
+            @Param("error") String error);
 
     @Update("""
             UPDATE async_job SET status=IF(attempts>=max_attempts,'FAILED','RETRY'),last_error=#{error},

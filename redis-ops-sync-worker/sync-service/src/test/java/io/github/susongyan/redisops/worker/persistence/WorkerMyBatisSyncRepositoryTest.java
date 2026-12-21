@@ -122,6 +122,21 @@ class WorkerMyBatisSyncRepositoryTest {
     }
 
     @Test
+    void precheckExpiryQueryChecksLatestReportOnDbClock() {
+        org.apache.ibatis.session.Configuration configuration = new org.apache.ibatis.session.Configuration();
+        configuration.addMapper(WorkerSyncMapper.class);
+        String sql = configuration.getMappedStatement(WorkerSyncMapper.class.getName() + ".latestPrecheckExpired")
+                .getBoundSql(java.util.Map.of("taskId", 7L)).getSql();
+        assertThat(sql).contains("sync_precheck_report", "status<>'PASSED'", "valid_until<=CURRENT_TIMESTAMP(3)",
+                "ORDER BY id DESC LIMIT 1");
+
+        when(mapper.latestPrecheckExpired(7L)).thenReturn(null, 0, 1);
+        assertThat(repository.isPrecheckExpired(7L)).isFalse();
+        assertThat(repository.isPrecheckExpired(7L)).isFalse();
+        assertThat(repository.isPrecheckExpired(7L)).isTrue();
+    }
+
+    @Test
     void failsClosedWhenRuntimeOwnerNoLongerMatches() {
         WorkerRuntimeObservation observation = new WorkerRuntimeObservation(7, "old-worker", "LEASE_LOST", 4L,
                 Instant.now(), null, "lost");
