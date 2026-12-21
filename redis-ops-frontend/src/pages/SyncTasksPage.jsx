@@ -69,6 +69,8 @@ const PrecheckCheckNote = ({ row }) => {
 const timeText = value => (value ? new Date(value).toLocaleString() : '—')
 const editableFullApplyStatuses = new Set(['CREATED', 'CHECKING', 'READY', 'FAILED', 'BLOCKED'])
 const terminalStatuses = new Set(['FINISHED', 'CANCELLED'])
+// 默认值与平台 SyncTask.DEFAULT_*_APPLY_PIPELINE_SIZE、列默认值（V49）一致
+const DEFAULT_APPLY_PIPELINE_SIZE = 1000
 const statusMeta = {
   CREATED: ['已创建', 'default'],
   CHECKING: ['预检查中', 'processing'],
@@ -475,7 +477,8 @@ export default function SyncTasksPage() {
       bandwidthLimitMiB: 100,
       spoolLimitGiB: 50,
       fullApplyConcurrency: 4,
-      fullApplyPipelineSize: 100,
+      fullApplyPipelineSize: DEFAULT_APPLY_PIPELINE_SIZE,
+      incrementalApplyPipelineSize: DEFAULT_APPLY_PIPELINE_SIZE,
       includePatterns: [],
       excludePatterns: [],
       commandPolicy: {
@@ -515,6 +518,7 @@ export default function SyncTasksPage() {
       spoolLimitGiB: task.spoolLimitBytes / gib,
       fullApplyConcurrency: task.fullApplyConcurrency,
       fullApplyPipelineSize: task.fullApplyPipelineSize,
+      incrementalApplyPipelineSize: task.incrementalApplyPipelineSize ?? DEFAULT_APPLY_PIPELINE_SIZE,
     })
   }
 
@@ -527,6 +531,7 @@ export default function SyncTasksPage() {
         spoolLimitBytes: values.spoolLimitGiB * gib,
         fullApplyConcurrency: values.fullApplyConcurrency,
         fullApplyPipelineSize: values.fullApplyPipelineSize,
+        incrementalApplyPipelineSize: values.incrementalApplyPipelineSize,
       })
       message.success('同步参数已更新')
       setTuning(null)
@@ -765,6 +770,7 @@ export default function SyncTasksPage() {
         <span>{renderStatus(task.status)}</span>
         <Tooltip title="最近一次观测的数据时间延迟，不代表实时状态"><span className="muted">RPO：{task.lastRpoSeconds == null ? '—' : `${task.lastRpoSeconds}s`}</span></Tooltip>
         <Tooltip title="全量恢复并发数 × Pipeline 大小"><span className="muted">并发：{task.fullApplyConcurrency} × {task.fullApplyPipelineSize}</span></Tooltip>
+        <Tooltip title="增量同步每批写入目标的命令数"><span className="muted">增量批：{task.incrementalApplyPipelineSize ?? DEFAULT_APPLY_PIPELINE_SIZE}</span></Tooltip>
       </div>,
     },
     {
@@ -931,6 +937,19 @@ export default function SyncTasksPage() {
               </Form.Item>
             </Col>
           </Row>
+          <h3>增量应用</h3>
+          <Row gutter={16}>
+            <Col span={12}>
+              <Form.Item
+                name="incrementalApplyPipelineSize"
+                label="增量 Pipeline"
+                extra="每批写入目标的增量命令数；调大提高吞吐，但故障重放的范围也随之变大"
+                rules={[{ required: true }]}
+              >
+                <InputNumber min={1} max={10000} style={{ width: '100%' }} />
+              </Form.Item>
+            </Col>
+          </Row>
 
           <h3>限速与存储</h3>
           <Row gutter={16}>
@@ -1048,7 +1067,7 @@ export default function SyncTasksPage() {
         <Form form={tuningForm} layout="vertical">
           {!fullApplyEditable && (
             <div className="muted" style={{ marginBottom: 16 }}>
-              任务已经启动，全量并发参数不可修改；运行限速仍可调整。
+              任务已经启动，全量并发参数不可修改；运行限速与增量 Pipeline 仍可调整。
             </div>
           )}
           <Row gutter={16}>
@@ -1062,6 +1081,16 @@ export default function SyncTasksPage() {
                 <InputNumber disabled={!fullApplyEditable} min={1} max={10000} style={{ width: '100%' }} />
               </Form.Item>
             </Col>
+          </Row>
+          <Row gutter={16}>
+            <Col span={12}>
+              <Form.Item name="incrementalApplyPipelineSize" label="增量 Pipeline" extra="每批写入目标的增量命令数，保存后下一批生效"
+                rules={[{ required: true }]}>
+                <InputNumber min={1} max={10000} style={{ width: '100%' }} />
+              </Form.Item>
+            </Col>
+          </Row>
+          <Row gutter={16}>
             <Col span={8}>
               <Form.Item name="rateLimitOps" label="最大 ops/s" rules={[{ required: true }]}>
                 <InputNumber min={1} style={{ width: '100%' }} />
@@ -1300,6 +1329,7 @@ export default function SyncTasksPage() {
                 { key: 'excludes', label: '排除规则', span: 2, children: <span style={{ overflowWrap: 'anywhere' }}>{patternLabel(detail.task.excludePatternsJson, '无')}</span> },
                 { key: 'concurrency', label: 'RESTORE 并发', children: detail.task.fullApplyConcurrency },
                 { key: 'pipeline', label: 'Pipeline', children: detail.task.fullApplyPipelineSize },
+                { key: 'incrementalPipeline', label: '增量 Pipeline', children: detail.task.incrementalApplyPipelineSize ?? DEFAULT_APPLY_PIPELINE_SIZE },
                 { key: 'rate', label: '最大 ops/s', children: detail.task.rateLimitOps },
                 { key: 'bandwidth', label: '带宽', children: `${detail.task.bandwidthLimitBytesPerSecond / mib} MiB/s` },
                 {
