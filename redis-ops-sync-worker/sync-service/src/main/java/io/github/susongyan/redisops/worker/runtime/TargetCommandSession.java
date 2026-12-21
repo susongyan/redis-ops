@@ -1,7 +1,6 @@
 package io.github.susongyan.redisops.worker.runtime;
 
 import io.github.susongyan.redisops.worker.protocol.CommandPlan;
-import io.github.susongyan.redisops.worker.protocol.RedisSlot;
 import io.github.susongyan.redisops.worker.protocol.RespCodec;
 import io.github.susongyan.redisops.worker.protocol.RespProtocolException;
 import io.github.susongyan.redisops.worker.protocol.RespValue;
@@ -54,12 +53,18 @@ public final class TargetCommandSession implements AutoCloseable {
                 standaloneKeyspace(taskId, channel), true);
     }
 
+    /**
+     * Session to one Cluster node whose own reserved keys are those of {@code slot}: the heartbeat
+     * and full-progress keys always, the fence and cursor pair only when {@code slot} is the
+     * channel's anchor (ADR-040 §1). A session on any other slot never reads or writes the pair;
+     * its keyspace entry for the cursor merely keeps the ownership checks consistent.
+     */
     static TargetCommandSession clusterSlot(WorkerRedisConnectionProfile profile, RedisEndpoint endpoint,
             long taskId, Duration connectTimeout, Duration socketTimeout, String channel, int slot)
             throws IOException {
         byte[] progress = ClusterSlotKeyspace.fullProgress(taskId, channel, slot, 0);
         int separator = lastIndexOf(progress, (byte) ':');
-        Keyspace keyspace = new Keyspace(ClusterSlotKeyspace.checkpoint(taskId, channel, slot),
+        Keyspace keyspace = new Keyspace(ClusterSlotKeyspace.cursor(taskId, channel, slot),
                 heartbeatKey(taskId, channel, slot), ClusterSlotKeyspace.fence(taskId, channel, slot),
                 java.util.Arrays.copyOf(progress, separator + 1));
         return new TargetCommandSession(profile, endpoint, 0, taskId, connectTimeout, socketTimeout, keyspace,
@@ -137,14 +142,6 @@ public final class TargetCommandSession implements AutoCloseable {
         } finally {
             socket.setSoTimeout(previousTimeout);
         }
-    }
-
-    Optional<TargetCheckpoint> checkpoint(long taskId, String channel, int slot) throws IOException {
-        return checkpoint(command(bytes("GET"), ClusterSlotKeyspace.checkpoint(taskId, channel, slot)));
-    }
-
-    Optional<TargetCheckpoint> cursor(long taskId, String channel, int slot) throws IOException {
-        return checkpoint(command(bytes("GET"), ClusterSlotKeyspace.cursor(taskId, channel, slot)));
     }
 
     public long dbsize() throws IOException {
@@ -327,14 +324,6 @@ public final class TargetCommandSession implements AutoCloseable {
         restoreBatch(requests, expectedFence, lane, leaseGuard, fenceKey, fullProgressPrefix);
     }
 
-    void restoreBatch(List<RestoreRequest> requests, TargetFence expectedFence, int lane,
-            LeaseGuard leaseGuard, long taskId, String channel, int slot) throws IOException {
-        byte[] progress = ClusterSlotKeyspace.fullProgress(taskId, channel, slot, 0);
-        restoreBatch(requests, expectedFence, lane, leaseGuard,
-                ClusterSlotKeyspace.fence(taskId, channel, slot),
-                java.util.Arrays.copyOf(progress, lastIndexOf(progress, (byte) ':') + 1));
-    }
-
     private void restoreBatch(List<RestoreRequest> requests, TargetFence expectedFence, int lane,
             LeaseGuard leaseGuard, byte[] operationFenceKey, byte[] operationProgressPrefix)
             throws IOException {
@@ -368,60 +357,32 @@ public final class TargetCommandSession implements AutoCloseable {
     }
 
     /**
-     * Restores a multi-slot batch that is guaranteed to live on one target node. Cluster-mode
-     * WATCH is single-slot, so every distinct slot forms its own WATCH/GET/MULTI/RESTORE/EXEC
-     * transaction. The transactions run in two pipelined phases on this node connection: first
-     * every slot's WATCH and fence GET (so a lost fence is detected before any write is sent),
-     * then every slot's MULTI/RESTORE/EXEC. A node batch therefore costs two round trips no
-     * matter how many slots or keys it spans, with the same fencing semantics as the per-slot
-     * path. No progress key is written here: the authoritative full-sync progress lives in the
-     * control database. Any failed command leaves the reply stream partially consumed, so the
-     * connection is only fit for reconnect afterwards (the task fails and the runner is
-     * discarded either way).
+     * Restores a multi-slot batch that is guaranteed to live on one target node: every RESTORE in
+     * a single pipelined flush, then every reply read back in order, one round trip for the whole
+     * node batch. No fence is watched here — under the two-key layout only the channel's anchor
+     * slot carries one, and a Cluster WATCH cannot span slots — so the lease guard before and
+     * after the flush is what bounds a writer whose lease already ran out (ADR-040 §7). RESTORE
+     * REPLACE is idempotent and the authoritative full-sync progress lives in the control
+     * database, so a failed batch costs nothing but the retry. All replies are consumed before an
+     * error is reported, so the connection stays usable; an IO failure leaves it unfit for reuse.
      */
-    void restoreNodeBatch(List<RestoreRequest> requests, TargetFence expectedFence, int lane,
-            LeaseGuard leaseGuard, long taskId, String channel) throws IOException {
+    void restoreNodeBatch(List<RestoreRequest> requests, LeaseGuard leaseGuard) throws IOException {
         leaseGuard.assertValid();
-        Map<Integer, List<RestoreRequest>> bySlot = new LinkedHashMap<>();
-        for (RestoreRequest request : requests)
-            bySlot.computeIfAbsent(RedisSlot.of(request.key()), ignored -> new ArrayList<>()).add(request);
-        try {
-            // Phase 1: watch every slot and read its fence back before writing anything.
-            for (Integer slot : bySlot.keySet()) {
-                byte[] fenceKey = ClusterSlotKeyspace.fence(taskId, channel, slot);
-                codec.writeCommandBuffered(bytes("WATCH"), fenceKey);
-                codec.writeCommandBuffered(bytes("GET"), fenceKey);
-            }
-            codec.flush();
-            for (Integer slot : bySlot.keySet()) {
-                expectOk(codec.read(), "WATCH");
-                assertFenceValue(codec.read(), expectedFence);
-            }
-            leaseGuard.assertValid();
-            // Phase 2: queue the restores and execute each slot's transaction.
-            for (List<RestoreRequest> slotRequests : bySlot.values()) {
-                codec.writeCommandBuffered(bytes("MULTI"));
-                for (RestoreRequest request : slotRequests) {
-                    long ttl = request.absoluteExpireMillis() < 0 ? 0 : request.absoluteExpireMillis();
-                    codec.writeCommandBuffered(bytes("RESTORE"), request.key(), bytes(Long.toString(ttl)),
-                            request.payload(), bytes("REPLACE"), bytes("ABSTTL"));
-                }
-                codec.writeCommandBuffered(bytes("EXEC"));
-            }
-            codec.flush();
-            for (List<RestoreRequest> slotRequests : bySlot.values()) {
-                expectOk(codec.read(), "MULTI");
-                for (int i = 0; i < slotRequests.size(); i++)
-                    expectQueued(codec.read());
-                RespValue result = codec.read();
-                if (result == RespValue.NullValue.INSTANCE)
-                    throw new FencingException("full restore batch lost the target fence");
-                assertTransaction(result, "full restore transaction");
-            }
-        } catch (RuntimeException | IOException error) {
-            unwatchQuietly();
-            throw error;
+        for (RestoreRequest request : requests) {
+            long ttl = request.absoluteExpireMillis() < 0 ? 0 : request.absoluteExpireMillis();
+            codec.writeCommandBuffered(bytes("RESTORE"), request.key(), bytes(Long.toString(ttl)),
+                    request.payload(), bytes("REPLACE"), bytes("ABSTTL"));
         }
+        codec.flush();
+        RespValue.Error failed = null;
+        for (int i = 0; i < requests.size(); i++) {
+            RespValue reply = codec.read();
+            if (failed == null && reply instanceof RespValue.Error error)
+                failed = error;
+        }
+        leaseGuard.assertValid();
+        if (failed != null)
+            throw new RespProtocolException("RESTORE failed: " + failed.value());
     }
 
     /**
@@ -435,19 +396,10 @@ public final class TargetCommandSession implements AutoCloseable {
      */
     void applySplitBatch(List<byte[][]> commands, TargetFence expectedFence, LeaseGuard leaseGuard)
             throws IOException {
-        applySplitBatch(fenceKey, commands, expectedFence, leaseGuard);
-    }
-
-    /**
-     * Fence-watching variant for Cluster targets: the watched fence belongs to the batch's slot
-     * (each slot carries its own fence key), not to this session's bootstrap slot.
-     */
-    void applySplitBatch(byte[] watchedFenceKey, List<byte[][]> commands, TargetFence expectedFence,
-            LeaseGuard leaseGuard) throws IOException {
         leaseGuard.assertValid();
-        expectOk(command(bytes("WATCH"), watchedFenceKey), "WATCH");
+        expectOk(command(bytes("WATCH"), fenceKey), "WATCH");
         try {
-            assertFenceValue(command(bytes("GET"), watchedFenceKey), expectedFence);
+            assertFenceValue(command(bytes("GET"), fenceKey), expectedFence);
             leaseGuard.assertValid();
             expectOk(command("MULTI"), "MULTI");
             for (byte[][] planned : commands)
@@ -464,6 +416,36 @@ public final class TargetCommandSession implements AutoCloseable {
             unwatchQuietly();
             throw error;
         }
+    }
+
+    /**
+     * Cluster-node variant of {@link #applySplitBatch(List, TargetFence, LeaseGuard)}: the same
+     * single transaction in one flush, but nothing is watched. The split key's slot carries no
+     * fence under the two-key layout, so the lease guard bounds a stale writer instead
+     * (ADR-040 §7). A refused command aborts the EXEC on the server (EXECABORT) and applies
+     * nothing; every reply of the flush is consumed, so the connection stays usable.
+     */
+    void applySplitBatch(List<byte[][]> commands, LeaseGuard leaseGuard) throws IOException {
+        leaseGuard.assertValid();
+        codec.writeCommandBuffered(bytes("MULTI"));
+        for (byte[][] planned : commands)
+            codec.writeCommandBuffered(planned);
+        codec.writeCommandBuffered(bytes("EXEC"));
+        codec.flush();
+        expectOk(codec.read(), "MULTI");
+        RespValue.Error refused = null;
+        for (int i = 0; i < commands.size(); i++) {
+            RespValue queued = codec.read();
+            if (refused == null && queued instanceof RespValue.Error error)
+                refused = error;
+        }
+        leaseGuard.assertValid();
+        RespValue result = codec.read();
+        if (refused != null)
+            throw new RespProtocolException("split key command refused: " + refused.value());
+        if (result == RespValue.NullValue.INSTANCE)
+            throw new RespProtocolException("split key transaction was aborted by the target");
+        assertTransaction(result, "split key transaction");
     }
 
     /** List length of {@code key}; used to reconcile an ambiguous RPUSH batch retry. */
@@ -588,34 +570,36 @@ public final class TargetCommandSession implements AutoCloseable {
         }
     }
 
+    /**
+     * Cluster-node variant without a fence: only the channel's anchor slot carries one
+     * (ADR-040 §1), so the lease guard before and after the command bounds a stale writer, the
+     * same way it bounds the business commands of the other nodes (§7). FUNCTION LOAD REPLACE
+     * with the same library is idempotent, and the next full sync loads the current one.
+     */
+    void loadFunction(byte[] payload, LeaseGuard leaseGuard) throws IOException {
+        leaseGuard.assertValid();
+        failOnError(command(bytes("FUNCTION"), bytes("LOAD"), bytes("REPLACE"), payload), "FUNCTION LOAD");
+        leaseGuard.assertValid();
+    }
+
     public FencePublication publishFence(TargetFence requested, LeaseGuard leaseGuard) throws IOException {
         return publishFence(requested, leaseGuard, fenceKey, checkpointKey);
     }
 
-    FencePublication publishFence(TargetFence requested, LeaseGuard leaseGuard, long taskId,
-            String channel, int slot) throws IOException {
-        return publishFence(requested, leaseGuard, ClusterSlotKeyspace.fence(taskId, channel, slot),
-                ClusterSlotKeyspace.checkpoint(taskId, channel, slot));
-    }
-
-    FencePublication publishCursorFence(TargetFence requested, LeaseGuard leaseGuard, long taskId,
-            String channel, int slot) throws IOException {
-        return publishFence(requested, leaseGuard, ClusterSlotKeyspace.fence(taskId, channel, slot),
-                ClusterSlotKeyspace.cursor(taskId, channel, slot));
-    }
-
+    /**
+     * Two round trips (ADR-040 §2): {@code [WATCH fence cursor, GET fence, GET cursor]} validates
+     * both keys in one window, then {@code [MULTI, SET fence, EXEC]} publishes inside that window.
+     * The cursor read here is the recovery entry point, so no separate GET follows. A cursor or
+     * fence value this worker cannot decode (a pending marker left by protocol v2 included) is
+     * not ours to interpret: the task blocks on the reserved namespace instead of failing, which
+     * would purge the keys.
+     */
     private FencePublication publishFence(TargetFence requested, LeaseGuard leaseGuard,
-            byte[] operationFenceKey, byte[] operationCheckpointKey) throws IOException {
+            byte[] operationFenceKey, byte[] operationCursorKey) throws IOException {
         for (int attempt = 0; attempt < 20; attempt++) {
-            leaseGuard.assertValid();
-            expectOk(command(bytes("WATCH"), operationFenceKey, operationCheckpointKey), "WATCH");
-            Optional<TargetFence> existingFence = fence(command(bytes("GET"), operationFenceKey));
-            RespValue checkpointValue = command(bytes("GET"), operationCheckpointKey);
-            boolean pending = checkpointValue instanceof RespValue.Bulk bulk
-                    && PendingTargetBatch.isPending(bulk.value());
-            Optional<TargetCheckpoint> existingCheckpoint = pending ? Optional.empty() : checkpoint(checkpointValue);
-            if (existingFence.isPresent()) {
-                TargetFence existing = existingFence.get();
+            ControlState state = readControlState(leaseGuard, operationFenceKey, operationCursorKey);
+            if (state.fence().isPresent()) {
+                TargetFence existing = state.fence().get();
                 if (!existing.epoch().equals(requested.epoch())) {
                     command("UNWATCH");
                     throw new SyncBlockedException("BLOCKED_RESERVED_NAMESPACE",
@@ -630,140 +614,187 @@ public final class TargetCommandSession implements AutoCloseable {
                     throw new FencingException("target fence generation belongs to another runtime");
                 }
             }
-            if (existingCheckpoint.isPresent()
-                    && !existingCheckpoint.get().epoch().equals(requested.epoch())) {
+            if (state.cursor().isPresent() && !state.cursor().get().epoch().equals(requested.epoch())) {
                 command("UNWATCH");
                 throw new SyncBlockedException("BLOCKED_RESERVED_NAMESPACE",
                         "target checkpoint belongs to another full sync epoch");
             }
             leaseGuard.assertValid();
-            expectOk(command("MULTI"), "MULTI");
-            expectQueued(command(bytes("SET"), operationFenceKey, requested.encode()));
-            RespValue result = command("EXEC");
+            codec.writeCommandBuffered(bytes("MULTI"));
+            codec.writeCommandBuffered(bytes("SET"), operationFenceKey, requested.encode());
+            codec.writeCommandBuffered(bytes("EXEC"));
+            codec.flush();
+            expectOk(codec.read(), "MULTI");
+            expectQueued(codec.read());
+            RespValue result = codec.read();
             if (result == RespValue.NullValue.INSTANCE)
                 continue;
             assertTransaction(result, "target fence transaction");
-            // Revoke the former writer even when recovery cannot yet continue. Never clear ambiguity.
-            if (pending)
-                throw PendingTargetBatch.unresolved();
-            return new FencePublication(requested, existingCheckpoint);
+            return new FencePublication(requested, state.cursor());
         }
         throw new IllegalStateException("target fence transaction remained contended");
     }
 
-    public TargetCheckpoint apply(List<CommandPlan.PlannedCommand> commands, TargetCheckpoint next,
-            TargetFence expectedFence, LeaseGuard leaseGuard)
+    /** Fence and cursor as read inside one WATCH window. */
+    public record ControlState(Optional<TargetFence> fence, Optional<TargetCheckpoint> cursor) {
+    }
+
+    /**
+     * {@code [WATCH fence cursor, GET fence, GET cursor]} in one flush (ADR-040 §3 step 1). The
+     * WATCH stays open for the caller's {@link #writeCursor}; nothing is written here, so a
+     * failure only costs the connection, which the caller closes.
+     */
+    ControlState readControlState(LeaseGuard leaseGuard) throws IOException {
+        return readControlState(leaseGuard, fenceKey, checkpointKey);
+    }
+
+    private ControlState readControlState(LeaseGuard leaseGuard, byte[] operationFenceKey,
+            byte[] operationCursorKey) throws IOException {
+        leaseGuard.assertValid();
+        codec.writeCommandBuffered(bytes("WATCH"), operationFenceKey, operationCursorKey);
+        codec.writeCommandBuffered(bytes("GET"), operationFenceKey);
+        codec.writeCommandBuffered(bytes("GET"), operationCursorKey);
+        codec.flush();
+        RespValue watched = codec.read();
+        RespValue fenceValue = codec.read();
+        RespValue cursorValue = codec.read();
+        expectOk(watched, "WATCH");
+        return new ControlState(fence(fenceValue), checkpoint(cursorValue));
+    }
+
+    /**
+     * Standalone target: the whole batch as one atomic transaction, {@code [MULTI, commands…,
+     * EXEC]} in one flush, inside the WATCH window of the preceding {@link #readControlState}.
+     * EXEC clears every WATCH, so the window for the cursor write is re-armed in the same flush
+     * ({@code WATCH fence cursor, GET fence}) and the fence is read back; {@link #writeCursor}
+     * runs under it. A nil EXEC means the window was broken (fence or cursor changed) and nothing
+     * was applied. A command refused at queue time applies nothing (EXEC answers EXECABORT); every
+     * reply of the flush is consumed, so the connection stays usable.
+     */
+    void applyMulti(List<CommandPlan.PlannedCommand> commands, TargetFence expectedFence,
+            LeaseGuard leaseGuard) throws IOException {
+        rejectDestructive(commands);
+        leaseGuard.assertValid();
+        codec.writeCommandBuffered(bytes("MULTI"));
+        for (CommandPlan.PlannedCommand planned : commands)
+            codec.writeCommandBuffered(planned.arguments().toArray(byte[][]::new));
+        codec.writeCommandBuffered(bytes("EXEC"));
+        codec.writeCommandBuffered(bytes("WATCH"), fenceKey, checkpointKey);
+        codec.writeCommandBuffered(bytes("GET"), fenceKey);
+        codec.flush();
+        expectOk(codec.read(), "MULTI");
+        TargetCommandRejectedException queueTime = null;
+        int rejected = 0;
+        for (int i = 0; i < commands.size(); i++) {
+            RespValue queued = codec.read();
+            if (queued instanceof RespValue.Error error) {
+                rejected++;
+                if (queueTime == null)
+                    queueTime = TargetCommandRejectedException.queueTime(i, commands.get(i), queued);
+            } else if (queueTime == null)
+                expectQueued(queued);
+        }
+        leaseGuard.assertValid();
+        RespValue applied = codec.read();
+        RespValue rearmed = codec.read();
+        RespValue fenceValue = codec.read();
+        expectOk(rearmed, "WATCH");
+        assertFenceValue(fenceValue, expectedFence);
+        if (queueTime != null)
+            throw queueTime.withRejected(rejected);
+        if (applied == RespValue.NullValue.INSTANCE)
+            throw new FencingException("target batch lost the WATCH window on the target");
+        if (!(applied instanceof RespValue.Array array) || array.values().size() != commands.size())
+            throw new RespProtocolException("EXEC returned an unexpected response");
+        TargetCommandRejectedException failed = null;
+        int failedCount = 0;
+        for (int i = 0; i < commands.size(); i++) {
+            RespValue reply = array.values().get(i);
+            if (!(reply instanceof RespValue.Error))
+                continue;
+            failedCount++;
+            if (failed == null)
+                failed = TargetCommandRejectedException.execTime(i, commands.get(i), reply);
+        }
+        if (failed != null)
+            throw failed.withRejected(failedCount);
+    }
+
+    /**
+     * Cluster target: every command of one node batch in a single flush without MULTI (the batch
+     * spans slots, so no transaction is possible), then every reply read back in order
+     * (ADR-040 §3 step 2). All replies are consumed before an error is reported, so the
+     * connection stays usable; an IO failure leaves it unfit for reuse and the caller closes it.
+     */
+    void applyPipeline(List<CommandPlan.PlannedCommand> commands, LeaseGuard leaseGuard) throws IOException {
+        rejectDestructive(commands);
+        leaseGuard.assertValid();
+        for (CommandPlan.PlannedCommand planned : commands)
+            codec.writeCommandBuffered(planned.arguments().toArray(byte[][]::new));
+        codec.flush();
+        TargetCommandRejectedException rejected = null;
+        int rejectedCount = 0;
+        for (int i = 0; i < commands.size(); i++) {
+            RespValue reply = codec.read();
+            if (!(reply instanceof RespValue.Error))
+                continue;
+            rejectedCount++;
+            if (rejected == null)
+                rejected = TargetCommandRejectedException.execTime(i, commands.get(i), reply);
+        }
+        if (rejected != null)
+            throw rejected.withRejected(rejectedCount);
+    }
+
+    /**
+     * {@code [MULTI, SET cursor, EXEC]} in one flush, protected by the WATCH window of the
+     * {@link #readControlState} that preceded it (ADR-040 §3 step 3). A nil EXEC means fence or
+     * cursor changed in between: this writer no longer owns the target.
+     */
+    void writeCursor(TargetCheckpoint next, LeaseGuard leaseGuard) throws IOException {
+        writeControl(checkpointKey, next.encode(), "target cursor transaction", leaseGuard);
+    }
+
+    private void writeControl(byte[] key, byte[] value, String operation, LeaseGuard leaseGuard)
             throws IOException {
-        return apply(commands, next, expectedFence, leaseGuard, fenceKey, checkpointKey);
+        leaseGuard.assertValid();
+        codec.writeCommandBuffered(bytes("MULTI"));
+        codec.writeCommandBuffered(bytes("SET"), key, value);
+        codec.writeCommandBuffered(bytes("EXEC"));
+        codec.flush();
+        expectOk(codec.read(), "MULTI");
+        expectQueued(codec.read());
+        RespValue result = codec.read();
+        if (result == RespValue.NullValue.INSTANCE)
+            throw new FencingException(operation + " lost the WATCH window on the target");
+        assertTransaction(result, operation);
     }
 
-    TargetCheckpoint apply(List<CommandPlan.PlannedCommand> commands, TargetCheckpoint next,
-            TargetFence expectedFence, LeaseGuard leaseGuard, long taskId, String channel, int slot)
-            throws IOException {
-        return apply(commands, next, expectedFence, leaseGuard,
-                ClusterSlotKeyspace.fence(taskId, channel, slot),
-                ClusterSlotKeyspace.checkpoint(taskId, channel, slot));
-    }
-
-    TargetCheckpoint applyCursor(TargetCheckpoint next, TargetFence expectedFence, LeaseGuard leaseGuard,
-            long taskId, String channel, int slot) throws IOException {
-        return apply(List.of(), next, expectedFence, leaseGuard,
-                ClusterSlotKeyspace.fence(taskId, channel, slot),
-                ClusterSlotKeyspace.cursor(taskId, channel, slot));
-    }
-
-    private TargetCheckpoint apply(List<CommandPlan.PlannedCommand> commands, TargetCheckpoint next,
-            TargetFence expectedFence, LeaseGuard leaseGuard, byte[] operationFenceKey,
-            byte[] operationCheckpointKey) throws IOException {
+    private static void rejectDestructive(List<CommandPlan.PlannedCommand> commands) {
         for (var planned : commands) {
-            String name = new String(planned.arguments().get(0), StandardCharsets.US_ASCII).toUpperCase(Locale.ROOT);
+            String name = new String(planned.arguments().get(0), StandardCharsets.US_ASCII)
+                    .toUpperCase(Locale.ROOT);
             if (io.github.susongyan.redisops.sync.contract.SyncCommandCapabilities.destructive(name))
                 throw new SyncBlockedException("BLOCKED_DESTRUCTIVE_BATCH_CONFIRMATION",
                         "database-wide deletion would erase the batch confirmation state");
         }
-        for (int attempt = 0; attempt < 20; attempt++) {
-            leaseGuard.assertValid();
-            expectOk(command(bytes("WATCH"), operationFenceKey, operationCheckpointKey), "WATCH");
-            assertFenceValue(command(bytes("GET"), operationFenceKey), expectedFence);
-            Optional<TargetCheckpoint> current = checkpoint(command(bytes("GET"), operationCheckpointKey));
-            TargetCheckpoint valueToWrite = next;
-            if (current.isPresent()) {
-                TargetCheckpoint existing = current.get();
-                if (!existing.epoch().equals(next.epoch())) {
-                    command("UNWATCH");
-                    throw new SyncBlockedException("BLOCKED_RESERVED_NAMESPACE",
-                            "target checkpoint belongs to another full sync epoch");
-                }
-                if (existing.generation() > next.generation()) {
-                    command("UNWATCH");
-                    throw new FencingException("target checkpoint belongs to a newer worker generation");
-                }
-                if (existing.appliedOffset() > next.appliedOffset()) {
-                    command("UNWATCH");
-                    return existing;
-                }
-                if (existing.appliedOffset() == next.appliedOffset()) {
-                    if (existing.generation() == next.generation()) {
-                        command("UNWATCH");
-                        return existing;
-                    }
-                    valueToWrite = new TargetCheckpoint(existing.epoch(), next.generation(),
-                            existing.replicationId(), existing.appliedOffset(), existing.sourceDatabase(),
-                            Instant.now());
-                    commands = List.of();
-                }
-            }
-            if (commands.isEmpty()) {
-                leaseGuard.assertValid();
-                expectOk(command("MULTI"), "MULTI");
-                expectQueued(command(bytes("SET"), operationCheckpointKey, valueToWrite.encode()));
-                leaseGuard.assertValid();
-                RespValue result = command("EXEC");
-                if (result == RespValue.NullValue.INSTANCE)
-                    continue;
-                assertTransaction(result, "target cursor transaction");
-                return valueToWrite;
-            }
-            // Persist ambiguity BEFORE sending effects. Old workers cannot decode this format either.
-            byte[] pending = PendingTargetBatch.encode(current.orElse(null), valueToWrite);
-            leaseGuard.assertValid();
-            expectOk(command("MULTI"), "MULTI");
-            expectQueued(command(bytes("SET"), operationCheckpointKey, pending));
-            leaseGuard.assertValid();
-            RespValue prepared = command("EXEC");
-            if (prepared == RespValue.NullValue.INSTANCE)
-                continue;
-            assertTransaction(prepared, "target prepare transaction");
-            try {
-                watchPending(operationFenceKey, operationCheckpointKey, pending, expectedFence, leaseGuard);
-                expectOk(command("MULTI"), "MULTI");
-                for (CommandPlan.PlannedCommand planned : commands)
-                    codec.writeCommandBuffered(planned.arguments().toArray(byte[][]::new));
-                codec.flush();
-                for (int i = 0; i < commands.size(); i++)
-                    expectQueued(codec.read());
-                leaseGuard.assertValid();
-                RespValue applied = command("EXEC");
-                if (!(applied instanceof RespValue.Array array) || array.values().size() != commands.size())
-                    throw PendingTargetBatch.unresolved();
-                assertTransaction(applied, "target transaction");
-                // Only this live caller has inspected every reply. A restarted caller must not guess.
-                watchPending(operationFenceKey, operationCheckpointKey, pending, expectedFence, leaseGuard);
-                expectOk(command("MULTI"), "MULTI");
-                expectQueued(command(bytes("SET"), operationCheckpointKey, valueToWrite.encode()));
-                leaseGuard.assertValid();
-                RespValue confirmed = command("EXEC");
-                if (confirmed == RespValue.NullValue.INSTANCE)
-                    throw PendingTargetBatch.unresolved();
-                assertTransaction(confirmed, "target confirm transaction");
-                return valueToWrite;
-            } catch (IOException | RuntimeException error) {
-                // Never reuse a connection which may still be inside MULTI, or expose raw Redis errors.
-                close();
-                throw PendingTargetBatch.unresolved();
-            }
-        }
-        throw new IllegalStateException("target checkpoint transaction remained contended");
+    }
+
+    /**
+     * One standalone batch in three round trips (ADR-040 §3): read and validate in a WATCH
+     * window, apply the commands atomically, write the cursor inside the same window. Callers
+     * that recover from a lost connection between the stages drive the stages themselves
+     * ({@link TargetBatchApplier}); this method suits callers without that recovery.
+     */
+    public TargetCheckpoint apply(List<CommandPlan.PlannedCommand> commands, TargetCheckpoint next,
+            TargetFence expectedFence, LeaseGuard leaseGuard)
+            throws IOException {
+        CursorDecision decision = CursorDecision.of(readControlState(leaseGuard), next, expectedFence);
+        if (decision.sendCommands())
+            applyMulti(commands, expectedFence, leaseGuard);
+        if (decision.writeCursor())
+            writeCursor(decision.outcome(), leaseGuard);
+        return decision.outcome();
     }
 
     @Override
@@ -773,16 +804,6 @@ public final class TargetCommandSession implements AutoCloseable {
         } catch (IOException ignored) {
             // Best effort during shutdown.
         }
-    }
-
-    private void watchPending(byte[] operationFenceKey, byte[] operationCheckpointKey, byte[] pending,
-            TargetFence expectedFence, LeaseGuard leaseGuard) throws IOException {
-        leaseGuard.assertValid();
-        expectOk(command(bytes("WATCH"), operationFenceKey, operationCheckpointKey), "WATCH");
-        assertFenceValue(command(bytes("GET"), operationFenceKey), expectedFence);
-        RespValue stored = command(bytes("GET"), operationCheckpointKey);
-        if (!(stored instanceof RespValue.Bulk bulk) || !java.util.Arrays.equals(pending, bulk.value()))
-            throw PendingTargetBatch.unresolved();
     }
 
     private void authenticate(WorkerRedisConnectionProfile profile) throws IOException {
@@ -823,7 +844,14 @@ public final class TargetCommandSession implements AutoCloseable {
         if (!(value instanceof RespValue.Bulk bulk))
             throw new RespProtocolException("fence GET returned an unexpected response: "
                     + value.getClass().getSimpleName());
-        return Optional.of(TargetFence.decode(bulk.value()));
+        try {
+            return Optional.of(TargetFence.decode(bulk.value()));
+        } catch (RuntimeException unreadable) {
+            // A fence this worker cannot parse is not a protocol accident: the key is ours, the
+            // value is not, and only an operator can tell which attempt wrote it.
+            throw new SyncBlockedException("BLOCKED_RESERVED_NAMESPACE",
+                    "reserved fence key contains invalid data");
+        }
     }
 
     private void assertFenceValue(RespValue value, TargetFence expected) {

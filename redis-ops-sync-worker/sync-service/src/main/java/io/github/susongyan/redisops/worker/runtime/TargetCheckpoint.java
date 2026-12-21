@@ -1,7 +1,5 @@
 package io.github.susongyan.redisops.worker.runtime;
 
-import io.github.susongyan.redisops.worker.protocol.RespProtocolException;
-
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Base64;
@@ -19,8 +17,6 @@ public record TargetCheckpoint(String epoch, long generation, String replication
     }
 
     static TargetCheckpoint decode(byte[] value) {
-        if (PendingTargetBatch.isPending(value))
-            throw PendingTargetBatch.unresolved();
         try {
             String[] parts = new String(value, StandardCharsets.US_ASCII).split("\\t", -1);
             if (parts.length != 5 && parts.length != 6)
@@ -34,7 +30,11 @@ public record TargetCheckpoint(String epoch, long generation, String replication
                     Long.parseLong(parts[3]), sourceDatabase,
                     Instant.ofEpochMilli(Long.parseLong(parts[updatedAtIndex])));
         } catch (RuntimeException error) {
-            throw new RespProtocolException("reserved checkpoint key contains invalid data", error);
+            // The pending marker of protocol v2 lands here too. The key is ours but the value is
+            // not one this worker wrote, so the task blocks for an operator; failing it would
+            // purge the very keys that hold the recovery fact.
+            throw new SyncBlockedException("BLOCKED_RESERVED_NAMESPACE",
+                    "reserved checkpoint key contains invalid data");
         }
     }
 }

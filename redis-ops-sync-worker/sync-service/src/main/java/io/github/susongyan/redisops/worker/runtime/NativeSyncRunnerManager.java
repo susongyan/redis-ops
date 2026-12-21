@@ -12,6 +12,7 @@ import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -112,7 +113,7 @@ public class NativeSyncRunnerManager {
         } finally {
             if (!installed) {
                 if (claimed)
-                    sync.releaseRuntime(task.id(), owner, "FAILED", "runner initialization failed");
+                    sync.releaseRuntime(task.id(), owner, terminalPhase(runner), "runner initialization failed");
                 closeQuietly(runner);
                 capacity.release();
             }
@@ -125,7 +126,7 @@ public class NativeSyncRunnerManager {
             managed.runner().start();
             renewOrLose(managed);
         } catch (RuntimeException error) {
-            fail(managed, "FAILED", error);
+            fail(managed, terminalPhase(managed.runner()), error);
             throw error;
         }
     }
@@ -156,7 +157,7 @@ public class NativeSyncRunnerManager {
             managed.runner().resume();
             renewOrLose(managed);
         } catch (RuntimeException error) {
-            fail(managed, "FAILED", error);
+            fail(managed, terminalPhase(managed.runner()), error);
             throw error;
         }
     }
@@ -253,11 +254,10 @@ public class NativeSyncRunnerManager {
 
     @PreDestroy
     public void shutdown() {
-        // Let in-flight target batches land their checkpoints before anything is revoked or
-        // closed: a batch cut between its prepare and its confirm EXEC leaves a pending checkpoint
-        // on the target, and the takeover after the restart blocks with
-        // BLOCKED_TARGET_BATCH_UNCONFIRMED. One budget is shared by all runners; the lease is
-        // still renewed meanwhile so no other worker claims a task mid-drain.
+        // Let in-flight target batches land their cursor before anything is revoked or closed:
+        // a batch cut before its cursor write is replayed once by the takeover after the restart
+        // (ADR-040). One budget is shared by all runners; the lease is still renewed meanwhile so
+        // no other worker claims a task mid-drain.
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(shutdownDrainMillis);
         for (ManagedRunner managed : new ArrayList<>(active.values())) {
             try {
@@ -336,6 +336,19 @@ public class NativeSyncRunnerManager {
 
     private void fail(ManagedRunner managed, String phase, RuntimeException error) {
         remove(managed, phase, safe(error), false);
+    }
+
+    /** Phases a runner reaches on its own when bringing it up ends it (ADR-040: a blocked or losing takeover). */
+    private static final Set<String> OUTCOME_PHASES = Set.of("BLOCKED", "FAILED", "LEASE_LOST");
+
+    /**
+     * The phase the runtime row should carry once a runner is dropped: the runner's own when it
+     * already recorded how it ended (BLOCKED with a reason, LEASE_LOST for a fence that belongs to
+     * a newer generation), FAILED otherwise.
+     */
+    private static String terminalPhase(SyncTaskRunner runner) {
+        String phase = runner == null ? null : runner.phase();
+        return phase != null && OUTCOME_PHASES.contains(phase) ? phase : "FAILED";
     }
 
     private void remove(ManagedRunner managed, String phase, String error, boolean leaseAlreadyLost) {

@@ -13,7 +13,7 @@ class SyncCapabilitiesInfoContributorTest {
         new SyncCapabilitiesInfoContributor().contribute(builder);
         Map<?, ?> capabilities = (Map<?, ?>) builder.build().getDetails().get("syncCapabilities");
         assertEquals(List.of("v1", "v2", "v3"), capabilities.get("commandPolicyVersions"));
-        assertEquals(2, capabilities.get("batchConfirmationVersion"));
+        assertEquals(3, capabilities.get("batchConfirmationVersion"));
         assertEquals(true, capabilities.get("policyAwareClaims"));
         assertEquals(true, capabilities.get("sourceTransactions"));
     }

@@ -1,11 +1,17 @@
 package io.github.susongyan.redisops.worker.runtime;
 
 import io.github.susongyan.redisops.worker.protocol.CommandPlan;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
 
-/** Runs the same real-server failure matrix on the node owning slot 0 of a disposable Cluster. */
+/**
+ * Runs the same real-server failure matrix on the node owning slot 0 of a disposable Cluster,
+ * through the anchor session a Cluster channel keeps there (ADR-040 §1): the fence and cursor
+ * of the channel and every business key carry the slot tag, so the session-level protocol is
+ * the same as for a standalone target.
+ */
 class ClusterTargetBatchRedisTest extends TargetBatchRedisTest {
     @Override
     String endpointVariable() {
@@ -13,10 +19,10 @@ class ClusterTargetBatchRedisTest extends TargetBatchRedisTest {
     }
 
     @Override
-    TargetCommandSession session() throws Exception {
+    TargetCommandSession session(String address) throws IOException {
         var profile = new WorkerRedisConnectionProfile(1, WorkerClusterMode.CLUSTER,
-                List.of(endpoint), null, null, "NONE", null);
-        return TargetCommandSession.clusterSlot(profile, RedisEndpoint.parse(endpoint), taskId,
+                List.of(address), null, null, "NONE", null);
+        return TargetCommandSession.clusterSlot(profile, RedisEndpoint.parse(address), taskId,
                 Duration.ofSeconds(2), Duration.ofSeconds(10), "fixture", 0);
     }
 
@@ -27,7 +33,12 @@ class ClusterTargetBatchRedisTest extends TargetBatchRedisTest {
 
     @Override
     String checkpointKey() {
-        return new String(ClusterSlotKeyspace.checkpoint(taskId, "fixture", 0), StandardCharsets.US_ASCII);
+        return new String(ClusterSlotKeyspace.cursor(taskId, "fixture", 0), StandardCharsets.US_ASCII);
+    }
+
+    @Override
+    String fenceKey() {
+        return new String(ClusterSlotKeyspace.fence(taskId, "fixture", 0), StandardCharsets.US_ASCII);
     }
 
     @Override

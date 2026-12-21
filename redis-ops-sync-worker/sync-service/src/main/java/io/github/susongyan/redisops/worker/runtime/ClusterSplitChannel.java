@@ -8,10 +8,10 @@ import java.util.List;
 
 /**
  * Cluster-target split plumbing on top of the sync channel's {@link ClusterTargetRouter}: every
- * operation resolves the key's slot, the router holds one connection per master (shared, and
- * individually synchronized, with the restore lanes) and publishes that slot's fence before the
- * first fenced batch. {@link #reopen} drops the node connection and refreshes the topology, so a
- * MOVED after an in-flight reshard routes the retry to the new owner.
+ * operation resolves the key's slot and the router holds one connection per master (shared, and
+ * individually synchronized, with the restore lanes). {@link #reopen} drops the node connection
+ * and refreshes the topology, so a MOVED after an in-flight reshard routes the retry to the new
+ * owner.
  *
  * <p>
  * Temp-key naming (§6.1, P2 corrected): the name must hash to the real key's slot without reusing
@@ -39,10 +39,11 @@ final class ClusterSplitChannel implements SplitTargetChannel {
         this.router = router;
     }
 
+    /** The fence is part of the channel contract only: no slot other than the anchor carries one. */
     @Override
     public void apply(byte[] slotKey, List<byte[][]> commands, TargetFence fence, LeaseGuard leaseGuard)
             throws IOException {
-        router.applySplitBatch(slotKey, commands, fence, leaseGuard);
+        router.applySplitBatch(slotKey, commands, leaseGuard);
     }
 
     @Override

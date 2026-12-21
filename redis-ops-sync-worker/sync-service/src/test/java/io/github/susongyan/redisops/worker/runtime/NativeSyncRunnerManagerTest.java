@@ -153,7 +153,59 @@ class NativeSyncRunnerManagerTest {
         assertTrue(broken.closed.get());
         assertEquals(1, manager.activeCount());
         verify(sync, times(1)).claimRuntime(anyLong(), anyString(), anyString(), anyLong());
+        // The claim never happened, so there is no runtime to release.
+        verify(sync, never()).releaseRuntime(anyLong(), anyString(), anyString(), any());
         manager.cancel(2);
+    }
+
+    @Test
+    void aTakeoverThatCrashedWhilePublishingItsFenceReleasesTheRuntimeAsFailed() {
+        WorkerSyncStatePort sync = mock(WorkerSyncStatePort.class);
+        stubRuntimeClaim(sync);
+        FakeRunner crashed = new FakeRunner(null);
+        crashed.leaseError = new IllegalStateException("cannot publish target Redis fence");
+        NativeSyncRunnerManager manager = new NativeSyncRunnerManager(sync, (task, recovery) -> crashed, 1);
+
+        // Nothing was recorded about how the runner ended: the runtime row says FAILED.
+        assertThrows(IllegalStateException.class, () -> manager.prepareRecovery(task(1), "worker", 30));
+
+        verify(sync).releaseRuntime(1L, "worker", "FAILED", "runner initialization failed");
+        assertTrue(crashed.closed.get());
+    }
+
+    @Test
+    void aTakeoverThatBlockedWhilePublishingItsFenceReleasesTheRuntimeAsBlocked() {
+        WorkerSyncStatePort sync = mock(WorkerSyncStatePort.class);
+        stubRuntimeClaim(sync);
+        FakeRunner blocked = new FakeRunner(null);
+        blocked.phaseAfterLease = "BLOCKED";
+        blocked.leaseError = new SyncBlockedException("BLOCKED_RESERVED_NAMESPACE",
+                "target checkpoint cannot be decoded");
+        NativeSyncRunnerManager manager = new NativeSyncRunnerManager(sync, (task, recovery) -> blocked, 1);
+
+        // The runner recorded the outcome on the task (BLOCKED, reason kept); the runtime row must
+        // not contradict it with FAILED, which reads as a crash to whoever inspects the takeover.
+        assertThrows(SyncBlockedException.class, () -> manager.prepareRecovery(task(1), "worker", 30));
+
+        verify(sync).releaseRuntime(1L, "worker", "BLOCKED", "runner initialization failed");
+        assertTrue(blocked.closed.get());
+        assertEquals(0, manager.activeCount());
+    }
+
+    @Test
+    void aTakeoverThatLostItsFenceReleasesTheRuntimeAsLeaseLost() {
+        WorkerSyncStatePort sync = mock(WorkerSyncStatePort.class);
+        stubRuntimeClaim(sync);
+        FakeRunner lost = new FakeRunner(null);
+        lost.phaseAfterLease = "LEASE_LOST";
+        lost.leaseError = new TargetCommandSession.FencingException("target fence belongs to a newer generation");
+        NativeSyncRunnerManager manager = new NativeSyncRunnerManager(sync, (task, recovery) -> lost, 1);
+
+        assertThrows(TargetCommandSession.FencingException.class,
+                () -> manager.prepareRecovery(task(1), "worker", 30));
+
+        verify(sync).releaseRuntime(1L, "worker", "LEASE_LOST", "runner initialization failed");
+        assertTrue(lost.closed.get());
     }
 
     @Test
@@ -426,6 +478,8 @@ class NativeSyncRunnerManagerTest {
         private volatile RuntimeException drainError;
         private volatile long drainMillis;
         private String phase = "PREPARED";
+        private String phaseAfterLease;
+        private RuntimeException leaseError;
 
         private FakeRunner(List<String> trace) {
             this.trace = trace;
@@ -436,6 +490,14 @@ class NativeSyncRunnerManagerTest {
             prepared.incrementAndGet();
             if (prepareError != null)
                 throw prepareError;
+        }
+
+        @Override
+        public void leaseAcquired(WorkerSyncRuntime runtime) {
+            if (phaseAfterLease != null)
+                phase = phaseAfterLease;
+            if (leaseError != null)
+                throw leaseError;
         }
 
         @Override

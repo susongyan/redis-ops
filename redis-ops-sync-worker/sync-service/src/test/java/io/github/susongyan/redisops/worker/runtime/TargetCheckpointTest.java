@@ -1,6 +1,5 @@
 package io.github.susongyan.redisops.worker.runtime;
 
-import io.github.susongyan.redisops.worker.protocol.RespProtocolException;
 import org.junit.jupiter.api.Test;
 
 import java.time.Instant;
@@ -17,6 +16,10 @@ class TargetCheckpointTest {
 
     @Test
     void rejectsForeignReservedKeyContent() {
-        assertThrows(RespProtocolException.class, () -> TargetCheckpoint.decode("business".getBytes()));
+        // ADR-040 §2: a value this worker cannot decode blocks on the reserved namespace, so the
+        // keys survive for an operator instead of being purged by a FAILED cleanup.
+        var blocked = assertThrows(SyncBlockedException.class,
+                () -> TargetCheckpoint.decode("business".getBytes()));
+        assertEquals("BLOCKED_RESERVED_NAMESPACE", blocked.reason());
     }
 }

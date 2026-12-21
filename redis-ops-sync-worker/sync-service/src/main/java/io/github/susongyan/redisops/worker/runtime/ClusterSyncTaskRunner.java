@@ -7,6 +7,7 @@ import io.github.susongyan.redisops.sync.contract.SyncContractStatus;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncRuntime;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncTask;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncChannelCheckpoint;
+import io.github.susongyan.redisops.worker.domain.WorkerRuntimeObservation;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncMetricSnapshot;
 import io.github.susongyan.redisops.worker.persistence.WorkerSyncExecutionPort;
 import io.github.susongyan.redisops.worker.protocol.*;
@@ -29,7 +30,8 @@ import java.util.concurrent.locks.LockSupport;
 
 /**
  * Multi-channel runner used whenever either side is Redis Cluster. Every source master owns an independent PSYNC
- * channel and spool. Cluster targets commit business commands with a checkpoint and fence key in the same Redis slot.
+ * channel and spool. A Cluster target keeps the fence and cursor of a channel on its anchor slot and commits a
+ * batch as one pipeline per target master between one read and one write there (ADR-040).
  */
 final class ClusterSyncTaskRunner implements SyncTaskRunner {
     private static final Logger log = LoggerFactory.getLogger(ClusterSyncTaskRunner.class);
@@ -37,7 +39,8 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
     };
     // channelFailed() tears down the channel workers but keeps the managed entry warm so the
     // resume finds it; these phases can only continue through a fresh recovery runner.
-    private static final Set<String> TORN_DOWN_PHASES = Set.of("BLOCKED", "FAILED", "CANCELLED", "FINISHED");
+    private static final Set<String> TORN_DOWN_PHASES = Set.of("BLOCKED", "FAILED", "CANCELLED", "FINISHED",
+            "LEASE_LOST");
     private final WorkerSyncTask task;
     private final boolean recovery;
     private final WorkerRedisConnectionProfilePort profiles;
@@ -216,7 +219,17 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         synchronized (applyGate) {
             paused.set(true);
         }
-        return awaitIdleApplies(timeout);
+        long deadline = System.nanoTime() + timeout.toNanos();
+        if (!awaitIdleApplies(timeout))
+            return false;
+        // Each paused channel writes a cursor a skipped batch deferred before anything else; after
+        // the drain the lease is revoked, so this is the last chance (ADR-040 §3).
+        while (channels.stream().anyMatch(Channel::cursorDeferred) && !cancelled.get()) {
+            if (System.nanoTime() >= deadline)
+                return false;
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
+        }
+        return true;
     }
 
     @Override
@@ -401,8 +414,30 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             return;
         if (error instanceof TransientReplicationException transientSource)
             error = new SyncBlockedException("BLOCKED_SOURCE_TRANSIENT", transientSource.getMessage());
-        channel.fullProgress.failed();
         String safe = safe(error);
+        if (error instanceof TargetCommandSession.FencingException || error instanceof LeaseGuard.LeaseLostException) {
+            // Another runtime owns the target now. This runner steps aside without touching the
+            // task: the task's status belongs to the new owner, and a FAILED here would purge the
+            // very fence and cursor it runs on.
+            phase = "LEASE_LOST";
+            leaseGuard.revoke();
+            lastFailure = channel.spec.channel() + " (" + channel.sourceEndpoint + "): " + safe;
+            log.warn("Cluster sync task {} channel {} lost the target fence or lease: {}", task.id(),
+                    channel.spec.channel(), safe);
+            sync.updateRuntimeObservation(new WorkerRuntimeObservation(task.id(),
+                    fence == null ? "" : fence.workerId(), "LEASE_LOST",
+                    fence == null ? null : fence.generation(), fence == null ? null : fence.publishedAt(), null,
+                    safe));
+            sync.appendTaskEvent(task.id(), "sync:runner",
+                    "OLD_WORKER_REJECTED generation=" + generation + " reason=" + safe);
+            cancelled.set(true);
+            channel.abandon();
+            for (Channel value : channels)
+                if (value != channel)
+                    value.close();
+            return;
+        }
+        channel.fullProgress.failed();
         lastFailure = channel.spec.channel() + " (" + channel.sourceEndpoint + ", RDB "
                 + channel.fullRdbBytes + " bytes): " + safe;
         log.error("Cluster sync task {} channel {} {} ({}); received offset {}, applied offset {}", task.id(),
@@ -426,7 +461,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             if (value != channel)
                 value.close();
         // Only a failed task is over: BLOCKED keeps its keys for resume/restart-full. After the
-        // channels are closed no apply can leave a pending checkpoint behind the purge.
+        // channels are closed no apply can write a cursor behind the purge.
         if (!(error instanceof SyncBlockedException))
             reporter.purgeTargetIfTerminal(task.id());
     }
@@ -466,6 +501,10 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         private final ExecutorService executor;
         private final AtomicLong received = new AtomicLong(-1);
         private final AtomicLong applied = new AtomicLong(-1);
+        /** Cursor write deferred by fully skipped batches (ADR-040 §3); apply thread only. */
+        private final DeferredCursor deferredCursor = new DeferredCursor();
+        /** Where the target cursor was last confirmed: the spool is pruned no further than this. */
+        private volatile long persisted = -1;
         private final AtomicBoolean stopped = new AtomicBoolean();
         private volatile boolean incremental;
         private volatile boolean caughtUp;
@@ -525,7 +564,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             spool.prepare();
             if (targetProfile.mode() == WorkerClusterMode.CLUSTER)
                 routedTarget = new ClusterTargetRouter(targetProfile, endpoints, task.id(), spec.channel(),
-                        connectTimeout, fullApplySocketTimeout);
+                        connectTimeout, fullApplySocketTimeout, this::targetEvent);
             else
                 singleTarget = new TargetCommandSession(targetProfile, endpoints.resolvePrimary(targetProfile),
                         task.targetDb(), task.id(), connectTimeout, fullApplySocketTimeout, spec.channel());
@@ -544,13 +583,14 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
 
         private void run(boolean recover) {
             try {
-                OptionalLong checkpoint = publishFence();
+                TargetCommandSession.FencePublication publication = publishFence();
                 if (recover) {
-                    if (checkpoint.isPresent()) {
-                        TargetCheckpoint targetCheckpoint = targetCheckpoint();
+                    if (publication.checkpoint().isPresent()) {
+                        TargetCheckpoint targetCheckpoint = publication.checkpoint().get();
                         replicationId = targetCheckpoint.replicationId();
                         sourceDatabase = targetCheckpoint.sourceDatabase();
                         applied.set(targetCheckpoint.appliedOffset());
+                        persisted = targetCheckpoint.appliedOffset();
                         received.set(targetCheckpoint.appliedOffset());
                         replaySpool();
                         connectPartial(applied.get(), true);
@@ -575,6 +615,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                 replicationId = full.replicationId();
                 received.set(full.offset());
                 applied.set(full.offset());
+                persisted = full.offset();
                 fullProgress.startReceiving(full.transfer().length());
                 fullRdbBytes = source.spoolRdb(full, spool, fullProgress::received);
                 fullProgress.rdbReceived(fullRdbBytes);
@@ -591,24 +632,41 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             }
         }
 
-        private OptionalLong publishFence() throws IOException {
+        /**
+         * The fence and the cursor it is published against come back in one window (ADR-040 §2);
+         * the cursor is the recovery entry point, no second read follows. A lost reply costs one
+         * more attempt on a fresh session: the second attempt reads whatever the first left.
+         */
+        private TargetCommandSession.FencePublication publishFence() {
             leaseGuard.assertValid();
-            if (routedTarget != null)
-                return routedTarget.publishFences(spec.slots(), channelFence, leaseGuard);
-            TargetCommandSession.FencePublication publication = singleTarget.publishFence(channelFence, leaseGuard);
-            return publication.checkpoint().isPresent()
-                    ? OptionalLong.of(publication.checkpoint().get().appliedOffset())
-                    : OptionalLong.empty();
+            try {
+                if (routedTarget != null) {
+                    try {
+                        return routedTarget.publishFences(spec.slots(), channelFence, leaseGuard);
+                    } catch (IOException error) {
+                        routedTarget.reopen();
+                        return routedTarget.publishFences(spec.slots(), channelFence, leaseGuard);
+                    }
+                }
+                try {
+                    return singleTarget.publishFence(channelFence, leaseGuard);
+                } catch (IOException error) {
+                    closeQuietly(singleTarget);
+                    singleTarget = new TargetCommandSession(targetProfile, endpoints.resolvePrimary(targetProfile),
+                            task.targetDb(), task.id(), connectTimeout, fullApplySocketTimeout, spec.channel());
+                    return singleTarget.publishFence(channelFence, leaseGuard);
+                }
+            } catch (IOException error) {
+                // Unreachable after the retry: block and keep the keys (ADR-040 §6), so a resume
+                // continues from the cursor instead of a failed task's fresh full sync.
+                throw new SyncBlockedException("BLOCKED_TARGET_UNREACHABLE",
+                        "target Redis cannot be reached to publish the fence: " + safe(error));
+            }
         }
 
-        private TargetCheckpoint targetCheckpoint() throws IOException {
-            if (routedTarget != null)
-                return routedTarget.checkpoint()
-                        .orElseThrow(() -> new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC",
-                                "target Cluster channel checkpoint disappeared after fence publication"));
-            return singleTarget.checkpoint()
-                    .orElseThrow(() -> new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC",
-                            "target channel checkpoint disappeared after fence publication"));
+        /** Target-protocol events of this channel (resends, refused commands); the actor is the fence owner. */
+        private void targetEvent(String line) {
+            sync.appendTaskEvent(task.id(), "sync:" + channelFence.workerId(), line);
         }
 
         private void applyRdb(long baseOffset) throws IOException {
@@ -622,6 +680,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             else
                 singleTarget.apply(List.of(), checkpoint, channelFence, leaseGuard);
             applied.set(baseOffset);
+            persisted = baseOffset;
             fullProgress.completed();
             spool.discardFullRdb();
             incremental = true;
@@ -630,7 +689,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         }
 
         private void applyClusterRdb() throws IOException {
-            try (var restores = new ClusterFullRestorePool(routedTarget, channelFence, leaseGuard,
+            try (var restores = new ClusterFullRestorePool(routedTarget, leaseGuard,
                     restoreConcurrency,
                     restoreQueueCapacity, restoreQueueMaxBytes,
                     limits.fullApplyPipelineSize() > 0 ? limits.fullApplyPipelineSize() : fullPipelineSize,
@@ -646,7 +705,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                                     ClusterSyncTaskRunner.this::beforeApply,
                                     ClusterSyncTaskRunner.this::afterApply, fullProgress, sync, meters)) {
                         parseRdb(input, restores::submit, payload -> routedTarget.loadFunction(payload,
-                                channelFence, leaseGuard), splitWriter, options);
+                                leaseGuard), splitWriter, options);
                     }
                 }
                 restores.awaitCompletion();
@@ -814,10 +873,14 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         private void applyLive() throws Exception {
             while (!cancelled.get() && !stopped.get()) {
                 if (paused.get()) {
+                    // A paused channel keeps a cursor that matches its in-memory offset (ADR-040 §3).
+                    flushDeferredCursor();
                     Thread.sleep(50);
                     continue;
                 }
                 ReplicationCommand first = queue.poll(250, TimeUnit.MILLISECONDS);
+                if (first == null)
+                    flushDeferredCursorIfDue();
                 if (first != null) {
                     List<ReplicationCommand> batch = new ArrayList<>(100);
                     batch.add(first);
@@ -847,6 +910,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                             throw new SyncBlockedException(incomplete.getMessage(), "source ended inside transaction");
                         }
                     }
+                    flushDeferredCursor();
                     if (applied.get() >= received.get())
                         return;
                 }
@@ -924,18 +988,13 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                     for (var command : unit.commands())
                         throttle(command, 1);
                     sourceDatabase = result.sourceDatabase();
-                    TargetCheckpoint checkpoint = checkpoint(unit.endOffset());
-                    if (routedTarget != null)
-                        routedTarget.apply(result.plan().commands(), checkpoint, channelFence, leaseGuard);
-                    else
-                        singleTarget.apply(result.plan().commands(), checkpoint, channelFence, leaseGuard);
-                    applied.set(unit.endOffset());
+                    boolean deferred = commit(result.plan().commands(), unit.endOffset());
                     var observations = new SyncCommandObservations.Batch();
                     observations.transaction(unit, result.plan());
                     observations.confirmed();
-                    caughtUp = false;
+                    caughtUp &= deferred;
                     updateChannelThrottled();
-                    spool.pruneCommandsThrough(applied.get());
+                    spool.pruneCommandsThrough(persisted);
                 } finally {
                     afterApply();
                 }
@@ -974,17 +1033,12 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                 }
                 if (last == null)
                     return;
-                TargetCheckpoint checkpoint = checkpoint(last.endOffset());
-                if (routedTarget != null)
-                    routedTarget.apply(planned, checkpoint, channelFence, leaseGuard);
-                else
-                    singleTarget.apply(planned, checkpoint, channelFence, leaseGuard);
-                applied.set(last.endOffset());
+                boolean deferred = commit(planned, last.endOffset());
                 observations.confirmed();
                 lastHeartbeatMillis = Math.max(lastHeartbeatMillis, heartbeat);
-                caughtUp = false;
+                caughtUp &= deferred;
                 updateChannelThrottled();
-                spool.pruneCommandsThrough(applied.get());
+                spool.pruneCommandsThrough(persisted);
             } finally {
                 afterApply();
             }
@@ -1085,6 +1139,59 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                     Instant.now());
         }
 
+        /**
+         * Sends a planned batch and confirms its cursor, or — when every command of it was skipped —
+         * only advances the in-memory offset and defers the cursor write (ADR-040 §3). Returns
+         * whether the write was deferred.
+         */
+        private boolean commit(List<CommandPlan.PlannedCommand> planned, long endOffset) throws IOException {
+            if (planned.isEmpty()) {
+                deferredCursor.mark(endOffset, System.nanoTime());
+                applied.set(endOffset);
+                return true;
+            }
+            TargetCheckpoint checkpoint = checkpoint(endOffset);
+            TargetCheckpoint confirmed = routedTarget != null
+                    ? routedTarget.apply(planned, checkpoint, channelFence, leaseGuard)
+                    : singleTarget.apply(planned, checkpoint, channelFence, leaseGuard);
+            persisted = confirmed.appliedOffset();
+            deferredCursor.written(confirmed.appliedOffset());
+            applied.set(confirmed.appliedOffset());
+            return false;
+        }
+
+        private boolean cursorDeferred() {
+            return deferredCursor.dirty();
+        }
+
+        /** Writes a cursor deferred by skipped batches once it has waited the idle period. */
+        private void flushDeferredCursorIfDue() throws IOException {
+            if (deferredCursor.due(System.nanoTime()))
+                flushDeferredCursor();
+        }
+
+        /**
+         * The deferred cursor write on the apply thread: read-validate, then the WATCH-protected
+         * write (two round trips, through the same recovery loop as every batch). Counted as an
+         * apply so a pause or drain waits for it.
+         */
+        private void flushDeferredCursor() throws IOException {
+            if (!deferredCursor.dirty())
+                return;
+            activeApplies.incrementAndGet();
+            try {
+                TargetCheckpoint checkpoint = checkpoint(deferredCursor.offset());
+                TargetCheckpoint confirmed = routedTarget != null
+                        ? routedTarget.apply(List.of(), checkpoint, channelFence, leaseGuard)
+                        : singleTarget.apply(List.of(), checkpoint, channelFence, leaseGuard);
+                persisted = confirmed.appliedOffset();
+                deferredCursor.written(confirmed.appliedOffset());
+                spool.pruneCommandsThrough(persisted);
+            } finally {
+                afterApply();
+            }
+        }
+
         private void updateChannelThrottled() {
             long now = System.nanoTime();
             if (now - lastSummaryNanos < TimeUnit.SECONDS.toNanos(1))
@@ -1143,7 +1250,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                 }
                 if (pipeline != null)
                     pipeline.get(60, TimeUnit.SECONDS);
-                if (applied.get() < received.get())
+                if (applied.get() < received.get() || deferredCursor.dirty())
                     throw new IllegalStateException("Cluster channel did not drain");
             } catch (Exception error) {
                 throw new IllegalStateException("cannot finish Cluster channel " + spec.channel(), error);

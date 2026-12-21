@@ -1,62 +1,79 @@
 package io.github.susongyan.redisops.worker.runtime;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.*;
 
-import io.github.susongyan.redisops.worker.runtime.TargetCommandSession.FencingException;
+import io.github.susongyan.redisops.worker.protocol.RespCodec;
+import io.github.susongyan.redisops.worker.protocol.RespProtocolException;
+import io.github.susongyan.redisops.worker.protocol.RespValue;
 import io.github.susongyan.redisops.worker.runtime.TargetCommandSession.RestoreRequest;
+import java.io.IOException;
+import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
-import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 /**
- * Opt-in real-server test for the pipelined per-slot node batch; never FLUSHes anything and only
- * touches {@code node-batch-fixture:} keys of this run's task id. Requires
- * {@code SYNC_BATCH_TEST_CLUSTER_SLOT0} to point at a local dev cluster node.
+ * Opt-in real-server test for the pipelined node batch of a Cluster target (ADR-040 §7: one
+ * RESTORE pipeline per node, bounded by the lease guard, no fence on the slot); never FLUSHes
+ * anything and only touches {@code node-batch-fixture:} keys of this run's task id. Requires
+ * {@code SYNC_BATCH_TEST_CLUSTER_SLOT0} to point at a disposable Cluster's master for slot 0; the
+ * fixture keys carry slot tags of that master's own range, so nothing is redirected.
  */
 class ClusterRestoreNodeBatchRedisTest {
     private static final String ENDPOINT_ENV = "SYNC_BATCH_TEST_CLUSTER_SLOT0";
     private static final String CHANNEL = "fixture";
     /** DUMP of the string "hello" (RDB 9, valid checksum) used as payload for every fixture key. */
     private static final byte[] HELLO_DUMP = Base64.getDecoder().decode("AAVoZWxsbwkAs4COujGyQ7s=");
-    private TargetCommandSession target;
-    private TargetFence fence;
+    private RedisEndpoint node;
+    private WorkerRedisConnectionProfile profile;
     private LeaseGuard guard;
     private long taskId;
+    /** Slots this test may use: the range of the master serving slot 0. */
+    private int firstSlot;
+    private int lastSlot;
     private final List<String> createdKeys = new ArrayList<>();
 
     @BeforeEach
     void setup() throws Exception {
         String endpoint = System.getenv(ENDPOINT_ENV);
-        org.junit.jupiter.api.Assumptions.assumeTrue(endpoint != null && endpoint.startsWith("127.0.0.1:"));
+        Assumptions.assumeTrue(endpoint != null && endpoint.startsWith("127.0.0.1:"));
+        node = RedisEndpoint.parse(endpoint);
+        profile = new WorkerRedisConnectionProfile(1, WorkerClusterMode.CLUSTER, List.of(endpoint), null, null,
+                "NONE", null);
         taskId = Math.abs(UUID.randomUUID().getMostSignificantBits());
-        fence = new TargetFence("epoch", 1, "runtime", "worker", Instant.now());
         guard = new LeaseGuard(Duration.ZERO);
         guard.grant(Duration.ofMinutes(2));
-        var profile = new WorkerRedisConnectionProfile(1, WorkerClusterMode.CLUSTER, List.of(endpoint),
-                null, null, "NONE", null);
-        target = TargetCommandSession.clusterSlot(profile, RedisEndpoint.parse(endpoint), taskId,
-                Duration.ofSeconds(2), Duration.ofSeconds(10), CHANNEL, 0);
+        // The range of the master behind the endpoint, read from the Cluster itself.
+        RespValue slots = call("CLUSTER", "SLOTS");
+        assertTrue(slots instanceof RespValue.Array, "CLUSTER SLOTS must answer an array");
+        for (RespValue range : ((RespValue.Array) slots).values()) {
+            var bounds = ((RespValue.Array) range).values();
+            int start = (int) ((RespValue.IntegerValue) bounds.get(0)).value();
+            int end = (int) ((RespValue.IntegerValue) bounds.get(1)).value();
+            if (start <= 0 && 0 <= end) {
+                firstSlot = start;
+                lastSlot = end;
+            }
+        }
+        Assumptions.assumeTrue(lastSlot >= firstSlot + 2, "the master for slot 0 must own at least three slots");
     }
 
     @AfterEach
     void cleanup() {
-        try {
-            if (target != null) {
-                target.deleteOwnReservedKeys();
-                redisCli(createdKeys.toArray(String[]::new));
+        // One DEL per key: fixture keys may span slots, and a Cluster DEL cannot.
+        for (String key : createdKeys)
+            try {
+                call("DEL", key);
+            } catch (Exception ignored) {
+                // best effort cleanup of this run's fixture keys only
             }
-        } catch (Exception ignored) {
-            // best effort cleanup of this run's fixture keys only
-        }
     }
 
     /** Keys are hash-tagged with the per-slot tag so each genuinely lands in the wanted slot. */
@@ -70,85 +87,78 @@ class ClusterRestoreNodeBatchRedisTest {
         return new RestoreRequest(key(slot, suffix).getBytes(StandardCharsets.US_ASCII), -1, HELLO_DUMP);
     }
 
-    private void publishFence(int slot) throws Exception {
-        target.publishFence(fence, guard, taskId, CHANNEL, slot);
-        createdKeys.add(new String(ClusterSlotKeyspace.fence(taskId, CHANNEL, slot), StandardCharsets.US_ASCII));
+    private TargetCommandSession session() throws IOException {
+        return TargetCommandSession.clusterSlot(profile, node, taskId, Duration.ofSeconds(2), Duration.ofSeconds(10),
+                CHANNEL, 0);
     }
 
-    private static void redisCli(String... args) {
-        if (args.length == 0)
-            return;
-        try {
-            var command = new java.util.ArrayList<String>();
-            command.add("/home/pc/software/redis/bin/redis-cli");
-            command.add("-c");
-            command.add("-p");
-            command.add("7101");
-            command.add("DEL");
-            command.addAll(List.of(args));
-            var process = new ProcessBuilder(command).redirectErrorStream(true).start();
-            process.getInputStream().readAllBytes();
-            process.waitFor();
-        } catch (Exception error) {
-            throw new IllegalStateException("redis-cli invocation failed", error);
+    @Test
+    void pipelinedNodeBatchAppliesEveryKeyOfTheBatch() throws Exception {
+        int middle = firstSlot + (lastSlot - firstSlot) / 2;
+        try (var target = session()) {
+            target.restoreNodeBatch(List.of(request(firstSlot, "first"), request(middle, "middle"),
+                    request(lastSlot, "last"), request(firstSlot, "again")), guard);
         }
-    }
-
-    private static String redisCliGet(String key) {
-        try {
-            var process = new ProcessBuilder("/home/pc/software/redis/bin/redis-cli", "-c", "-p", "7101",
-                    "GET", key).redirectErrorStream(true).start();
-            String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.US_ASCII);
-            process.waitFor();
-            return output.trim();
-        } catch (Exception error) {
-            throw new IllegalStateException("redis-cli invocation failed", error);
-        }
+        assertEquals("hello", value(call("GET", key(firstSlot, "first"))));
+        assertEquals("hello", value(call("GET", key(middle, "middle"))));
+        assertEquals("hello", value(call("GET", key(lastSlot, "last"))));
+        assertEquals("hello", value(call("GET", key(firstSlot, "again"))));
     }
 
     @Test
-    void pipelinedNodeBatchAppliesAllKeysAndValidatesFence() throws Exception {
-        publishFence(0);
-        target.restoreNodeBatch(List.of(request(0, "a"), request(0, "b"), request(0, "c")),
-                fence, 0, guard, taskId, CHANNEL);
-        for (String suffix : List.of("a", "b", "c"))
-            assertEquals("hello", redisCliGet(key(0, suffix)),
-                    "key " + suffix + " must hold the restored value");
-    }
-
-    @Test
-    void multiSlotNodeBatchAcrossManySlotsStaysInSync() throws Exception {
-        // 7101 owns slots 0..5460, so all three slots live on the same node but differ per command.
-        List<Integer> slots = List.of(0, 1234, 5460);
-        for (int slot : slots)
-            publishFence(slot);
-        target.restoreNodeBatch(
-                List.of(request(0, "s0"), request(1234, "s1234"), request(5460, "s5460")),
-                fence, 0, guard, taskId, CHANNEL);
-        assertEquals("hello", redisCliGet(key(0, "s0")));
-        assertEquals("hello", redisCliGet(key(1234, "s1234")));
-        assertEquals("hello", redisCliGet(key(5460, "s5460")));
-    }
-
-    @Test
-    void largeNodeBatchWith200SlotsStaysInSync() throws Exception {
-        for (int slot = 0; slot < 200; slot++)
-            publishFence(slot);
+    void largeNodeBatchStaysInSync() throws Exception {
+        int span = lastSlot - firstSlot + 1;
         List<RestoreRequest> requests = new ArrayList<>();
-        for (int slot = 0; slot < 200; slot++)
-            requests.add(request(slot, "k" + slot));
-        target.restoreNodeBatch(requests, fence, 0, guard, taskId, CHANNEL);
-        assertEquals("hello", redisCliGet(key(199, "k199")));
-        assertEquals("hello", redisCliGet(key(0, "k0")));
+        for (int i = 0; i < 200; i++)
+            requests.add(request(firstSlot + i % span, "k" + i));
+        requests.add(request(lastSlot, "last"));
+        try (var target = session()) {
+            target.restoreNodeBatch(requests, guard);
+        }
+        assertEquals("hello", value(call("GET", key(firstSlot, "k0"))));
+        assertEquals("hello", value(call("GET", key(firstSlot + 199 % span, "k199"))));
+        assertEquals("hello", value(call("GET", key(lastSlot, "last"))));
     }
 
     @Test
-    void newerFenceAbortsTheWholeNodeBatch() throws Exception {
-        publishFence(0);
-        target.publishFence(new TargetFence("epoch", 2, "other-runtime", "worker", Instant.now()), guard);
-        assertThrows(FencingException.class, () -> target.restoreNodeBatch(
-                List.of(request(0, "x")), fence, 0, guard, taskId, CHANNEL));
-        assertTrue(!"hello".equals(redisCliGet(key(0, "x"))),
-                "aborted batch must not have applied the key");
+    void refusedRestoreReportsTheErrorAndKeepsTheConnectionUsable() throws Exception {
+        byte[] garbage = "not-an-rdb-payload".getBytes(StandardCharsets.US_ASCII);
+        try (var target = session()) {
+            var refused = assertThrows(RespProtocolException.class, () -> target.restoreNodeBatch(
+                    List.of(request(firstSlot, "good"), new RestoreRequest(key(firstSlot, "bad").getBytes(
+                            StandardCharsets.US_ASCII), -1, garbage)),
+                    guard));
+            assertTrue(refused.getMessage().startsWith("RESTORE failed: ERR"), refused.getMessage());
+            // Every reply of the flush was consumed: the same connection serves the next batch.
+            target.restoreNodeBatch(List.of(request(firstSlot, "next")), guard);
+        }
+        assertEquals("hello", value(call("GET", key(firstSlot, "good"))));
+        assertEquals("hello", value(call("GET", key(firstSlot, "next"))));
+        assertNull(value(call("GET", key(firstSlot, "bad"))));
+    }
+
+    @Test
+    void lostLeaseRefusesTheNodeBatchBeforeAnythingIsWritten() throws Exception {
+        guard.revoke();
+        try (var target = session()) {
+            assertThrows(LeaseGuard.LeaseLostException.class,
+                    () -> target.restoreNodeBatch(List.of(request(firstSlot, "never")), guard));
+        }
+        assertNull(value(call("GET", key(firstSlot, "never"))));
+    }
+
+    private RespValue call(String... args) throws Exception {
+        try (var socket = new Socket(node.host(), node.port())) {
+            socket.setSoTimeout(3000);
+            var codec = new RespCodec(socket.getInputStream(), socket.getOutputStream());
+            codec.writeCommand(args);
+            return codec.read();
+        }
+    }
+
+    private static String value(RespValue response) {
+        return response == RespValue.NullValue.INSTANCE
+                ? null
+                : new String(((RespValue.Bulk) response).value(), StandardCharsets.UTF_8);
     }
 }

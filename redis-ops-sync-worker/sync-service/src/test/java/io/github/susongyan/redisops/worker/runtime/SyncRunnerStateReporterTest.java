@@ -45,13 +45,13 @@ class SyncRunnerStateReporterTest {
         when(service.canTransitionTo(1, SyncContractStatus.BLOCKED)).thenReturn(true);
         SyncRunnerStateReporter reporter = new SyncRunnerStateReporter(service, janitor);
 
-        reporter.transition(1, SyncContractStatus.BLOCKED, null, "BLOCKED_TARGET_BATCH_UNCONFIRMED", null,
-                "target batch unconfirmed");
+        reporter.transition(1, SyncContractStatus.BLOCKED, null, "BLOCKED_TARGET_COMMAND_REJECTED", null,
+                "target command rejected");
         reporter.purgeTargetIfTerminal(1);
 
         var order = inOrder(service, janitor);
         order.verify(service).engineTransition(eq(1L), eq(0L), eq(SyncContractStatus.BLOCKED), isNull(),
-                eq("BLOCKED_TARGET_BATCH_UNCONFIRMED"), isNull(), eq("target batch unconfirmed"), eq("sync:runner"));
+                eq("BLOCKED_TARGET_COMMAND_REJECTED"), isNull(), eq("target command rejected"), eq("sync:runner"));
         order.verify(janitor).purgeIfTerminal(1);
     }
 

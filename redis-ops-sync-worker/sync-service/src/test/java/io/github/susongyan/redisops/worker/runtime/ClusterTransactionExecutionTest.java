@@ -30,6 +30,30 @@ class ClusterTransactionExecutionTest {
         }
     }
     @Test
+    void sourcePingDefersTheCursorUntilFlushed(@TempDir Path directory) throws Exception {
+        try (var fixture = new Fixture(directory)) {
+            // A batch without a target command (the source's idle PING) advances in memory only.
+            fixture.apply(command(7, "PING"));
+            verifyNoInteractions(fixture.target);
+            var applied = (java.util.concurrent.atomic.AtomicLong) ReflectionTestUtils.getField(fixture.channel,
+                    "applied");
+            assertEquals(7, applied.get());
+            assertEquals(-1L, ((Long) ReflectionTestUtils.getField(fixture.channel, "persisted")).longValue());
+            // The spool is pruned only through the persisted offset: nothing has been persisted.
+            verify(fixture.spool).pruneCommandsThrough(-1L);
+
+            // The flush is one cursor-only apply at the deferred offset, and the spool is pruned to it.
+            ReflectionTestUtils.invokeMethod(fixture.channel, "flushDeferredCursor");
+            var checkpoint = ArgumentCaptor.forClass(TargetCheckpoint.class);
+            verify(fixture.target).apply(argThat(List::isEmpty), checkpoint.capture(), any(), any());
+            assertEquals(7, checkpoint.getValue().appliedOffset());
+            assertEquals(7L, ((Long) ReflectionTestUtils.getField(fixture.channel, "persisted")).longValue());
+            verify(fixture.spool).pruneCommandsThrough(7L);
+            verifyNoMoreInteractions(fixture.spool);
+        }
+    }
+
+    @Test
     void crossSlotTransactionIsBlockedBeforeAnyRouting(@TempDir Path directory) throws Exception {
         try (var fixture = new Fixture(directory)) {
             var blocked = assertThrows(SyncBlockedException.class, () -> fixture.apply(command(1, "MULTI"),
@@ -45,6 +69,7 @@ class ClusterTransactionExecutionTest {
     private static final class Fixture implements AutoCloseable {
         final ClusterTargetRouter target = mock(ClusterTargetRouter.class,
                 withSettings().mockMaker("mock-maker-inline"));
+        final EncryptedSpool spool = mock(EncryptedSpool.class, withSettings().mockMaker("mock-maker-inline"));
         final Object channel;
         Fixture(Path directory) throws Exception {
             var task = mock(WorkerSyncTask.class, withSettings().mockMaker("mock-maker-inline"));
@@ -76,8 +101,9 @@ class ClusterTransactionExecutionTest {
             channel = constructor.newInstance(runner, spec, new KeyFilter(List.of(), List.of()), 1024L * 1024, 1, 1,
                     64 * 1024 * 1024L);
             ReflectionTestUtils.setField(channel, "routedTarget", target);
-            ReflectionTestUtils.setField(channel, "spool",
-                    mock(EncryptedSpool.class, withSettings().mockMaker("mock-maker-inline")));
+            ReflectionTestUtils.setField(channel, "spool", spool);
+            // The applier confirms with the checkpoint it was asked to write.
+            when(target.apply(anyList(), any(), any(), any())).thenAnswer(call -> call.getArgument(1));
         }
         void apply(ReplicationCommand... commands) {
             ReflectionTestUtils.invokeMethod(channel, "applyBatch", List.of(commands));

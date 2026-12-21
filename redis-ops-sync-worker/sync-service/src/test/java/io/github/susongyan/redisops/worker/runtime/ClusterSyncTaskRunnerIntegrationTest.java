@@ -5,9 +5,11 @@ import io.github.susongyan.redisops.sync.contract.SyncContractStatus;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncRuntime;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncTask;
 import io.github.susongyan.redisops.worker.persistence.WorkerSyncExecutionPort;
+import io.github.susongyan.redisops.worker.protocol.RedisSlot;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisURI;
 import io.lettuce.core.cluster.RedisClusterClient;
+import io.lettuce.core.api.StatefulRedisConnection;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.io.TempDir;
@@ -21,6 +23,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
@@ -29,10 +32,20 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 
+/**
+ * Disposable instances only: every test FLUSHes its source and target. The Cluster masters come
+ * from {@code SYNC_IT_CLUSTER_SOURCE_PORTS} and {@code SYNC_IT_CLUSTER_TARGET_PORTS} (three each,
+ * by ascending slot range), the standalone instances of the mixed-topology cases from
+ * {@code SYNC_IT_CLUSTER_STANDALONE_SOURCE} and {@code SYNC_IT_CLUSTER_STANDALONE_TARGET}; the
+ * defaults are the local dev clusters of the first author. {@code SYNC_IT_POLICY_VERSION=v3}
+ * switches the task policy to the multi-key protocol.
+ */
 @EnabledIfEnvironmentVariable(named = "REDIS_SYNC_CLUSTER_IT", matches = "true")
 class ClusterSyncTaskRunnerIntegrationTest {
-    private static final List<Integer> SOURCE_PORTS = List.of(7101, 7102, 7103);
-    private static final List<Integer> TARGET_PORTS = List.of(7201, 7202, 7203);
+    private static final List<Integer> SOURCE_PORTS = ports("SYNC_IT_CLUSTER_SOURCE_PORTS", "7101,7102,7103");
+    private static final List<Integer> TARGET_PORTS = ports("SYNC_IT_CLUSTER_TARGET_PORTS", "7201,7202,7203");
+    private static final int STANDALONE_SOURCE = port("SYNC_IT_CLUSTER_STANDALONE_SOURCE", 7301);
+    private static final int STANDALONE_TARGET = port("SYNC_IT_CLUSTER_STANDALONE_TARGET", 7302);
 
     @TempDir
     Path dataDirectory;
@@ -122,9 +135,9 @@ class ClusterSyncTaskRunnerIntegrationTest {
 
     @Test
     void convertsStandaloneToClusterAndSplitsSafeMultiKeyWrites() throws Exception {
-        flushStandalone(7301);
+        flushStandalone(STANDALONE_SOURCE);
         flushMasters(TARGET_PORTS);
-        RedisClient sourceClient = RedisClient.create("redis://127.0.0.1:7301");
+        RedisClient sourceClient = RedisClient.create("redis://127.0.0.1:" + STANDALONE_SOURCE);
         RedisClusterClient targetClient = clusterClient(TARGET_PORTS);
         try (var source = sourceClient.connect(); var target = targetClient.connect()) {
             source.sync().mset(Map.of("{north}:one", "n1", "{south}:one", "s1"));
@@ -133,7 +146,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
             WorkerRedisConnectionProfilePort profiles = clusterId -> {
                 if (clusterId == 3)
                     return new WorkerRedisConnectionProfile(clusterId, WorkerClusterMode.STANDALONE,
-                            List.of("127.0.0.1:7301"), null, null, "NONE", null);
+                            List.of("127.0.0.1:" + STANDALONE_SOURCE), null, null, "NONE", null);
                 return new WorkerRedisConnectionProfile(clusterId, WorkerClusterMode.CLUSTER, endpoints(TARGET_PORTS),
                         null, null, "NONE", null);
             };
@@ -161,9 +174,9 @@ class ClusterSyncTaskRunnerIntegrationTest {
     @Test
     void mergesClusterMasterChannelsIntoStandalone() throws Exception {
         flushMasters(SOURCE_PORTS);
-        flushStandalone(7302);
+        flushStandalone(STANDALONE_TARGET);
         RedisClusterClient sourceClient = clusterClient(SOURCE_PORTS);
-        RedisClient targetClient = RedisClient.create("redis://127.0.0.1:7302");
+        RedisClient targetClient = RedisClient.create("redis://127.0.0.1:" + STANDALONE_TARGET);
         try (var source = sourceClient.connect(); var target = targetClient.connect()) {
             source.sync().set("{alpha}:full", "a1");
             source.sync().hset("{beta}:hash", "field", "b1");
@@ -175,7 +188,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
                             endpoints(SOURCE_PORTS),
                             null, null, "NONE", null);
                 return new WorkerRedisConnectionProfile(clusterId, WorkerClusterMode.STANDALONE,
-                        List.of("127.0.0.1:7302"), null, null, "NONE", null);
+                        List.of("127.0.0.1:" + STANDALONE_TARGET), null, null, "NONE", null);
             };
             ClusterSyncTaskRunner runner = runner(task, false, profiles, keyRing());
             try {
@@ -268,6 +281,118 @@ class ClusterSyncTaskRunnerIntegrationTest {
         }
     }
 
+    /**
+     * ADR-040 §3 on a Cluster target: a channel whose batch is entirely skipped (keys outside the
+     * include patterns) advances in memory only, and a drain writes the deferred anchor cursor —
+     * once — before it returns. The channel's own heartbeat key sits on its anchor slot and is a
+     * carrying batch once a second, so the test works in the second right after one of them; the
+     * five-second idle flush is covered by the standalone runner, whose heartbeat is skipped.
+     */
+    @Test
+    @EnabledIfEnvironmentVariable(named = "SYNC_IT_POLICY_VERSION", matches = "v3")
+    void fullySkippedBatchesDeferTheChannelCursorUntilDrain() throws Exception {
+        flushMasters(SOURCE_PORTS);
+        flushMasters(TARGET_PORTS);
+        RedisClusterClient sourceClient = clusterClient(SOURCE_PORTS);
+        RedisClusterClient targetClient = clusterClient(TARGET_PORTS);
+        try (var source = sourceClient.connect(); var target = targetClient.connect()) {
+            var sourceCommands = source.sync();
+            var targetCommands = target.sync();
+            sourceCommands.set("kept:{defer}:full", "copied");
+            WorkerSyncTask task = task(196, 1, 2, "epoch-cluster-defer",
+                    "{\"policyVersion\":\"v3\",\"allowSafeSplit\":true}", "[\"kept:*\"]");
+            WorkerRedisConnectionProfilePort profiles = clusterProfiles();
+            var resolver = new RedisDataEndpointResolver(5000);
+            int slot = RedisSlot.of("kept:{defer}:full");
+            var sourceRange = resolver.resolveClusterMasters(profiles.get(1)).stream()
+                    .filter(range -> range.slotStart() <= slot && slot <= range.slotEnd()).findFirst()
+                    .orElseThrow();
+            int anchorSlot = sourceRange.slotStart();
+            String channel = "master-" + (sourceRange.endpoint().host() + "-" + sourceRange.endpoint().port())
+                    .replaceAll("[^A-Za-z0-9._-]", "_");
+            RedisEndpoint anchorNode = resolver.resolveClusterMasters(profiles.get(2)).stream()
+                    .filter(range -> range.slotStart() <= anchorSlot && anchorSlot <= range.slotEnd())
+                    .map(RedisDataEndpointResolver.ClusterMaster::endpoint).findFirst().orElseThrow();
+            RedisClient sourceNodeClient = RedisClient
+                    .create("redis://" + sourceRange.endpoint().host() + ":" + sourceRange.endpoint().port());
+            RedisClient anchorNodeClient = RedisClient.create("redis://" + anchorNode.host() + ":" + anchorNode.port());
+            try (var sourceNode = sourceNodeClient.connect(); var anchor = anchorNodeClient.connect()) {
+                ClusterSyncTaskRunner runner = runner(task, false, profiles, keyRing());
+                try {
+                    runner.prepare();
+                    runner.leaseAcquired(runtime(task.id(), 1));
+                    runner.start();
+                    await(() -> "copied".equals(targetCommands.get("kept:{defer}:full")), runner);
+                    sourceCommands.set("kept:{defer}:incremental", "copied");
+                    await(() -> "copied".equals(targetCommands.get("kept:{defer}:incremental")), runner);
+                    long before = channelCursor(anchor, task.id(), channel, anchorSlot).appliedOffset();
+                    assertTrue(before > 0, "the carrying batch must have written the cursor");
+
+                    // The next heartbeat batch writes the cursor again; right after it the channel
+                    // sees nothing but this test's traffic for a second.
+                    long heartbeat = before;
+                    await(() -> channelCursor(anchor, task.id(), channel, anchorSlot).appliedOffset() > heartbeat,
+                            runner);
+                    long carried = channelCursor(anchor, task.id(), channel, anchorSlot).appliedOffset();
+                    long writes = sets(anchor);
+
+                    // Fifty skipped keys: no cursor write while they are consumed.
+                    for (int i = 0; i < 50; i++)
+                        sourceCommands.set("skipped:{defer}:" + i, "must-not-copy");
+                    long sourceOffset = masterOffset(sourceNode);
+                    Thread.sleep(300);
+                    assertEquals(carried, channelCursor(anchor, task.id(), channel, anchorSlot).appliedOffset(),
+                            "a fully skipped batch must not write the cursor");
+                    assertEquals(writes, sets(anchor), "no SET on the anchor node for a skipped batch");
+                    assertNull(targetCommands.get("skipped:{defer}:49"));
+
+                    // A drain writes what they deferred — once — before it returns.
+                    assertTrue(runner.drain(Duration.ofSeconds(10)));
+                    assertTrue(channelCursor(anchor, task.id(), channel, anchorSlot).appliedOffset() >= sourceOffset,
+                            "a drain must write the deferred cursor");
+                    assertEquals(writes + 1, sets(anchor), "the drain's single cursor write");
+                } finally {
+                    runner.close();
+                }
+            } finally {
+                sourceNodeClient.shutdown();
+                anchorNodeClient.shutdown();
+            }
+        } finally {
+            sourceClient.shutdown();
+            targetClient.shutdown();
+        }
+    }
+
+    /**
+     * The channel's cursor as the runner leaves it, read directly from the target master owning its
+     * anchor slot; the test's own connection never writes.
+     */
+    private static TargetCheckpoint channelCursor(StatefulRedisConnection<String, String> node, long taskId,
+            String channel, int anchorSlot) {
+        String key = new String(ClusterSlotKeyspace.cursor(taskId, channel, anchorSlot),
+                java.nio.charset.StandardCharsets.US_ASCII);
+        String value = node.sync().get(key);
+        assertNotNull(value, "channel cursor missing on the anchor node");
+        return TargetCheckpoint.decode(value.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+    }
+
+    /** The source master's replication offset: what the channel has to consume to be current. */
+    private static long masterOffset(StatefulRedisConnection<String, String> master) {
+        var matcher = java.util.regex.Pattern.compile("master_repl_offset:(\\d+)")
+                .matcher(master.sync().info("replication"));
+        assertTrue(matcher.find(), "master_repl_offset missing from INFO replication");
+        return Long.parseLong(matcher.group(1));
+    }
+
+    /** SET calls the node counted so far; a cursor write is a SET on the anchor node. */
+    private static long sets(StatefulRedisConnection<String, String> node) {
+        var matcher = java.util.regex.Pattern.compile("cmdstat_set:calls=(\\d+)")
+                .matcher(node.sync().info("commandstats"));
+        assertTrue(matcher.find(), "cmdstat_set missing from INFO commandstats");
+        return Long.parseLong(matcher.group(1));
+    }
+
     private ClusterSyncTaskRunner runner(WorkerSyncTask task, boolean recovery,
             WorkerRedisConnectionProfilePort profiles, String keyRing) {
         return runner(task, recovery, profiles, keyRing, mock(WorkerSyncExecutionPort.class),
@@ -297,10 +422,15 @@ class ClusterSyncTaskRunnerIntegrationTest {
 
     private static WorkerSyncTask task(long id, long sourceClusterId, long targetClusterId, String epoch,
             String policy) {
+        return task(id, sourceClusterId, targetClusterId, epoch, policy, "[\"*\"]");
+    }
+
+    private static WorkerSyncTask task(long id, long sourceClusterId, long targetClusterId, String epoch,
+            String policy, String includes) {
         Instant now = Instant.now();
         return new WorkerSyncTask(id, "SYNC-CLUSTER-IT-" + id, null, sourceClusterId, targetClusterId,
                 "MIGRATION", "FULL_AND_INCREMENTAL", SyncContractStatus.STARTING, "NATIVE_JAVA", 0, 0,
-                "[\"*\"]", "[]", policy, "FLUSH",
+                includes, "[]", policy, "FLUSH",
                 50_000,
                 100_000_000, 64 * 1024 * 1024, 4, 8, "START", true,
                 "cluster integration", null, epoch, null, null, 0, now, now, null);
@@ -319,6 +449,15 @@ class ClusterSyncTaskRunnerIntegrationTest {
     private static RedisClusterClient clusterClient(List<Integer> ports) {
         return RedisClusterClient.create(ports.stream()
                 .map(port -> RedisURI.create("redis://127.0.0.1:" + port)).toList());
+    }
+
+    private static List<Integer> ports(String variable, String defaults) {
+        return Arrays.stream(System.getenv().getOrDefault(variable, defaults).split(","))
+                .map(String::trim).map(Integer::parseInt).toList();
+    }
+
+    private static int port(String variable, int defaults) {
+        return Integer.parseInt(System.getenv().getOrDefault(variable, Integer.toString(defaults)).trim());
     }
 
     private static List<String> endpoints(List<Integer> ports) {

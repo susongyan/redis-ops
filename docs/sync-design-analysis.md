@@ -3,6 +3,8 @@
 > 状态：已完成
 > 范围：redis-ops-sync 数据面整体设计——控制面编排、全量/增量链路、正确性机制、安全、背压与可观测性
 > 分析基准：2026-10-20 的数据面代码状态；所有 `文件:行号` 引用以该时点为准
+> 2026-12-03 更新：目标侧两键模型（[ADR-040](adr/ADR-040-target-two-key-replay-model.md)）已落地，§5-4、§6 的
+> "两段式 checkpoint" 一行、§10 的亮点 #1 与风险 #2 按 ADR 更新；其余内容与行号仍以基准为准
 > 关联文档：[big-key-split-design.md](big-key-split-design.md)（大 key 拆分，设计评审中，本文 §10-#5 关联）、[apollo-integration.md](apollo-integration.md)
 
 ## 1. 系统定位与协作模型
@@ -63,7 +65,7 @@ PSYNC ? -1 → FULLRESYNC ─▶ RDB 边收边写加密 spool ─▶ ACK ─▶ 
 1. **读**：半帧防御——SocketTimeout 时已消费字节则转 EOF，绝不推进 offset（`ReplicationCommandReader.java:39-48`）；每条命令带 `[startOffset,endOffset)`。
 2. **持久化先行**：`spool.append` 成功后才入队、才 ACK 源端——崩溃后总有完整重放材料。
 3. **事务组装**（v3 策略）：Assembler 管边界（MULTI/EXEC 配对，pending 上限 10,000 条/16MB，流内出现 DISCARD/WATCH 即 fail）→ Batcher 管去重与合批（`endOffset <= max(consumed, committed)` 丢弃重叠）→ Planner 管语义裁决（整单元先判：跨库/跨作用域/跨 slot/保留前缀，再逐命令规划）（`SourceTransactionPlanner.java:25-98`）。
-4. **应用**：批 100 条/1MB → `applyTarget` 两段式提交（见 §6）→ checkpoint 推进。
+4. **应用**：批 100 条/1MB → `applyTarget` 一次在 `WATCH fence cursor` 之下的 `MULTI/EXEC`（业务命令与 cursor 同写，见 §6；ADR-040 之前是两段式提交）→ checkpoint 推进。全部命令被跳过的批次只在内存推进 offset，cursor 由下一个含目标命令的批次顺带写入，或空闲 5 秒、暂停、drain 前补写。
 5. **多 DB 过滤**：跟踪复制流中的 SELECT，仅 `sourceDb` 的命令落目标（其余 skip），实现多 DB 源 → 单 DB 目的映射。
 
 ## 6. 正确性内核（本设计最有价值的部分）
@@ -75,7 +77,7 @@ PSYNC ? -1 → FULLRESYNC ─▶ RDB 边收边写加密 spool ─▶ ACK ─▶ 
 | **MySQL 租约 + fencing_generation** | claim 原子 UPDATE，每次 claim 代数 +1（`WorkerSyncMapper.java:45-59`） | 双 worker 同时认为自己是 owner |
 | **进程内 LeaseGuard** | 单调时钟，deadline = 租期 − 2000ms 安全边际，revoke 后不可复活 | 长 GC/JVM 暂停后的僵尸写 |
 | **Redis fence 键** | `v1\|epoch\|generation\|runtimeId\|workerId`，写事务前 WATCH 校验四元组属主 | 旧 worker 在租约丢失后继续写目标 |
-| **两段式 checkpoint** | 先写 `pending-batch-v2:{prev}:{next}` 标记 → 执行 → 确认覆盖；恢复时读到 pending 即 BLOCKED_TARGET_BATCH_UNCONFIRMED，**拒绝自动重放**（`TargetCommandSession.java:383-414`） | "命令可能已执行但不确定"的歧义——宁可人工介入不猜 |
+| **两键 fence + cursor（ADR-040）** | 每个任务（集群：每通道）在目标锚点只有 fence 与 cursor 两把键。fence 每次 runtime 启动发布一次；之后每批 `WATCH fence cursor` → 读校验 → `MULTI` 业务命令 + `SET cursor` → `EXEC`，3 次往返。写结果不确定（IO 异常）时重连、重读 cursor 后**重放一批**；命令被拒即 `BLOCKED_TARGET_COMMAND_REJECTED`，fence/cursor 值无法解析即 `BLOCKED_RESERVED_NAMESPACE`。基准版本是先写 `pending-batch-v2` 标记 → 执行 → 确认覆盖，读到 pending 即 BLOCKED_TARGET_BATCH_UNCONFIRMED 拒绝重放 | 旧 worker 的迟到写被 `WATCH` 拦下；"命令可能已执行"的歧义改用 fence 内的幂等重放（≤1 批）解决，不再需要 pending 标记与人工介入 |
 
 epoch（fullSyncEpoch）隔离不同轮全量；generation 隔离同任务不同接管者。旧 worker 的迟到写会因 fence 属主不符在 EXEC 前被拦下（WATCH 失败 → FencingException → LEASE_LOST 路径）。
 
@@ -106,7 +108,7 @@ epoch（fullSyncEpoch）隔离不同轮全量；generation 隔离同任务不同
 
 ### 亮点
 
-1. **正确性优先的一致取舍贯穿始终**：未知命令 fail-closed、半帧不推进 offset、pending 标记拒绝自动重放、fence 四元组属主校验——所有歧义场景都选择"停下来"而不是"猜着继续"。
+1. **正确性优先的一致取舍贯穿始终**：未知命令 fail-closed、半帧不推进 offset、fence 四元组属主校验、cursor 不可解析即停——歧义场景选择"停下来"；唯一例外是目标写结果不确定的批次，ADR-040 改为在同一 fence 内重放一批（幂等）而不是停下等人。
 2. **平台解耦干净**：数据面零 API 依赖，MySQL 表即契约，worker 可独立发布。
 3. **安全默认值高**：静态加密凭据 + 可选落盘 spool 加密（`AES_GCM`，默认 `NONE`）+ 密钥分层派生。
 4. **协议层可测性好**：sync-protocol 纯库 + 完整单测（parser/planner/assembler 均有对应 Test）。
@@ -116,7 +118,7 @@ epoch（fullSyncEpoch）隔离不同轮全量；generation 隔离同任务不同
 | # | 问题 | 依据 | 影响 |
 |---|------|------|------|
 | 1 | **目标端会话无读超时**：`TargetCommandSession` 构造只设 connect 超时，不设 `SoTimeout`（56-72 行）；且 socket read 不响应中断，`cancel()` 的 `shutdownNow()` 解除不了阻塞 | 全部目标写路径 | 目标端 TCP 半开/主从切换挂起时，apply 线程**无限期阻塞**，任务既不死也不推进，需重启进程 |
-| 2 | **增量路径每批固定往返开销**：两段式 = WATCH+GET×2+MULTI+EXEC（prepare）+WATCH+MULTI+EXEC（apply）+WATCH+MULTI+EXEC（confirm）≈ 3 EXEC/批 | `apply()` 设计 | 正确性代价明确，但小命令密集场景吞吐受限；单目标连接串行（Standalone）放大此问题 |
+| 2 | **增量路径每批固定往返开销**：基准的两段式约 18 次往返/批（prepare + apply + confirm 三段 `WATCH`/`MULTI`/`EXEC`） | `apply()` 设计 | 小命令密集场景吞吐受限，单目标连接串行（Standalone）放大此问题。**已由 ADR-040 解决**：一批 3 次往返（集群按节点 `N+2`），瓶颈转移到 spool 逐命令 fsync |
 | 3 | **全量失败整轮重来**：checkpoint 粒度=整个 RDB | §4 | 百 GB 级任务在 99% 处失败也要全重跑（无断点） |
 | 4 | **Cluster 拓扑变化即 BLOCKED**（源 reshard、master 增减） | `ClusterSyncTaskRunner:839-856` | 迁移期间源集群 reshard 会中断同步，需人工恢复 |
 | 5 | **值路径内存放大**：RDB 值在 worker 堆内约 4 份拷贝 + 队列按条数背压 | `RdbStreamParser:94-102`、`FullRestorePool:70` | 大 key 场景 OOM 风险——即已立项的 big-key-split 方案要解决的问题（后续单独评审） |

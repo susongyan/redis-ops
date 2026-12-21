@@ -57,11 +57,19 @@ import static org.mockito.Mockito.verify;
  * an unchecked failure raised while reconnecting or heartbeating escaped readLoop into the reader
  * Future: the applier kept polling an empty queue and the task sat in INCR_SYNCING while the lease
  * renewed (production task 2, 2026-12-02).
+ *
+ * Disposable instances only: the fixture FLUSHes the standalone source and the target masters,
+ * taken from {@code SYNC_IT_CLUSTER_STANDALONE_SOURCE} and {@code SYNC_IT_CLUSTER_TARGET_PORTS}
+ * (three masters by ascending slot range); the defaults are the local dev instances of the first
+ * author.
  */
 @EnabledIfEnvironmentVariable(named = "REDIS_SYNC_CLUSTER_IT", matches = "true")
 class ClusterSourceFailureIntegrationTest {
-    private static final int SOURCE_PORT = 7301;
-    private static final List<Integer> TARGET_PORTS = List.of(7201, 7202, 7203);
+    private static final int SOURCE_PORT = Integer.parseInt(
+            System.getenv().getOrDefault("SYNC_IT_CLUSTER_STANDALONE_SOURCE", "7301").trim());
+    private static final List<Integer> TARGET_PORTS = Arrays.stream(
+            System.getenv().getOrDefault("SYNC_IT_CLUSTER_TARGET_PORTS", "7201,7202,7203").split(","))
+            .map(String::trim).map(Integer::parseInt).toList();
 
     private final SyncRunnerStateReporter reporter = mock(SyncRunnerStateReporter.class);
 

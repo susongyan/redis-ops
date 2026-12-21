@@ -6,7 +6,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.github.susongyan.redisops.worker.protocol.RedisSlot;
 import java.io.IOException;
-import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -50,9 +49,8 @@ class ClusterFullRestorePoolTest {
         ClusterTargetRouter router = Mockito.mock(ClusterTargetRouter.class);
         List<List<TargetCommandSession.RestoreRequest>> batches = new CopyOnWriteArrayList<>();
         stubRestore(router, batches);
-        TargetFence fence = new TargetFence("epoch", 1, "runtime", "worker", Instant.now());
 
-        try (ClusterFullRestorePool pool = new ClusterFullRestorePool(router, fence,
+        try (ClusterFullRestorePool pool = new ClusterFullRestorePool(router,
                 new LeaseGuard(java.time.Duration.ZERO),
                 1, 64, 1 << 20, 100, 1 << 20, () -> {
                 }, () -> {
@@ -79,10 +77,9 @@ class ClusterFullRestorePoolTest {
         ClusterTargetRouter router = Mockito.mock(ClusterTargetRouter.class);
         List<List<TargetCommandSession.RestoreRequest>> batches = new CopyOnWriteArrayList<>();
         stubRestore(router, batches);
-        TargetFence fence = new TargetFence("epoch", 1, "runtime", "worker", Instant.now());
 
         // 3 items of ~733 bytes each against a 1KB cap: no batch may hold two of them.
-        try (ClusterFullRestorePool pool = new ClusterFullRestorePool(router, fence,
+        try (ClusterFullRestorePool pool = new ClusterFullRestorePool(router,
                 new LeaseGuard(java.time.Duration.ZERO),
                 1, 64, 1 << 20, 100, 1024, () -> {
                 }, () -> {
@@ -103,9 +100,8 @@ class ClusterFullRestorePoolTest {
         List<List<TargetCommandSession.RestoreRequest>> batches = new CopyOnWriteArrayList<>();
         stubRestore(router, batches);
         List<Long> progressKeys = new CopyOnWriteArrayList<>();
-        TargetFence fence = new TargetFence("epoch", 1, "runtime", "worker", Instant.now());
 
-        try (ClusterFullRestorePool pool = new ClusterFullRestorePool(router, fence,
+        try (ClusterFullRestorePool pool = new ClusterFullRestorePool(router,
                 new LeaseGuard(java.time.Duration.ZERO),
                 2, 64, 1 << 20, 1000, 1 << 20, () -> {
                 }, () -> {
@@ -123,11 +119,10 @@ class ClusterFullRestorePoolTest {
     @Test
     void laneFailureFailsSubsequentSubmits() throws Exception {
         ClusterTargetRouter router = Mockito.mock(ClusterTargetRouter.class);
-        TargetFence fence = new TargetFence("epoch", 1, "runtime", "worker", Instant.now());
         Mockito.doThrow(new IOException("target down")).when(router)
-                .restore(Mockito.anyList(), Mockito.eq(fence), Mockito.any(LeaseGuard.class), Mockito.anyInt());
+                .restore(Mockito.anyList(), Mockito.any(LeaseGuard.class));
 
-        ClusterFullRestorePool pool = new ClusterFullRestorePool(router, fence,
+        ClusterFullRestorePool pool = new ClusterFullRestorePool(router,
                 new LeaseGuard(java.time.Duration.ZERO), 1, 64, 1 << 20, 100, 1 << 20,
                 () -> {
                 }, () -> {
@@ -147,12 +142,11 @@ class ClusterFullRestorePoolTest {
         Mockito.doAnswer(invocation -> {
             batches.add(List.copyOf(invocation.getArgument(0)));
             return null;
-        }).when(router).restore(Mockito.anyList(), Mockito.any(TargetFence.class),
-                Mockito.any(LeaseGuard.class), Mockito.anyInt());
+        }).when(router).restore(Mockito.anyList(), Mockito.any(LeaseGuard.class));
         Mockito.doAnswer(invocation -> {
             batches.add(java.util.Collections.singletonList(invocation.getArgument(0)));
             return null;
         }).when(router).restore(Mockito.any(TargetCommandSession.RestoreRequest.class),
-                Mockito.any(TargetFence.class), Mockito.any(LeaseGuard.class), Mockito.anyInt());
+                Mockito.any(LeaseGuard.class));
     }
 }

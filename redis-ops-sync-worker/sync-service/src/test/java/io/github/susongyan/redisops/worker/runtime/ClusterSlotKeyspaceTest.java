@@ -17,9 +17,8 @@ class ClusterSlotKeyspaceTest {
             String tag = ClusterSlotKeyspace.tag(slot);
             assertEquals(slot, RedisSlot.of(tag));
             tags.add(tag);
-            assertEquals(slot, RedisSlot.of(ClusterSlotKeyspace.checkpoint(9, "source-a", slot)));
-            assertEquals(slot, RedisSlot.of(ClusterSlotKeyspace.cursor(9, "source-a", slot)));
             assertEquals(slot, RedisSlot.of(ClusterSlotKeyspace.fence(9, "source-a", slot)));
+            assertEquals(slot, RedisSlot.of(ClusterSlotKeyspace.cursor(9, "source-a", slot)));
             assertEquals(slot, RedisSlot.of(ClusterSlotKeyspace.heartbeat(9, "source-a", slot)));
             assertEquals(slot, RedisSlot.of(ClusterSlotKeyspace.fullProgress(9, "source-a", slot, 2)));
         }

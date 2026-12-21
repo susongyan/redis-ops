@@ -8,6 +8,7 @@ import io.github.susongyan.redisops.worker.protocol.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.*;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -28,8 +29,8 @@ class StandaloneTransactionExecutionTest {
                 verifyNoInteractions(fixture.target);
             }
             fixture.apply(command(302, "EXEC"));
-            verify(fixture.target).apply(argThat(commands -> commands.size() == 300),
-                    argThat(checkpoint -> checkpoint.appliedOffset() == 302), any(), any());
+            verify(fixture.target).applyMulti(argThat(commands -> commands.size() == 300), any(), any());
+            verify(fixture.target).writeCursor(argThat(checkpoint -> checkpoint.appliedOffset() == 302), any());
         }
     }
 
@@ -40,7 +41,9 @@ class StandaloneTransactionExecutionTest {
             verifyNoInteractions(fixture.target);
             fixture.apply(command(3, "INCR", "biz:b"), command(4, "EXEC"));
             var checkpoint = ArgumentCaptor.forClass(TargetCheckpoint.class);
-            verify(fixture.target).apply(argThat(commands -> commands.size() == 2), checkpoint.capture(), any(), any());
+            verify(fixture.target).readControlState(any());
+            verify(fixture.target).applyMulti(argThat(commands -> commands.size() == 2), any(), any());
+            verify(fixture.target).writeCursor(checkpoint.capture(), any());
             assertEquals(4, checkpoint.getValue().appliedOffset());
             fixture.apply(command(1, "MULTI"), command(2, "INCR", "biz:a"), command(3, "INCR", "biz:b"),
                     command(4, "EXEC"));
@@ -96,7 +99,11 @@ class StandaloneTransactionExecutionTest {
             ReflectionTestUtils.setField(runner, "sourceEndpoint", new RedisEndpoint("127.0.0.1", 6379));
             ReflectionTestUtils.setField(runner, "spool",
                     mock(EncryptedSpool.class, withSettings().mockMaker("mock-maker-inline")));
-            when(target.apply(anyList(), any(), any(), any())).thenAnswer(call -> call.getArgument(1));
+            // The target always reports an empty cursor owned by the runner's fence: every unit is sent.
+            var fence = new TargetFence("test-epoch", 1, "runtime", "worker", Instant.now());
+            ReflectionTestUtils.setField(runner, "targetFence", fence);
+            when(target.readControlState(any())).thenAnswer(
+                    call -> new TargetCommandSession.ControlState(Optional.of(fence), Optional.empty()));
         }
         void apply(ReplicationCommand... commands) {
             ReflectionTestUtils.invokeMethod(runner, "applyBatch", List.of(commands));

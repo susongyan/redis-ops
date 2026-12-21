@@ -8,10 +8,13 @@ import io.github.susongyan.redisops.worker.persistence.WorkerSyncExecutionPort;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisURI;
 import io.lettuce.core.XReadArgs;
+import io.lettuce.core.api.StatefulRedisConnection;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
@@ -336,6 +339,128 @@ class StandaloneSyncTaskRunnerIntegrationTest {
             sourceClient.shutdown();
             targetClient.shutdown();
         }
+    }
+
+    /**
+     * ADR-040 §3: a batch whose every command is skipped (keys outside the include patterns; also
+     * the worker's own heartbeat on the source, which this runner skips) advances the in-memory
+     * offset but writes no cursor; five idle seconds produce exactly one write carrying everything
+     * deferred, and a drain writes whatever is still deferred before it returns. The heartbeat
+     * arrives every second, so a deferred cursor is never more than a second away: the test works
+     * in the five seconds right after a flush.
+     */
+    @Test
+    @EnabledIfEnvironmentVariable(named = "SYNC_IT_POLICY_VERSION", matches = "v3")
+    void fullySkippedBatchesDeferTheCursorUntilIdleOrDrain() throws Exception {
+        RedisClient sourceClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6390"));
+        RedisClient targetClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6391"));
+        try (var source = sourceClient.connect(); var target = targetClient.connect()) {
+            source.sync().flushall();
+            target.sync().flushall();
+            source.sync().set("kept:full", "copied");
+            WorkerSyncTask task = task(93, "epoch-defer", "[\"kept:*\"]", "[]");
+            WorkerRedisConnectionProfilePort profiles = clusterId -> new WorkerRedisConnectionProfile(clusterId,
+                    WorkerClusterMode.STANDALONE, List.of("127.0.0.1:" + (clusterId == 1 ? 6390 : 6391)),
+                    null, null, "NONE", null);
+            byte[] masterKey = new byte[32];
+            String keyRing = "v1:" + Base64.getEncoder().encodeToString(masterKey);
+            var runner = runner(task, false, profiles, keyRing);
+            try (var cursor = new TargetCommandSession(profiles.get(2), 0, task.id(), Duration.ofSeconds(5),
+                    Duration.ofSeconds(10))) {
+                try {
+                    runner.prepare();
+                    runner.leaseAcquired(runtime(task.id(), 1));
+                    runner.start();
+                    await(() -> "copied".equals(target.sync().get("kept:full"))
+                            && ("INCR_SYNCING".equals(runner.phase()) || "CAUGHT_UP".equals(runner.phase())), runner);
+                    source.sync().set("kept:incremental", "copied");
+                    await(() -> "copied".equals(target.sync().get("kept:incremental")), runner);
+                    long confirmed = awaitAppliedPast(runner, -1);
+
+                    // Skipped commands start the idle clock: within five seconds one cursor write
+                    // has carried them, and the target saw no SET but that one.
+                    for (int i = 0; i < 10; i++)
+                        source.sync().set("skipped:" + i, "must-not-copy");
+                    long inMemory = awaitAppliedPast(runner, confirmed);
+                    assertTrue(inMemory > confirmed);
+                    long writes = targetSets(target);
+                    await(() -> cursorOffset(cursor).appliedOffset() > confirmed, runner);
+                    long flushed = cursorOffset(cursor).appliedOffset();
+                    assertTrue(flushed >= inMemory, "flushed=" + flushed + ", applied=" + inMemory);
+                    assertEquals(writes + 1, targetSets(target), "one deferred write for the skipped commands");
+                    assertNull(target.sync().get("skipped:9"));
+                    assertNull(target.sync().get("__redis_ops_sync_hb__:{93}:standalone"),
+                            "the skipped heartbeat must not reach the target");
+
+                    // Right after a flush nothing is deferred and the next flush is five seconds
+                    // away: fifty more skipped commands leave the cursor exactly where it is.
+                    long before = flushed;
+                    for (int i = 10; i < 60; i++)
+                        source.sync().set("skipped:" + i, "must-not-copy");
+                    inMemory = awaitAppliedPast(runner, flushed);
+                    assertEquals(before, cursorOffset(cursor).appliedOffset(),
+                            "a fully skipped batch must not write the cursor");
+                    assertEquals(writes + 1, targetSets(target), "fifty skipped commands, no cursor write");
+                    assertNull(target.sync().get("skipped:59"));
+
+                    // A drain writes the deferred cursor — once — before it returns.
+                    assertTrue(runner.drain(Duration.ofSeconds(10)));
+                    assertTrue(cursorOffset(cursor).appliedOffset() >= inMemory,
+                            "a drain must write the deferred cursor");
+                    assertEquals(writes + 2, targetSets(target), "the drain's single cursor write");
+                } finally {
+                    runner.close();
+                }
+            }
+        } finally {
+            sourceClient.shutdown();
+            targetClient.shutdown();
+        }
+    }
+
+    /** The target cursor as the runner leaves it; the test's own session never writes. */
+    private static TargetCheckpoint cursorOffset(TargetCommandSession cursor) {
+        try {
+            return cursor.checkpoint().orElseThrow();
+        } catch (IOException error) {
+            throw new UncheckedIOException(error);
+        }
+    }
+
+    /**
+     * Waits until the runner's in-memory offset passed {@code after} and equals what it received,
+     * and stayed there for two polls: the source has nothing left to send.
+     */
+    private static long awaitAppliedPast(StandaloneSyncTaskRunner runner, long after) throws Exception {
+        long deadline = System.nanoTime() + Duration.ofSeconds(20).toNanos();
+        long stable = -1;
+        while (true) {
+            java.util.regex.Matcher matcher = java.util.regex.Pattern.compile("received=(\\d+), applied=(\\d+)")
+                    .matcher(runner.diagnostics());
+            assertTrue(matcher.find(), runner.diagnostics());
+            long applied = Long.parseLong(matcher.group(2));
+            long received = Long.parseLong(matcher.group(1));
+            if (applied > after && applied == received) {
+                if (applied == stable)
+                    return applied;
+                stable = applied;
+                Thread.sleep(300);
+                continue;
+            }
+            stable = -1;
+            if (System.nanoTime() >= deadline)
+                fail("timed out waiting for the runner to consume the source traffic; " + runner.diagnostics());
+            Thread.sleep(50);
+        }
+    }
+
+    /** SET calls the target counted so far: the cursor write is the only SET a skipped batch can cause. */
+    private static long targetSets(StatefulRedisConnection<String, String> target) {
+        // INFO commandstats → "cmdstat_set:calls=12,usec=…"
+        java.util.regex.Matcher matcher = java.util.regex.Pattern.compile("cmdstat_set:calls=(\\d+)")
+                .matcher(target.sync().info("commandstats"));
+        assertTrue(matcher.find(), "cmdstat_set missing from INFO commandstats");
+        return Long.parseLong(matcher.group(1));
     }
 
     @Test

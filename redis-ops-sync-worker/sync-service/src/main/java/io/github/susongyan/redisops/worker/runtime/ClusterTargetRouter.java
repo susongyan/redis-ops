@@ -3,6 +3,7 @@ package io.github.susongyan.redisops.worker.runtime;
 import io.github.susongyan.redisops.worker.protocol.CommandPlan;
 import io.github.susongyan.redisops.worker.protocol.RedisSlot;
 import io.github.susongyan.redisops.worker.protocol.RespProtocolException;
+import io.github.susongyan.redisops.worker.protocol.TargetErrorClass;
 
 import java.io.IOException;
 import java.time.Duration;
@@ -10,32 +11,42 @@ import java.util.*;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.LockSupport;
 
+/**
+ * Target-side protocol of one Cluster channel under the two-key layout (ADR-040). The fence and
+ * the cursor live on the channel's anchor slot; the business commands are grouped per target
+ * master and sent as one pipeline each, in between one read and one write on the anchor. The
+ * recovery of a lost connection or a refused command ({@link TargetBatchApplier}) rebuilds every
+ * node connection and re-pulls the topology, and a resend only repeats the nodes whose replies
+ * were not read back.
+ */
 // Non-final so unit tests can substitute the restore path with a Mockito subclass mock
 // (the project pins mock-maker-subclass).
-class ClusterTargetRouter implements AutoCloseable {
+class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect {
     private final WorkerRedisConnectionProfile profile;
     private final RedisDataEndpointResolver endpoints;
     private final long taskId;
     private final String channel;
     private final Duration connectTimeout;
     private final Duration socketTimeout;
+    private final TargetBatchApplier.Events events;
     private final MasterConnection[] slots = new MasterConnection[16384];
     private final Map<RedisEndpoint, MasterConnection> connections = new LinkedHashMap<>();
-    private final BitSet publishedFences = new BitSet(16384);
     private int anchorSlot = -1;
 
     ClusterTargetRouter(WorkerRedisConnectionProfile profile, RedisDataEndpointResolver endpoints, long taskId,
-            String channel, Duration connectTimeout, Duration socketTimeout) throws IOException {
+            String channel, Duration connectTimeout, Duration socketTimeout, TargetBatchApplier.Events events)
+            throws IOException {
         this.profile = profile;
         this.endpoints = endpoints;
         this.taskId = taskId;
         this.channel = channel;
         this.connectTimeout = connectTimeout;
         this.socketTimeout = socketTimeout;
+        this.events = events;
         refreshTopology();
     }
 
-    void refreshTopology() throws IOException {
+    synchronized void refreshTopology() throws IOException {
         List<RedisDataEndpointResolver.ClusterMaster> masters = endpoints.resolveClusterMasters(profile);
         MasterConnection[] refreshed = new MasterConnection[16384];
         for (RedisDataEndpointResolver.ClusterMaster master : masters) {
@@ -47,54 +58,50 @@ class ClusterTargetRouter implements AutoCloseable {
         for (int slot = 0; slot < refreshed.length; slot++)
             if (refreshed[slot] == null)
                 throw new IllegalStateException("target Cluster has no owner for slot " + slot);
-        synchronized (publishedFences) {
-            for (int slot = 0; slot < refreshed.length; slot++)
-                if (slots[slot] != refreshed[slot])
-                    publishedFences.clear(slot);
-        }
         System.arraycopy(refreshed, 0, slots, 0, slots.length);
     }
 
-    OptionalLong publishFences(BitSet ownedSlots, TargetFence fence, LeaseGuard leaseGuard) throws IOException {
+    /**
+     * Publishes the fence on the channel's anchor slot once per runtime and returns the cursor
+     * read in the same WATCH window (ADR-040 §2). No retry: a second attempt could only tell the
+     * first one's outcome apart by reading the anchor, which the caller does when it starts.
+     */
+    TargetCommandSession.FencePublication publishFences(BitSet ownedSlots, TargetFence fence, LeaseGuard leaseGuard)
+            throws IOException {
         anchorSlot = ownedSlots.nextSetBit(0);
         if (anchorSlot < 0)
             throw new IllegalArgumentException("Cluster channel owns no slots");
-        TargetCommandSession.FencePublication publication;
-        synchronized (publishedFences) {
-            publication = connection(anchorSlot).publishCursorFence(fence, leaseGuard, anchorSlot);
-            publishedFences.set(anchorSlot);
-        }
-        return publication.checkpoint().isPresent()
-                ? OptionalLong.of(publication.checkpoint().get().appliedOffset())
-                : OptionalLong.empty();
-    }
-
-    void initializeFullCheckpoint(BitSet ownedSlots, TargetCheckpoint checkpoint, TargetFence fence,
-            LeaseGuard leaseGuard) throws IOException {
-        requireAnchor();
-        ensureFence(anchorSlot, fence, leaseGuard);
-        connection(anchorSlot).applyCursor(checkpoint, fence, leaseGuard, anchorSlot);
-    }
-
-    void restore(TargetCommandSession.RestoreRequest request, TargetFence fence, LeaseGuard leaseGuard, int lane)
-            throws IOException {
-        restore(List.of(request), fence, leaseGuard, lane);
+        return connection(anchorSlot).publishFence(fence, leaseGuard, anchorSlot);
     }
 
     /**
-     * Restores a batch by grouping it per target master and applying one multi-slot transaction per
-     * node. Transient cluster-wide states (a CLUSTERDOWN failover window, LOADING after a restart)
-     * are retried with backoff instead of failing the full sync — RESTORE is idempotent under
-     * REPLACE and the fence still guards ownership. Other errors keep a single topology-refresh
-     * retry.
+     * The checkpoint a completed full sync starts from, written through the batch protocol with
+     * no commands: a lost cursor reply after minutes of restoring costs one re-read, not the
+     * full sync.
      */
-    void restore(List<TargetCommandSession.RestoreRequest> requests, TargetFence fence, LeaseGuard leaseGuard,
-            int lane) throws IOException {
+    void initializeFullCheckpoint(BitSet ownedSlots, TargetCheckpoint checkpoint, TargetFence fence,
+            LeaseGuard leaseGuard) throws IOException {
+        requireAnchor();
+        applier().apply(new ClusterBatch(List.of()), checkpoint, fence, leaseGuard);
+    }
+
+    void restore(TargetCommandSession.RestoreRequest request, LeaseGuard leaseGuard) throws IOException {
+        restore(List.of(request), leaseGuard);
+    }
+
+    /**
+     * Restores a batch by grouping it per target master and applying one pipeline per node. A
+     * transient cluster-wide state (a CLUSTERDOWN failover window, LOADING after a restart) is
+     * retried with backoff instead of failing the full sync — RESTORE is idempotent under
+     * REPLACE and the lease guard still bounds this writer. Other errors keep a single
+     * topology-refresh retry.
+     */
+    void restore(List<TargetCommandSession.RestoreRequest> requests, LeaseGuard leaseGuard) throws IOException {
         if (requests.isEmpty())
             return;
         for (int attempt = 0;; attempt++) {
             try {
-                restoreGrouped(requests, fence, leaseGuard, lane);
+                restoreGrouped(requests, leaseGuard);
                 return;
             } catch (IOException | RespProtocolException error) {
                 // Topology may have moved slots between nodes: re-group against the fresh mapping.
@@ -122,68 +129,47 @@ class ClusterTargetRouter implements AutoCloseable {
         return !Thread.currentThread().isInterrupted();
     }
 
-    private void restoreGrouped(List<TargetCommandSession.RestoreRequest> requests, TargetFence fence,
-            LeaseGuard leaseGuard, int lane) throws IOException {
+    private void restoreGrouped(List<TargetCommandSession.RestoreRequest> requests, LeaseGuard leaseGuard)
+            throws IOException {
         Map<MasterConnection, List<TargetCommandSession.RestoreRequest>> byNode = new LinkedHashMap<>();
         for (TargetCommandSession.RestoreRequest request : requests)
             byNode.computeIfAbsent(connection(RedisSlot.of(request.key())), ignored -> new ArrayList<>())
                     .add(request);
-        for (Map.Entry<MasterConnection, List<TargetCommandSession.RestoreRequest>> entry : byNode.entrySet()) {
-            List<TargetCommandSession.RestoreRequest> nodeRequests = entry.getValue();
-            int[] nodeSlots = nodeRequests.stream().mapToInt(request -> RedisSlot.of(request.key()))
-                    .distinct().toArray();
-            for (int slot : nodeSlots)
-                ensureFence(slot, fence, leaseGuard);
-            entry.getKey().restoreNodeBatch(nodeRequests, fence, leaseGuard, lane);
-        }
+        for (Map.Entry<MasterConnection, List<TargetCommandSession.RestoreRequest>> entry : byNode.entrySet())
+            entry.getKey().restoreNodeBatch(entry.getValue(), leaseGuard);
     }
 
-    void apply(List<CommandPlan.PlannedCommand> commands, TargetCheckpoint checkpoint, TargetFence fence,
+    /**
+     * One incremental batch (ADR-040 §3): anchor read and validation, one pipeline per target
+     * master, anchor cursor write; N+2 round trips. The whole recovery of ADR-040 §5 and §6 is
+     * {@link TargetBatchApplier}'s, with this router as the thing it rebuilds.
+     */
+    TargetCheckpoint apply(List<CommandPlan.PlannedCommand> commands, TargetCheckpoint checkpoint, TargetFence fence,
             LeaseGuard leaseGuard) throws IOException {
-        Map<Integer, List<CommandPlan.PlannedCommand>> bySlot = new LinkedHashMap<>();
-        for (CommandPlan.PlannedCommand command : commands) {
+        for (CommandPlan.PlannedCommand command : commands)
             if (command.slot() < 0)
                 throw new SyncBlockedException("BLOCKED_CLUSTER_COMMAND",
                         "target Cluster command does not have a Redis slot");
-            bySlot.computeIfAbsent(command.slot(), ignored -> new ArrayList<>()).add(command);
-        }
-        for (Map.Entry<Integer, List<CommandPlan.PlannedCommand>> entry : bySlot.entrySet()) {
-            ensureFence(entry.getKey(), fence, leaseGuard);
-            try {
-                connection(entry.getKey()).apply(entry.getValue(), checkpoint, fence, leaseGuard, entry.getKey());
-            } catch (IOException | RespProtocolException error) {
-                refreshTopology();
-                ensureFence(entry.getKey(), fence, leaseGuard);
-                connection(entry.getKey()).apply(entry.getValue(), checkpoint, fence, leaseGuard, entry.getKey());
-            }
-        }
-        requireAnchor();
-        ensureFence(anchorSlot, fence, leaseGuard);
-        connection(anchorSlot).applyCursor(checkpoint, fence, leaseGuard, anchorSlot);
+        return applier().apply(new ClusterBatch(commands), checkpoint, fence, leaseGuard);
     }
 
     Optional<TargetCheckpoint> checkpoint() throws IOException {
         requireAnchor();
-        return connection(anchorSlot).cursor(anchorSlot);
+        return connection(anchorSlot).checkpoint(anchorSlot);
     }
 
-    void loadFunction(byte[] payload, TargetFence fence, LeaseGuard leaseGuard) throws IOException {
-        for (MasterConnection connection : new LinkedHashSet<>(Arrays.asList(slots))) {
-            ensureFence(connection.bootstrapSlot, fence, leaseGuard);
-            connection.loadFunction(payload, fence, leaseGuard);
-        }
+    void loadFunction(byte[] payload, LeaseGuard leaseGuard) throws IOException {
+        for (MasterConnection connection : new LinkedHashSet<>(Arrays.asList(slots)))
+            connection.loadFunction(payload, leaseGuard);
     }
 
     // Split-path operations (design doc §7): the split writer is single-threaded, but its batches
     // share these node connections with the restore lanes, so every call goes through the
-    // MasterConnection monitor. Fenced batches watch the slot of the split key — each slot has its
-    // own fence key, published lazily on first use.
+    // MasterConnection monitor. No fence is involved: the split key's slot carries none, the
+    // lease guard bounds the writer (ADR-040 §7).
 
-    void applySplitBatch(byte[] slotKey, List<byte[][]> commands, TargetFence fence, LeaseGuard leaseGuard)
-            throws IOException {
-        int slot = RedisSlot.of(slotKey);
-        ensureFence(slot, fence, leaseGuard);
-        connection(slot).applySplitBatch(slot, commands, fence, leaseGuard);
+    void applySplitBatch(byte[] slotKey, List<byte[][]> commands, LeaseGuard leaseGuard) throws IOException {
+        connection(RedisSlot.of(slotKey)).applySplitBatch(commands, leaseGuard);
     }
 
     long splitLlen(byte[] key) throws IOException {
@@ -208,11 +194,27 @@ class ClusterTargetRouter implements AutoCloseable {
         refreshTopology();
     }
 
+    /**
+     * Every node connection is dropped and the topology re-pulled; the next attempt re-groups
+     * against it. The anchor's WATCH window is gone with its session, and the applier reads the
+     * control state again before anything is written.
+     */
     @Override
-    public void close() {
+    public synchronized void reopen() throws IOException {
+        for (MasterConnection connection : connections.values())
+            connection.close();
+        refreshTopology();
+    }
+
+    @Override
+    public synchronized void close() {
         for (MasterConnection connection : connections.values())
             connection.close();
         connections.clear();
+    }
+
+    private TargetBatchApplier applier() {
+        return new TargetBatchApplier(this, events);
     }
 
     private MasterConnection connection(int slot) {
@@ -221,128 +223,198 @@ class ClusterTargetRouter implements AutoCloseable {
         return slots[slot];
     }
 
-    private TargetCommandSession.FencePublication ensureFence(int slot, TargetFence fence, LeaseGuard leaseGuard)
-            throws IOException {
-        synchronized (publishedFences) {
-            if (publishedFences.get(slot))
-                return new TargetCommandSession.FencePublication(fence, Optional.empty());
-            TargetCommandSession.FencePublication publication = connection(slot)
-                    .publishFence(fence, leaseGuard, slot);
-            publishedFences.set(slot);
-            return publication;
-        }
-    }
-
     private void requireAnchor() {
         if (anchorSlot < 0)
             throw new IllegalStateException("Cluster target fence has not been published");
     }
 
+    /**
+     * The commands of one batch as {@link TargetBatchApplier.Batch} sees them. Commands stay
+     * pending until their node's whole pipeline has been read back, so a resend after a lost
+     * connection repeats only the nodes whose replies were not read; they are grouped against the
+     * current topology on every send, because a reopen may have moved slots between nodes. Each
+     * command keeps its index in the batch, so a refusal is reported where the operator finds it
+     * in the spool, not at its position inside the node pipeline.
+     */
+    private final class ClusterBatch implements TargetBatchApplier.Batch {
+        private record Indexed(int index, CommandPlan.PlannedCommand command) {
+        }
+
+        private final List<Indexed> pending;
+
+        private ClusterBatch(List<CommandPlan.PlannedCommand> commands) {
+            this.pending = new ArrayList<>();
+            for (int i = 0; i < commands.size(); i++)
+                pending.add(new Indexed(i, commands.get(i)));
+        }
+
+        @Override
+        public int pendingCommands() {
+            return pending.size();
+        }
+
+        @Override
+        public String resendDetail() {
+            if (pending.isEmpty())
+                return "";
+            Set<MasterConnection> nodes = new HashSet<>();
+            for (Indexed command : pending)
+                nodes.add(connection(command.command().slot()));
+            return " nodes=" + nodes.size();
+        }
+
+        @Override
+        public TargetCommandSession.ControlState readControlState(LeaseGuard leaseGuard) throws IOException {
+            requireAnchor();
+            return connection(anchorSlot).readControlState(leaseGuard, anchorSlot);
+        }
+
+        @Override
+        public void send(TargetFence fence, LeaseGuard leaseGuard) throws IOException {
+            Map<MasterConnection, List<Indexed>> byNode = new LinkedHashMap<>();
+            for (Indexed command : pending)
+                byNode.computeIfAbsent(connection(command.command().slot()), ignored -> new ArrayList<>())
+                        .add(command);
+            for (Map.Entry<MasterConnection, List<Indexed>> entry : byNode.entrySet()) {
+                MasterConnection node = entry.getKey();
+                List<Indexed> group = entry.getValue();
+                try {
+                    node.applyPipeline(group.stream().map(Indexed::command).toList(), leaseGuard);
+                } catch (TargetCommandRejectedException rejected) {
+                    // Replies all read, commands of this node applied: it stays pending for a
+                    // resend, the nodes before it were confirmed and do not repeat. A transient
+                    // answer (MOVED, ASK, READONLY, CLUSTERDOWN) means the slot mapping moved, so
+                    // the resend groups against a fresh one.
+                    if (rejected.errorClass() == TargetErrorClass.TRANSIENT)
+                        refreshTopology();
+                    throw rejected.atIndex(group.get(0).index() + rejected.index()).onNode(node.address());
+                }
+                pending.removeAll(group);
+            }
+        }
+
+        @Override
+        public void writeCursor(TargetCheckpoint next, LeaseGuard leaseGuard) throws IOException {
+            requireAnchor();
+            connection(anchorSlot).writeCursor(next, leaseGuard, anchorSlot);
+        }
+    }
+
+    /**
+     * One master and its two sessions: a node session for everything that names no reserved key
+     * (business pipelines, restores, functions, split batches) and, only on the master serving
+     * the anchor, a session whose keyspace is the anchor's. Both are opened lazily and dropped
+     * together.
+     */
     private final class MasterConnection implements AutoCloseable {
         private final RedisEndpoint endpoint;
+        /** First slot of the first range this master served: the keyspace slot of the node session. */
         private final int bootstrapSlot;
-        private TargetCommandSession session;
+        private TargetCommandSession node;
+        private TargetCommandSession anchor;
+        private int anchorSlot = -1;
 
         private MasterConnection(RedisEndpoint endpoint, int bootstrapSlot) {
             this.endpoint = endpoint;
             this.bootstrapSlot = bootstrapSlot;
         }
 
+        String address() {
+            return endpoint.host() + ":" + endpoint.port();
+        }
+
+        /** Anchor operations name their slot: the fence and cursor keys are those of the anchor slot. */
         synchronized TargetCommandSession.FencePublication publishFence(TargetFence fence, LeaseGuard leaseGuard,
                 int slot) throws IOException {
-            return session().publishFence(fence, leaseGuard, taskId, channel, slot);
+            return anchor(slot).publishFence(fence, leaseGuard);
         }
 
-        synchronized TargetCommandSession.FencePublication publishCursorFence(TargetFence fence,
-                LeaseGuard leaseGuard, int slot) throws IOException {
-            return session().publishCursorFence(fence, leaseGuard, taskId, channel, slot);
+        synchronized TargetCommandSession.ControlState readControlState(LeaseGuard leaseGuard, int slot)
+                throws IOException {
+            return anchor(slot).readControlState(leaseGuard);
         }
 
-        synchronized TargetCheckpoint apply(List<CommandPlan.PlannedCommand> commands, TargetCheckpoint checkpoint,
-                TargetFence fence, LeaseGuard leaseGuard, int slot) throws IOException {
+        synchronized Optional<TargetCheckpoint> checkpoint(int slot) throws IOException {
+            return anchor(slot).checkpoint();
+        }
+
+        synchronized void writeCursor(TargetCheckpoint next, LeaseGuard leaseGuard, int slot) throws IOException {
+            anchor(slot).writeCursor(next, leaseGuard);
+        }
+
+        /**
+         * One pipeline per node batch; no internal retry, the applier decides what a failure means.
+         * A lost connection costs this master's sessions (the anchor's WATCH window with them),
+         * which is what the reopen that follows does to every master anyway.
+         */
+        synchronized void applyPipeline(List<CommandPlan.PlannedCommand> commands, LeaseGuard leaseGuard)
+                throws IOException {
             try {
-                return session().apply(commands, checkpoint, fence, leaseGuard, taskId, channel, slot);
-            } catch (IOException error) {
+                node().applyPipeline(commands, leaseGuard);
+            } catch (IOException | RespProtocolException error) {
+                // The reply stream may be partially consumed: the connection is only fit for reconnect.
                 reconnect();
-                return session().apply(commands, checkpoint, fence, leaseGuard, taskId, channel, slot);
-            }
-        }
-
-        synchronized void restore(List<TargetCommandSession.RestoreRequest> requests, TargetFence fence,
-                LeaseGuard leaseGuard, int slot, int lane) throws IOException {
-            try {
-                session().restoreBatch(requests, fence, lane, leaseGuard, taskId, channel, slot);
-            } catch (IOException error) {
-                reconnect();
-                session().restoreBatch(requests, fence, lane, leaseGuard, taskId, channel, slot);
+                throw error;
             }
         }
 
         synchronized void restoreNodeBatch(List<TargetCommandSession.RestoreRequest> requests,
-                TargetFence fence, LeaseGuard leaseGuard, int lane) throws IOException {
-            try {
-                session().restoreNodeBatch(requests, fence, lane, leaseGuard, taskId, channel);
-            } catch (IOException error) {
-                reconnect();
-                session().restoreNodeBatch(requests, fence, lane, leaseGuard, taskId, channel);
-            }
-        }
-
-        synchronized Optional<TargetCheckpoint> cursor(int slot) throws IOException {
-            return session().cursor(taskId, channel, slot);
-        }
-
-        synchronized TargetCheckpoint applyCursor(TargetCheckpoint checkpoint, TargetFence fence,
-                LeaseGuard leaseGuard, int slot) throws IOException {
-            try {
-                return session().applyCursor(checkpoint, fence, leaseGuard, taskId, channel, slot);
-            } catch (IOException error) {
-                reconnect();
-                return session().applyCursor(checkpoint, fence, leaseGuard, taskId, channel, slot);
-            }
-        }
-
-        synchronized void loadFunction(byte[] payload, TargetFence fence, LeaseGuard leaseGuard)
-                throws IOException {
-            session().loadFunction(payload, fence, leaseGuard);
-        }
-
-        /**
-         * Split writer batch: watches the split key's slot fence. No internal retry — the writer
-         * owns reconciliation and reconnects through {@code reopenSplit} between attempts.
-         */
-        synchronized void applySplitBatch(int slot, List<byte[][]> commands, TargetFence fence,
                 LeaseGuard leaseGuard) throws IOException {
-            session().applySplitBatch(ClusterSlotKeyspace.fence(taskId, channel, slot), commands, fence,
-                    leaseGuard);
+            try {
+                node().restoreNodeBatch(requests, leaseGuard);
+            } catch (IOException | RespProtocolException error) {
+                reconnect();
+                throw error;
+            }
+        }
+
+        synchronized void loadFunction(byte[] payload, LeaseGuard leaseGuard) throws IOException {
+            node().loadFunction(payload, leaseGuard);
+        }
+
+        synchronized void applySplitBatch(List<byte[][]> commands, LeaseGuard leaseGuard) throws IOException {
+            node().applySplitBatch(commands, leaseGuard);
         }
 
         synchronized long llen(byte[] key) throws IOException {
-            return session().llen(key);
+            return node().llen(key);
         }
 
         synchronized long exists(byte[] key) throws IOException {
-            return session().exists(key);
+            return node().exists(key);
         }
 
         synchronized long unlink(byte[] key) throws IOException {
-            return session().unlink(key);
+            return node().unlink(key);
         }
 
         synchronized long protoMaxBulkLen() throws IOException {
-            return session().protoMaxBulkLen();
+            return node().protoMaxBulkLen();
         }
 
-        private TargetCommandSession session() throws IOException {
-            if (session == null)
-                session = TargetCommandSession.clusterSlot(profile, endpoint, taskId, connectTimeout,
-                        socketTimeout, channel, bootstrapSlot);
-            return session;
+        private TargetCommandSession node() throws IOException {
+            if (node == null)
+                node = TargetCommandSession.clusterSlot(profile, endpoint, taskId, connectTimeout, socketTimeout,
+                        channel, bootstrapSlot);
+            return node;
+        }
+
+        private TargetCommandSession anchor(int slot) throws IOException {
+            if (anchor == null || anchorSlot != slot) {
+                closeQuietly(anchor);
+                anchor = TargetCommandSession.clusterSlot(profile, endpoint, taskId, connectTimeout, socketTimeout,
+                        channel, slot);
+                anchorSlot = slot;
+            }
+            return anchor;
         }
 
         private void reconnect() {
-            closeQuietly(session);
-            session = null;
+            closeQuietly(node);
+            closeQuietly(anchor);
+            node = null;
+            anchor = null;
+            anchorSlot = -1;
         }
 
         @Override

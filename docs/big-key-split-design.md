@@ -342,9 +342,12 @@ StandaloneSyncTaskRunner / ClusterSyncTaskRunner 的 RDB 解析回调
   bootstrap slot 的 fence。会话经 `ClusterTargetRouter.MasterConnection` 的监视器复用（与恢复池 lane
   互斥，连接不另建）；writer 重连走 `reopenSplit`（关节点连接 + `refreshTopology`，MOVED 后重试自然
   路由到新 owner）。
+  **ADR-040 落地说明**：按 slot 的 fence 已删除。集群目标的拆分批次现在是所在节点上不带 `WATCH` 的
+  `MULTI`（`RENAME` + `PEXPIREAT` 仍原子），写者只受租约守卫约束——旧 Writer 的窗口由租约关死、
+  收尾把完整的新值原子换上，见 ADR-040 第 7 节；standalone 目标仍在锚点 `WATCH` 之下，不变。
 - **不得复用增量路径的 `apply()`**（现签名 `TargetCheckpoint apply(List<CommandPlan.PlannedCommand>, TargetCheckpoint, ...)`，
   destructive 检查在 `:524` 经 `SyncCommandCapabilities.destructive`）：其会拦截 `UNLINK`，且
-  prepare/confirm 两段式 checkpoint 语义不适用于拆分场景。
+  它以任务 cursor 确认增量进度（ADR-040 的两键模型），不适用于拆分场景。
 - 新命令白名单（拆分路径专用）：`RPUSH / SADD / ZADD / HSET / RENAME / PEXPIREAT / UNLINK`（string 落地时
   追加 `SETRANGE / SETRANGE`首片所需 `SET`），需在 `SyncCommandCapabilities` 中登记为拆分路径允许集，与增量
   命令策略分类解耦。**发布注意**：`SyncCommandCapabilities` 位于 `redis-ops-sync-contract` 模块
@@ -377,7 +380,7 @@ StandaloneSyncTaskRunner / ClusterSyncTaskRunner 的 RDB 解析回调
 | 元素批次目标 OOM（`OOM command not allowed`） | **不重试**（重试必然再 OOM，且现状会把 OOM 掩盖成连接错误）——立即 `UNLINK` 临时 key → 任务失败，错误信息原样透出。实施时须在重试入口按错误类型分流，修正 `FullRestorePool.java:187-201` 的掩盖问题 |
 | 解码失败（压缩编码 blob） | **按阶段二分**：前缀/blob 解码失败（尚未发出任何元素事件，含 LZF 解压失败）→ 回退单条 RESTORE（≤hard-cap）；>hard-cap → 跳过+告警。**元素流阶段**（Begin 已发、元素已写入临时 key）失败 → 无干净回退点，fail-closed 任务失败（临时 key UNLINK 后抛出） |
 | 进程崩溃/被接管 | 真实 key 未被触碰；新 runtime 全量重跑，拆分 key 首批前 `UNLINK` 清残留 |
-| fence 被更高 generation 抢占 | `WATCH` 失败抛 `FencingException`，正常失败路径 |
+| fence 被更高 generation 抢占 | standalone 目标：`WATCH` 失败抛 `FencingException`，正常失败路径；集群目标无 `WATCH`（ADR-040），由租约守卫在下一个批次边界关闭旧 Writer |
 | lease 过期 | 任务转重新认领、全量重跑（非终态失败） |
 | 暂停/取消 | 在批次边界生效；取消时 `UNLINK` 已创建的临时 key（writer 持有当前 key 引用） |
 

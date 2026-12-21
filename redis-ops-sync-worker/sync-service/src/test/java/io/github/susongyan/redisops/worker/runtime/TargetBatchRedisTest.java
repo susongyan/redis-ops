@@ -2,17 +2,27 @@ package io.github.susongyan.redisops.worker.runtime;
 
 import io.github.susongyan.redisops.worker.protocol.*;
 import io.github.susongyan.redisops.worker.runtime.TargetCommandSession.FencingException;
+import java.io.IOException;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.time.*;
 import java.util.*;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.IntFunction;
 import org.junit.jupiter.api.*;
 import static org.junit.jupiter.api.Assertions.*;
 
-/** Opt-in: requires a disposable Redis. Uses unique keys; never FLUSHes any database. */
+/**
+ * Opt-in: requires a disposable standalone Redis ({@code SYNC_BATCH_TEST_REDIS}). Uses unique
+ * keys; never FLUSHes any database. Covers the two-key protocol of ADR-040 at the session level
+ * and the bounded recovery of {@link TargetBatchApplier}; the connection cuts go through
+ * {@link TargetFaultProxy}, which serves one connection, so a rebuilt session goes to the real
+ * endpoint (or a second proxy) instead.
+ */
 class TargetBatchRedisTest {
     @Test
-    void v2FirstBatchMatchesNativeRedisEffects() throws Exception {
+    void firstBatchMatchesNativeRedisEffects() throws Exception {
+        assumeMultiKeyVersion();
         record Case(String[] command, List<String[]> setup) {
         }
         List<String[]> strings = List.of(new String[]{"SET", "@a", "ab"}, new String[]{"SET", "@b", "cd"});
@@ -47,7 +57,7 @@ class TargetBatchRedisTest {
             int offset = 0;
             for (var fixture : cases) {
                 String caseId = fixture.command()[0];
-                for (var setup : fixture.setup()) {
+                for (String[] setup : fixture.setup()) {
                     assertFalse(call(fixtureArgs(setup, caseId + ":native")).getClass().equals(RespValue.Error.class));
                     assertFalse(call(fixtureArgs(setup, caseId + ":planned")).getClass().equals(RespValue.Error.class));
                 }
@@ -76,21 +86,8 @@ class TargetBatchRedisTest {
                 .toArray(String[]::new);
     }
     @Test
-    void queueTimeErrorClosesTransactionWithoutApplyingEarlierQueuedCommands() throws Exception {
-        try (var target = session()) {
-            target.publishFence(fence, guard);
-            var blocked = assertThrows(SyncBlockedException.class,
-                    () -> target.apply(List.of(planned("INCR", key("counter")), planned("INCR")), next(), fence,
-                            guard));
-            assertEquals("BLOCKED_TARGET_BATCH_UNCONFIRMED", blocked.reason());
-        }
-        assertEquals(RespValue.NullValue.INSTANCE, call("GET", key("counter")));
-        try (var restarted = session()) {
-            assertThrows(SyncBlockedException.class, () -> restarted.checkpoint());
-        }
-    }
-    @Test
     void keyParserMatchesRedisCommandGetKeysForFirstBatch() throws Exception {
+        assumeMultiKeyVersion();
         List<List<String>> commands = List.of(
                 List.of("DEL", "a", "b"), List.of("UNLINK", "a", "b"),
                 List.of("MSET", "a", "1", "b", "2"), List.of("MSETNX", "a", "1", "b", "2"),
@@ -118,48 +115,7 @@ class TargetBatchRedisTest {
             assertEquals(expectedKeys, actualKeys, args.get(0));
         }
     }
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(ints = {1, 2, 3})
-    void takeoverBetweenWatchAndExecRevokesStaleWriter(int selectedExec) throws Exception {
-        try (var direct = session(); var takeover = session()) {
-            direct.publishFence(fence, guard);
-            String actualEndpoint = endpoint;
-            var newer = new TargetFence("epoch", 2, "new-runtime", "worker", Instant.now());
-            try (var proxy = new DropExecReplyProxy(Integer.parseInt(endpoint.split(":")[1]), selectedExec, () -> {
-                try {
-                    takeover.publishFence(newer, guard);
-                    assertEquals(1, selectedExec);
-                } catch (SyncBlockedException pending) {
-                    assertTrue(selectedExec > 1);
-                    assertEquals("BLOCKED_TARGET_BATCH_UNCONFIRMED", pending.reason());
-                } catch (java.io.IOException error) {
-                    throw new java.io.UncheckedIOException(error);
-                }
-            })) {
-                endpoint = "127.0.0.1:" + proxy.port();
-                try (var stale = session()) {
-                    if (selectedExec == 1)
-                        assertThrows(FencingException.class,
-                                () -> stale.apply(List.of(planned("INCR", key("counter"))), next(), fence, guard));
-                    else
-                        assertThrows(SyncBlockedException.class,
-                                () -> stale.apply(List.of(planned("INCR", key("counter"))), next(), fence, guard));
-                }
-            } finally {
-                endpoint = actualEndpoint;
-            }
-            assertEquals(2, takeover.currentFence().orElseThrow().generation());
-            if (selectedExec == 1)
-                assertTrue(direct.checkpoint().isEmpty());
-            else
-                assertThrows(SyncBlockedException.class, () -> direct.checkpoint());
-        }
-        var value = call("GET", key("counter"));
-        if (selectedExec < 3)
-            assertEquals(RespValue.NullValue.INSTANCE, value);
-        else
-            assertEquals("1", new String(((RespValue.Bulk) value).value(), StandardCharsets.UTF_8));
-    }
+
     @Test
     void destructiveCommandCannotEraseRecoveryState() throws Exception {
         try (var session = session()) {
@@ -170,56 +126,267 @@ class TargetBatchRedisTest {
             assertTrue(session.checkpoint().isEmpty());
         }
     }
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(ints = {1, 2, 3})
-    void lostExecRepliesNeverCauseBlindReplay(int droppedExec) throws Exception {
-        try (var direct = session()) {
-            direct.publishFence(fence, guard);
-        }
-        var next = next();
-        String actualEndpoint = endpoint;
-        try (var proxy = new DropExecReplyProxy(Integer.parseInt(endpoint.split(":")[1]), droppedExec, false)) {
-            endpoint = "127.0.0.1:" + proxy.port();
-            try (var proxied = session()) {
-                assertThrows(Exception.class,
-                        () -> proxied.apply(List.of(planned("INCR", key("counter"))), next, fence, guard));
-            }
-        } finally {
-            endpoint = actualEndpoint;
-        }
-        try (var restarted = session()) {
-            if (droppedExec < 3)
-                assertThrows(SyncBlockedException.class,
-                        () -> restarted.apply(List.of(planned("INCR", key("counter"))), next, fence, guard));
-            else
-                restarted.apply(List.of(planned("INCR", key("counter"))), next, fence, guard);
-        }
-        var value = call("GET", key("counter"));
-        if (droppedExec == 1)
-            assertEquals(RespValue.NullValue.INSTANCE, value);
-        else
-            assertEquals("1", new String(((RespValue.Bulk) value).value(), StandardCharsets.UTF_8));
-    }
+
     @Test
-    void crashBeforeBusinessExecLeavesNoEffectsButStillRequiresReconciliation() throws Exception {
-        try (var direct = session()) {
+    void successAndConfirmedReplayApplyNonIdempotentCommandOnce() throws Exception {
+        var next = next();
+        try (var session = session()) {
+            session.publishFence(fence, guard);
+            session.apply(List.of(planned("INCR", key("counter"))), next, fence, guard);
+            // A replay of the same batch (the cursor already reached its offset) sends nothing.
+            session.apply(List.of(planned("INCR", key("counter"))), next, fence, guard);
+            assertEquals(next().appliedOffset(), session.checkpoint().orElseThrow().appliedOffset());
+        }
+        assertEquals("1", counter());
+    }
+
+    @Test
+    void queueTimeErrorAppliesNothingAndLeavesTheConnectionUsable() throws Exception {
+        try (var session = session()) {
+            session.publishFence(fence, guard);
+            var rejected = assertThrows(TargetCommandRejectedException.class,
+                    () -> session.applyMulti(List.of(planned("INCR", key("counter")), planned("INCR")), fence,
+                            guard));
+            assertEquals(1, rejected.index());
+            assertEquals("", rejected.key());
+            assertEquals("ERR", rejected.errorWord());
+            assertEquals(TargetErrorClass.PERMANENT, rejected.errorClass());
+            assertFalse(rejected.partial());
+            assertEquals(RespValue.NullValue.INSTANCE, call("GET", key("counter")));
+            assertTrue(session.checkpoint().isEmpty());
+            // The transaction was discarded, not left open: the next batch runs normally.
+            session.apply(List.of(planned("INCR", key("counter"))), next(), fence, guard);
+            assertEquals(next().appliedOffset(), session.checkpoint().orElseThrow().appliedOffset());
+        }
+        assertEquals("1", counter());
+    }
+
+    @Test
+    void execTimeErrorReportsIndexKeyAndClassAfterTheOtherCommandsTookEffect() throws Exception {
+        call("SADD", key("wrongtype"), "member");
+        try (var session = session()) {
+            session.publishFence(fence, guard);
+            var rejected = assertThrows(TargetCommandRejectedException.class,
+                    () -> session.applyMulti(List.of(planned("INCR", key("counter")),
+                            planned("INCR", key("wrongtype"))), fence, guard));
+            assertEquals(1, rejected.index());
+            assertEquals(key("wrongtype"), rejected.key());
+            assertEquals("WRONGTYPE", rejected.errorWord());
+            assertEquals(TargetErrorClass.PERMANENT, rejected.errorClass());
+            assertTrue(rejected.partial());
+            assertEquals(1, rejected.rejected());
+            assertFalse(rejected.getMessage().contains("wrong kind"), rejected.getMessage());
+        }
+        assertEquals("1", counter());
+    }
+
+    @Test
+    void takeoverBetweenReadAndBusinessExecAbortsTheStaleBatch() throws Exception {
+        try (var direct = session(); var takeover = session()) {
             direct.publishFence(fence, guard);
-        }
-        String actualEndpoint = endpoint;
-        try (var proxy = new DropExecReplyProxy(Integer.parseInt(endpoint.split(":")[1]), 2, true)) {
-            endpoint = "127.0.0.1:" + proxy.port();
-            try (var proxied = session()) {
-                assertThrows(SyncBlockedException.class,
-                        () -> proxied.apply(List.of(planned("INCR", key("counter"))), next(), fence, guard));
+            var newer = new TargetFence("epoch", 2, "new-runtime", "worker", Instant.now());
+            try (var proxy = new TargetFaultProxy(port(), TargetFaultProxy.hookExec(1, () -> {
+                takeover.publishFence(newer, guard);
+            })); var stale = session(proxy.endpoint())) {
+                // The fence changed inside the WATCH window: the business EXEC aborts.
+                assertThrows(FencingException.class,
+                        () -> stale.apply(List.of(planned("INCR", key("counter"))), next(), fence, guard));
             }
-        } finally {
-            endpoint = actualEndpoint;
+            assertEquals(RespValue.NullValue.INSTANCE, call("GET", key("counter")));
+            assertTrue(direct.checkpoint().isEmpty());
+            assertEquals(2, takeover.currentFence().orElseThrow().generation());
         }
-        try (var restarted = session()) {
-            assertThrows(SyncBlockedException.class, () -> restarted.checkpoint());
+    }
+
+    @Test
+    void takeoverBetweenBusinessExecAndCursorWriteRevokesTheStaleWriter() throws Exception {
+        try (var direct = session(); var takeover = session()) {
+            direct.publishFence(fence, guard);
+            var newer = new TargetFence("epoch", 2, "new-runtime", "worker", Instant.now());
+            try (var proxy = new TargetFaultProxy(port(), TargetFaultProxy.hookExec(2, () -> {
+                takeover.publishFence(newer, guard);
+            })); var stale = session(proxy.endpoint())) {
+                assertThrows(FencingException.class,
+                        () -> stale.apply(List.of(planned("INCR", key("counter"))), next(), fence, guard));
+            }
+            // ADR-040 §7: the business transaction landed before the new fence; the cursor did not.
+            assertEquals("1", counter());
+            assertTrue(direct.checkpoint().isEmpty());
+            assertEquals(2, takeover.currentFence().orElseThrow().generation());
+        }
+    }
+
+    @Test
+    void lostBusinessReplyResendsTheBatchOnce() throws Exception {
+        publishDirectFence();
+        var events = new ArrayList<String>();
+        try (var proxy = new TargetFaultProxy(port(), TargetFaultProxy.cutExec(1, false, () -> {
+        }));
+                var proxied = applierOver(proxy, events)) {
+            var applied = proxied.apply(List.of(planned("INCR", key("counter"))), next());
+            assertEquals(next().appliedOffset(), applied.appliedOffset());
+        }
+        // The accepted boundary of ADR-040 §4: one repeat of the batch that landed.
+        assertEquals("2", counter());
+        assertEquals(List.of("TARGET_BATCH_RESENT commands=1 reason=connection"), events);
+        assertEquals(next().appliedOffset(), directCheckpoint().orElseThrow().appliedOffset());
+    }
+
+    @Test
+    void cutBeforeBusinessExecResendsABatchThatNeverLanded() throws Exception {
+        publishDirectFence();
+        var events = new ArrayList<String>();
+        try (var proxy = new TargetFaultProxy(port(), TargetFaultProxy.cutExec(1, true, () -> {
+        }));
+                var proxied = applierOver(proxy, events)) {
+            proxied.apply(List.of(planned("INCR", key("counter"))), next());
+        }
+        assertEquals("1", counter());
+        assertEquals(List.of("TARGET_BATCH_RESENT commands=1 reason=connection"), events);
+        assertEquals(next().appliedOffset(), directCheckpoint().orElseThrow().appliedOffset());
+    }
+
+    @Test
+    void lostCursorReplyContinuesWithoutResend() throws Exception {
+        publishDirectFence();
+        var events = new ArrayList<String>();
+        try (var proxy = new TargetFaultProxy(port(), TargetFaultProxy.cutExec(2, false, () -> {
+        }));
+                var proxied = applierOver(proxy, events)) {
+            proxied.apply(List.of(planned("INCR", key("counter"))), next());
+        }
+        assertEquals("1", counter());
+        assertTrue(events.isEmpty());
+        assertEquals(next().appliedOffset(), directCheckpoint().orElseThrow().appliedOffset());
+    }
+
+    @Test
+    void cutBeforeCursorWriteOnlyRewritesTheCursor() throws Exception {
+        publishDirectFence();
+        var events = new ArrayList<String>();
+        try (var proxy = new TargetFaultProxy(port(), TargetFaultProxy.cutExec(2, true, () -> {
+        }));
+                var proxied = applierOver(proxy, events)) {
+            proxied.apply(List.of(planned("INCR", key("counter"))), next());
+        }
+        assertEquals("1", counter());
+        assertTrue(events.isEmpty());
+        assertEquals(next().appliedOffset(), directCheckpoint().orElseThrow().appliedOffset());
+    }
+
+    @Test
+    void secondLossBlocksAsUnreachableAndKeepsTheKeys() throws Exception {
+        publishDirectFence();
+        var events = new ArrayList<String>();
+        try (var first = new TargetFaultProxy(port(), TargetFaultProxy.cutExec(1, false, () -> {
+        }));
+                var second = new TargetFaultProxy(port(), TargetFaultProxy.cutExec(1, false, () -> {
+                }));
+                // The resend goes through a second proxy whose EXEC reply is dropped as well.
+                var proxied = applierOver(first.endpoint(), events,
+                        rebuild -> rebuild == 0 ? second.endpoint() : endpoint)) {
+            var blocked = assertThrows(SyncBlockedException.class,
+                    () -> proxied.apply(List.of(planned("INCR", key("counter"))), next()));
+            assertEquals("BLOCKED_TARGET_UNREACHABLE", blocked.reason());
+        }
+        // The business transaction landed twice; the cursor never moved, so recovery replays it once more.
+        assertEquals("2", counter());
+        assertEquals(List.of("TARGET_BATCH_RESENT commands=1 reason=connection"), events);
+        assertTrue(directCheckpoint().isEmpty());
+        try (var verify = session()) {
+            assertEquals(1, verify.currentFence().orElseThrow().generation());
+        }
+    }
+
+    @Test
+    void permanentRejectionBlocksTheTaskAndTheEventNamesTheKey() throws Exception {
+        call("SADD", key("wrongtype"), "member");
+        publishDirectFence();
+        var events = new ArrayList<String>();
+        var batch = List.of(planned("INCR", key("counter")), planned("INCR", key("wrongtype")));
+        try (var session = session()) {
+            var applier = over(session, events);
+            var blocked = assertThrows(SyncBlockedException.class,
+                    () -> applier.apply(batchOf(session, batch), next(), fence, guard));
+            assertEquals("BLOCKED_TARGET_COMMAND_REJECTED", blocked.reason());
+            assertFalse(blocked.getMessage().contains(key("wrongtype")));
+            assertFalse(blocked.getMessage().contains("wrong kind"), blocked.getMessage());
+        }
+        assertEquals(List.of("TARGET_COMMAND_REJECTED key=" + key("wrongtype")
+                + " error=WRONGTYPE index=1 rejected=1"), events);
+        // The other command executed; the cursor did not move.
+        assertEquals("1", counter());
+        assertTrue(directCheckpoint().isEmpty());
+        // The operator removes the cause and resumes: the batch replays from the cursor, so the
+        // command that had landed repeats once.
+        call("DEL", key("wrongtype"));
+        try (var session = session()) {
+            var resumed = over(session, events);
+            assertEquals(next().appliedOffset(),
+                    resumed.apply(batchOf(session, batch), next(), fence, guard).appliedOffset());
+        }
+        assertEquals("2", counter());
+    }
+
+    @Test
+    void transientRejectionResendsOnceThenBlocksIfItPersists() throws Exception {
+        publishDirectFence();
+        // A target at its memory limit refuses writes with OOM until the pressure is gone.
+        call("CONFIG", "SET", "maxmemory", "1");
+        try {
+            var events = new ArrayList<String>();
+            try (var session = session()) {
+                var applier = over(session, events);
+                var blocked = assertThrows(SyncBlockedException.class,
+                        () -> applier.apply(batchOf(session, planned("INCR", key("counter"))), next(), fence, guard));
+                assertEquals("BLOCKED_TARGET_COMMAND_REJECTED", blocked.reason());
+            }
+            assertEquals(List.of("TARGET_COMMAND_REJECTED key=" + key("counter") + " error=OOM index=0"
+                    + " rejected=1", "TARGET_BATCH_RESENT commands=1 reason=transient",
+                    "TARGET_COMMAND_REJECTED key=" + key("counter") + " error=OOM index=0 rejected=1"),
+                    events);
+            assertEquals(RespValue.NullValue.INSTANCE, call("GET", key("counter")));
+            assertTrue(directCheckpoint().isEmpty());
+        } finally {
+            call("CONFIG", "SET", "maxmemory", "0");
+        }
+        try (var session = session()) {
+            var resumed = quiet(session);
+            resumed.apply(batchOf(session, planned("INCR", key("counter"))), next(), fence, guard);
+        }
+        assertEquals("1", counter());
+    }
+
+    @Test
+    void legacyPendingValueInTheCursorKeyBlocksOnTheReservedNamespace() throws Exception {
+        publishDirectFence();
+        call("SET", checkpointKey(), "pending-batch-v2:fixture:AAAA:BBBB");
+        try (var session = session()) {
+            var applier = quiet(session);
+            var blocked = assertThrows(SyncBlockedException.class,
+                    () -> applier.apply(batchOf(session, planned("INCR", key("counter"))), next(), fence, guard));
+            assertEquals("BLOCKED_RESERVED_NAMESPACE", blocked.reason());
+            // A takeover cannot publish over it either.
+            assertEquals("BLOCKED_RESERVED_NAMESPACE", assertThrows(SyncBlockedException.class,
+                    () -> session.publishFence(new TargetFence("epoch", 2, "new-runtime", "worker", Instant.now()),
+                            guard))
+                    .reason());
         }
         assertEquals(RespValue.NullValue.INSTANCE, call("GET", key("counter")));
     }
+
+    @Test
+    void unparseableFenceValueBlocksOnTheReservedNamespace() throws Exception {
+        call("SET", fenceKey(), "garbage");
+        try (var session = session()) {
+            var applier = quiet(session);
+            var blocked = assertThrows(SyncBlockedException.class,
+                    () -> applier.apply(batchOf(session, planned("INCR", key("counter"))), next(), fence, guard));
+            assertEquals("BLOCKED_RESERVED_NAMESPACE", blocked.reason());
+        }
+        assertEquals(RespValue.NullValue.INSTANCE, call("GET", key("counter")));
+    }
+
     String endpoint;
     long taskId;
     private TargetFence fence;
@@ -240,9 +407,15 @@ class TargetBatchRedisTest {
     String checkpointKey() {
         return "__redis_ops_sync_ckpt__:{" + taskId + "}:standalone";
     }
-    TargetCommandSession session() throws Exception {
+    String fenceKey() {
+        return "__redis_ops_sync_fence__:{" + taskId + "}:standalone";
+    }
+    TargetCommandSession session() throws IOException {
+        return session(endpoint);
+    }
+    TargetCommandSession session(String address) throws IOException {
         return new TargetCommandSession(new WorkerRedisConnectionProfile(1, WorkerClusterMode.STANDALONE,
-                List.of(endpoint), null, null, "NONE", null), 0, taskId, Duration.ofSeconds(2),
+                List.of(address), null, null, "NONE", null), 0, taskId, Duration.ofSeconds(2),
                 Duration.ofSeconds(10));
     }
     String key(String suffix) {
@@ -256,60 +429,114 @@ class TargetBatchRedisTest {
                 Arrays.stream(args).map(s -> s.getBytes(StandardCharsets.UTF_8)).toList());
     }
     RespValue call(String... args) throws Exception {
-        try (var socket = new Socket("127.0.0.1", Integer.parseInt(endpoint.split(":")[1]))) {
+        try (var socket = new Socket("127.0.0.1", port())) {
             var codec = new RespCodec(socket.getInputStream(), socket.getOutputStream());
             codec.writeCommand(args);
             return codec.read();
         }
     }
+    int port() {
+        return Integer.parseInt(endpoint.split(":")[1]);
+    }
+    String counter() throws Exception {
+        var value = call("GET", key("counter"));
+        return value == RespValue.NullValue.INSTANCE
+                ? null
+                : new String(((RespValue.Bulk) value).value(), StandardCharsets.UTF_8);
+    }
+    /** The native-effects matrix needs COPY, LMOVE, ZDIFFSTORE and COMMAND GETKEYS (Redis 6.2+). */
+    private void assumeMultiKeyVersion() throws Exception {
+        var policy = new io.github.susongyan.redisops.sync.contract.SyncCommandPolicy(false, true, Set.of(), "v2");
+        try (var session = session()) {
+            try {
+                session.requireMultiKeyVersion(policy);
+            } catch (SyncBlockedException unsupported) {
+                Assumptions.assumeTrue(false, "disposable Redis outside the multi-key version range");
+            }
+        }
+    }
+    private void publishDirectFence() throws Exception {
+        try (var direct = session()) {
+            direct.publishFence(fence, guard);
+        }
+    }
+    private Optional<TargetCheckpoint> directCheckpoint() throws Exception {
+        try (var verify = session()) {
+            return verify.checkpoint();
+        }
+    }
+    /** An applier over one session that stays usable across its calls (a rejected command does not consume it). */
+    private static TargetBatchApplier over(TargetCommandSession session, List<String> events) {
+        return new TargetBatchApplier(() -> {
+        }, events::add);
+    }
+
+    /** The same, with every unexpected event line failing the test. */
+    private static TargetBatchApplier quiet(TargetCommandSession session) {
+        return new TargetBatchApplier(() -> {
+        }, line -> fail(line));
+    }
+
+    private static TargetBatchApplier.Batch batchOf(TargetCommandSession session,
+            CommandPlan.PlannedCommand... commands) {
+        return batchOf(session, List.of(commands));
+    }
+
+    private static TargetBatchApplier.Batch batchOf(TargetCommandSession session,
+            List<CommandPlan.PlannedCommand> commands) {
+        return new TargetBatchApplier.SessionBatch(() -> session, commands);
+    }
+
+    /** An applier whose first session runs through the proxy and whose rebuilt ones go to the real endpoint. */
+    private Proxied applierOver(TargetFaultProxy proxy, List<String> events) throws Exception {
+        return applierOver(proxy.endpoint(), events, ignored -> endpoint);
+    }
+
+    /** An applier whose rebuilt sessions go to {@code route} (rebuild index → endpoint). */
+    private Proxied applierOver(String firstEndpoint, List<String> events, IntFunction<String> route)
+            throws Exception {
+        return new Proxied(firstEndpoint, events, route);
+    }
+
+    private final class Proxied implements AutoCloseable {
+        private final TargetCommandSession[] current = new TargetCommandSession[1];
+        private final AtomicInteger rebuilds = new AtomicInteger();
+        final TargetBatchApplier applier;
+
+        Proxied(String firstEndpoint, List<String> events, IntFunction<String> route) throws Exception {
+            current[0] = session(firstEndpoint);
+            applier = new TargetBatchApplier(() -> {
+                current[0].close();
+                current[0] = session(route.apply(rebuilds.getAndIncrement()));
+            }, events::add);
+        }
+
+        /** One batch through the session that is current at each stage of the protocol. */
+        TargetCheckpoint apply(List<CommandPlan.PlannedCommand> commands, TargetCheckpoint next)
+                throws IOException {
+            return applier.apply(new TargetBatchApplier.SessionBatch(() -> current[0], commands), next, fence, guard);
+        }
+
+        @Override
+        public void close() {
+            current[0].close();
+        }
+    }
+
     @Test
-    void successAndConfirmedReplayApplyNonIdempotentCommandOnce() throws Exception {
+    void staleCursorRequestIsAdoptedFromTheTargetWithoutWriting() throws Exception {
+        publishDirectFence();
         var next = next();
         try (var session = session()) {
-            session.publishFence(fence, guard);
-            session.apply(List.of(planned("INCR", key("counter"))), next, fence, guard);
-            session.apply(List.of(planned("INCR", key("counter"))), next, fence, guard);
-            assertEquals(next.appliedOffset(), session.checkpoint().orElseThrow().appliedOffset());
+            var applier = quiet(session);
+            applier.apply(batchOf(session, planned("INCR", key("counter"))), next, fence, guard);
+            // The caller's offset is behind the cursor on the target: the cursor wins, nothing moves.
+            var adopted = applier.apply(batchOf(session, planned("INCR", key("counter"))),
+                    new TargetCheckpoint("epoch", 1, "repl", next.appliedOffset() - 40, 0, Instant.now()), fence,
+                    guard);
+            assertEquals(next.appliedOffset(), adopted.appliedOffset());
+            assertEquals(next.generation(), adopted.generation());
         }
-        assertEquals("1", new String(((RespValue.Bulk) call("GET", key("counter"))).value(), StandardCharsets.UTF_8));
-    }
-    @Test
-    void partialExecErrorBlocksReplayAndTakeoverEvenWhenOtherCommandsSucceeded() throws Exception {
-        call("SET", key("wrongtype"), "not-an-integer");
-        try (var session = session()) {
-            session.publishFence(fence, guard);
-            var error = assertThrows(SyncBlockedException.class, () -> session.apply(
-                    List.of(planned("INCR", key("counter")), planned("INCR", key("wrongtype"))), next(), fence, guard));
-            assertEquals("BLOCKED_TARGET_BATCH_UNCONFIRMED", error.reason());
-        }
-        try (var restarted = session()) {
-            assertThrows(SyncBlockedException.class, () -> restarted.checkpoint());
-            assertThrows(SyncBlockedException.class,
-                    () -> restarted.apply(List.of(planned("INCR", key("counter"))), next(), fence, guard));
-        }
-        try (var takeover = session()) {
-            assertThrows(SyncBlockedException.class, () -> takeover.publishFence(
-                    new TargetFence("epoch", 2, "new-runtime", "worker", Instant.now()), guard));
-            assertEquals(2, takeover.currentFence().orElseThrow().generation());
-            assertThrows(SyncBlockedException.class, () -> takeover.checkpoint());
-        }
-        try (var stale = session()) {
-            assertThrows(FencingException.class,
-                    () -> stale.apply(List.of(planned("INCR", key("counter"))), next(), fence, guard));
-        }
-        assertEquals("1", new String(((RespValue.Bulk) call("GET", key("counter"))).value(), StandardCharsets.UTF_8));
-    }
-    @Test
-    void preexistingPendingFromCrashedProcessBlocksBeforeSendingEffects() throws Exception {
-        try (var session = session()) {
-            session.publishFence(fence, guard);
-        }
-        call("SET", checkpointKey(),
-                new String(PendingTargetBatch.encode(null, next()), StandardCharsets.US_ASCII));
-        try (var session = session()) {
-            assertThrows(SyncBlockedException.class,
-                    () -> session.apply(List.of(planned("INCR", key("counter"))), next(), fence, guard));
-        }
-        assertEquals(RespValue.NullValue.INSTANCE, call("GET", key("counter")));
+        assertEquals("1", counter());
     }
 }

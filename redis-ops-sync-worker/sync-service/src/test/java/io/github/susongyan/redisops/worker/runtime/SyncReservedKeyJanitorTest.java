@@ -137,18 +137,18 @@ class SyncReservedKeyJanitorTest {
         long own = randomTaskId();
         long other = own + 1;
         String channel = "master-abc";
-        // Cluster layout, a few slots: the per-slot keys a real attempt leaves behind.
+        // Cluster layout, a few slots: the keys a real attempt leaves behind — heartbeat and full
+        // progress on every slot, fence and cursor on the anchor only (ADR-040 §1).
         List<byte[]> ownKeys = new ArrayList<>();
         for (int slot : new int[]{0, 1, 5461, 10923, 16382}) {
-            ownKeys.add(ClusterSlotKeyspace.fence(own, channel, slot));
-            ownKeys.add(ClusterSlotKeyspace.checkpoint(own, channel, slot));
+            ownKeys.add(ClusterSlotKeyspace.heartbeat(own, channel, slot));
             ownKeys.add(ClusterSlotKeyspace.fullProgress(own, channel, slot, 0));
         }
+        ownKeys.add(ClusterSlotKeyspace.fence(own, channel, 0));
         ownKeys.add(ClusterSlotKeyspace.cursor(own, channel, 0));
-        ownKeys.add(ClusterSlotKeyspace.heartbeat(own, channel, 0));
         List<byte[]> foreignKeys = List.of(
                 ClusterSlotKeyspace.fence(other, channel, 0),
-                ClusterSlotKeyspace.checkpoint(other, channel, 5461),
+                ClusterSlotKeyspace.cursor(other, channel, 5461),
                 ("janitor-fixture:" + UUID.randomUUID()).getBytes(StandardCharsets.US_ASCII));
         try {
             for (byte[] key : ownKeys)

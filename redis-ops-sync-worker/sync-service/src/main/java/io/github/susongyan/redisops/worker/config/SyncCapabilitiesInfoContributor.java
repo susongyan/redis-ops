@@ -13,7 +13,7 @@ public final class SyncCapabilitiesInfoContributor implements InfoContributor {
     public void contribute(Info.Builder builder) {
         builder.withDetail("syncCapabilities", Map.of(
                 "commandPolicyVersions", List.of("v1", "v2", "v3"),
-                "batchConfirmationVersion", 2,
+                "batchConfirmationVersion", 3,
                 "policyAwareClaims", true,
                 "sourceTransactions", true,
                 "redis5Transactions", true));

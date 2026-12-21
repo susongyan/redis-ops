@@ -106,6 +106,11 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     private volatile long lastAppliedHeartbeatMillis;
     private volatile FullSyncProgressTracker fullProgress;
     private final byte[] heartbeatKey;
+    private final TargetBatchApplier targetBatches;
+    /** Cursor write deferred by fully skipped batches (ADR-040 §3); apply thread only. */
+    private final DeferredCursor deferredCursor = new DeferredCursor();
+    /** Where the target cursor was last confirmed: the spool is pruned no further than this. */
+    private volatile long persistedOffset = -1;
 
     StandaloneSyncTaskRunner(WorkerSyncTask task, boolean recovery, WorkerRedisConnectionProfilePort profiles,
             WorkerSyncExecutionPort sync, SyncRunnerStateReporter reporter, SpoolKeyProvider spoolKeys,
@@ -142,6 +147,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         this.limits = task;
         this.heartbeatKey = ("__redis_ops_sync_hb__:" + task.id() + ":standalone")
                 .getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+        this.targetBatches = new TargetBatchApplier(this::reopenTargetSession, this::targetEvent);
         this.workers = Executors.newFixedThreadPool(2, runnable -> {
             Thread thread = new Thread(runnable, "redis-sync-" + task.id());
             thread.setDaemon(true);
@@ -189,6 +195,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                 replicationId = value.replicationId();
                 appliedOffset.set(value.appliedOffset());
                 receivedOffset.set(value.appliedOffset());
+                persistedOffset = value.appliedOffset();
                 sourceDatabase = value.sourceDatabase();
             }
             phase = "PREPARED";
@@ -267,7 +274,17 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         synchronized (applyGate) {
             paused.set(true);
         }
-        return awaitIdleApplies(timeout);
+        long deadline = System.nanoTime() + timeout.toNanos();
+        if (!awaitIdleApplies(timeout))
+            return false;
+        // The paused apply loop writes a cursor a skipped batch deferred before anything else;
+        // after the drain the lease is revoked, so this is the last chance (ADR-040 §3).
+        while (deferredCursor.dirty() && !cancelled.get() && !stoppedByFailure.get()) {
+            if (System.nanoTime() >= deadline)
+                return false;
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
+        }
+        return true;
     }
 
     @Override
@@ -314,7 +331,9 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             }
         }
         waitForPipeline(Duration.ofSeconds(60));
-        if (appliedOffset.get() < receivedOffset.get())
+        if (TORN_DOWN_PHASES.contains(phase))
+            throw new IllegalStateException("sync runner ended " + phase + " before finishing: " + lastFailure);
+        if (appliedOffset.get() < receivedOffset.get() || deferredCursor.dirty())
             throw new IllegalStateException("target did not reach the final received offset");
         phase = "FINISHED";
     }
@@ -380,6 +399,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                         new TargetCheckpoint(originalTask.fullSyncEpoch(), generation, replicationId,
                                 checkpoint.appliedOffset(), sourceDatabase, Instant.now()));
                 appliedOffset.set(adopted.appliedOffset());
+                persistedOffset = adopted.appliedOffset();
                 receivedOffset.accumulateAndGet(adopted.appliedOffset(), Math::max);
                 replaySpool();
                 reportRecovery("RECOVERING_PSYNC", "RECOVERY_FROM_PSYNC");
@@ -466,6 +486,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                 new TargetCheckpoint(originalTask.fullSyncEpoch(), generation, replicationId,
                         baseOffset, sourceDatabase, Instant.now()));
         appliedOffset.set(checkpoint.appliedOffset());
+        persistedOffset = checkpoint.appliedOffset();
         fullProgress.completed();
         spool.discardFullRdb();
         updateChannel("INCR_SYNCING");
@@ -609,12 +630,16 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     private void applyLive() throws Exception {
         while (!cancelled.get() && !stoppedByFailure.get()) {
             if (paused.get()) {
+                // A paused task keeps a cursor that matches its in-memory offset (ADR-040 §3).
+                flushDeferredCursor();
                 Thread.sleep(50);
                 continue;
             }
             ReplicationCommand command = applyQueue.poll(250, TimeUnit.MILLISECONDS);
             if (command != null)
                 queueBudget.release(command);
+            if (command == null)
+                flushDeferredCursorIfDue();
             if (command != null && command.endOffset() > appliedOffset.get()) {
                 var batch = new java.util.ArrayList<ReplicationCommand>(100);
                 batch.add(command);
@@ -625,6 +650,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             }
             if (finishing && (reader == null || reader.isDone()) && applyQueue.isEmpty()) {
                 assertCompleteTransactionInput();
+                flushDeferredCursor();
                 if (appliedOffset.get() >= receivedOffset.get())
                     return;
             }
@@ -634,6 +660,9 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     }
 
     private void applyBatchWhenAllowed(List<ReplicationCommand> commands) throws IOException {
+        // A pause or drain must not find a deferred write behind the permission gate.
+        if (paused.get())
+            flushDeferredCursor();
         waitForApplyPermission();
         try {
             applyBatch(commands);
@@ -716,9 +745,20 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     private void commitPlanned(List<CommandPlan.PlannedCommand> planned, long endOffset, long appliedHeartbeat,
             SyncCommandObservations.Batch observations)
             throws IOException {
-        TargetCheckpoint checkpoint = new TargetCheckpoint(originalTask.fullSyncEpoch(), generation,
-                replicationId, endOffset, sourceDatabase, Instant.now());
-        TargetCheckpoint committed = applyTarget(planned, checkpoint);
+        TargetCheckpoint committed;
+        if (planned.isEmpty()) {
+            // Nothing reaches the target (source PING, filtered-out keys, other databases): the
+            // in-memory offset advances now and the cursor follows with the next carrying batch
+            // or the idle flush (ADR-040 §3).
+            deferredCursor.mark(endOffset, System.nanoTime());
+            committed = new TargetCheckpoint(originalTask.fullSyncEpoch(), generation, replicationId,
+                    endOffset, sourceDatabase, Instant.now());
+        } else {
+            committed = applyTarget(planned, new TargetCheckpoint(originalTask.fullSyncEpoch(), generation,
+                    replicationId, endOffset, sourceDatabase, Instant.now()));
+            persistedOffset = committed.appliedOffset();
+            deferredCursor.written(committed.appliedOffset());
+        }
         appliedOffset.set(committed.appliedOffset());
         observations.confirmed();
         if (appliedHeartbeat > 0)
@@ -817,7 +857,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         if (now - lastPruneNanos < TimeUnit.SECONDS.toNanos(1))
             return;
         lastPruneNanos = now;
-        spool.pruneCommandsThrough(appliedOffset.get());
+        spool.pruneCommandsThrough(persistedOffset);
     }
 
     private void saveMetric(boolean forcedCaughtUp) {
@@ -919,18 +959,46 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         return new SourceReplicationSession(sourceProfile, sourceEndpoint, connectTimeout);
     }
 
+    /** Writes a cursor deferred by skipped batches once it has waited the idle period. */
+    private void flushDeferredCursorIfDue() throws IOException {
+        if (deferredCursor.due(System.nanoTime()))
+            flushDeferredCursor();
+    }
+
+    /**
+     * The deferred cursor write on the apply thread: read-validate, then the WATCH-protected write
+     * (two round trips, through the same recovery loop as every batch). Counted as an apply so a
+     * pause or drain waits for it.
+     */
+    private void flushDeferredCursor() throws IOException {
+        if (!deferredCursor.dirty())
+            return;
+        activeApplies.incrementAndGet();
+        try {
+            TargetCheckpoint committed = applyTarget(List.of(), new TargetCheckpoint(
+                    originalTask.fullSyncEpoch(), generation, replicationId, deferredCursor.offset(),
+                    sourceDatabase, Instant.now()));
+            persistedOffset = committed.appliedOffset();
+            deferredCursor.written(committed.appliedOffset());
+            spool.pruneCommandsThrough(persistedOffset);
+        } finally {
+            targetApplyFinished();
+        }
+    }
+
     private TargetCheckpoint applyTarget(List<CommandPlan.PlannedCommand> commands, TargetCheckpoint checkpoint)
             throws IOException {
-        try {
-            return target.apply(commands, checkpoint, targetFence, leaseGuard);
-        } catch (IOException | RespProtocolException error) {
-            reopenTarget();
-            Optional<TargetCheckpoint> current = target.checkpoint();
-            if (current.isPresent() && current.get().epoch().equals(checkpoint.epoch())
-                    && current.get().appliedOffset() >= checkpoint.appliedOffset())
-                return current.get();
-            return target.apply(commands, checkpoint, targetFence, leaseGuard);
-        }
+        return targetBatches.apply(new TargetBatchApplier.SessionBatch(() -> target, commands), checkpoint,
+                targetFence, leaseGuard);
+    }
+
+    /** ADR-040 §5: the failed session is closed and nothing is written until the fresh one has read the state. */
+    private void reopenTargetSession() throws IOException {
+        reopenTarget();
+    }
+
+    private void targetEvent(String line) {
+        sync.appendTaskEvent(originalTask.id(), "sync:" + targetFence.workerId(), line);
     }
 
     private void loadFunction(byte[] payload) throws IOException {
@@ -1126,6 +1194,14 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         closeQuietly(current);
     }
 
+    /**
+     * Publishes the fence once per runtime (ADR-040 §2); a lost reply costs one more attempt on a
+     * rebuilt session. A publication that cannot succeed ends the runner through {@link #fail}
+     * before it is thrown, so the task itself carries the outcome — BLOCKED with its reason, or
+     * LEASE_LOST for a fence that already belongs to a newer generation. Throwing it raw left a
+     * takeover's task at its running status with the runtime released, and the recovery scan
+     * claimed it again every cycle to meet the same refusal.
+     */
     private void publishTargetFence(String recoveryAction) {
         try {
             leaseGuard.assertValid();
@@ -1146,8 +1222,17 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                             + " runtime=" + targetFence.runtimeId() + " recovery=" + action);
             phase = recovery ? "TAKEOVER_CLAIMED" : "PREPARED";
         } catch (IOException error) {
-            throw new UncheckedIOException("cannot publish target Redis fence", error);
+            throw fencePublicationFailed(new SyncBlockedException("BLOCKED_TARGET_UNREACHABLE",
+                    "target Redis cannot be reached to publish the fence: " + safe(error)));
+        } catch (SyncBlockedException | TargetCommandSession.FencingException
+                | LeaseGuard.LeaseLostException error) {
+            throw fencePublicationFailed(error);
         }
+    }
+
+    private RuntimeException fencePublicationFailed(RuntimeException error) {
+        fail(error);
+        return error;
     }
 
     private void prepareSpool() throws IOException {

@@ -9,7 +9,6 @@ import java.util.concurrent.atomic.AtomicReference;
 final class ClusterFullRestorePool implements AutoCloseable {
     private static final Item STOP = new Item(null, 0);
     private final ClusterTargetRouter target;
-    private final TargetFence fence;
     private final LeaseGuard leaseGuard;
     private final Runnable beforeApply;
     private final Runnable afterApply;
@@ -22,7 +21,7 @@ final class ClusterFullRestorePool implements AutoCloseable {
     private final List<Future<?>> workers;
     private final AtomicReference<Throwable> failure = new AtomicReference<>();
 
-    ClusterFullRestorePool(ClusterTargetRouter target, TargetFence fence, LeaseGuard leaseGuard, int concurrency,
+    ClusterFullRestorePool(ClusterTargetRouter target, LeaseGuard leaseGuard, int concurrency,
             int queueCapacity, long queueMaxBytes, int pipelineSize, long transactionMaxBytes,
             Runnable beforeApply, Runnable afterApply, FullRestoreProgressListener progress) {
         if (pipelineSize < 1 || pipelineSize > 10_000)
@@ -30,7 +29,6 @@ final class ClusterFullRestorePool implements AutoCloseable {
         if (transactionMaxBytes < 1024)
             throw new IllegalArgumentException("full restore transaction max bytes must be at least 1024");
         this.target = target;
-        this.fence = fence;
         this.leaseGuard = leaseGuard;
         this.beforeApply = beforeApply;
         this.afterApply = afterApply;
@@ -132,7 +130,7 @@ final class ClusterFullRestorePool implements AutoCloseable {
                 }
                 beforeApply.run();
                 try {
-                    restoreBatch(batch, lane);
+                    restoreBatch(batch);
                     progress.applied(lane, batch.size(), batchBytes);
                 } finally {
                     afterApply.run();
@@ -152,8 +150,8 @@ final class ClusterFullRestorePool implements AutoCloseable {
     }
 
     /** Hands the whole batch to the router, which groups it per target node. */
-    private void restoreBatch(List<TargetCommandSession.RestoreRequest> batch, int lane) throws IOException {
-        target.restore(batch, fence, leaseGuard, lane);
+    private void restoreBatch(List<TargetCommandSession.RestoreRequest> batch) throws IOException {
+        target.restore(batch, leaseGuard);
     }
 
     private void healthy() throws IOException {
