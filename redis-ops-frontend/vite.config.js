@@ -11,6 +11,7 @@ export default defineConfig({
   },
   server: {
     port: 5173,
-    proxy: { '/api': 'http://localhost:8080', '/actuator': 'http://localhost:8080' }
+    // To develop against another local backend: VITE_PROXY_TARGET=http://localhost:15296 npm run dev
+    proxy: { '/api': process.env.VITE_PROXY_TARGET || 'http://localhost:8080', '/actuator': process.env.VITE_PROXY_TARGET || 'http://localhost:8080' }
   }
 })
