@@ -101,6 +101,16 @@ public final class EncryptedSpool implements AutoCloseable {
     private long syncedBytes;
     /** The end offset of the last record of every segment this process closed, and what it added to {@link #bytes}. */
     private final Map<Integer, SegmentTail> segmentTails = new HashMap<>();
+    /**
+     * Where the record every {@value #POSITION_MARK_BYTES} of a segment this process appended starts in
+     * the segment, and where it ends in the stream, by segment number: a replay standing far behind
+     * starts at the last one known to end no further behind than the offset it looks for, instead of
+     * reading the offsets of all that lies before it.
+     */
+    private static final long POSITION_MARK_BYTES = 1024 * 1024;
+    private final Map<Integer, List<PositionMark>> positionMarks = new HashMap<>();
+    /** How often a replay began at a mark ahead of where its cursor stood; read by the tests. */
+    long markJumps;
     private long activeTailEnd = -1;
     private long activeRecordBytes;
     private long pruneNotBefore = Long.MIN_VALUE;
@@ -407,6 +417,7 @@ public final class EncryptedSpool implements AutoCloseable {
         synchronized (this) {
             if (commandOutput == null || segmentSize > 0 && segmentSize + recordBytes > segmentBytes)
                 rotate();
+            long recordStart = segmentSize;
             if (encryption == SpoolEncryption.NONE) {
                 commandOutput.writeInt(record.length);
                 commandOutput.write(record);
@@ -431,6 +442,7 @@ public final class EncryptedSpool implements AutoCloseable {
             appendedEndOffset = command.endOffset();
             activeTailEnd = command.endOffset();
             activeRecordBytes += recordBytes;
+            markPositionLocked(activeSegment, recordStart, command.endOffset());
             if (fsyncIntervalMillis == 0)
                 forceActiveLocked();
             ensureLimit();
@@ -534,6 +546,244 @@ public final class EncryptedSpool implements AutoCloseable {
             walk(segment.path(), segment.size(), maxRecordBytes, replay);
     }
 
+    /**
+     * Where a {@link EncryptedSpool#replayCommands replayCommands} of one spool directory stands: a segment
+     * of it and a byte position in the segment, in front of the first record not read past. Belongs to one
+     * applier; the spool moves it and puts it back in place itself when the segment it stood in was
+     * pruned.
+     */
+    public static final class ReplayCursor {
+        /** The directory the position is good for: it is not carried over to another spool's. */
+        private Path directory;
+        private int segment = -1;
+        private long position;
+
+        /** A cursor that stands nowhere: the first replay puts it in place. */
+        public ReplayCursor() {
+        }
+
+        /** The segment the cursor stands in, -1 when it stands nowhere. */
+        int segment() {
+            return segment;
+        }
+
+        /** The byte position in that segment, in front of the first record not read past. */
+        long position() {
+            return position;
+        }
+    }
+
+    /** The segments at one moment, with the size each was complete to: -1 for one deleted meanwhile. */
+    private record Standing(List<Path> paths, int[] numbers, long[] sizes) {
+    }
+
+    /**
+     * Replays from where {@code cursor} stands, for an applier that follows a live stream. Delivers, in
+     * order, the records with {@code afterOffset < endOffset <= throughOffset}, at most {@code maxCommands}
+     * of them and {@code maxBatchBytes} of segment - a record larger than that alone. Returns how many were
+     * delivered: zero when nothing of the range lies behind the cursor.
+     * <p>
+     * The cursor is left behind the last record delivered. What ends a batch short, the range or its
+     * limits, is read by the next call, which also finds what was appended since without a new pass over
+     * what was read. A segment is read only as far as it was complete when the call began, so a record
+     * being appended is neither cut nor delivered half.
+     * <p>
+     * The cursor is put back in place at most once per call: when it stands nowhere, in another directory,
+     * or in a segment pruned in the meantime. It is then put in front of the first record behind
+     * {@code afterOffset}. That, and a cursor left far behind, costs the offsets of at most
+     * {@value #POSITION_MARK_BYTES} of records of the segment - a decryption per record in an encrypted
+     * spool; a segment this process did not append has no marks and is read from its head.
+     */
+    public int replayCommands(ReplayCursor cursor, long afterOffset, long throughOffset, int maxCommands,
+            long maxBatchBytes, CommandConsumer consumer) throws IOException {
+        if (maxCommands <= 0 || maxBatchBytes <= 0)
+            return 0;
+        Standing standing = standing();
+        if (!directory.equals(cursor.directory)) {
+            cursor.directory = directory;
+            cursor.segment = -1;
+            cursor.position = 0;
+        }
+        int[] delivered = {0};
+        long[] batchBytes = {0};
+        Scan replay = new Scan() {
+            @Override
+            public boolean wantsMore() {
+                // Asked before a record is read: the one that would exceed the batch is not decrypted for
+                // its offsets alone.
+                return delivered[0] < maxCommands;
+            }
+
+            @Override
+            public Action offsets(long recordOffset, int length, long startOffset, long endOffset) {
+                if (endOffset > throughOffset
+                        || batchBytes[0] > 0 && batchBytes[0] + Integer.BYTES + length > maxBatchBytes)
+                    return Action.STOP;
+                if (endOffset <= afterOffset)
+                    return Action.SKIP;
+                batchBytes[0] += Integer.BYTES + length;
+                return Action.DELIVER;
+            }
+
+            @Override
+            public void command(ReplicationCommand command) throws IOException {
+                consumer.accept(command);
+                delivered[0]++;
+            }
+        };
+        int index = indexOf(standing, cursor.segment);
+        boolean repositioned = false;
+        while (true) {
+            if (index < 0) {
+                if (repositioned)
+                    break;
+                repositioned = true;
+                standBehind(cursor, standing, afterOffset);
+                index = indexOf(standing, cursor.segment);
+                if (index < 0)
+                    break;
+            }
+            Path path = standing.paths().get(index);
+            long size = standing.sizes()[index];
+            if (size < 0) {
+                // Pruned between the listing and here.
+                index = -1;
+                continue;
+            }
+            if (cursor.position < size) {
+                long from = markedPosition(standing.numbers()[index], cursor.position, afterOffset);
+                long stoppedAt = from;
+                if (from < size) {
+                    try {
+                        stoppedAt = walk(path, from, size, limitBytes, replay);
+                    } catch (NoSuchFileException prunedMeanwhile) {
+                        index = -1;
+                        continue;
+                    }
+                }
+                cursor.position = stoppedAt;
+                if (stoppedAt < size)
+                    // In front of a record the batch had no room for, or of the first beyond the range.
+                    break;
+            }
+            if (index == standing.paths().size() - 1)
+                // Read to where the last segment stood: what is appended after is the next call's.
+                break;
+            index++;
+            cursor.segment = standing.numbers()[index];
+            cursor.position = isPlainSegment(standing.paths().get(index)) ? RDB_MAGIC_PLAIN.length : 0;
+        }
+        return delivered[0];
+    }
+
+    /** The segments with the size each was complete to, so that no replay ever reads into a record. */
+    private Standing standing() throws IOException {
+        synchronized (this) {
+            List<Path> paths = existingSegments();
+            int count = paths.size();
+            int[] numbers = new int[count];
+            long[] sizes = new long[count];
+            for (int index = 0; index < count; index++) {
+                Path path = paths.get(index);
+                numbers[index] = segmentNumber(path);
+                try {
+                    sizes[index] = Files.size(path);
+                } catch (NoSuchFileException deletedMeanwhile) {
+                    sizes[index] = -1;
+                }
+            }
+            return new Standing(paths, numbers, sizes);
+        }
+    }
+
+    private static int indexOf(Standing standing, int segment) {
+        for (int index = 0; index < standing.numbers().length; index++)
+            if (standing.numbers()[index] == segment)
+                return index;
+        return -1;
+    }
+
+    /**
+     * Puts the cursor in front of the first record behind {@code afterOffset}. A segment known to end no
+     * further than that is not opened at all; every other is read from its head for its offsets alone.
+     * Behind the last record of the last segment the cursor waits for what is appended.
+     */
+    private void standBehind(ReplayCursor cursor, Standing standing, long afterOffset) throws IOException {
+        int last = standing.paths().size() - 1;
+        for (int index = 0; index <= last; index++) {
+            Path path = standing.paths().get(index);
+            long size = standing.sizes()[index];
+            if (size < 0)
+                continue;
+            SegmentTail tail;
+            synchronized (this) {
+                tail = segmentTails.get(standing.numbers()[index]);
+            }
+            if (tail != null && tail.endOffset() <= afterOffset)
+                continue;
+            long[] inFront = {-1};
+            long end;
+            try {
+                end = walk(path, markedPosition(standing.numbers()[index], recordHead(path), afterOffset), size,
+                        limitBytes, new Scan() {
+                            @Override
+                            public Action offsets(long recordOffset, int length, long startOffset, long endOffset) {
+                                if (endOffset > afterOffset) {
+                                    inFront[0] = recordOffset;
+                                    return Action.STOP;
+                                }
+                                return Action.SKIP;
+                            }
+                        });
+            } catch (NoSuchFileException prunedMeanwhile) {
+                continue;
+            }
+            if (inFront[0] >= 0 || index == last) {
+                cursor.segment = standing.numbers()[index];
+                cursor.position = inFront[0] >= 0 ? inFront[0] : end;
+                return;
+            }
+        }
+        cursor.segment = -1;
+    }
+
+    /** Where the first record of a segment starts: behind the magic of a plain one. */
+    private static long recordHead(Path path) {
+        return isPlainSegment(path) ? RDB_MAGIC_PLAIN.length : 0;
+    }
+
+    /**
+     * Leaves a mark behind a record that starts its segment or stands {@value #POSITION_MARK_BYTES} or
+     * more behind the last mark of it: everything before that record ends no further behind in the stream
+     * than the record itself. Called under the append lock, the record written and flushed.
+     */
+    private void markPositionLocked(int number, long position, long endOffset) {
+        List<PositionMark> marks = positionMarks.computeIfAbsent(number, ignored -> new ArrayList<>());
+        if (marks.isEmpty() || position - marks.get(marks.size() - 1).position() >= POSITION_MARK_BYTES)
+            marks.add(new PositionMark(position, endOffset));
+    }
+
+    /**
+     * Where to start reading segment {@code number} for the first record ending behind {@code after}: the
+     * last mark of it known to end no further behind than that, when it lies ahead of {@code from}; else
+     * {@code from} itself. Its caller holds no lock: the marks are appended to under the append lock.
+     */
+    private long markedPosition(int number, long from, long after) {
+        synchronized (this) {
+            List<PositionMark> marks = positionMarks.get(number);
+            if (marks == null)
+                return from;
+            int behind = 0; // marks[0, behind) end no further behind than after: they lie in stream order
+            while (behind < marks.size() && marks.get(behind).endOffset() <= after)
+                behind++;
+            long marked = behind == 0 ? from : marks.get(behind - 1).position();
+            if (marked <= from)
+                return from;
+            markJumps++;
+            return marked;
+        }
+    }
+
     public synchronized void discardFullRdb() throws IOException {
         Files.deleteIfExists(directory.resolve(RDB_ENCRYPTED_FILE));
         Files.deleteIfExists(directory.resolve(RDB_ENCRYPTED_FILE + ".tmp"));
@@ -610,6 +860,7 @@ public final class EncryptedSpool implements AutoCloseable {
             return;
         synchronized (this) {
             segmentTails.remove(segmentNumber(path), tail);
+            positionMarks.remove(segmentNumber(path));
             bytes -= tail.accountedBytes();
         }
     }
@@ -875,6 +1126,11 @@ public final class EncryptedSpool implements AutoCloseable {
     }
 
     private interface Scan {
+        /** Asked before a record is read at all; a scan that has had enough stops without reading one more. */
+        default boolean wantsMore() {
+            return true;
+        }
+
         /** Asked before the payload is touched - of an encrypted record, behind its decryption. */
         Action offsets(long recordOffset, int length, long startOffset, long endOffset) throws IOException;
 
@@ -887,12 +1143,17 @@ public final class EncryptedSpool implements AutoCloseable {
         }
     }
 
+    private long walk(Path path, long size, long maxRecordBytes, Scan scan) throws IOException {
+        return walk(path, 0, size, maxRecordBytes, scan);
+    }
+
     /**
      * Reads the records of one segment as far as {@code size}, the boundary its caller captured, and
      * asks the scan about each one before its payload is touched. Returns the offset behind the last
-     * record read, or the one the scan stopped at.
+     * record read, or the one the scan stopped at. {@code start} is a record boundary a cursor stands at;
+     * what lies before it is skipped unread.
      */
-    private long walk(Path path, long size, long maxRecordBytes, Scan scan) throws IOException {
+    private long walk(Path path, long start, long size, long maxRecordBytes, Scan scan) throws IOException {
         boolean plainSegment = isPlainSegment(path);
         long position = 0;
         try (DataInputStream input = new DataInputStream(
@@ -903,8 +1164,14 @@ public final class EncryptedSpool implements AutoCloseable {
                     throw new RespProtocolException("invalid plaintext spool segment header");
                 position = RDB_MAGIC_PLAIN.length;
             }
+            if (start > position) {
+                skipFully(input, start - position);
+                position = start;
+            }
             int fileSegment = segmentNumber(path);
             while (position < size) {
+                if (!scan.wantsMore())
+                    return position;
                 long remaining = size - position;
                 if (remaining < Integer.BYTES)
                     throw new EOFException("truncated spool record header");
@@ -1080,6 +1347,10 @@ public final class EncryptedSpool implements AutoCloseable {
 
     /** The end offset of the last record of a closed segment, and what the segment added to {@link #bytes}. */
     private record SegmentTail(long endOffset, long accountedBytes) {
+    }
+
+    /** Where a record this process appended starts in its segment, and where it ends in the stream. */
+    private record PositionMark(long position, long endOffset) {
     }
 
     /** An encrypted record that did not authenticate: a torn one, or sealed with another key. */

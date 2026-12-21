@@ -650,6 +650,189 @@ class EncryptedSpoolTest {
         assertThrows(IllegalArgumentException.class, () -> SpoolEncryption.parse("des"));
     }
 
+    @Test
+    void cursorReplayReadsWhatAReplayFromTheOffsetsReads(@TempDir Path directory) throws Exception {
+        for (SpoolEncryption mode : MODES) {
+            try (EncryptedSpool spool = spool(forMode(directory, mode), 91, mode)) {
+                spool.prepare();
+                for (int i = 1; i <= 40; i++)
+                    spool.append(sized(i * 10 - 9, i * 10)); // twenty segments of two records each
+                for (long applied : new long[]{0, 10, 30, 70, 200, 390}) {
+                    List<Long> behind = ends(spool.commandsAfter(applied));
+                    for (int batch : new int[]{1, 3, 1000}) {
+                        // A cursor that stands nowhere, and one that read its way up from the head.
+                        assertEquals(behind,
+                                ends(drain(spool, new EncryptedSpool.ReplayCursor(), applied, 400, batch,
+                                        LIMIT_BYTES)),
+                                mode + " after " + applied + ", batches of " + batch);
+                        EncryptedSpool.ReplayCursor readUp = new EncryptedSpool.ReplayCursor();
+                        drain(spool, readUp, 0, applied, batch, LIMIT_BYTES);
+                        assertEquals(behind, ends(drain(spool, readUp, applied, 400, batch, LIMIT_BYTES)),
+                                mode + " after reading up to " + applied + ", batches of " + batch);
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    void cursorReplayStopsAtTheThroughOffsetAndGoesOnFromThere(@TempDir Path directory) throws Exception {
+        for (SpoolEncryption mode : MODES) {
+            try (EncryptedSpool spool = spool(forMode(directory, mode), 92, mode)) {
+                spool.prepare();
+                for (int i = 1; i <= 10; i++)
+                    spool.append(command("INCR", "counter", i * 10 - 9, i * 10));
+                EncryptedSpool.ReplayCursor cursor = new EncryptedSpool.ReplayCursor();
+                List<ReplicationCommand> replayed = new ArrayList<>();
+                for (int call = 0; call < 4; call++)
+                    spool.replayCommands(cursor, 0, 50, 2, LIMIT_BYTES, replayed::add);
+                assertEquals(List.of(10L, 20L, 30L, 40L, 50L), ends(replayed), mode + ": up to the fifth");
+                // The cursor waits in front of the first record beyond the range: not past it.
+                for (int call = 0; call < 4; call++)
+                    spool.replayCommands(cursor, 0, 100, 2, LIMIT_BYTES, replayed::add);
+                assertEquals(List.of(10L, 20L, 30L, 40L, 50L, 60L, 70L, 80L, 90L, 100L), ends(replayed),
+                        mode + ": on to the tenth, nothing twice");
+            }
+        }
+    }
+
+    @Test
+    void cursorReplayFindsWhatIsAppendedBehindIt(@TempDir Path directory) throws Exception {
+        for (SpoolEncryption mode : MODES) {
+            try (EncryptedSpool spool = spool(forMode(directory, mode), 93, mode)) {
+                spool.prepare();
+                EncryptedSpool.ReplayCursor cursor = new EncryptedSpool.ReplayCursor();
+                List<ReplicationCommand> replayed = new ArrayList<>();
+                for (int i = 1; i <= 3; i++)
+                    spool.append(command("INCR", "counter", i * 10 - 9, i * 10));
+                replayed.addAll(drain(spool, cursor, 0, 30, 100, LIMIT_BYTES));
+                // Behind the last record of the last segment the cursor waits for what is appended.
+                spool.append(command("INCR", "counter", 31, 40));
+                spool.append(command("INCR", "counter", 41, 50));
+                replayed.addAll(drain(spool, cursor, 0, 50, 100, LIMIT_BYTES));
+                assertEquals(List.of(10L, 20L, 30L, 40L, 50L), ends(replayed), mode.toString());
+            }
+        }
+    }
+
+    @Test
+    void cursorReplayFindsItsPlaceAgainWhenItsSegmentIsPruned(@TempDir Path directory) throws Exception {
+        for (SpoolEncryption mode : MODES) {
+            Clock clock = new Clock();
+            try (EncryptedSpool spool = spool(forMode(directory, mode), 94, mode)) {
+                spool.nanoTime = clock;
+                spool.prepare();
+                for (int i = 1; i <= 6; i++)
+                    spool.append(sized(i * 10 - 9, i * 10)); // two to a segment: 1-2, 3-4 and 5-6
+                EncryptedSpool.ReplayCursor cursor = new EncryptedSpool.ReplayCursor();
+                assertEquals(List.of(10L, 20L, 30L, 40L, 50L, 60L),
+                        ends(drain(spool, cursor, 0, 60, 100, LIMIT_BYTES)), mode.toString());
+                spool.append(sized(61, 70));
+                spool.append(sized(71, 80)); // 5-6 are closed now, behind the cursor, and so is 7-8
+                clock.tick();
+                spool.pruneCommandsThrough(80);
+                // The cursor stood in 5-6, which is gone: it is put back behind the cursor, not left lost.
+                assertEquals(List.of("commands-00000003." + extension(mode)), segments(spool.directory()));
+                spool.append(sized(81, 90));
+                spool.append(sized(91, 100));
+                assertEquals(List.of(90L, 100L), ends(drain(spool, cursor, 80, 100, 100, LIMIT_BYTES)),
+                        mode.toString());
+            }
+        }
+    }
+
+    @Test
+    void cursorReplayHandsARecordLargerThanTheBatchAloneAndCutsABatchByItsBytes(@TempDir Path directory)
+            throws Exception {
+        for (SpoolEncryption mode : MODES) {
+            try (EncryptedSpool spool = spool(forMode(directory, mode), 95, mode)) {
+                spool.prepare();
+                for (int i = 1; i <= 6; i++)
+                    spool.append(sized(i * 10 - 9, i * 10));
+                long record = recordBytes(spool.directory(), "commands-00000000." + extension(mode)) / 2;
+                List<ReplicationCommand> replayed = new ArrayList<>();
+                // Larger than a batch: alone in one, call after call, and never skipped.
+                EncryptedSpool.ReplayCursor alone = new EncryptedSpool.ReplayCursor();
+                int calls = 0;
+                while (spool.replayCommands(alone, 0, 60, 10, record - 1, replayed::add) > 0)
+                    calls++;
+                assertEquals(6, calls, mode + ": one record per call");
+                assertEquals(List.of(10L, 20L, 30L, 40L, 50L, 60L), ends(replayed), mode.toString());
+                // A batch is cut by its bytes too: room for two records is room for two records.
+                replayed.clear();
+                EncryptedSpool.ReplayCursor byBytes = new EncryptedSpool.ReplayCursor();
+                assertEquals(2, spool.replayCommands(byBytes, 0, 60, 10, 2 * record, replayed::add));
+                assertEquals(List.of(10L, 20L), ends(replayed), mode.toString());
+                assertEquals(2, spool.replayCommands(byBytes, 0, 60, 10, 2 * record, replayed::add));
+                assertEquals(List.of(10L, 20L, 30L, 40L), ends(replayed), mode.toString());
+            }
+        }
+    }
+
+    @Test
+    void aCursorIsNotCarriedOverToAnotherSpoolsDirectory(@TempDir Path directory) throws Exception {
+        for (SpoolEncryption mode : MODES) {
+            Path parent = forMode(directory, mode);
+            EncryptedSpool.ReplayCursor cursor = new EncryptedSpool.ReplayCursor();
+            try (EncryptedSpool first = spool(parent, 96, mode)) {
+                first.prepare();
+                for (int i = 1; i <= 3; i++)
+                    first.append(sized(i * 10 - 9, i * 10));
+                assertEquals(List.of(10L, 20L, 30L), ends(drain(first, cursor, 0, 30, 100, LIMIT_BYTES)));
+            }
+            try (EncryptedSpool second = spool(parent, 97, mode)) {
+                second.prepare();
+                for (int i = 1; i <= 3; i++)
+                    second.append(sized(i * 10 - 9, i * 10));
+                // A place in one spool's directory says nothing about another's: it starts from the head.
+                assertEquals(List.of(10L, 20L, 30L), ends(drain(second, cursor, 0, 30, 100, LIMIT_BYTES)),
+                        mode.toString());
+            }
+        }
+    }
+
+    @Test
+    void aCursorStandingFarBehindStartsAtTheNearestMarkBehindTheOffset(@TempDir Path directory) throws Exception {
+        for (SpoolEncryption mode : MODES) {
+            try (EncryptedSpool spool = spool(forMode(directory, mode), 98, mode, LIMIT_BYTES)) {
+                spool.prepare();
+                int appended = 8000; // 450 bytes a record: more than three marks' worth, in one segment
+                for (int i = 1; i <= appended; i++)
+                    spool.append(sized(i * 10 - 9, i * 10));
+                long through = appended * 10L;
+                // A cursor that stands nowhere is put behind the record looked for at a mark, not by
+                // reading the offsets of the two marks' worth of records before it.
+                long applied = 6000L * 10;
+                assertEquals(ends(spool.commandsAfter(applied)),
+                        ends(drain(spool, new EncryptedSpool.ReplayCursor(), applied, through, 100, LIMIT_BYTES)),
+                        mode.toString());
+                assertEquals(1, spool.markJumps, mode + ": put in place at a mark, and left alone afterwards");
+                // A mark whose record ends ahead of the offset looked for is not one to start at.
+                applied = 6500L * 10 + 5;
+                assertEquals(ends(spool.commandsAfter(applied)),
+                        ends(drain(spool, new EncryptedSpool.ReplayCursor(), applied, through, 100, LIMIT_BYTES)),
+                        mode.toString());
+                assertEquals(2, spool.markJumps, mode.toString());
+                // A cursor left far behind in a segment that is still there starts at the mark ahead of it.
+                EncryptedSpool.ReplayCursor stale = new EncryptedSpool.ReplayCursor();
+                assertEquals(5, drain(spool, stale, 0, 50, 100, LIMIT_BYTES).size(), mode.toString());
+                assertEquals(ends(spool.commandsAfter(through - 10)),
+                        ends(drain(spool, stale, through - 10, through, 100, LIMIT_BYTES)), mode.toString());
+                assertEquals(3, spool.markJumps, mode + ": the cursor stood in front of the sixth record");
+            }
+        }
+    }
+
+    /** Everything from behind {@code afterOffset} up to {@code throughOffset}, whatever calls it takes. */
+    private static List<ReplicationCommand> drain(EncryptedSpool spool, EncryptedSpool.ReplayCursor cursor,
+            long afterOffset, long throughOffset, int maxCommands, long maxBatchBytes) throws IOException {
+        List<ReplicationCommand> commands = new ArrayList<>();
+        while (spool.replayCommands(cursor, afterOffset, throughOffset, maxCommands, maxBatchBytes,
+                commands::add) > 0) {
+        }
+        return commands;
+    }
+
     private static ReplicationCommand command(String name, String key, long start, long end) {
         return new ReplicationCommand(name, List.of(name.getBytes(StandardCharsets.US_ASCII),
                 key.getBytes(StandardCharsets.US_ASCII)), start, end);

@@ -10,8 +10,10 @@ import io.github.susongyan.redisops.worker.protocol.RedisSlot;
 import io.github.susongyan.redisops.worker.runtime.RedisDataEndpointResolver.ClusterMaster;
 import io.lettuce.core.Consumer;
 import io.lettuce.core.LMoveArgs;
+import io.lettuce.core.LettuceFutures;
 import io.lettuce.core.Range;
 import io.lettuce.core.RedisClient;
+import io.lettuce.core.RedisFuture;
 import io.lettuce.core.RedisURI;
 import io.lettuce.core.RestoreArgs;
 import io.lettuce.core.SetArgs;
@@ -38,8 +40,10 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -74,6 +78,9 @@ class ClusterSyncTaskRunnerIntegrationTest {
     private static final List<Integer> TARGET_PORTS = ports("SYNC_IT_CLUSTER_TARGET_PORTS", "7201,7202,7203");
     private static final int STANDALONE_SOURCE = port("SYNC_IT_CLUSTER_STANDALONE_SOURCE", 7301);
     private static final int STANDALONE_TARGET = port("SYNC_IT_CLUSTER_STANDALONE_TARGET", 7302);
+    /** The ADR-049 spill: three times what a channel's inbox holds, at a tenth of the default limit. */
+    private static final int SPILLED = 30_000;
+    private static final long SPILL_RATE = 5_000;
 
     @TempDir
     Path dataDirectory;
@@ -704,6 +711,84 @@ class ClusterSyncTaskRunnerIntegrationTest {
             } finally {
                 sourceNodeClient.shutdown();
                 anchorNodeClient.shutdown();
+            }
+        } finally {
+            sourceClient.shutdown();
+            targetClient.shutdown();
+        }
+    }
+
+    /**
+     * ADR-049 on a channel: the applier is held to 5,000 commands a second and thirty thousand arrive
+     * in one burst on a single hash tag - one source master, one channel, three times what the inbox
+     * holds. The reader goes on reading instead of waiting for room, so the whole burst is on disk
+     * while most of it is still to be applied; the applier takes the difference from the spool at its
+     * own pace, the overflow and its end are told of, and the channel neither blocks nor fails.
+     */
+    @Test
+    void spillsABurstIntoTheSpoolWhileTheApplierIsRateLimited() throws Exception {
+        flushMasters(SOURCE_PORTS);
+        flushMasters(TARGET_PORTS);
+        RedisClusterClient sourceClient = clusterClient(SOURCE_PORTS);
+        RedisClusterClient targetClient = clusterClient(TARGET_PORTS);
+        try (var source = sourceClient.connect(); var target = targetClient.connect()) {
+            var sourceCommands = source.sync();
+            var targetCommands = target.sync();
+            sourceCommands.set("{spill}:full", "copied");
+            WorkerSyncTask task = task(210, 1, 2, "epoch-cluster-spill",
+                    v3() ? "{\"policyVersion\":\"v3\",\"allowSafeSplit\":true}" : "{}", "[\"*\"]", 100, SPILL_RATE);
+            WorkerSyncExecutionPort sync = mock(WorkerSyncExecutionPort.class);
+            ClusterSyncTaskRunner runner = runner(task, false, clusterProfiles(), keyRing(), sync,
+                    new SplitKeySettings(0, 64 * 1024, 128, 0, false));
+            try {
+                runner.prepare();
+                runner.leaseAcquired(runtime(task.id(), 1));
+                runner.start();
+                await(() -> "copied".equals(targetCommands.get("{spill}:full"))
+                        && "CAUGHT_UP".equals(runner.phase()), runner);
+
+                int reserved = reservedKeyCount("__redis_ops_sync_*");
+                long started = System.nanoTime();
+                source.setAutoFlushCommands(false);
+                List<RedisFuture<String>> replies = new ArrayList<>();
+                for (int i = 0; i < SPILLED; i++)
+                    replies.add(source.async().set("{spill}:key:" + i, "value-" + i));
+                source.flushCommands();
+                assertTrue(LettuceFutures.awaitAll(Duration.ofSeconds(20), replies.toArray(new RedisFuture[0])),
+                        "the source did not take the burst");
+                source.setAutoFlushCommands(true);
+                // The source holds the whole burst here. The applier takes 5,000 commands a second, so
+                // what the target holds of it is about a second of its work, not the burst.
+                double seconds = (System.nanoTime() - started) / 1e9;
+                assertTrue(targetCommands.dbsize() - reserved <= (long) (SPILL_RATE * seconds) + SPILL_RATE,
+                        "the target must lag the burst: dbsize=" + targetCommands.dbsize() + " after "
+                                + seconds + " s");
+                await(() -> targetCommands.dbsize() == sourceCommands.dbsize() + reserved, runner);
+                assertTrue(System.nanoTime() - started >= Duration.ofSeconds(4).toNanos(),
+                        "the catch-up from the spool stays within the rate limit: "
+                                + (System.nanoTime() - started) / 1e9 + " s for " + SPILLED + " commands");
+
+                // One more write takes the channel back to its queue, which is told of as the end.
+                sourceCommands.set("{spill}:after", "copied");
+                await(() -> "copied".equals(targetCommands.get("{spill}:after")), runner);
+                Set<String> sourceKeys = new HashSet<>(sourceCommands.keys("*"));
+                Set<String> targetKeys = new HashSet<>(targetCommands.keys("*"));
+                targetKeys.removeIf(key -> key.startsWith("__redis_ops_sync_"));
+                assertEquals(sourceKeys, targetKeys, "the target must hold exactly the source's keys");
+                assertEquals(SPILLED + 2, sourceKeys.size());
+                for (int i = 0; i < SPILLED; i += 1_000)
+                    assertEquals("value-" + i, targetCommands.get("{spill}:key:" + i));
+                ArgumentCaptor<String> events = ArgumentCaptor.forClass(String.class);
+                verify(sync, atLeastOnce()).appendTaskEvent(eq(task.id()), anyString(), events.capture());
+                List<String> lines = events.getAllValues();
+                assertTrue(lines.stream().anyMatch(line -> line.startsWith("INCREMENTAL_OVERFLOW gapBytes=")),
+                        "no INCREMENTAL_OVERFLOW event among " + lines);
+                assertTrue(lines.stream().anyMatch(line -> line.startsWith("INCREMENTAL_RESUMED gapBytes=")),
+                        "no INCREMENTAL_RESUMED event among " + lines);
+                assertTrue("INCR_SYNCING".equals(runner.phase()) || "CAUGHT_UP".equals(runner.phase()),
+                        runner.phase());
+            } finally {
+                runner.close();
             }
         } finally {
             sourceClient.shutdown();
@@ -1372,11 +1457,17 @@ class ClusterSyncTaskRunnerIntegrationTest {
     /** {@code incrementalApplyPipelineSize} 0 stands for a row that names no size (worker default). */
     private static WorkerSyncTask task(long id, long sourceClusterId, long targetClusterId, String epoch,
             String policy, String includes, int incrementalApplyPipelineSize) {
+        return task(id, sourceClusterId, targetClusterId, epoch, policy, includes, incrementalApplyPipelineSize,
+                50_000);
+    }
+
+    private static WorkerSyncTask task(long id, long sourceClusterId, long targetClusterId, String epoch,
+            String policy, String includes, int incrementalApplyPipelineSize, long rateLimitOps) {
         Instant now = Instant.now();
         return new WorkerSyncTask(id, "SYNC-CLUSTER-IT-" + id, null, sourceClusterId, targetClusterId,
                 "MIGRATION", "FULL_AND_INCREMENTAL", SyncContractStatus.STARTING, "NATIVE_JAVA", 0, 0,
                 includes, "[]", policy, "FLUSH",
-                50_000,
+                rateLimitOps,
                 100_000_000, 64 * 1024 * 1024, 4, 8, incrementalApplyPipelineSize, "START", true,
                 "cluster integration", null, epoch, null, null, 0, now, now, null);
     }

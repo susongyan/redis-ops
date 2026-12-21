@@ -60,12 +60,12 @@ PSYNC ? -1 → FULLRESYNC ─▶ RDB 边收边写加密 spool ─▶ ACK ─▶ 
 
 ## 5. 增量同步链路
 
-读线程（readLoop）与写线程（applyLive）经 `applyQueue`（10,000 条有界队列）衔接：
+读线程（readLoop）与写线程（applyLive）经 `IncrementalInbox` 衔接：队列 10,000 条 / 32 MiB 编码字节，放得下才入队；放不下不挡读线程，命令只留在 spool 里，写线程改从 spool 追，追平后读线程再回到队列（ADR-049）：
 
 1. **读**：半帧防御——SocketTimeout 时帧内已消费字节则转 EOF，绝不推进 offset（`ReplicationCommandReader.java:39-48`）；帧首之前的 `\r`/`\n` 不算已消费——部分重同步成功后源端会把请求偏移处的最后一字节（上一帧结尾的 `\n`）再送一次，其后没有写入就是空闲，不是半帧（ADR-040 §5）。每条命令带 `[startOffset,endOffset)`。
 2. **持久化先行**：`spool.append` 成功后才入队、才 ACK 源端——崩溃后总有完整重放材料。
 3. **事务组装**（v3 策略）：Assembler 管边界（MULTI/EXEC 配对，pending 上限 10,000 条/16MB，流内出现 DISCARD/WATCH 即 fail）→ Batcher 管去重与合批（`endOffset <= max(consumed, committed)` 丢弃重叠）→ Planner 管语义裁决（整单元先判：跨库/跨作用域/跨 slot/保留前缀，再逐命令规划）（`SourceTransactionPlanner.java:25-98`）。
-4. **应用**：批 ≤ `incremental_apply_pipeline_size` 条（任务级配置，默认 1000；spool 回放另有 1MB 字节上限）→ `applyTarget` 一次在 `WATCH fence cursor` 之下的 `MULTI/EXEC`（业务命令与 cursor 同写，见 §6；ADR-040 之前是两段式提交）→ checkpoint 推进。全部命令被跳过的批次只在内存推进 offset，cursor 由下一个含目标命令的批次顺带写入，或空闲 5 秒、暂停、drain 前补写。
+4. **应用**：批 ≤ `incremental_apply_pipeline_size` 条（任务级配置，默认 1000；ops 限速生效时再加一道 ≤ 限额/5 的上限；spool 回放另有 1MB 字节上限）→ `applyTarget` 一次在 `WATCH fence cursor` 之下的 `MULTI/EXEC`（业务命令与 cursor 同写，见 §6；ADR-040 之前是两段式提交）→ checkpoint 推进。每批写目标前按批限速一次（`ApplyPacer`，ADR-049）。全部命令被跳过的批次只在内存推进 offset，cursor 由下一个含目标命令的批次顺带写入，或空闲 5 秒、暂停、drain 前补写。
 5. **多 DB 过滤**：跟踪复制流中的 SELECT，仅 `sourceDb` 的命令落目标（其余 skip），实现多 DB 源 → 单 DB 目的映射。
 
 ## 6. 正确性内核（本设计最有价值的部分）
@@ -87,6 +87,8 @@ epoch（fullSyncEpoch）隔离不同轮全量；generation 隔离同任务不同
 
 **spool 组提交与读写提速（ADR-048）**：`append` 不再逐条 `fdatasync`，改为定时（`sync.engine.fsync-interval-ms`，默认 200）加批量（`fsync-batch-bytes`，默认 1 MiB）刷盘，配 0 退回逐条刷；明文写吞吐约 950 → 25 万条/秒。发给源端的 ACK 不超过 `max(已落盘 offset, 目标已应用游标, 命令流起点)`，所以断电最多丢最后一个刷盘窗口内未被 ACK 的记录（从源端重取），已确认的不丢。非正常退出后 `prepare()` 校验最后一段的记录完整性和偏移连续性、截掉残尾；正常关闭留 `.clean` 标记让下次启动免检。RDB、`full.meta`、新建段、新建目录仍是强刷屏障。回放按记录头先跳过游标之前的记录（明文 25–32 万 → 45–69 万条/秒）；prune 走段尾缓存，扫描移出 spool 锁，spool 内统一 1 秒节流。
 
+**限速按批与队列溢出改写 spool（ADR-049）**：应用限速不再逐条 `parkNanos`（本机每条多付约 57µs 的定时器余量，配 5 万 ops/s 只跑到约 1.24 万），改为每批按"目标命令数 ÷ ops 限额""编码字节 ÷ 带宽限额"折算一个纳秒额度、一批只停一次，配多少就是多少；批的条数同时受 `min(配置值, ops 限额 / 5)` 约束，限速越低批越小。读线程入队从"阻塞到有位置"改成"有位置就入队，没有就只写 spool"（`IncrementalInbox`，两个 runner 共用）：队列满即转入 OVERFLOW、清空队列，写线程从 `max(已应用, 已交给写线程)` 的 offset 起用游标读 spool（`EncryptedSpool.replayCommands`，游标跨调用保留，不持 inbox 锁；游标落后很远或所在段已被清掉时，从内存里的定位标记——读线程每写 1 MiB 留一个——处往前找，最多读 1 MiB 记录的偏移），读到的为空而读线程确实发布过这段 → `BLOCKED_REQUIRES_FULL_RESYNC`（spool 缺记录，不跳过）；已应用 offset 追上"不在队列里的最后一条"后读线程回到队列。写目标侧变慢（限速低于源端、目标抖动、暂停、全量导入）因此先由 spool 吸收到限额的 90%，不再一满就压源端复制缓冲；读线程自身上限（≈21 万条/秒/通道）以上的过载仍然压在源端。
+
 ## 7. 安全设计
 
 - **静态凭据**：`redis_cluster_secret` 表 AES-256-GCM（IV=密文前 12B，AAD 绑定 secret_uuid），密钥环来自 `REDIS_OPS_CREDENTIAL_KEYS` 环境变量、禁空默认；明文只存 char[] 且 close 时清零（`WorkerCredentialDecryptor.java:24-81`）。
@@ -96,12 +98,12 @@ epoch（fullSyncEpoch）隔离不同轮全量；generation 隔离同任务不同
 
 ## 8. 背压与限流（四层）
 
-1. `ReplicationQueueBudget`：Semaphore 32MB 编码字节（仅事务模式），限制队列驻留字节；
-2. `applyQueue`：10,000 条有界队列，读线程随之阻塞；
-3. spool 水位：≥ limitBytes×90% 时读循环 sleep（`StandaloneSyncTaskRunner.java:459-460`）——最终背压传导到停止 ACK 源端；
-4. 应用节流：`throttle()` 按任务级 ops/带宽限额 parkNanos，保护目标端。
+1. `IncrementalInbox` 队列：10,000 条 / 32 MiB 编码字节，限制驻留在内存里的命令；放不下不挡读线程——转入 OVERFLOW、清空队列，写线程改从 spool 读到尾，追平后读线程回到队列（ADR-049）。进入溢出、回到队列各记一条任务事件（`INCREMENTAL_OVERFLOW gapBytes=<字节数>` / `INCREMENTAL_RESUMED gapBytes=<字节数>`，字节数是复制偏移之差"已收到 − 已应用"；每通道每类 60 秒至多一条，由写线程上报，写线程停着的时候事件也等它恢复才出）和计数器 `sync_inbox_overflow_total` / `sync_inbox_resumed_total`；
+2. spool 水位：≥ `spool_limit_bytes`×90% 时读循环 sleep（`ClusterSyncTaskRunner.java:888`、`StandaloneSyncTaskRunner.java:611`）——队列不再挡读线程之后，背压从这里才传导到源端；
+3. 源端复制积压：读线程停读后 ACK 停在原地，压力落在源端的 replica 输出缓冲（Redis 5 默认 `slave 256mb 64mb 60`），撑爆即断链；重连答 FULLRESYNC 就是 `BLOCKED_REQUIRES_FULL_RESYNC`；
+4. 应用限速：`ApplyPacer` 按批计——每批按 ops、带宽两个限额各折算一个纳秒额度取大者，一批只 park 一次；批的条数上限 `min(配置值, max(1, ops 限额 / 5))`（ADR-049）。
 
-含义：worker 永不丢数据，只会变慢——压力最终回传给源端复制积压。
+含义：worker 永不丢数据，只会变慢。写目标侧变慢先由 spool 吸收，最多吸到 spool 限额的 90%（平台默认单任务 50 GiB，集群按源节点数均分）；超出读线程自身上限（≈21 万条/秒/通道）的部分仍然压在源端复制积压。
 
 ## 9. 可观测性
 

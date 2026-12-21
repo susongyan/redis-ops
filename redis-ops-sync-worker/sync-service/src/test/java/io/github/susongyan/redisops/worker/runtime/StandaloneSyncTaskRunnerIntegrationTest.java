@@ -78,6 +78,10 @@ class StandaloneSyncTaskRunnerIntegrationTest {
      */
     private static final int BUFFERED_WRITES = 6000;
 
+    /** The ADR-049 spill: three times what the inbox holds, at a tenth of the default limit. */
+    private static final int SPILLED = 30_000;
+    private static final long SPILL_RATE = 5_000;
+
     @Test
     @EnabledIfEnvironmentVariable(named = "REDIS_SYNC_LEGACY_LUA_IT", matches = "true")
     void redis5VerbatimScriptsRemainBlockedWithoutTargetEffects() throws Exception {
@@ -581,7 +585,9 @@ class StandaloneSyncTaskRunnerIntegrationTest {
             source.sync().flushall();
             target.sync().flushall();
             source.sync().set("plain", "copied");
-            WorkerSyncTask task = task(201, "epoch-unknown-command");
+            // The strict policy, whatever SYNC_IT_POLICY_VERSION says: v3 knows MSETNX as a
+            // conditional multi-key command and applies it.
+            WorkerSyncTask task = task(201, "epoch-unknown-command", "[\"*\"]", "[]", "{}");
             WorkerRedisConnectionProfilePort profiles = clusterId -> new WorkerRedisConnectionProfile(clusterId,
                     WorkerClusterMode.STANDALONE, List.of("127.0.0.1:" + (clusterId == 1 ? 6390 : 6391)),
                     null, null, "NONE", null);
@@ -1339,7 +1345,12 @@ class StandaloneSyncTaskRunnerIntegrationTest {
 
                     await(() -> "CAUGHT_UP".equals(runner.phase()), runner);
                     await(() -> caughtUpWithSource(runner, source), runner);
+                    // The burst outlasts a full sync that is quick about it: what the target ends
+                    // up with is judged once the writer is done, not on the sample above.
+                    writer.join(Duration.ofSeconds(10).toMillis());
+                    assertFalse(writer.isAlive(), "the writer must land its whole burst");
                     assertNull(writerFailure.get(), "the writer must land its whole burst");
+                    await(() -> caughtUpWithSource(runner, source), runner);
 
                     Set<String> sourceKeys = new HashSet<>(source.sync().keys("*"));
                     Set<String> targetKeys = new HashSet<>(target.sync().keys("*"));
@@ -1545,6 +1556,118 @@ class StandaloneSyncTaskRunnerIntegrationTest {
         } finally {
             sourceClient.shutdown();
             targetClient.shutdown();
+        }
+    }
+
+    /**
+     * ADR-049: the applier is held to 5,000 commands a second and thirty thousand arrive in one burst,
+     * three times what the inbox holds. The reader used to wait for room once the inbox was full, and
+     * the difference piled up in the source's replica buffer; it now leaves what does not fit to the
+     * spool and reads on, so the whole burst is read while most of it is still to be applied. The
+     * applier takes the difference from the spool at its own pace, the overflow and its end are told
+     * of, and the target ends with exactly the source's keys.
+     */
+    @Test
+    void spillsABurstIntoTheSpoolWhileTheApplierIsRateLimited() throws Exception {
+        RedisClient sourceClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6390"));
+        RedisClient targetClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6391"));
+        WorkerSyncTask task = task(215, "epoch-spill", "[\"*\"]", "[]",
+                v3() ? "{\"policyVersion\":\"v3\",\"allowSafeSplit\":true}" : "{}", 100, SPILL_RATE);
+        WorkerRedisConnectionProfilePort profiles = clusterId -> new WorkerRedisConnectionProfile(clusterId,
+                WorkerClusterMode.STANDALONE, List.of("127.0.0.1:" + (clusterId == 1 ? 6390 : 6391)),
+                null, null, "NONE", null);
+        WorkerSyncExecutionPort sync = mock(WorkerSyncExecutionPort.class);
+        try (var source = sourceClient.connect(); var target = targetClient.connect()) {
+            var control = source.sync();
+            control.flushall();
+            target.sync().flushall();
+            control.set("spill:full", "copied");
+            var runner = new StandaloneSyncTaskRunner(task, false, profiles, sync,
+                    mock(SyncRunnerStateReporter.class),
+                    new SpoolKeyProvider("v1:" + Base64.getEncoder().encodeToString(new byte[32])),
+                    new RedisDataEndpointResolver(5000), new ObjectMapper(), dataDirectory, 1024 * 1024,
+                    Duration.ofSeconds(5), Duration.ofSeconds(10), 4, 32, 8, 100, 4 * 1024 * 1024L,
+                    64 * 1024 * 1024L, Duration.ofSeconds(2), Duration.ofSeconds(1), splitSettings(),
+                    new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
+            try {
+                runner.prepare();
+                runner.leaseAcquired(runtime(task.id(), 1));
+                runner.start();
+                await(() -> "copied".equals(target.sync().get("spill:full"))
+                        && "CAUGHT_UP".equals(runner.phase()), runner);
+
+                int reserved = target.sync().keys("__redis_ops_sync_*").size();
+                long before = masterOffset(control);
+                long started = System.nanoTime();
+                source.setAutoFlushCommands(false);
+                List<RedisFuture<?>> replies = new ArrayList<>();
+                for (int i = 0; i < SPILLED; i++)
+                    replies.add(source.async().set("spill:" + i, "value-" + i));
+                source.flushCommands();
+                assertTrue(LettuceFutures.awaitAll(Duration.ofSeconds(20), replies.toArray(new RedisFuture[0])),
+                        "the source did not take the burst");
+                source.setAutoFlushCommands(true);
+                long burstEnd = masterOffset(control);
+                // Read whole while most of it is still to be applied: the reader did not wait for the
+                // applier, which has about six seconds of the burst left at its rate.
+                long backlog = awaitReceivedPast(runner, burstEnd);
+                assertTrue(backlog > (burstEnd - before) / 2, "the applier must lag the read burst: "
+                        + backlog + " bytes of " + (burstEnd - before));
+                await(() -> target.sync().dbsize() == source.sync().dbsize() + reserved, runner);
+                assertTrue(System.nanoTime() - started >= Duration.ofSeconds(4).toNanos(),
+                        "the catch-up from the spool stays within the rate limit: "
+                                + (System.nanoTime() - started) / 1e9 + " s for " + SPILLED + " commands");
+
+                // One more write takes the runner back to its queue, which is told of as the end.
+                control.set("spill:after", "copied");
+                await(() -> "copied".equals(target.sync().get("spill:after")), runner);
+                Set<String> sourceKeys = new HashSet<>(control.keys("*"));
+                Set<String> targetKeys = new HashSet<>(target.sync().keys("*"));
+                targetKeys.removeIf(key -> key.startsWith("__redis_ops_sync_"));
+                assertEquals(sourceKeys, targetKeys, "the target must hold exactly the source's keys");
+                assertEquals(SPILLED + 2, sourceKeys.size());
+                List<String> sorted = new ArrayList<>(sourceKeys);
+                java.util.Collections.sort(sorted);
+                for (int start = 0; start < sorted.size(); start += 500) {
+                    String[] batch = sorted.subList(start, Math.min(sorted.size(), start + 500))
+                            .toArray(new String[0]);
+                    assertEquals(control.mget(batch), target.sync().mget(batch), "values from " + start);
+                }
+                ArgumentCaptor<String> events = ArgumentCaptor.forClass(String.class);
+                verify(sync, atLeastOnce()).appendTaskEvent(eq(task.id()), anyString(), events.capture());
+                List<String> lines = events.getAllValues();
+                assertTrue(lines.stream().anyMatch(line -> line.startsWith("INCREMENTAL_OVERFLOW gapBytes=")),
+                        "no INCREMENTAL_OVERFLOW event among " + lines);
+                assertTrue(lines.stream().anyMatch(line -> line.startsWith("INCREMENTAL_RESUMED gapBytes=")),
+                        "no INCREMENTAL_RESUMED event among " + lines);
+                assertTrue("INCR_SYNCING".equals(runner.phase()) || "CAUGHT_UP".equals(runner.phase()),
+                        runner.phase());
+            } finally {
+                runner.close();
+            }
+        } finally {
+            sourceClient.shutdown();
+            targetClient.shutdown();
+        }
+    }
+
+    /**
+     * Waits until the reader has taken everything the source had replicated at {@code through}, and
+     * returns how far the applier is behind that in replication bytes.
+     */
+    private static long awaitReceivedPast(StandaloneSyncTaskRunner runner, long through) throws Exception {
+        long deadline = System.nanoTime() + Duration.ofSeconds(20).toNanos();
+        while (true) {
+            java.util.regex.Matcher progress = java.util.regex.Pattern.compile("received=(\\d+), applied=(\\d+)")
+                    .matcher(runner.diagnostics());
+            assertTrue(progress.find(), runner.diagnostics());
+            long received = Long.parseLong(progress.group(1));
+            long applied = Long.parseLong(progress.group(2));
+            if (received >= through)
+                return received - applied;
+            if (System.nanoTime() >= deadline)
+                fail("timed out waiting for the reader; " + runner.diagnostics());
+            Thread.sleep(5);
         }
     }
 
@@ -2147,11 +2270,16 @@ class StandaloneSyncTaskRunnerIntegrationTest {
     /** {@code incrementalApplyPipelineSize} 0 stands for a row that names no size (worker default). */
     private static WorkerSyncTask task(long id, String epoch, String includes, String excludes, String policy,
             int incrementalApplyPipelineSize) {
+        return task(id, epoch, includes, excludes, policy, incrementalApplyPipelineSize, 50_000);
+    }
+
+    private static WorkerSyncTask task(long id, String epoch, String includes, String excludes, String policy,
+            int incrementalApplyPipelineSize, long rateLimitOps) {
         Instant now = Instant.now();
         return new WorkerSyncTask(id, "SYNC-IT-" + id, null, 1, 2, "MIGRATION", "FULL_AND_INCREMENTAL",
                 SyncContractStatus.STARTING, "NATIVE_JAVA", 0, 0,
                 includes, excludes, policy, "PRESERVE",
-                50_000,
+                rateLimitOps,
                 100_000_000, 50 * 1024 * 1024, 4, 8, incrementalApplyPipelineSize, "START", true, "integration",
                 null, epoch, null, null, 0, now, now, null);
     }

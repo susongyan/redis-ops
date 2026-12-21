@@ -127,8 +127,14 @@ class StandaloneTransactionExecutionTest {
                     new SourceTransactionPlanner(filter, false, policy, 0));
             ReflectionTestUtils.setField(runner, "target", target);
             ReflectionTestUtils.setField(runner, "sourceEndpoint", new RedisEndpoint("127.0.0.1", 6379));
-            ReflectionTestUtils.setField(runner, "spool",
-                    mock(EncryptedSpool.class, withSettings().mockMaker("mock-maker-inline")));
+            var spool = mock(EncryptedSpool.class, withSettings().mockMaker("mock-maker-inline"));
+            ReflectionTestUtils.setField(runner, "spool", spool);
+            // What prepareSpool() puts over the spool: applyBatch asks the inbox whether anything waits.
+            ReflectionTestUtils.setField(runner, "inbox",
+                    new IncrementalInbox(spool, new java.util.concurrent.atomic.AtomicLong(), () -> 0, count -> {
+                    }, count -> {
+                    }, line -> {
+                    }));
             // The target always reports an empty cursor owned by the runner's fence: every unit is sent.
             var fence = new TargetFence("test-epoch", 1, "runtime", "worker", Instant.now());
             ReflectionTestUtils.setField(runner, "targetFence", fence);

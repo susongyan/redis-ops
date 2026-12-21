@@ -68,7 +68,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
     private final AtomicBoolean paused = new AtomicBoolean();
     private final AtomicInteger activeApplies = new AtomicInteger();
     private final Object applyGate = new Object();
-    private final Object throttleGate = new Object();
+    private final ApplyPacer applyPacer = new ApplyPacer();
     private final List<Channel> channels = new CopyOnWriteArrayList<>();
     private final AtomicLong lastRpoMirrorNanos = new AtomicLong();
     private volatile WorkerSyncTask limits;
@@ -77,7 +77,6 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
     private volatile long generation;
     private volatile boolean finishing;
     private volatile String lastFailure;
-    private long lastApplyNanos;
     private WorkerRedisConnectionProfile sourceProfile;
     private WorkerRedisConnectionProfile targetProfile;
     /** ADR-045 Class A downgrade incremental rewriter; stays NOOP on same-version and upgrade runs. */
@@ -311,7 +310,11 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
      */
     private int incrementalBatchSize() {
         int configured = limits.incrementalApplyPipelineSize();
-        return configured > 0 ? configured : incrementalPipelineSize;
+        int size = configured > 0 ? configured : incrementalPipelineSize;
+        long rate = limits.rateLimitOps();
+        // A low rate must not park a whole batch for long: 1,000 commands at 1,000 ops/s would hold a pause
+        // or a stop for a second. One batch is at most a fifth of a second's allowance.
+        return rate > 0 ? (int) Math.max(1, Math.min(size, rate / 5)) : size;
     }
 
     @Override
@@ -409,24 +412,6 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
 
     private void afterApply() {
         activeApplies.decrementAndGet();
-    }
-
-    private void throttle(ReplicationCommand command, int operations) {
-        if (operations <= 0)
-            return;
-        long bytes = Math.max(1, command.endOffset() - command.startOffset() + 1);
-        long ops = limits.rateLimitOps();
-        long byOps = ops <= 0 ? 0 : (long) Math.ceil(1_000_000_000D * operations / ops);
-        long bandwidth = limits.bandwidthLimitBytesPerSecond();
-        long byBytes = bandwidth <= 0 ? 0 : (long) Math.ceil(1_000_000_000D * bytes / bandwidth);
-        long interval = Math.max(byOps, byBytes);
-        synchronized (throttleGate) {
-            long now = System.nanoTime();
-            long wait = lastApplyNanos + interval - now;
-            if (wait > 0)
-                LockSupport.parkNanos(wait);
-            lastApplyNanos = System.nanoTime();
-        }
     }
 
     private synchronized void channelIncremental() {
@@ -533,14 +518,16 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         private final CommandPlanner planner;
         private final SourceExecutionBatcher transactionBatcher;
         private final SourceTransactionPlanner transactionPlanner;
-        private final ReplicationQueueBudget queueBudget = new ReplicationQueueBudget();
         private final int restoreConcurrency;
         private final int restoreQueueCapacity;
         private final long restoreQueueMaxBytes;
         private final EncryptedSpool spool;
+        /**
+         * The reader's handover to the applier (ADR-049): the queue while the applier keeps up, the spool alone behind.
+         */
+        private final IncrementalInbox inbox;
         private final FullSyncProgressTracker fullProgress;
         private final io.micrometer.core.instrument.Counter splitFallback;
-        private final BlockingQueue<ReplicationCommand> queue = new LinkedBlockingQueue<>(10_000);
         private final ExecutorService executor;
         private final AtomicLong received = new AtomicLong(-1);
         private final AtomicLong applied = new AtomicLong(-1);
@@ -596,6 +583,16 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             this.spool.fsyncPolicy(fsyncIntervalMillis, fsyncBatchBytes);
             if (transactionBatcher != null)
                 this.spool.limitCommandRecordReads(32L * 1024 * 1024);
+            // The fence is published by the pipeline thread, after this constructor: an overflow before
+            // that has no actor to tell of.
+            var overflowTotal = meters.counter("sync_inbox_overflow_total", "channel", spec.channel());
+            var resumedTotal = meters.counter("sync_inbox_resumed_total", "channel", spec.channel());
+            this.inbox = new IncrementalInbox(spool, received, applied::get,
+                    count -> overflowTotal.increment(count), count -> resumedTotal.increment(count),
+                    line -> {
+                        if (channelFence != null)
+                            targetEvent(line);
+                    });
             this.fullProgress = new FullSyncProgressTracker(task.id(), task.fullSyncEpoch(), spec.channel(),
                     restoreConcurrency, sync);
             this.splitFallback = meters.counter("sync_split_fallback_total", "channel", spec.channel());
@@ -873,24 +870,18 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             while (!cancelled.get() && !stopped.get()) {
                 try {
                     leaseGuard.assertValid();
-                    // Finishing exits at the first quiet boundary - empty queue, no open
+                    // Finishing exits at the first quiet boundary - nothing announced, no open
                     // transaction - rather than waiting for a 1s stream silence that a busy
-                    // source never hits. The top-of-loop placement matters: right after a put
-                    // the queue is never empty, but during the next sub-second read gap the
-                    // apply side drains it and this check fires. Never cuts MULTI...EXEC.
-                    if (finishing && queue.isEmpty()
+                    // source never hits. The top-of-loop placement matters: right after a publish
+                    // into the queue it is never empty, but during the next sub-second read gap
+                    // the apply side drains it and this check fires. Never cuts MULTI...EXEC: a
+                    // MULTI still lying in the spool alone (ADR-049) is seen here by the stream's
+                    // own state, the assembler's lags behind it.
+                    if (finishing && inbox.isEmpty() && !inbox.insideTransaction()
                             && (transactionBatcher == null || !transactionBatcher.hasOpenTransaction()))
                         return;
                     ReplicationCommand command = source.readCommand(transactionBatcher != null);
-                    queueBudget.acquire(command);
-                    try {
-                        spool.append(command);
-                        received.set(command.endOffset());
-                        queue.put(command);
-                    } catch (Exception | Error failure) {
-                        queueBudget.release(command);
-                        throw failure;
-                    }
+                    inbox.publish(command);
                     source.acknowledge(command.endOffset());
                     watermark.read();
                     updateChannelThrottled();
@@ -937,18 +928,12 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                     pausedTurn();
                     continue;
                 }
-                ReplicationCommand first = queue.poll(250, TimeUnit.MILLISECONDS);
-                if (first == null)
+                List<ReplicationCommand> batch = inbox.next(incrementalBatchSize(),
+                        TimeUnit.MILLISECONDS.toNanos(250));
+                if (batch.isEmpty())
                     flushDeferredCursorIfDue();
-                if (first != null) {
-                    int batchSize = incrementalBatchSize();
-                    List<ReplicationCommand> batch = new ArrayList<>(batchSize);
-                    batch.add(first);
-                    queue.drainTo(batch, batchSize - 1);
-                    for (var command : batch)
-                        queueBudget.release(command);
+                else
                     applyBatch(batch);
-                }
                 if (readerLost()) {
                     // readLoop only returns on its own while finishing, cancelled or stopped. Done
                     // otherwise means its failure escaped the loop: fail the channel instead of
@@ -962,7 +947,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                                     "source reader exited while the channel is running"));
                     return;
                 }
-                if (finishing && (reader == null || reader.isDone()) && queue.isEmpty()) {
+                if (finishing && (reader == null || reader.isDone()) && inbox.drained()) {
                     if (transactionBatcher != null) {
                         try {
                             transactionBatcher.endOfInput();
@@ -974,18 +959,23 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                     if (applied.get() >= received.get())
                         return;
                 }
-                if (!caughtUp && applied.get() == received.get() && queue.isEmpty()) {
+                if (!caughtUp && applied.get() == received.get() && inbox.isEmpty()) {
                     caughtUp = true;
                     channelCaughtUp();
                 }
+                // The applier's thread: an event is a database write, which the reader never makes.
+                inbox.reportTransitions();
                 saveMetric();
             }
         }
 
-        /** True once the reader has ended while the channel is still supposed to be replicating. */
+        /**
+         * True once the reader has ended while the channel is still supposed to be replicating, and
+         * nothing it received is left to apply: what only the spool holds is drained first (ADR-049).
+         */
         private boolean readerLost() {
             Future<?> current = reader;
-            return !finishing && current != null && current.isDone() && queue.isEmpty();
+            return !finishing && current != null && current.isDone() && inbox.drained();
         }
 
         private Throwable readerFailure() {
@@ -1056,8 +1046,8 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                     if (result.plan().disposition() == CommandPlan.Disposition.BLOCK)
                         throw new SyncBlockedException(result.plan().reason(), "source transaction cannot be applied");
                     CommandPlan plan = TargetEncodingResolver.rewriteForTarget(dialectRewriter, result.plan());
-                    for (var command : unit.commands())
-                        throttle(command, 1);
+                    applyPacer.acquire(unit.commands().size(), ApplyPacer.encodedBytes(unit.commands()),
+                            limits.rateLimitOps(), limits.bandwidthLimitBytesPerSecond());
                     sourceDatabase = result.sourceDatabase();
                     boolean deferred = commit(plan.commands(), unit.endOffset());
                     var observations = new SyncCommandObservations.Batch();
@@ -1077,6 +1067,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             beforeApply();
             try {
                 List<CommandPlan.PlannedCommand> planned = new ArrayList<>();
+                long plannedBytes = 0;
                 ReplicationCommand last = null;
                 for (ReplicationCommand command : commands) {
                     if (command.endOffset() <= applied.get())
@@ -1097,13 +1088,16 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                                 command.name() + " at offset " + command.endOffset()
                                         + command.argumentCountLabel() + ": " + plan.reason());
                     plan = TargetEncodingResolver.rewriteForTarget(dialectRewriter, plan);
-                    throttle(command, plan.commands().size());
                     planned.addAll(plan.commands());
                     observations.ordinary(command, plan);
+                    if (!plan.commands().isEmpty())
+                        plannedBytes += ApplyPacer.encodedBytes(command);
                     last = command;
                 }
                 if (last == null)
                     return;
+                applyPacer.acquire(planned.size(), plannedBytes, limits.rateLimitOps(),
+                        limits.bandwidthLimitBytesPerSecond());
                 boolean deferred = commit(planned, last.endOffset());
                 observations.confirmed();
                 caughtUp &= deferred;

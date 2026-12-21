@@ -62,7 +62,8 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     private final LeaseGuard leaseGuard;
     private final long metricIntervalNanos;
     private final ExecutorService workers;
-    private final BlockingQueue<ReplicationCommand> applyQueue = new LinkedBlockingQueue<>(10_000);
+    /** The reader's handover to the applier (ADR-049): the queue while the applier keeps up, the spool alone behind. */
+    private IncrementalInbox inbox;
     private final AtomicBoolean cancelled = new AtomicBoolean();
     private final AtomicBoolean stoppedByFailure = new AtomicBoolean();
     private final AtomicBoolean paused = new AtomicBoolean();
@@ -70,6 +71,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     private final AtomicLong receivedOffset = new AtomicLong(-1);
     private final AtomicLong appliedOffset = new AtomicLong(-1);
     private final Object applyGate = new Object();
+    private final ApplyPacer applyPacer = new ApplyPacer();
 
     private volatile WorkerSyncTask limits;
     private volatile String phase = "CREATED";
@@ -99,12 +101,10 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     private CommandPlanner planner;
     private SourceExecutionBatcher transactionBatcher;
     private SourceTransactionPlanner transactionPlanner;
-    private final ReplicationQueueBudget queueBudget = new ReplicationQueueBudget();
     private KeyFilter filter;
     private long lastSummaryNanos;
     private long lastMetricNanos;
     private long lastPruneNanos;
-    private long lastApplyNanos;
     private long lastMetricReceived;
     private long lastMetricApplied;
     private Instant lastMetricAt = Instant.now();
@@ -591,26 +591,20 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                 if (currentSource == null)
                     return;
                 leaseGuard.assertValid();
-                // Finishing exits at the first quiet boundary - empty queue, no open
+                // Finishing exits at the first quiet boundary - nothing announced, no open
                 // transaction - rather than waiting for a 1s stream silence that a busy
-                // source never hits. Top-of-loop placement: during the sub-second read
-                // gap the apply side drains the queue and this check fires. Never cuts
-                // MULTI...EXEC mid-flight.
-                if (finishing && applyQueue.isEmpty()
+                // source never hits. Top-of-loop placement: right after a publish into the
+                // queue it is never empty, but during the sub-second read gap the apply side
+                // drains it and this check fires. Never cuts MULTI...EXEC: a MULTI still lying
+                // in the spool alone (ADR-049) is seen here by the stream's own state, the
+                // assembler's lags behind it.
+                if (finishing && inbox.isEmpty() && !inbox.insideTransaction()
                         && (transactionBatcher == null || !transactionBatcher.hasOpenTransaction()))
                     return;
+                // Checked here, the last wait being over: the inbox never waits for the applier.
                 ReplicationCommand command = currentSource.readCommand(transactionBatcher != null);
                 leaseGuard.assertValid();
-                queueBudget.acquire(command);
-                try {
-                    spool.append(command);
-                    receivedOffset.set(command.endOffset());
-                    leaseGuard.assertValid();
-                    applyQueue.put(command);
-                } catch (Exception | Error failure) {
-                    queueBudget.release(command);
-                    throw failure;
-                }
+                inbox.publish(command);
                 currentSource.acknowledge(command.endOffset());
                 watermark.read();
                 refreshSourceMasterIfNeeded();
@@ -685,27 +679,21 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                 pausedTurn();
                 continue;
             }
-            ReplicationCommand command = applyQueue.poll(250, TimeUnit.MILLISECONDS);
-            if (command != null)
-                queueBudget.release(command);
-            if (command == null)
+            List<ReplicationCommand> batch = inbox.next(incrementalBatchSize(),
+                    TimeUnit.MILLISECONDS.toNanos(250));
+            if (batch.isEmpty())
                 flushDeferredCursorIfDue();
-            if (command != null && command.endOffset() > appliedOffset.get()) {
-                int batchSize = incrementalBatchSize();
-                var batch = new java.util.ArrayList<ReplicationCommand>(batchSize);
-                batch.add(command);
-                applyQueue.drainTo(batch, batchSize - 1);
-                for (int i = 1; i < batch.size(); i++)
-                    queueBudget.release(batch.get(i));
+            else
                 applyBatchWhenAllowed(batch);
-            }
-            if (finishing && (reader == null || reader.isDone()) && applyQueue.isEmpty()) {
+            if (finishing && (reader == null || reader.isDone()) && inbox.drained()) {
                 assertCompleteTransactionInput();
                 flushDeferredCursor();
                 if (appliedOffset.get() >= receivedOffset.get())
                     return;
             }
             markCaughtUpIfNeeded();
+            // The applier's thread: an event is a database write, which the reader never makes.
+            inbox.reportTransitions();
             saveMetricThrottled();
         }
     }
@@ -755,8 +743,8 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             if (result.plan().disposition() == CommandPlan.Disposition.BLOCK)
                 throw new SyncBlockedException(result.plan().reason(), "source transaction cannot be applied");
             CommandPlan plan = TargetEncodingResolver.rewriteForTarget(dialectRewriter, result.plan());
-            for (var command : unit.commands())
-                throttle(command);
+            applyPacer.acquire(unit.commands().size(), ApplyPacer.encodedBytes(unit.commands()),
+                    limits.rateLimitOps(), limits.bandwidthLimitBytesPerSecond());
             sourceDatabase = result.sourceDatabase();
             var observations = new SyncCommandObservations.Batch();
             observations.transaction(unit, plan);
@@ -777,6 +765,8 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     private void applyOrdinaryBatch(List<ReplicationCommand> commands) throws IOException {
         var observations = new SyncCommandObservations.Batch();
         var planned = new java.util.ArrayList<CommandPlan.PlannedCommand>();
+        long operations = 0;
+        long sourceBytes = 0;
         ReplicationCommand last = null;
         for (ReplicationCommand command : commands) {
             if (command.endOffset() <= appliedOffset.get())
@@ -799,11 +789,14 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             plan = TargetEncodingResolver.rewriteForTarget(dialectRewriter, plan);
             planned.addAll(plan.commands());
             observations.ordinary(command, plan);
-            throttle(command);
+            operations++;
+            sourceBytes += ApplyPacer.encodedBytes(command);
             last = command;
         }
         if (last == null)
             return;
+        applyPacer.acquire(operations, sourceBytes, limits.rateLimitOps(),
+                limits.bandwidthLimitBytesPerSecond());
         commitPlanned(planned, last.endOffset(), observations);
     }
 
@@ -826,7 +819,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         }
         appliedOffset.set(committed.appliedOffset());
         observations.confirmed();
-        if (shouldLeaveCaughtUp(caughtUp, appliedOffset.get(), receivedOffset.get(), applyQueue.isEmpty())) {
+        if (shouldLeaveCaughtUp(caughtUp, appliedOffset.get(), receivedOffset.get(), inbox.isEmpty())) {
             caughtUp = false;
             phase = "INCR_SYNCING";
             reporter.transition(originalTask.id(), SyncContractStatus.INCR_SYNCING, null, null, null,
@@ -878,27 +871,13 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
 
     private void markCaughtUpIfNeeded() {
         if (!stoppedByFailure.get() && !caughtUp && appliedOffset.get() == receivedOffset.get()
-                && applyQueue.isEmpty()) {
+                && inbox.isEmpty()) {
             caughtUp = true;
             phase = "CAUGHT_UP";
             reporter.transition(originalTask.id(), SyncContractStatus.CAUGHT_UP, 0L, null, null,
                     "target checkpoint caught up with received offset");
             saveMetric();
         }
-    }
-
-    private void throttle(ReplicationCommand command) {
-        long ops = limits.rateLimitOps();
-        long bytes = Math.max(1, command.endOffset() - command.startOffset() + 1);
-        long byOps = ops <= 0 ? 0 : 1_000_000_000L / ops;
-        long bandwidth = limits.bandwidthLimitBytesPerSecond();
-        long byBytes = bandwidth <= 0 ? 0 : Math.multiplyExact(1_000_000_000L, bytes) / bandwidth;
-        long interval = Math.max(byOps, byBytes);
-        long now = System.nanoTime();
-        long wait = lastApplyNanos + interval - now;
-        if (wait > 0)
-            LockSupport.parkNanos(wait);
-        lastApplyNanos = System.nanoTime();
     }
 
     private void updateChannelThrottled(String status) {
@@ -1007,7 +986,11 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
      */
     private int incrementalBatchSize() {
         int configured = limits.incrementalApplyPipelineSize();
-        return configured > 0 ? configured : incrementalApplyPipelineSize;
+        int size = configured > 0 ? configured : incrementalApplyPipelineSize;
+        long rate = limits.rateLimitOps();
+        // A low rate must not park a whole batch for long: 1,000 commands at 1,000 ops/s would hold a pause
+        // or a stop for a second. One batch is at most a fifth of a second's allowance.
+        return rate > 0 ? (int) Math.max(1, Math.min(size, rate / 5)) : size;
     }
 
     /** The watermark's own connection to the source; it only reads {@code INFO replication} (ADR-043 §2). */
@@ -1334,6 +1317,11 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             spool.fsyncPolicy(fsyncIntervalMillis, fsyncBatchBytes);
             spool.prepare();
         }
+        var overflowTotal = meters.counter("sync_inbox_overflow_total", "channel", CHANNEL);
+        var resumedTotal = meters.counter("sync_inbox_resumed_total", "channel", CHANNEL);
+        inbox = new IncrementalInbox(spool, receivedOffset, appliedOffset::get,
+                count -> overflowTotal.increment(count), count -> resumedTotal.increment(count),
+                this::targetEvent);
     }
 
     private void reportRecovery(String runtimePhase, String event) {
