@@ -790,9 +790,9 @@ class ClusterSyncTaskRunnerIntegrationTest {
                 ArgumentCaptor<String> events = ArgumentCaptor.forClass(String.class);
                 verify(sync, atLeastOnce()).appendTaskEvent(eq(task.id()), anyString(), events.capture());
                 List<String> lines = events.getAllValues();
-                assertTrue(lines.stream().anyMatch(line -> line.startsWith("INCREMENTAL_OVERFLOW gapBytes=")),
+                assertTrue(lines.stream().anyMatch(line -> line.startsWith("INCREMENTAL_OVERFLOW gapMiB=")),
                         "no INCREMENTAL_OVERFLOW event among " + lines);
-                assertTrue(lines.stream().anyMatch(line -> line.startsWith("INCREMENTAL_RESUMED gapBytes=")),
+                assertTrue(lines.stream().anyMatch(line -> line.startsWith("INCREMENTAL_RESUMED gapMiB=")),
                         "no INCREMENTAL_RESUMED event among " + lines);
                 assertTrue("INCR_SYNCING".equals(runner.phase()) || "CAUGHT_UP".equals(runner.phase()),
                         runner.phase());

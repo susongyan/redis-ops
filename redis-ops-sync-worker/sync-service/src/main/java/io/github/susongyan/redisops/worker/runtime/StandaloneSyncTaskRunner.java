@@ -833,7 +833,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             }
             markCaughtUpIfNeeded();
             // The applier's thread: an event is a database write, which the reader never makes.
-            inbox.reportTransitions();
+            inbox.reportTransitions(limits.rateLimitOps(), limits.bandwidthLimitBytesPerSecond());
             saveMetricThrottled();
         }
     }

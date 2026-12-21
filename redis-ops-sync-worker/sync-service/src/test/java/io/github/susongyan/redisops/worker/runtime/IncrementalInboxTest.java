@@ -44,6 +44,11 @@ class IncrementalInboxTest {
     private static final List<SpoolEncryption> MODES = List.of(SpoolEncryption.NONE, SpoolEncryption.AES_GCM);
     /** A clock that stands still: what waits on it never comes back on its own. */
     private static final LongSupplier FROZEN = () -> 1_000_000_000L;
+    private static final long OPS_LIMIT = 50_000;
+    private static final long BYTES_LIMIT = 100L * MIB;
+    /** What the events say of the limits, and of a channel nothing moved for on a clock that stood still. */
+    private static final String STILL = " rateLimitOps=50000 bandwidthLimitMiBPerSecond=100.0"
+            + " sourceMiBPerSecond=0.0 targetOpsPerSecond=0 targetMiBPerSecond=0.0";
 
     @Test
     void announcesInTheQueueWhileTheCommandFits(@TempDir Path directory) throws Exception {
@@ -342,37 +347,92 @@ class IncrementalInboxTest {
     void countsEachTransitionOnceAndTellsOfEachAtMostOnceAMinute(@TempDir Path directory) throws Exception {
         AtomicLong now = new AtomicLong(1_000_000_000L);
         try (Rig rig = new Rig(directory, SpoolEncryption.NONE, 5, 32L * MIB, now::get)) {
-            for (int end = 1; end <= 6; end++)
-                rig.publish(end);
-            rig.inbox.reportTransitions();
-            rig.inbox.reportTransitions();
+            for (int index = 1; index <= 6; index++)
+                rig.publishMiB(index);
+            rig.inbox.reportTransitions(OPS_LIMIT, BYTES_LIMIT);
+            rig.inbox.reportTransitions(OPS_LIMIT, BYTES_LIMIT);
             assertEquals(List.of(1L), rig.overflowCounts, "counted once");
-            assertEquals(List.of("INCREMENTAL_OVERFLOW gapBytes=6"), rig.events,
-                    "the gap in stream bytes is received less applied");
+            assertEquals(List.of("INCREMENTAL_OVERFLOW gapMiB=6.0" + STILL), rig.events,
+                    "the gap in stream bytes is received less applied, told in MiB");
 
-            rig.applied.set(6);
-            rig.publish(7);
-            rig.inbox.reportTransitions();
+            rig.applied.set(6 * MIB);
+            rig.publishMiB(7);
+            rig.inbox.reportTransitions(OPS_LIMIT, BYTES_LIMIT);
             assertEquals(List.of(1L), rig.resumeCounts);
-            assertEquals(List.of("INCREMENTAL_OVERFLOW gapBytes=6", "INCREMENTAL_RESUMED gapBytes=1"), rig.events);
+            assertEquals(List.of("INCREMENTAL_OVERFLOW gapMiB=6.0" + STILL,
+                    "INCREMENTAL_RESUMED gapMiB=1.0" + STILL), rig.events);
 
-            for (int end = 8; end <= 12; end++)
-                rig.publish(end);
-            rig.inbox.reportTransitions();
+            for (int index = 8; index <= 12; index++)
+                rig.publishMiB(index);
+            rig.inbox.reportTransitions(OPS_LIMIT, BYTES_LIMIT);
             assertEquals(List.of(1L, 1L), rig.overflowCounts, "counted again");
             assertEquals(2, rig.events.size(), "told of an overflow at most once a minute");
 
-            rig.applied.set(12);
-            for (int end = 13; end <= 15; end++)
-                rig.publish(end);
+            rig.applied.set(12 * MIB);
+            for (int index = 13; index <= 15; index++)
+                rig.publishMiB(index);
             now.addAndGet(TimeUnit.SECONDS.toNanos(61));
-            rig.inbox.reportTransitions();
+            rig.inbox.reportTransitions(OPS_LIMIT, BYTES_LIMIT);
             assertEquals(List.of(1L, 1L), rig.resumeCounts);
-            assertEquals(List.of("INCREMENTAL_OVERFLOW gapBytes=6", "INCREMENTAL_RESUMED gapBytes=1",
-                    "INCREMENTAL_RESUMED gapBytes=3"), rig.events);
+            // The clock jumped a minute since the one sample before: 9 MiB came in and 12 MiB were
+            // applied in it.
+            assertEquals(List.of("INCREMENTAL_OVERFLOW gapMiB=6.0" + STILL,
+                    "INCREMENTAL_RESUMED gapMiB=1.0" + STILL, "INCREMENTAL_RESUMED gapMiB=3.0"
+                            + " rateLimitOps=50000 bandwidthLimitMiBPerSecond=100.0 sourceMiBPerSecond=0.1"
+                            + " targetOpsPerSecond=0 targetMiBPerSecond=0.2"),
+                    rig.events);
 
-            rig.inbox.reportTransitions();
+            rig.inbox.reportTransitions(OPS_LIMIT, BYTES_LIMIT);
             assertEquals(3, rig.events.size(), "nothing new, nothing told");
+        }
+    }
+
+    @Test
+    void tellsTheLimitsAndTheRatesOfTheLastSecond(@TempDir Path directory) throws Exception {
+        AtomicLong now = new AtomicLong(1_000_000_000L);
+        try (Rig rig = new Rig(directory, SpoolEncryption.NONE, 5, 32L * MIB, now::get)) {
+            for (int index = 1; index <= 6; index++)
+                rig.publishMiB(index);
+            rig.inbox.reportTransitions(OPS_LIMIT, BYTES_LIMIT);
+            assertEquals(List.of("INCREMENTAL_OVERFLOW gapMiB=6.0" + STILL), rig.events,
+                    "nothing was handed out before the first overflow: every rate is zero");
+
+            // A second in which the applier drains the six from the spool: the sample before it is what
+            // the next event measures the second against.
+            now.addAndGet(TimeUnit.SECONDS.toNanos(1));
+            assertEquals(6, rig.inbox.next(64, NO_WAIT).size(), "from the spool, in OVERFLOW");
+            rig.applied.set(6 * MIB);
+            rig.inbox.reportTransitions(OPS_LIMIT, BYTES_LIMIT);
+            assertEquals(1, rig.events.size(), "a sample only: no transition, no event");
+
+            // The next second takes one command of one MiB from the queue, and resumes.
+            now.addAndGet(TimeUnit.SECONDS.toNanos(1));
+            rig.publishMiB(7);
+            assertEquals(1, rig.inbox.next(64, NO_WAIT).size(), "from the queue, back in QUEUED");
+            rig.applied.set(7 * MIB);
+            rig.inbox.reportTransitions(OPS_LIMIT, BYTES_LIMIT);
+            assertEquals(List.of("INCREMENTAL_OVERFLOW gapMiB=6.0" + STILL, "INCREMENTAL_RESUMED gapMiB=0.0"
+                    + " rateLimitOps=50000 bandwidthLimitMiBPerSecond=100.0 sourceMiBPerSecond=1.0"
+                    + " targetOpsPerSecond=1 targetMiBPerSecond=1.0"), rig.events,
+                    "one command of one MiB received and applied in the second before the event");
+
+            // The overflow event is due again a minute after the first; its rates are of the second
+            // before it, in which ten commands of one MiB came from the spool.
+            now.addAndGet(TimeUnit.SECONDS.toNanos(61));
+            rig.inbox.reportTransitions(OPS_LIMIT, BYTES_LIMIT);
+            now.addAndGet(TimeUnit.SECONDS.toNanos(1));
+            for (int index = 8; index <= 17; index++)
+                rig.publishMiB(index);
+            assertEquals(10, rig.inbox.next(64, NO_WAIT).size());
+            rig.applied.set(17 * MIB);
+            rig.inbox.reportTransitions(OPS_LIMIT, BYTES_LIMIT);
+            assertEquals(List.of("INCREMENTAL_OVERFLOW gapMiB=6.0" + STILL, "INCREMENTAL_RESUMED gapMiB=0.0"
+                    + " rateLimitOps=50000 bandwidthLimitMiBPerSecond=100.0 sourceMiBPerSecond=1.0"
+                    + " targetOpsPerSecond=1 targetMiBPerSecond=1.0",
+                    "INCREMENTAL_OVERFLOW gapMiB=0.0"
+                            + " rateLimitOps=50000 bandwidthLimitMiBPerSecond=100.0 sourceMiBPerSecond=10.0"
+                            + " targetOpsPerSecond=10 targetMiBPerSecond=10.0"),
+                    rig.events);
         }
     }
 
@@ -1021,6 +1081,11 @@ class IncrementalInboxTest {
 
         void publish(String name, long endOffset) throws IOException {
             publish(name, List.of(ascii(name)), endOffset - 1, endOffset);
+        }
+
+        /** Command {@code index} of a stream whose commands span one MiB each: a small record, a wide span. */
+        void publishMiB(long index) throws IOException {
+            publish("SET", List.of(ascii("SET"), ascii("k" + index), ascii("v")), (index - 1) * MIB, index * MIB);
         }
 
         void publish(String name, List<byte[]> arguments, long startOffset, long endOffset) throws IOException {

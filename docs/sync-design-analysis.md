@@ -98,7 +98,7 @@ epoch（fullSyncEpoch）隔离不同轮全量；generation 隔离同任务不同
 
 ## 8. 背压与限流（四层）
 
-1. `IncrementalInbox` 队列：10,000 条 / 32 MiB 编码字节，限制驻留在内存里的命令；放不下不挡读线程——转入 OVERFLOW、清空队列，写线程改从 spool 读到尾，追平后读线程回到队列（ADR-049）。进入溢出、回到队列各记一条任务事件（`INCREMENTAL_OVERFLOW gapBytes=<字节数>` / `INCREMENTAL_RESUMED gapBytes=<字节数>`，字节数是复制偏移之差"已收到 − 已应用"；每通道每类 60 秒至多一条，由写线程上报，写线程停着的时候事件也等它恢复才出）和计数器 `sync_inbox_overflow_total` / `sync_inbox_resumed_total`；
+1. `IncrementalInbox` 队列：10,000 条 / 32 MiB 编码字节，限制驻留在内存里的命令；放不下不挡读线程——转入 OVERFLOW、清空队列，写线程改从 spool 读到尾，追平后读线程回到队列（ADR-049）。进入溢出、回到队列各记一条任务事件（`INCREMENTAL_OVERFLOW gapMiB=<MiB>` / `INCREMENTAL_RESUMED gapMiB=<MiB>`，积压是复制偏移之差"已收到 − 已应用"，按 MiB 保留一位小数；同一行还带任务当前限速 `rateLimitOps=<ops/s>`、`bandwidthLimitMiBPerSecond=<MiB/s>` 与本通道最近 1 秒的 `sourceMiBPerSecond=`、`targetOpsPerSecond=`、`targetMiBPerSecond=`——目标速率贴着某项限值而源速率更高 = 被限速，各项都低于限值 = 目标真的慢（限速是任务级的，多通道同时落后时把各通道 target 速率相加再比）；每通道每类 60 秒至多一条，由写线程上报，写线程停着的时候事件也等它恢复才出）和计数器 `sync_inbox_overflow_total` / `sync_inbox_resumed_total`；
 2. spool 水位：≥ `spool_limit_bytes`×90% 时读循环 sleep（`ClusterSyncTaskRunner.java:888`、`StandaloneSyncTaskRunner.java:611`）——队列不再挡读线程之后，背压从这里才传导到源端；
 3. 源端复制积压：读线程停读后 ACK 停在原地，压力落在源端的 replica 输出缓冲（Redis 5 默认 `slave 256mb 64mb 60`），撑爆即断链；重连答 FULLRESYNC 就是 `BLOCKED_REQUIRES_FULL_RESYNC`；
 4. 应用限速：`ApplyPacer` 按批计——每批按 ops、带宽两个限额各折算一个纳秒额度取大者，一批只 park 一次；批的条数上限 `min(配置值, max(1, ops 限额 / 5))`（ADR-049）。

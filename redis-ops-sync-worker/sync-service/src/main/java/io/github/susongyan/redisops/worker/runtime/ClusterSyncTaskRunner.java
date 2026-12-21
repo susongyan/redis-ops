@@ -1230,7 +1230,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                     channelCaughtUp();
                 }
                 // The applier's thread: an event is a database write, which the reader never makes.
-                inbox.reportTransitions();
+                inbox.reportTransitions(limits.rateLimitOps(), limits.bandwidthLimitBytesPerSecond());
                 saveMetric();
             }
         }

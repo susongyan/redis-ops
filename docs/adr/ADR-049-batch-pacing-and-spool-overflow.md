@@ -134,7 +134,10 @@ runner 里的判断随之变化：
 - 计数器 `sync_inbox_overflow_total`、`sync_inbox_resumed_total`，标签 `channel`。
 - 任务事件 `INCREMENTAL_OVERFLOW gapBytes=<received − applied>` 和 `INCREMENTAL_RESUMED gapBytes=…`，
   每通道每类 60 秒内至多一条（源端速率贴着限速上下波动时会每几秒溢出一次）。事件由写线程发：事件是一次
-  数据库写，读线程不做。
+  数据库写，读线程不做。2026-12-18 起积压改为按 MiB 记（`gapMiB=<MiB>`，一位小数），同一行追加任务当前限速
+  `rateLimitOps=` / `bandwidthLimitMiBPerSecond=` 与本通道最近 1 秒的 `sourceMiBPerSecond=` / `targetOpsPerSecond=` /
+  `targetMiBPerSecond=`：目标速率贴着某项限值而源速率更高是被限速，各项都低于限值是目标真的慢（限速是任务级的，
+  多通道同时落后时按通道求和比）。
 
 ## 后果
 

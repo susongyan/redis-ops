@@ -9,6 +9,7 @@ import java.io.IOException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Condition;
@@ -122,6 +123,11 @@ final class IncrementalInbox {
     private volatile long lastFailureReportNanos;
     /** Set by {@link #close()}; the reader then notes nothing more and writes no more. */
     private volatile boolean closed;
+    /**
+     * Commands handed to the applier so far, from the queue and from the spool alike: the ops of the
+     * rates the reporter tells of. The applier's thread only, moved without the lock, like the cursor.
+     */
+    private long handedOps;
     private volatile int overflowEnters;
     private volatile int resumes;
     /** Whether the stream, as far as published, stands inside a MULTI. */
@@ -513,6 +519,7 @@ final class IncrementalInbox {
                         }
                         if (!batch.isEmpty()) {
                             handedThrough = batch.get(batch.size() - 1).endOffset();
+                            handedOps += batch.size();
                             return batch;
                         }
                         replayedThrough = through;
@@ -551,6 +558,7 @@ final class IncrementalInbox {
             batchBytes += nextBytes;
         }
         handedThrough = batch.get(batch.size() - 1).endOffset();
+        handedOps += batch.size();
         return batch;
     }
 
@@ -617,17 +625,29 @@ final class IncrementalInbox {
     /**
      * Counts and reports the transitions since the last call. Called by the applier's thread only: an
      * event is a database write, and the reader must not make any.
+     *
+     * @param rateLimitOps
+     *            the task's ops/s limit as it stands; nothing is limited when it is not positive
+     * @param bandwidthLimitBytesPerSecond
+     *            the task's bytes/s limit as it stands; nothing is limited when it is not positive
      */
-    void reportTransitions() {
-        reporter.report();
+    void reportTransitions(long rateLimitOps, long bandwidthLimitBytesPerSecond) {
+        reporter.report(rateLimitOps, bandwidthLimitBytesPerSecond);
     }
 
     /**
      * Each transition is counted once, and told of in a task event at most once a minute per kind: a
-     * source whose rate hovers around the applier's overflows every few seconds.
+     * source whose rate hovers around the applier's overflows every few seconds. The event names the
+     * task's limits and the channel's rates over the last second, bytes in MiB: the limits pace the
+     * whole task (ADR-049), so an applier held at one of them is told from a target slow on its own
+     * by the numbers, without the metric series at hand.
      */
     private static final class TransitionReporter {
         private static final long EVENT_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(60);
+        private static final long RATE_WINDOW_NANOS = TimeUnit.SECONDS.toNanos(1);
+        private static final long SAMPLE_INTERVAL_NANOS = TimeUnit.MILLISECONDS.toNanos(200);
+        private static final long NANOS_PER_SECOND = TimeUnit.SECONDS.toNanos(1);
+        private static final double MIB = 1024d * 1024;
 
         private final IncrementalInbox inbox;
         private final LongConsumer overflowed;
@@ -638,6 +658,8 @@ final class IncrementalInbox {
         private int reportedResumes;
         private long lastOverflowEventNanos;
         private long lastResumeEventNanos;
+        /** Progress as sampled on the way: {nanoTime, received bytes, applied bytes, handed commands}. */
+        private final ArrayDeque<long[]> samples = new ArrayDeque<>();
 
         private TransitionReporter(IncrementalInbox inbox, LongConsumer overflowed, LongConsumer resumed,
                 Consumer<String> events, LongSupplier nanoTime) {
@@ -651,7 +673,9 @@ final class IncrementalInbox {
             lastResumeEventNanos = lastOverflowEventNanos;
         }
 
-        private void report() {
+        private void report(long rateLimitOps, long bandwidthLimitBytesPerSecond) {
+            long now = nanoTime.getAsLong();
+            sample(now);
             int overflows = inbox.overflowEnters;
             int total = inbox.resumes;
             int newOverflows = overflows - reportedOverflows;
@@ -662,22 +686,63 @@ final class IncrementalInbox {
             reportedResumes = total;
             if (newOverflows > 0) {
                 overflowed.accept(newOverflows);
-                if (due(lastOverflowEventNanos)) {
-                    lastOverflowEventNanos = nanoTime.getAsLong();
-                    events.accept("INCREMENTAL_OVERFLOW gapBytes=" + inbox.gap());
+                if (due(lastOverflowEventNanos, now)) {
+                    lastOverflowEventNanos = now;
+                    events.accept("INCREMENTAL_OVERFLOW " + detail(now, rateLimitOps, bandwidthLimitBytesPerSecond));
                 }
             }
             if (newResumes > 0) {
                 resumed.accept(newResumes);
-                if (due(lastResumeEventNanos)) {
-                    lastResumeEventNanos = nanoTime.getAsLong();
-                    events.accept("INCREMENTAL_RESUMED gapBytes=" + inbox.gap());
+                if (due(lastResumeEventNanos, now)) {
+                    lastResumeEventNanos = now;
+                    events.accept("INCREMENTAL_RESUMED " + detail(now, rateLimitOps, bandwidthLimitBytesPerSecond));
                 }
             }
         }
 
-        private boolean due(long lastEventNanos) {
-            return nanoTime.getAsLong() - lastEventNanos >= EVENT_INTERVAL_NANOS;
+        /**
+         * At most one sample per {@link #SAMPLE_INTERVAL_NANOS}: the applier comes round with every
+         * batch.
+         */
+        private void sample(long now) {
+            long[] newest = samples.peekLast();
+            if (newest != null && now - newest[0] < SAMPLE_INTERVAL_NANOS)
+                return;
+            long[] sample = {now, inbox.received.get(), inbox.applied.getAsLong(), inbox.handedOps};
+            samples.addLast(sample);
+            // Two windows back at most: one to measure a window against, and one to spare.
+            while (samples.size() > 2 && now - samples.peekFirst()[0] > 2 * RATE_WINDOW_NANOS)
+                samples.pollFirst();
+        }
+
+        private String detail(long now, long rateLimitOps, long bandwidthLimitBytesPerSecond) {
+            // Measured to the newest sample, from the oldest one inside the window before it; from the
+            // one before that, should the applier have stood still for longer than the window.
+            long[] newest = samples.peekLast();
+            long[] base = newest;
+            for (long[] sample : samples) {
+                if (sample == newest)
+                    break;
+                base = sample;
+                if (now - sample[0] <= RATE_WINDOW_NANOS)
+                    break;
+            }
+            long elapsed = Math.max(1, newest[0] - base[0]);
+            double perSecond = (double) NANOS_PER_SECOND / elapsed;
+            // Bytes in MiB to one decimal, the unit the limits and the gaps are read in; ops as they are.
+            return "gapMiB=" + mib(inbox.gap()) + " rateLimitOps=" + rateLimitOps
+                    + " bandwidthLimitMiBPerSecond=" + mib(bandwidthLimitBytesPerSecond)
+                    + " sourceMiBPerSecond=" + mib((newest[1] - base[1]) * perSecond)
+                    + " targetOpsPerSecond=" + (newest[3] - base[3]) * NANOS_PER_SECOND / elapsed
+                    + " targetMiBPerSecond=" + mib((newest[2] - base[2]) * perSecond);
+        }
+
+        private static String mib(double bytes) {
+            return String.format(Locale.ROOT, "%.1f", bytes / MIB);
+        }
+
+        private boolean due(long lastEventNanos, long now) {
+            return now - lastEventNanos >= EVENT_INTERVAL_NANOS;
         }
     }
 }
