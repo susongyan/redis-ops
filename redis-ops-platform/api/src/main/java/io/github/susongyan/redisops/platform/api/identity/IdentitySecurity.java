@@ -6,6 +6,8 @@ import jakarta.servlet.*;
 import jakarta.servlet.http.*;
 import java.io.IOException;
 import java.time.Duration;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.*;
 import org.springframework.boot.ApplicationRunner;
@@ -25,6 +27,7 @@ import org.springframework.web.filter.OncePerRequestFilter;
 @Configuration
 @EnableJdbcHttpSession(maxInactiveIntervalInSeconds = 1800)
 public class IdentitySecurity {
+    private static final Logger log = LoggerFactory.getLogger(IdentitySecurity.class);
     static final String USER_ID = "platform.userId", AUTH_VERSION = "platform.authorizationVersion",
             LOGIN = "platform.login", START = "platform.sessionStart";
     @Bean
@@ -85,8 +88,14 @@ public class IdentitySecurity {
                 .requestCache(c -> c.disable()).formLogin(c -> c.disable()).httpBasic(c -> c.disable())
                 .logout(c -> c.disable())
                 .exceptionHandling(
-                        c -> c.authenticationEntryPoint((r, s, e) -> error(s, 401, "AUTHENTICATION_REQUIRED"))
-                                .accessDeniedHandler((r, s, e) -> error(s, 403, "ACCESS_DENIED")))
+                        c -> c.authenticationEntryPoint((r, s, e) -> {
+                            log.debug("authentication required {}", r.getRequestURI());
+                            error(s, 401, "AUTHENTICATION_REQUIRED");
+                        })
+                                .accessDeniedHandler((r, s, e) -> {
+                                    log.warn("access denied {}: {}", r.getRequestURI(), e.getMessage());
+                                    error(s, 403, "ACCESS_DENIED");
+                                }))
                 .authorizeHttpRequests(c -> c
                         .requestMatchers("/api/v1/auth/csrf", "/api/v1/auth/login", "/actuator/health",
                                 "/actuator/health/**")

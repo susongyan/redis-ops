@@ -12,6 +12,8 @@ import io.github.susongyan.redisops.platform.domain.job.JobRepository;
 import io.github.susongyan.redisops.platform.domain.relation.*;
 import io.github.susongyan.redisops.platform.domain.sync.*;
 import io.github.susongyan.redisops.sync.contract.SyncCommandPolicy;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -23,6 +25,7 @@ import java.util.stream.Collectors;
 
 @Service
 public class SyncService {
+    private static final Logger log = LoggerFactory.getLogger(SyncService.class);
     private final SyncRepository sync;
     private final ClusterRelationRepository relations;
     private final ClusterRelationService relationService;
@@ -186,6 +189,8 @@ public class SyncService {
         try {
             return workerLoads.fetch(worker.workerIp(), worker.workerPort());
         } catch (RuntimeException error) {
+            log.warn("worker load fetch failed instance={} ip={} port={}", name, worker.workerIp(),
+                    worker.workerPort(), error);
             throw new BusinessException("WORKER_LOAD_UNAVAILABLE", "获取 worker 负载失败：" + error.getMessage());
         }
     }
