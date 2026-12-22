@@ -2,10 +2,12 @@ package io.github.susongyan.redisops.worker.persistence;
 
 import io.github.susongyan.redisops.sync.contract.SyncContractStatus;
 import io.github.susongyan.redisops.worker.domain.*;
+import io.github.susongyan.redisops.worker.runtime.SyncRuntimeLeasedException;
 import io.github.susongyan.redisops.worker.runtime.WorkerControlJob;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Repository;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
@@ -18,9 +20,23 @@ public class WorkerMyBatisSyncRepository implements WorkerSyncStatePort, WorkerS
     private static final Logger log = LoggerFactory.getLogger(WorkerMyBatisSyncRepository.class);
     private final WorkerSyncMapper mapper;
     private final String workerIp;
+    private final String instanceName;
+    private final long recoveryAffinityMs;
+    private final long staleSeconds;
 
+    public WorkerMyBatisSyncRepository(WorkerSyncMapper mapper, String workerIp) {
+        this(mapper, workerIp, "", 0, 0);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
     public WorkerMyBatisSyncRepository(WorkerSyncMapper mapper,
-            @org.springframework.beans.factory.annotation.Value("${sync.engine.worker-ip:}") String workerIp) {
+            @org.springframework.beans.factory.annotation.Value("${sync.engine.worker-ip:}") String workerIp,
+            @org.springframework.beans.factory.annotation.Value("${sync.engine.instance-id:local-sync}") String instanceName,
+            @org.springframework.beans.factory.annotation.Value("${sync.engine.recovery-affinity-ms:0}") long recoveryAffinityMs,
+            @org.springframework.beans.factory.annotation.Value("${sync.engine.assignment-stale-seconds:60}") long staleSeconds) {
+        this.instanceName = instanceName.strip();
+        this.recoveryAffinityMs = recoveryAffinityMs;
+        this.staleSeconds = staleSeconds;
         this.mapper = mapper;
         this.workerIp = resolveIp(workerIp);
     }
@@ -110,6 +126,33 @@ public class WorkerMyBatisSyncRepository implements WorkerSyncStatePort, WorkerS
     }
 
     @Override
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public boolean beginTargetFlush(WorkerSyncTask expected, String runtimeId, String owner) {
+        String epoch = expected.fullSyncEpoch();
+        boolean fresh = expected.status() == SyncContractStatus.STARTING
+                ? "START".equals(expected.desiredAction()) || "RATE_LIMIT".equals(expected.desiredAction())
+                : expected.status() == SyncContractStatus.RESUMING && "RESTART_FULL".equals(expected.desiredAction());
+        if (!fresh || !expected.flushTarget() || epoch == null || epoch.isBlank()
+                || runtimeId == null || runtimeId.isBlank() || owner == null || owner.isBlank())
+            throw new SyncRuntimeLeasedException();
+        var intent = mapper.lockTargetFlushIntent(expected);
+        if (intent == null)
+            throw new SyncRuntimeLeasedException();
+        if (intent.started()) {
+            // A former owner must not mistake a lost lease for an ambiguous flush and fail the task.
+            if (mapper.failRepeatedFlush(expected.id(), runtimeId, owner, epoch, intent.version(),
+                    FLUSH_OUTCOME_UNKNOWN) != 1)
+                throw new SyncRuntimeLeasedException();
+            mapper.insertEvent(expected.id(), expected.status().name(), SyncContractStatus.FAILED.name(),
+                    startupOperator(owner, runtimeId), FLUSH_OUTCOME_UNKNOWN);
+            return false;
+        }
+        if (mapper.markTargetFlush(expected.id(), runtimeId, owner, epoch) != 1)
+            throw new SyncRuntimeLeasedException();
+        return true;
+    }
+
+    @Override
     public boolean renewRuntime(long taskId, String runtimeId, String owner, long leaseSeconds, String phase,
             long spoolBytes) {
         return mapper.renewRuntime(taskId, runtimeId, owner, leaseSeconds, phase, spoolBytes) == 1;
@@ -127,12 +170,35 @@ public class WorkerMyBatisSyncRepository implements WorkerSyncStatePort, WorkerS
 
     @Override
     public List<WorkerSyncTask> findExpiredRecoverableTasks(int limit) {
-        return mapper.findExpiredRecoverableTasks(Math.max(1, Math.min(limit, 100)));
+        if (limit < 1)
+            throw new IllegalArgumentException("recovery scan size must be positive");
+        if (recoveryAffinityMs <= 0 || instanceName.isBlank())
+            return mapper.findExpiredRecoverableTasks(limit);
+        return mapper.findRecoverableWithPreference(limit, instanceName, recoveryAffinityMs, staleSeconds);
     }
 
     @Override
     public boolean canTransitionTo(long taskId, SyncContractStatus status) {
         return WorkerSyncTransitionPolicy.canTransition(get(taskId).status(), status);
+    }
+
+    private static String startupOperator(String owner, String runtimeId) {
+        // operator_id holds 128 characters, lease_owner up to 160. Retain the unique suffix.
+        String operator = "sync:" + owner;
+        if (operator.length() <= 128)
+            return operator;
+        return runtimeId == null ? "sync:" + owner.substring(owner.length() - 123) : "sync:runtime:" + runtimeId;
+    }
+
+    @Override
+    @Transactional
+    public void startupTransition(long taskId, long version, SyncContractStatus status, String runtimeId,
+            String owner, String error, String message) {
+        if ((runtimeId == null && status != SyncContractStatus.FAILED)
+                || mapper.lockStartupVersion(taskId, version) == null
+                || !Boolean.TRUE.equals(mapper.ownsStartup(taskId, runtimeId, owner)))
+            throw new SyncRuntimeLeasedException();
+        engineTransition(taskId, version, status, null, null, error, message, startupOperator(owner, runtimeId));
     }
 
     @Override
@@ -196,6 +262,41 @@ public class WorkerMyBatisSyncRepository implements WorkerSyncStatePort, WorkerS
         mapper.insertPrecheck(WorkerSyncMapper.PrecheckRow.from(report));
         mapper.insertEvent(job.taskId(), SyncContractStatus.CHECKING.name(), status, operator,
                 "precheck " + report.status());
+    }
+
+    @Override
+    public boolean pauseCurrent(WorkerControlJob job, String runtimeId, String owner) {
+        return runtimeId != null && "SYNC_PAUSE".equals(job.type()) && mapper.pauseCurrent(job)
+                && Boolean.TRUE.equals(mapper.ownsStartup(job.taskId(), runtimeId, owner));
+    }
+
+    @Override
+    @Transactional
+    public void finishPause(WorkerControlJob job, String runtimeId, String owner) {
+        if (!"SYNC_PAUSE".equals(job.type()) || mapper.lockPauseJob(job) == null)
+            return;
+        long taskId = job.taskId();
+        Long version = mapper.lockPausingVersion(taskId);
+        if (version == null || !mapper.latestPauseJob(job)) {
+            mapper.completePause(job);
+            return;
+        }
+        boolean orphaned = runtimeId == null;
+        Boolean eligible = orphaned ? mapper.pauseLeaseAbsent(taskId) : mapper.ownsStartup(taskId, runtimeId, owner);
+        if (!Boolean.TRUE.equals(eligible))
+            throw new SyncRuntimeLeasedException();
+        // The job may have expired during either lock wait. No Redis calls inside this transaction.
+        if (mapper.completePause(job) != 1)
+            return;
+        String status = orphaned ? SyncContractStatus.BLOCKED.name() : SyncContractStatus.PAUSED.name();
+        String reason = orphaned ? "BLOCKED_PAUSE_UNCONFIRMED" : null;
+        String message = orphaned
+                ? "Runtime lease lost during pause. Target writes unconfirmed. Inspect the target before manual resume."
+                : "target apply paused; source spool remains active";
+        if (mapper.transitionTask(taskId, version, status, null, reason, orphaned ? message : null) != 1)
+            throw new IllegalStateException("sync task version conflict: " + taskId);
+        mapper.insertEvent(taskId, SyncContractStatus.PAUSING.name(), status, startupOperator(owner, runtimeId),
+                message);
     }
 
     @Override

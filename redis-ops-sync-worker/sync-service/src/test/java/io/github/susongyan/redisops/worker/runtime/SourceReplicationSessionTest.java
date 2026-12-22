@@ -485,6 +485,39 @@ class SourceReplicationSessionTest {
     }
 
     @Test
+    void reconnectReadsAfterReceivedButOnlyAcknowledgesSafeOffsets(@TempDir Path directory) throws Exception {
+        try (var master = new ScriptedMaster();
+                var profile = profile(master);
+                var spool = new EncryptedSpool(directory, 1, null, null, SpoolEncryption.NONE, 1024, 16384);
+                var session = new SourceReplicationSession(profile, Duration.ofSeconds(5))) {
+            spool.fsyncPolicy(Integer.MAX_VALUE, Long.MAX_VALUE);
+            spool.prepare();
+            var applied = new AtomicLong(100);
+            spool.append(new ReplicationCommand("SET", List.of("SET".getBytes(StandardCharsets.US_ASCII),
+                    new byte[1], new byte[73]), 101, 200));
+            var lease = new LeaseGuard(Duration.ZERO);
+            lease.grant(Duration.ofMinutes(1));
+            session.acknowledgeUpTo(spool, applied::get, lease);
+            session.readTimeout(Duration.ofSeconds(2));
+            assertInstanceOf(ReplicationReply.Continue.class, session.startContinuation(REPLICATION_ID, 200));
+            session.startCommands(200, applied.get());
+            session.readTimeout(Duration.ofMillis(300));
+
+            // The old link left offsets 101..200 in memory or in an unflushed segment.
+            assertThrows(SocketTimeoutException.class, session::readCommand);
+            assertEquals("REPLCONF ACK 100", master.nextCommand(2000));
+            long end = stream(master, session, spool);
+            assertEquals(227, end);
+            applied.set(200);
+            session.acknowledge(end);
+            assertEquals("REPLCONF ACK 200", master.nextCommand(2000));
+            spool.flushDurable();
+            session.acknowledge(end);
+            assertEquals("REPLCONF ACK 227", master.nextCommand(2000));
+        }
+    }
+
+    @Test
     void enforcesConfiguredFrameLimitsEvenOnUnboundedReadCommandCall() throws Exception {
         try (ScriptedMaster master = new ScriptedMaster()) {
             WorkerRedisConnectionProfile profile = profile(master);

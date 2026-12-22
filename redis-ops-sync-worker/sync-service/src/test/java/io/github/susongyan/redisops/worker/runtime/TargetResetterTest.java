@@ -3,18 +3,70 @@ package io.github.susongyan.redisops.worker.runtime;
 import io.github.susongyan.redisops.worker.domain.WorkerClusterStatus;
 import io.github.susongyan.redisops.worker.domain.WorkerClusterView;
 import io.github.susongyan.redisops.worker.persistence.WorkerAssetReadPort;
+import io.github.susongyan.redisops.worker.protocol.RespCodec;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.SocketTimeoutException;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class TargetResetterTest {
+
+    @Test
+    void losingTheFlushReplyDoesNotReconnectOrReplayTheCommand() throws Exception {
+        var resetter = new TargetResetter(mock(WorkerAssetReadPort.class), mock(WorkerRedisConnectionProfilePort.class),
+                mock(RedisDataEndpointResolver.class), 2, 0, 2);
+        // Close the listener before the executor if the client fails to connect. Client startup
+        // can include cold Lettuce initialization, so time the exchange only after accept().
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor();
+                var listener = new ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"));
+                var profile = new WorkerRedisConnectionProfile(22, WorkerClusterMode.STANDALONE,
+                        List.of("127.0.0.1:" + listener.getLocalPort()), null, null, "NONE", null)) {
+            var checks = new AtomicInteger();
+            var read = executor.submit(() -> {
+                try (var socket = listener.accept()) {
+                    socket.setSoTimeout(5000);
+                    var stream = socket.getOutputStream();
+                    var codec = new RespCodec(socket.getInputStream(), stream);
+                    while (true) {
+                        var command = codec.readCommandArguments(4096, 16);
+                        String verb = new String(command.getFirst(), StandardCharsets.US_ASCII);
+                        if ("FLUSHDB".equals(verb))
+                            return checks.get(); // The peer vanishes after reading the request.
+                        String response = switch (verb) {
+                            case "HELLO" -> "-ERR unknown command 'HELLO'";
+                            case "CLIENT", "SELECT" -> "+OK";
+                            case "PING" -> "+PONG";
+                            case "DBSIZE" -> ":13";
+                            default -> throw new AssertionError("Unexpected reset command");
+                        };
+                        stream.write((response + "\r\n").getBytes(StandardCharsets.US_ASCII));
+                        stream.flush();
+                    }
+                }
+            });
+            var result = resetter.flushEndpoint(profile, "127.0.0.1", listener.getLocalPort(), 0,
+                    checks::incrementAndGet);
+            assertEquals(1, read.get(5, TimeUnit.SECONDS));
+            assertFalse(result.success());
+            assertTrue(result.error().contains("outcome unknown"), result.error());
+            // The client is shut down. Any reconnect would already be queued in the accept backlog.
+            listener.setSoTimeout(100);
+            assertThrows(SocketTimeoutException.class, listener::accept);
+        }
+    }
 
     @Test
     void flushIsConfirmedOnlyByOkAndDoesNotLogAnUnexpectedReply() {

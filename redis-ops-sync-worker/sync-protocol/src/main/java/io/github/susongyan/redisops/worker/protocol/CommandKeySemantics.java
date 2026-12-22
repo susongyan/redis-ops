@@ -2,10 +2,13 @@ package io.github.susongyan.redisops.worker.protocol;
 
 import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.util.regex.Pattern;
 import io.github.susongyan.redisops.sync.contract.SyncCommandCapabilities;
 
 /** Worker-owned key positions and roles. Recognizing a command does NOT authorize applying it. */
 public final class CommandKeySemantics {
+    private static final Pattern SCORE = Pattern.compile("[+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:E[+-]?[0-9]+)?");
+
     public enum Role {
         READ, WRITE, READ_WRITE
     }
@@ -105,7 +108,7 @@ public final class CommandKeySemantics {
                     require(!weights && count <= args.size() - i - 1);
                     weights = true;
                     for (int weight = 0; weight < count; weight++)
-                        require(validWeight(args.get(++i)));
+                        require(validScore(args.get(++i)));
                 } else if (option.equals("AGGREGATE")) {
                     require(!aggregate && ++i < args.size());
                     aggregate = true;
@@ -159,14 +162,14 @@ public final class CommandKeySemantics {
         }
         return result > 0;
     }
-    private static boolean validWeight(byte[] value) {
+    static boolean validScore(byte[] value) {
         // Bound scalar parsing; never include command arguments in the resulting error.
         if (value.length == 0 || value.length > 128)
             return false;
         String weight = text(value);
-        if (Set.of("INF", "+INF", "-INF").contains(weight))
+        if ("INF".equals(weight) || "+INF".equals(weight) || "-INF".equals(weight))
             return true;
-        if (!weight.matches("[+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:E[+-]?[0-9]+)?"))
+        if (!SCORE.matcher(weight).matches())
             return false;
         try {
             return Double.isFinite(Double.parseDouble(weight));

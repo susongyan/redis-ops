@@ -16,6 +16,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -232,6 +233,44 @@ class IncrementalInboxTest {
             waiting.join(TimeUnit.SECONDS.toMillis(3));
             assertFalse(waiting.isAlive(), "woken by the publish");
             assertEquals(List.of(1L), taker.ends());
+        }
+    }
+
+    @Test
+    void targetCompletionWakesTheApplierWithoutAnotherPublish(@TempDir Path directory) throws Exception {
+        try (Rig rig = new Rig(directory, SpoolEncryption.NONE);
+                var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            AtomicBoolean done = new AtomicBoolean();
+            CountDownLatch checked = new CountDownLatch(1);
+            var next = executor.submit(() -> rig.inbox.next(1, FIVE_SECONDS, () -> {
+                boolean ready = done.get();
+                checked.countDown(); // The applier still holds the lock before entering awaitNanos.
+                return ready;
+            }));
+            assertTrue(checked.await(3, TimeUnit.SECONDS));
+            done.set(true);
+            rig.inbox.wakeApplier();
+            assertTrue(next.get(NOT_THE_WHOLE_TIMEOUT, TimeUnit.NANOSECONDS).isEmpty());
+        }
+    }
+
+    @Test
+    void aCompletedWriteTakesPriorityWithoutConsumingDiskOrMemoryCommands(@TempDir Path directory)
+            throws Exception {
+        try (Rig rig = new Rig(directory, SpoolEncryption.NONE)) {
+            MemoryInboxPool pool = rig.enableMemory(MIB, 1024);
+            rig.publish(1);
+            assertEquals(1, rig.inbox.switchToMemory());
+            rig.publish(2);
+            long queued = pool.usedBytes();
+            rig.inbox.wakeApplier(); // Completion preceded the wait.
+            assertTrue(rig.inbox.next(1, FIVE_SECONDS, () -> true).isEmpty());
+            assertEquals(List.of(1L), ends(rig.inbox.next(1, NO_WAIT, () -> false)));
+            assertTrue(rig.inbox.next(1, NO_WAIT, () -> true).isEmpty());
+            assertEquals(queued, pool.usedBytes());
+            assertEquals(List.of(2L), ends(rig.inbox.next(1, NO_WAIT)));
+            assertEquals(0, pool.usedBytes());
+            assertTrue(rig.inbox.drained());
         }
     }
 

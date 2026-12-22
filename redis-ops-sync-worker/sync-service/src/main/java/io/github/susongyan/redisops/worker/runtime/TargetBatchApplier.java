@@ -111,6 +111,11 @@ final class TargetBatchApplier {
         }
     }
 
+    /** The window may accept more source reads under the same WATCH. Never guess its last reply. */
+    interface ProgressiveBatch extends Batch {
+        TargetCheckpoint contiguousCheckpoint();
+    }
+
     static final int MAX_REBUILDS = 3;
     static final int MAX_RESENDS = 1;
     static final Duration REBUILD_PAUSE = Duration.ofSeconds(1);
@@ -166,7 +171,9 @@ final class TargetBatchApplier {
                 }
                 var state = batch.readControlState(leaseGuard);
                 CursorDecision decision = CursorDecision.of(state, next, fence);
-                if (attempts > 0) {
+                // A MOVED can change the anchor without a network retry. Whenever a confirmed
+                // baseline exists, verify it on every read before either sending or skipping.
+                if (previous != null) {
                     leaseGuard.assertValid();
                     verifyRecovery(state, previous, cursorAttempted ? next : null);
                 }
@@ -190,6 +197,12 @@ final class TargetBatchApplier {
                     sent = true;
                     batch.send(fence, leaseGuard);
                     businessRead = true;
+                    if (batch instanceof ProgressiveBatch window) {
+                        // Retain this exact position through a lost EXEC reply. A later group's
+                        // success cannot advance the checkpoint across a hole in the source stream.
+                        next = window.contiguousCheckpoint();
+                        decision = new CursorDecision(next, false, true);
+                    }
                 }
                 if (decision.writeCursor()) {
                     writing = true;

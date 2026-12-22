@@ -12,6 +12,16 @@ import static org.mockito.Mockito.*;
 
 class NativeSyncRecoveryWorkerTest {
     @Test
+    void usesConfiguredScanPageWithoutAnUnrelatedCap() {
+        var sync = mock(WorkerSyncStatePort.class);
+        var coordinator = mock(NativeSyncCoordinator.class);
+        new NativeSyncRecoveryWorker(sync, coordinator, 150).recoverExpiredRuntimes();
+        verify(sync).findExpiredRecoverableTasks(150);
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                () -> new NativeSyncRecoveryWorker(sync, coordinator, 0));
+    }
+
+    @Test
     void submitsEveryExpiredRecoverableTaskToCoordinator() {
         WorkerSyncStatePort sync = mock(WorkerSyncStatePort.class);
         NativeSyncCoordinator coordinator = mock(NativeSyncCoordinator.class);

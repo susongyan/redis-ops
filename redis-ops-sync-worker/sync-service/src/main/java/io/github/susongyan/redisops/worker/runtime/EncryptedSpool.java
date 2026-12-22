@@ -103,6 +103,8 @@ public final class EncryptedSpool implements AutoCloseable {
     private FileChannel lockChannel;
     private FileLock directoryLock;
     private boolean prepared;
+    /** An interrupted append must leave the next owner to verify the tail, even if close succeeds. */
+    private boolean incompleteAppend;
     /** Set by close(): the key is zeroed from then on, so a sidecar sealed later opens for no one. */
     private volatile boolean closed;
     /** When an appended record is made durable (ADR-048 §2): 0 = with every record. */
@@ -513,6 +515,8 @@ public final class EncryptedSpool implements AutoCloseable {
                 + (encryption == SpoolEncryption.NONE ? 0L : (long) IV_BYTES + TAG_BYTES);
         boolean beyondBatch;
         synchronized (this) {
+            if (closed || incompleteAppend)
+                throw new IOException("cannot append to a closed or incomplete sync spool");
             // Before anything is written. A record that does not fit under the limit is neither a fault of
             // the disk nor mended by a reconnect - the source would send the same record into a spool as
             // full - so the reader blocks the task on it, and nothing half-counted is left behind. The
@@ -522,6 +526,7 @@ public final class EncryptedSpool implements AutoCloseable {
                 throw new SyncBlockedException("BLOCKED_SPOOL_LIMIT_EXCEEDED", "sync spool limit exceeded: "
                         + bytes + " bytes are held and a record of " + recordBytes
                         + " bytes does not fit under " + limitBytes);
+            incompleteAppend = true;
             if (commandOutput == null || activeRecordBytes > 0 && segmentSize + recordBytes > segmentBytes)
                 rotate();
             long recordStart = segmentSize;
@@ -558,6 +563,7 @@ public final class EncryptedSpool implements AutoCloseable {
             markPositionLocked(activeSegment, recordStart, command.endOffset());
             if (fsyncIntervalMillis == 0)
                 forceActiveLocked();
+            incompleteAppend = false;
             // Read under the lock: the timer's flush moves syncedBytes from its own thread.
             beyondBatch = fsyncIntervalMillis > 0 && appendedBytes - syncedBytes >= fsyncBatchBytes;
         }
@@ -784,7 +790,7 @@ public final class EncryptedSpool implements AutoCloseable {
             public boolean wantsMore() {
                 // Asked before a record is read: the one that would exceed the batch is not decrypted for
                 // its offsets alone.
-                return delivered[0] < maxCommands;
+                return delivered[0] < maxCommands && (delivered[0] == 0 || cursor.lastDelivered < throughOffset);
             }
 
             @Override
@@ -1078,6 +1084,14 @@ public final class EncryptedSpool implements AutoCloseable {
         return bytes;
     }
 
+    /** Existing quota counters at one complete record boundary, without scanning the directory. */
+    record Usage(long usedBytes, long limitBytes, long appendedBytes, long appendedEndOffset) {
+    }
+
+    synchronized Usage usage() {
+        return new Usage(bytes, limitBytes, appendedBytes, appendedEndOffset);
+    }
+
     public Path directory() {
         return directory;
     }
@@ -1163,7 +1177,7 @@ public final class EncryptedSpool implements AutoCloseable {
             }
             if (key != null)
                 Arrays.fill(key, (byte) 0);
-            if (prepared && durable && directoryLock != null)
+            if (prepared && durable && !incompleteAppend && directoryLock != null)
                 markCleanLocked();
             closeLock();
         }
@@ -1504,10 +1518,16 @@ public final class EncryptedSpool implements AutoCloseable {
                             + " exceeds read limit=" + effectiveMax + " (segment=" + path.getFileName()
                             + ", position=" + recordOffset
                             + "; raise sync.engine.replication-max-frame-bytes)");
-                byte[] iv = input.readNBytes(IV_BYTES);
-                byte[] encrypted = input.readNBytes(length - IV_BYTES);
-                if (iv.length != IV_BYTES || encrypted.length != length - IV_BYTES)
+                // The record length is now bounded by the snapshot and the configured read
+                // limits. Fill the final array directly instead of joining temporary chunks.
+                byte[] iv = new byte[IV_BYTES];
+                byte[] encrypted = new byte[length - IV_BYTES];
+                try {
+                    input.readFully(iv);
+                    input.readFully(encrypted);
+                } catch (EOFException truncated) {
                     throw new EOFException("truncated encrypted spool record");
+                }
                 byte[] plain;
                 try {
                     plain = cipher(Cipher.DECRYPT_MODE, iv, aad("command:" + fileSegment)).doFinal(encrypted);

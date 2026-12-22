@@ -13,10 +13,12 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
@@ -48,8 +50,10 @@ class SyncControlWorkerTest {
         messages.start();
         logger.addAppender(messages);
         try {
-            new SyncControlWorker(jobs, coordinator, identity("worker-1"), 60).poll();
+            var worker = new SyncControlWorker(jobs, coordinator, identity("worker-1"), 60);
+            worker.poll();
             assertTrue(scan.get(3, TimeUnit.SECONDS).join(Duration.ofSeconds(3)));
+            worker.stop();
             var timings = messages.list.stream().map(ILoggingEvent::getFormattedMessage)
                     .filter(line -> line.startsWith("SYNC_CONTROL "))
                     .map(line -> line.replaceFirst("executeMs=[0-9]+", "executeMs=<ms>")).sorted().toList();
@@ -62,6 +66,34 @@ class SyncControlWorkerTest {
         } finally {
             logger.detachAppender(messages);
             messages.stop();
+        }
+    }
+
+    @Test
+    void independentPrechecksUseTheExplicitAllowanceAndLeaveTheRestInMysql() throws Exception {
+        var jobs = mock(WorkerControlJobPort.class);
+        var coordinator = mock(NativeSyncCoordinator.class);
+        var first = new WorkerControlJob(1, "SYNC_PRECHECK", 4, "first", null);
+        var second = new WorkerControlJob(2, "SYNC_PRECHECK", 5, "second", null);
+        when(jobs.claim(eq(first.type()), anyString(), any(), anyString(), anyLong(), anyBoolean()))
+                .thenReturn(Optional.of(first), Optional.of(second));
+        var entered = new CountDownLatch(2);
+        var release = new CountDownLatch(1);
+        doAnswer(call -> {
+            entered.countDown();
+            release.await(10, TimeUnit.SECONDS);
+            return null;
+        }).when(coordinator).precheck(any(WorkerControlJob.class));
+        var worker = new SyncControlWorker(jobs, coordinator, identity("worker-1"), 60, 5, 30, 2);
+        try {
+            worker.poll();
+            worker.poll();
+            assertTrue(entered.await(3, TimeUnit.SECONDS));
+            worker.poll();
+            verify(jobs, times(2)).claim(eq(first.type()), anyString(), any(), anyString(), anyLong(), anyBoolean());
+        } finally {
+            release.countDown();
+            worker.stop();
         }
     }
 
@@ -105,6 +137,84 @@ class SyncControlWorkerTest {
     }
 
     @Test
+    void slowStartsRenewWithoutBlockingOtherTasksOrOverlappingTheSameTask() throws Exception {
+        var jobs = mock(WorkerControlJobPort.class);
+        var coordinator = mock(NativeSyncCoordinator.class);
+        when(coordinator.instanceId()).thenReturn("worker-1");
+        Duration lease = Duration.ofSeconds(1);
+        var start = new WorkerControlJob(7, "SYNC_START", 1, "start-token", "first");
+        var restart = new WorkerControlJob(8, "SYNC_RESTART_FULL", 2, "restart-token", "second");
+        var cancel = new WorkerControlJob(9, "SYNC_CANCEL", 3, "cancel-token", null);
+        var limits = new WorkerControlJob(10, "SYNC_RATE_LIMIT", 1, "limits-token", null);
+        when(jobs.claim(eq(start.type()), anyString(), eq(lease), anyString(), anyLong(), anyBoolean()))
+                .thenReturn(Optional.of(start), Optional.empty());
+        when(jobs.claimForRuntime(eq(restart.type()), anyString(), anyString(), eq(lease), anyBoolean()))
+                .thenReturn(Optional.of(restart), Optional.empty());
+        when(jobs.claimForRuntime(eq(cancel.type()), anyString(), anyString(), eq(lease), anyBoolean()))
+                .thenReturn(Optional.empty(), Optional.of(cancel));
+        when(jobs.claimForRuntime(eq(limits.type()), anyString(), anyString(), eq(lease), anyBoolean()))
+                .thenReturn(Optional.empty(), Optional.of(limits));
+        when(jobs.renew(anyLong(), anyString(), eq(lease))).thenReturn(true);
+        var entered = new CountDownLatch(2);
+        var release = new CountDownLatch(1);
+        org.mockito.stubbing.Answer<Void> waitForRelease = call -> {
+            entered.countDown();
+            assertTrue(release.await(10, TimeUnit.SECONDS));
+            return null;
+        };
+        doAnswer(waitForRelease).when(coordinator).start(1, "first");
+        doAnswer(waitForRelease).when(coordinator).restartFull(2, "second");
+        var worker = new SyncControlWorker(jobs, coordinator, identity("worker-1"), 60, 5, 1);
+        try {
+            CompletableFuture.runAsync(worker::poll).get(3, TimeUnit.SECONDS);
+            assertTrue(entered.await(3, TimeUnit.SECONDS));
+            CompletableFuture.runAsync(worker::poll).get(3, TimeUnit.SECONDS);
+            verify(coordinator).cancel(3);
+            verify(jobs).complete(9, "cancel-token");
+            verify(jobs).defer(eq(10L), eq("limits-token"), eq(Duration.ofSeconds(1)), contains("in progress"));
+            verify(coordinator, never()).limits(1);
+            verify(jobs, timeout(3000).atLeastOnce()).renew(7, "start-token", lease);
+            verify(jobs, timeout(3000).atLeastOnce()).renew(8, "restart-token", lease);
+            var stopping = CompletableFuture.runAsync(worker::stop);
+            assertThrows(TimeoutException.class, () -> stopping.get(100, TimeUnit.MILLISECONDS));
+            release.countDown();
+            stopping.get(3, TimeUnit.SECONDS);
+            worker.poll();
+            verify(jobs, times(2)).claim(eq(start.type()), anyString(), eq(lease), anyString(), anyLong(),
+                    anyBoolean());
+        } finally {
+            release.countDown();
+            worker.stop();
+        }
+        verify(jobs).complete(7, "start-token");
+        verify(jobs).complete(8, "restart-token");
+        verify(jobs, never()).retryOrFail(anyLong(), anyString(), anyString());
+    }
+
+    @Test
+    void failedStartSettlementDoesNotStrandTheTaskOnThisWorker() throws Exception {
+        var jobs = mock(WorkerControlJobPort.class);
+        var coordinator = mock(NativeSyncCoordinator.class);
+        var first = new WorkerControlJob(7, "SYNC_START", 1, "first", "epoch");
+        var retry = new WorkerControlJob(7, "SYNC_START", 1, "retry", "epoch");
+        when(jobs.claim(eq(first.type()), anyString(), any(), anyString(), anyLong(), anyBoolean()))
+                .thenReturn(Optional.of(first), Optional.of(retry));
+        var attempt = new CompletableFuture<Thread>();
+        doAnswer(call -> {
+            attempt.complete(Thread.currentThread());
+            throw new IllegalStateException("acknowledgement unavailable");
+        }).when(jobs).complete(7, "first");
+        when(jobs.retryOrFail(eq(7L), eq("first"), anyString())).thenThrow(new IllegalStateException("offline"));
+        var worker = new SyncControlWorker(jobs, coordinator, identity("worker-1"), 60);
+        worker.poll();
+        assertTrue(attempt.get(3, TimeUnit.SECONDS).join(Duration.ofSeconds(3)));
+        worker.poll();
+        worker.stop();
+        verify(jobs).complete(7, "retry");
+        verify(jobs, never()).defer(anyLong(), anyString(), any(), anyString());
+    }
+
+    @Test
     void failedResumeIsRetriedInsteadOfCompletingControlJob() {
         WorkerControlJobPort jobs = mock(WorkerControlJobPort.class);
         NativeSyncCoordinator coordinator = mock(NativeSyncCoordinator.class);
@@ -127,9 +237,11 @@ class SyncControlWorkerTest {
         NativeSyncCoordinator coordinator = mock(NativeSyncCoordinator.class);
         String runtimeOwner = "w".repeat(128);
         when(coordinator.instanceId()).thenReturn(runtimeOwner);
-        when(jobs.claimForRuntime(eq("SYNC_PAUSE"), anyString(), eq(runtimeOwner), any(), eq(false)))
-                .thenAnswer(call -> Optional.of(new WorkerControlJob(7L, "SYNC_PAUSE", 1L, call.getArgument(1), null)))
-                .thenAnswer(call -> Optional.of(new WorkerControlJob(8L, "SYNC_PAUSE", 2L, call.getArgument(1), null)));
+        when(jobs.claimForRuntime(eq("SYNC_RATE_LIMIT"), anyString(), eq(runtimeOwner), any(), eq(true)))
+                .thenAnswer(
+                        call -> Optional.of(new WorkerControlJob(7L, "SYNC_RATE_LIMIT", 1L, call.getArgument(1), null)))
+                .thenAnswer(call -> Optional
+                        .of(new WorkerControlJob(8L, "SYNC_RATE_LIMIT", 2L, call.getArgument(1), null)));
         doThrow(new IllegalStateException("acknowledgement unavailable")).when(jobs).complete(eq(7L), anyString());
         when(jobs.retryOrFail(eq(7L), anyString(), anyString())).thenThrow(new IllegalStateException("offline"));
 
@@ -139,7 +251,8 @@ class SyncControlWorkerTest {
 
         // The previous RUNNING row must not be a candidate for the second claim's owner lookup.
         var owners = ArgumentCaptor.forClass(String.class);
-        verify(jobs, times(2)).claimForRuntime(eq("SYNC_PAUSE"), owners.capture(), eq(runtimeOwner), any(), eq(false));
+        verify(jobs, times(2)).claimForRuntime(eq("SYNC_RATE_LIMIT"), owners.capture(), eq(runtimeOwner), any(),
+                eq(true));
         String first = owners.getAllValues().get(0);
         String second = owners.getAllValues().get(1);
         assertNotEquals(first, second);
@@ -149,7 +262,7 @@ class SyncControlWorkerTest {
     }
 
     @Test
-    void routesRunningControlsToRuntimeOwnerAndAllowsOnlyRecoveryActionsToTakeOver() {
+    void routesRunningControlsToRuntimeOwnerOrHandlesLeaseExpiry() {
         WorkerControlJobPort jobs = mock(WorkerControlJobPort.class);
         NativeSyncCoordinator coordinator = mock(NativeSyncCoordinator.class);
         when(coordinator.instanceId()).thenReturn("worker-1");
@@ -171,11 +284,26 @@ class SyncControlWorkerTest {
         verify(jobs).claimForRuntime(eq("SYNC_CANCEL"), anyString(), eq("worker-1"),
                 eq(Duration.ofSeconds(30)), eq(true));
         verify(jobs).claimForRuntime(eq("SYNC_PAUSE"), anyString(), eq("worker-1"),
-                eq(Duration.ofSeconds(30)), eq(false));
+                eq(Duration.ofSeconds(30)), eq(true));
         verify(jobs).claimForRuntime(eq("SYNC_FINISH"), anyString(), eq("worker-1"),
                 eq(Duration.ofSeconds(30)), eq(true));
         verify(jobs).claimForRuntime(eq("SYNC_RATE_LIMIT"), anyString(), eq("worker-1"),
                 eq(Duration.ofSeconds(30)), eq(true));
+    }
+
+    @Test
+    void pauseCanSettleAtCapacityAndOnlyItsOwnTransactionAcknowledgesTheJob() {
+        var jobs = mock(WorkerControlJobPort.class);
+        var coordinator = mock(NativeSyncCoordinator.class);
+        when(coordinator.instanceId()).thenReturn("worker-1");
+        when(coordinator.isAtCapacity()).thenReturn(true);
+        var pause = new WorkerControlJob(7L, "SYNC_PAUSE", 1L, "lease-pause", null);
+        when(jobs.claimForRuntime(eq("SYNC_PAUSE"), anyString(), eq("worker-1"), any(), eq(true)))
+                .thenReturn(Optional.of(pause));
+        new SyncControlWorker(jobs, coordinator, identity("worker-1"), 60).poll();
+        verify(coordinator).pause(pause);
+        verify(jobs, never()).complete(anyLong(), anyString());
+        verify(jobs, never()).retryOrFail(anyLong(), anyString(), anyString());
     }
 
     @Test
@@ -228,7 +356,9 @@ class SyncControlWorkerTest {
         doThrow(SyncCapacityException.immediateHandover("handed over")).when(coordinator).resume(2L);
         doThrow(new SyncRuntimeLeasedException()).when(coordinator).restartFull(3L, "epoch");
 
-        new SyncControlWorker(jobs, coordinator, identity("worker-1"), 60, 5).poll();
+        var worker = new SyncControlWorker(jobs, coordinator, identity("worker-1"), 60, 5);
+        worker.poll();
+        worker.stop();
 
         verify(jobs).defer(eq(7L), eq("lease-start"), eq(Duration.ofSeconds(5)), contains("concurrency limit"));
         verify(coordinator).recordWaitEventThrottled(eq(1L), eq("WAITING_FOR_SLOT"), contains("concurrency limit"));
@@ -253,11 +383,13 @@ class SyncControlWorkerTest {
         when(jobs.claimForRuntime(eq("SYNC_PAUSE"), anyString(), anyString(), any(), anyBoolean()))
                 .thenReturn(Optional.of(pauseJob));
         doThrow(new IllegalStateException("source unreachable")).when(coordinator).start(1L, "epoch");
-        doThrow(new IllegalStateException("pause failed")).when(coordinator).pause(2L);
+        doThrow(new IllegalStateException("pause failed")).when(coordinator).pause(pauseJob);
         when(jobs.retryOrFail(eq(7L), eq("lease-start"), anyString())).thenReturn(true);
         when(jobs.retryOrFail(eq(8L), eq("lease-pause"), anyString())).thenReturn(true);
 
-        new SyncControlWorker(jobs, coordinator, identity("worker-1"), 60, 5).poll();
+        var worker = new SyncControlWorker(jobs, coordinator, identity("worker-1"), 60, 5);
+        worker.poll();
+        worker.stop();
 
         verify(coordinator).recordControlJobExhausted(eq(1L), eq("SYNC_START"), contains("source unreachable"));
         verify(coordinator, never()).recordControlJobExhausted(eq(2L), anyString(), anyString());
@@ -289,7 +421,9 @@ class SyncControlWorkerTest {
         when(jobs.claimForRuntime(eq("SYNC_RESTART_FULL"), anyString(), anyString(), any(), eq(true)))
                 .thenReturn(Optional.of(job));
 
-        new SyncControlWorker(jobs, coordinator, identity("worker-1"), 60).poll();
+        var worker = new SyncControlWorker(jobs, coordinator, identity("worker-1"), 60);
+        worker.poll();
+        worker.stop();
 
         verify(coordinator).restartFull(1L, "epoch");
         verify(jobs).complete(7L, "lease");

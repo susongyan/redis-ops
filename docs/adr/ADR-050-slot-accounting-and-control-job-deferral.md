@@ -59,7 +59,8 @@
 - **按空槽收敛认领，避免满载 worker 抢占无主作业**：
   - `claim` 增加 `allowUnassigned`：`SYNC_PRECHECK` 恒传 `true`，`SYNC_START` 传 `!coordinator.isAtCapacity()`（满槽只认领显式指派给自己的任务，不抢无主任务）；
   - `SYNC_RESUME` / `SYNC_RESTART_FULL` 传 `allowExpiredRuntime = !coordinator.isAtCapacity()`（满槽只认领本机仍持租约的任务；移交释放租约后不会再被满载 worker 抢回）；
-  - `SYNC_CANCEL` / `SYNC_FINISH` / `SYNC_RATE_LIMIT` 恒传 `allowExpiredRuntime = true`；`SYNC_PAUSE` 仍为 `false`。
+  - `SYNC_CANCEL` / `SYNC_FINISH` / `SYNC_RATE_LIMIT` 恒传 `allowExpiredRuntime = true`。
+    `SYNC_PAUSE` 当时仍为 `false`，后由 [ADR-071](ADR-071-sync-orphaned-pause.md) 放开失主结算。
 - **`defer` 不烧 `attempts`**：`UPDATE async_job SET status='PENDING', lease_owner=NULL, lease_until=NULL, attempts=GREATEST(attempts-1,0), last_error=#{error}, next_run_at=DATE_ADD(CURRENT_TIMESTAMP(3), INTERVAL #{delaySeconds} SECOND) WHERE id=#{id} AND lease_owner=#{owner} AND status='RUNNING'`，0 行更新静默返回。
   - `SyncControlWorker` 捕获 `SyncCapacityException` / `SyncRuntimeLeasedException` 后记 INFO、调 `defer`，并按 60s 冷却节流写入 `WAITING_FOR_SLOT` / `WAITING_FOR_LEASE` 事件（立即移交时已写 `SLOT_HANDOVER_RELEASED`，不再重复写 `WAITING_FOR_SLOT`）。
 - **耗尽写任务事件**：真失败走 `retryOrFail` 返回 `true`（到达 `max_attempts`）且作业属于 `SYNC_PRECHECK`/`SYNC_START`/`SYNC_RESUME`/`SYNC_RESTART_FULL` 时，追加 `CONTROL_JOB_EXHAUSTED` 任务事件，排障无需翻 `async_job` 表；同时 `poll()` 逐类型捕获异常，单个动作异常不拖死同拍其余动作。

@@ -102,8 +102,11 @@ class ClusterRouterBaselineTest {
             var fence = new TargetFence("epoch", 1L, "runtime", "worker", Instant.EPOCH);
             var owned = new BitSet();
             owned.set(0, 16384);
-            try (var router = new ClusterTargetRouter(profile, resolver, 51L, "c0", Duration.ofSeconds(2),
-                    Duration.ofSeconds(3), line -> fail("unexpected batch retry"))) {
+            var meters = new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+            try (var channels = new ClusterTargetChannels(profile, 51L, Duration.ofSeconds(2),
+                    Duration.ofSeconds(3), lease, () -> 1000, meters);
+                    var router = new ClusterTargetRouter(profile, resolver, 51L, "c0", Duration.ofSeconds(2),
+                            Duration.ofSeconds(3), line -> fail("unexpected batch retry"), masters, channels)) {
                 router.publishFences(owned, fence, lease);
                 router.initializeFullCheckpoint(owned, checkpoint(0), fence, lease);
                 // The anchor connection has been accepted. Its listener can now accept business writes.
@@ -133,6 +136,10 @@ class ClusterRouterBaselineTest {
                     assertEquals(next, applied);
                 }
                 assertEquals(checkpoint(batches), router.checkpoint().orElseThrow());
+                assertEquals((double) batch.size() * batches,
+                        meters.get("sync_cluster_target_flush_commands").summary().totalAmount());
+            } finally {
+                meters.close();
             }
             for (var server : servers)
                 server.get(5, TimeUnit.SECONDS);

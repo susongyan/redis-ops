@@ -11,6 +11,9 @@ import java.util.List;
 
 /** Worker control-plane boundary; its implementation will move with Worker persistence. */
 public interface WorkerSyncStatePort {
+    String FLUSH_OUTCOME_UNKNOWN = "Previous target FLUSHDB outcome unknown. Inspect all target masters, "
+            + "then precheck and confirm a new full sync.";
+
     WorkerSyncTask get(long taskId);
 
     /** Tasks present in the control table for the given ids; absent ids are simply not returned. */
@@ -19,6 +22,12 @@ public interface WorkerSyncStatePort {
     Optional<WorkerSyncRuntime> runtime(long taskId);
 
     boolean claimRuntime(long taskId, String runtimeId, String owner, long leaseSeconds);
+
+    /**
+     * Commit before sending the first FLUSHDB (ADR-066). True registers this attempt. False
+     * records FAILED and an event for a previously registered epoch. Stale claims are rejected.
+     */
+    boolean beginTargetFlush(WorkerSyncTask expected, String runtimeId, String owner);
 
     /** The same worker may replace a runner. Only the original claim's runtimeId may mutate its lease. */
     boolean renewRuntime(long taskId, String runtimeId, String owner, long leaseSeconds, String phase, long spoolBytes);
@@ -36,6 +45,10 @@ public interface WorkerSyncStatePort {
 
     boolean canTransitionTo(long taskId, SyncContractStatus status);
 
+    /** Publish a start or takeover under its runtime claim. Only pre-claim failures may omit runtimeId. */
+    void startupTransition(long taskId, long version, SyncContractStatus status, String runtimeId,
+            String owner, String error, String message);
+
     void engineTransition(long taskId, long version, SyncContractStatus status, Long rpoSeconds,
             String blockedReason, String error, String message, String operator);
 
@@ -51,6 +64,12 @@ public interface WorkerSyncStatePort {
 
     /** Publish and complete atomically. A skipped, superseded request may have no report. */
     void finishPrecheck(WorkerControlJob job, WorkerSyncPrecheckReport report, String operator);
+
+    /** Check the latest pause request and both leases before touching the local runner. */
+    boolean pauseCurrent(WorkerControlJob job, String runtimeId, String owner);
+
+    /** Null runtimeId can only settle a pause with no live owner as BLOCKED (ADR-071). */
+    void finishPause(WorkerControlJob job, String runtimeId, String owner);
 
     /**
      * True when the task's latest precheck report is not {@code PASSED} or its {@code valid_until}

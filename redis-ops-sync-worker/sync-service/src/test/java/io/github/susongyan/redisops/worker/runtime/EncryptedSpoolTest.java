@@ -761,6 +761,27 @@ class EncryptedSpoolTest {
     Path directory;
 
     @Test
+    void replayAtThePublishedOffsetDoesNotAuthenticateTheNextUnpublishedRecord() throws Exception {
+        try (var spool = new EncryptedSpool(directory, 12, KEY, 1024, LIMIT_BYTES)) {
+            spool.prepare();
+            spool.append(command("INCR", "counter", 1, 24));
+            spool.append(command("LPUSH", "items", 25, 52));
+            Path segment = spool.directory().resolve("commands-00000000.seg");
+            byte[] bytes = Files.readAllBytes(segment);
+            bytes[bytes.length - 1] ^= 1;
+            Files.write(segment, bytes);
+            var cursor = new EncryptedSpool.ReplayCursor();
+            var delivered = new ArrayList<ReplicationCommand>();
+            assertEquals(1, spool.replayCommands(cursor, 0, 24, 1000, delivered::add));
+            assertEquals(24, delivered.getFirst().endOffset());
+            var failure = assertThrows(IOException.class,
+                    () -> spool.replayCommands(cursor, 24, 52, 1000, delivered::add));
+            assertTrue(failure.getMessage().contains("authentication failed"));
+            assertEquals(1, delivered.size());
+        }
+    }
+
+    @Test
     void encryptsRdbAndCommandRecordsAndRestoresThem() throws Exception {
         byte[] key = new byte[32];
         java.util.Arrays.fill(key, (byte) 7);

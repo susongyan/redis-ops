@@ -48,9 +48,10 @@ public interface WorkerSyncMapper {
     @Update("UPDATE sync_runtime SET spool_bytes=0 WHERE task_id=#{taskId}")
     void zeroRuntimeSpoolBytes(@Param("taskId") long taskId);
 
-    @Select("SELECT " + TASK_COLUMNS + " FROM sync_task capability_task WHERE id IN (SELECT task_id FROM sync_runtime "
-            + "WHERE lease_owner IS NOT NULL AND lease_until<CURRENT_TIMESTAMP(3)) "
-            + "AND status IN ('STARTING','FULL_SYNCING','INCR_SYNCING','CAUGHT_UP','RESUMING') "
+    String EXPIRED_QUERY = "SELECT " + TASK_COLUMNS
+            + " FROM sync_task capability_task WHERE id IN (SELECT task_id FROM sync_runtime "
+            + "WHERE lease_owner IS NOT NULL AND lease_until<CURRENT_TIMESTAMP(3) ";
+    String RECOVERABLE = ") AND status IN ('STARTING','FULL_SYNCING','INCR_SYNCING','CAUGHT_UP','RESUMING') "
             // RESUMING + RESTART_FULL belongs to the routed restart, even when its job is delayed.
             // Older workers left that action on running tasks after the restart succeeded (ADR-058).
             + "AND (desired_action IS NULL OR desired_action<>'RESTART_FULL' "
@@ -65,8 +66,24 @@ public interface WorkerSyncMapper {
             + "WHERE start_job.job_type='SYNC_START' AND start_job.biz_id=capability_task.id "
             + "AND start_job.status IN ('PENDING','RETRY','RUNNING'))) "
             + "AND " + WorkerPolicySql.SUPPORTED
-            + " ORDER BY (SELECT lease_until FROM sync_runtime WHERE task_id=capability_task.id),id LIMIT #{limit}")
+            + " ORDER BY (SELECT lease_until FROM sync_runtime WHERE task_id=capability_task.id),id LIMIT #{limit}";
+
+    @Select(EXPIRED_QUERY + RECOVERABLE)
     List<WorkerSyncTask> findExpiredRecoverableTasks(@Param("limit") int limit);
+
+    // Apply preference *before* LIMIT. A remote candidate must not hide an eligible local one.
+    String ORIGINAL_WORKER = "AND (capability_task.status='STARTING' "
+            + "OR TIMESTAMPDIFF(MICROSECOND,lease_until,CURRENT_TIMESTAMP(3)) DIV 1000>=#{affinityMs} "
+            + "OR NOT EXISTS (SELECT 1 FROM sync_worker_registry w "
+            + "WHERE w.heartbeat_at>=DATE_SUB(CURRENT_TIMESTAMP(3),INTERVAL #{staleSeconds} SECOND) "
+            + "AND CAST(w.instance_name AS BINARY)<>CAST(#{instanceName} AS BINARY) "
+            + "AND CAST(lease_owner AS BINARY)=CAST(CONCAT(w.instance_name,'-',RIGHT(lease_owner,36)) AS BINARY) "
+            + "AND IS_UUID(RIGHT(lease_owner,36)))) ";
+
+    @Select(EXPIRED_QUERY + ORIGINAL_WORKER + RECOVERABLE)
+    List<WorkerSyncTask> findRecoverableWithPreference(@Param("limit") int limit,
+            @Param("instanceName") String instanceName, @Param("affinityMs") long affinityMs,
+            @Param("staleSeconds") long staleSeconds);
 
     @Select("""
             SELECT task_id,runtime_id,lease_owner,lease_until,fencing_generation,phase,heartbeat_at,spool_bytes,
@@ -101,6 +118,62 @@ public interface WorkerSyncMapper {
     int claimRuntime(@Param("taskId") long taskId, @Param("runtimeId") String runtimeId,
             @Param("owner") String owner, @Param("leaseSeconds") long leaseSeconds,
             @Param("workerIp") String workerIp);
+
+    record FlushIntent(boolean started, long version) {
+    }
+
+    // Lock both rows for this intent. A limits edit may change the version, but a normal
+    // RESUMING request must never authorize a reset. Null means no matching intent.
+    @Select("""
+            SELECT IF(r.flush_started_epoch=CAST(#{expected.fullSyncEpoch} AS BINARY),1,0) started,t.version
+            FROM sync_runtime r JOIN sync_task t ON t.id=r.task_id
+            WHERE r.task_id=#{expected.id} AND t.reset_mode='FLUSH'
+              AND t.full_sync_epoch=CAST(#{expected.fullSyncEpoch} AS BINARY)
+              AND t.target_cluster_id=#{expected.targetClusterId} AND t.target_db=#{expected.targetDb}
+              AND t.status=CAST(#{expected.status} AS BINARY)
+              AND ((t.status='STARTING' AND CAST(t.desired_action AS BINARY) IN ('START','RATE_LIMIT'))
+                OR (t.status='RESUMING' AND CAST(t.desired_action AS BINARY)='RESTART_FULL'))
+            FOR UPDATE
+            """)
+    FlushIntent lockTargetFlushIntent(@Param("expected") WorkerSyncTask expected);
+
+    // A takeover changes runtime_id without changing the task version. Lock both rows before
+    // reading the database clock. Never hold either lock across runner or Redis calls.
+    @Select("""
+            SELECT t.version FROM sync_task t LEFT JOIN sync_runtime r ON r.task_id=t.id
+            WHERE t.id=#{taskId} AND t.version=#{version} FOR UPDATE
+            """)
+    Long lockStartupVersion(@Param("taskId") long taskId, @Param("version") long version);
+
+    @Select("""
+            SELECT CASE WHEN #{runtimeId} IS NULL THEN
+                (r.lease_owner IS NULL OR r.lease_until<CURRENT_TIMESTAMP(3)
+                  OR r.phase IN ('BLOCKED','FAILED','SHUTDOWN'))
+              ELSE (r.runtime_id=CAST(#{runtimeId} AS BINARY) AND r.lease_owner=CAST(#{owner} AS BINARY)
+                  AND r.lease_until>CURRENT_TIMESTAMP(3)) END
+            FROM sync_task t LEFT JOIN sync_runtime r ON r.task_id=t.id WHERE t.id=#{taskId} FOR UPDATE
+            """)
+    Boolean ownsStartup(@Param("taskId") long taskId, @Param("runtimeId") String runtimeId,
+            @Param("owner") String owner);
+
+    // CURRENT_TIMESTAMP is fixed at statement start. Check it only after acquiring both locks.
+    String LIVE_FLUSH_CLAIM = """
+            WHERE r.task_id=#{taskId} AND r.runtime_id=CAST(#{runtimeId} AS BINARY)
+              AND r.lease_owner=CAST(#{owner} AS BINARY) AND r.lease_until>CURRENT_TIMESTAMP(3)
+            """;
+
+    @Update("UPDATE sync_runtime r SET flush_started_epoch=#{epoch} " + LIVE_FLUSH_CLAIM
+            + " AND NOT (r.flush_started_epoch <=> CAST(#{epoch} AS BINARY))")
+    int markTargetFlush(@Param("taskId") long taskId, @Param("runtimeId") String runtimeId,
+            @Param("owner") String owner, @Param("epoch") String epoch);
+
+    @Update("""
+            UPDATE sync_task t JOIN sync_runtime r ON r.task_id=t.id
+            SET t.status='FAILED',t.blocked_reason=NULL,t.last_error=#{error},t.finished_at=NULL,t.version=t.version+1
+            """ + LIVE_FLUSH_CLAIM + " AND t.version=#{version} AND r.flush_started_epoch=CAST(#{epoch} AS BINARY)")
+    int failRepeatedFlush(@Param("taskId") long taskId, @Param("runtimeId") String runtimeId,
+            @Param("owner") String owner, @Param("epoch") String epoch, @Param("version") long version,
+            @Param("error") String error);
 
     @Update("""
             UPDATE sync_runtime SET lease_until=DATE_ADD(CURRENT_TIMESTAMP(3),INTERVAL #{leaseSeconds} SECOND),
@@ -179,11 +252,11 @@ public interface WorkerSyncMapper {
             @Param("fencePublishedAt") java.time.Instant fencePublishedAt,
             @Param("recoveryAction") String recoveryAction, @Param("error") String error);
 
-    String LIVE_PRECHECK = """
-            id=#{id} AND job_type='SYNC_PRECHECK' AND biz_id=#{taskId}
-              AND lease_owner=CAST(#{leaseOwner} AS BINARY) AND status='RUNNING'
-              AND lease_until>CURRENT_TIMESTAMP(3)
+    String LIVE_JOB_LEASE = """
+            AND lease_owner=CAST(#{leaseOwner} AS BINARY) AND status='RUNNING'
+            AND lease_until>CURRENT_TIMESTAMP(3)
             """;
+    String LIVE_PRECHECK = "id=#{id} AND job_type='SYNC_PRECHECK' AND biz_id=#{taskId} " + LIVE_JOB_LEASE;
     String LATEST_PRECHECK = """
             NOT EXISTS (SELECT 1 FROM async_job newer WHERE newer.id>#{id}
               AND newer.biz_id=#{taskId} AND newer.job_type='SYNC_PRECHECK')
@@ -204,6 +277,38 @@ public interface WorkerSyncMapper {
 
     @Update("UPDATE async_job SET status='SUCCEEDED',lease_owner=NULL,lease_until=NULL WHERE " + LIVE_PRECHECK)
     int completePrecheck(WorkerControlJob job);
+
+    String LIVE_PAUSE = "id=#{id} AND job_type='SYNC_PAUSE' AND biz_id=#{taskId} " + LIVE_JOB_LEASE;
+    String LATEST_PAUSE = """
+            NOT EXISTS (SELECT 1 FROM async_job newer WHERE newer.id>#{id}
+              AND newer.biz_id=#{taskId} AND newer.job_type='SYNC_PAUSE')
+            """;
+    String PAUSE_INTENT = "t.id=#{taskId} AND t.status='PAUSING' AND t.desired_action='PAUSE'";
+
+    @Select("SELECT EXISTS (SELECT 1 FROM async_job WHERE " + LIVE_PAUSE + " AND " + LATEST_PAUSE
+            + " AND EXISTS (SELECT 1 FROM sync_task t WHERE " + PAUSE_INTENT + "))")
+    boolean pauseCurrent(WorkerControlJob job);
+
+    @Select("SELECT id FROM async_job WHERE " + LIVE_PAUSE + " FOR UPDATE")
+    Long lockPauseJob(WorkerControlJob job);
+
+    @Select("SELECT t.version FROM sync_task t LEFT JOIN sync_runtime r ON r.task_id=t.id WHERE "
+            + PAUSE_INTENT + " FOR UPDATE")
+    Long lockPausingVersion(@Param("taskId") long taskId);
+
+    @Select("SELECT " + LATEST_PAUSE)
+    boolean latestPauseJob(WorkerControlJob job);
+
+    // Check the clock after acquiring both row locks. Neither SHUTDOWN nor a PAUSED
+    // heartbeat proves lease loss or successful completion of this pause request.
+    @Select("""
+            SELECT (r.lease_owner IS NULL AND r.lease_until IS NULL) OR r.lease_until<CURRENT_TIMESTAMP(3)
+            FROM sync_task t LEFT JOIN sync_runtime r ON r.task_id=t.id WHERE t.id=#{taskId} FOR UPDATE
+            """)
+    Boolean pauseLeaseAbsent(@Param("taskId") long taskId);
+
+    @Update("UPDATE async_job SET status='SUCCEEDED',lease_owner=NULL,lease_until=NULL WHERE " + LIVE_PAUSE)
+    int completePause(WorkerControlJob job);
 
     @Insert("""
             INSERT INTO sync_precheck_report(task_id,status,report_json,checked_at,valid_until)

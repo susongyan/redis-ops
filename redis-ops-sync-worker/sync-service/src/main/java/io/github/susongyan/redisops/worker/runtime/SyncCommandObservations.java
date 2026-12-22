@@ -21,6 +21,10 @@ public final class SyncCommandObservations {
     public static void blocked() {
         BLOCKED.increment();
     }
+    static void confirmedWindowWrites(int count) {
+        APPLIED.add(count);
+        OPERATIONS.add(count);
+    }
     public static final class Batch {
         private long applied, filtered, expanded, operations, transactions, skippedTransactions;
         public void ordinary(ReplicationCommand command, CommandPlan plan) {

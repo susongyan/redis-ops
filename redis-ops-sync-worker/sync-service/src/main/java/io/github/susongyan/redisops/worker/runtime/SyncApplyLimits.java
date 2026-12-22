@@ -52,8 +52,8 @@ record SyncApplyLimits(int workerFullConcurrency, int workerFullBatch, int worke
                         ? " ioChunking=NONE"
                         : " ioChunking=MULTI ioChunkCommands=" + TargetCommandSession.MULTI_IO_CHUNK_COMMANDS
                                 + " ioChunkBytes=" + TargetCommandSession.MULTI_IO_CHUNK_BYTES)
-                + " pipelineWait=" + (cluster ? "NODE_BATCH" : "SINGLE_TARGET_MULTI")
-                + " setConcurrency=" + (cluster ? "BATCH_MASTERS" : "SINGLE_TARGET")
+                + " pipelineWait=" + (cluster ? "SOURCE_PREFIX_OR_BATCH" : "SINGLE_TARGET_MULTI")
+                + " targetConcurrency=" + (cluster ? "SHARED_TARGET_MASTERS" : "SINGLE_TARGET")
                 + " fullConcurrencyPerChannel=" + fullConcurrency(concurrencyTask)
                 + " fullConcurrencySource=" + source(concurrencyTask.fullApplyConcurrency())
                 + " fullBatchCommands=" + fullBatch(task) + " fullBatchSource=" + source(task.fullApplyPipelineSize())

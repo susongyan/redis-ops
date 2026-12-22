@@ -1,6 +1,8 @@
 package io.github.susongyan.redisops.worker.persistence;
 
+import io.github.susongyan.redisops.sync.contract.SyncContractStatus;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncTask;
+import io.github.susongyan.redisops.worker.runtime.SyncRuntimeLeasedException;
 import java.sql.*;
 import java.util.*;
 import java.util.concurrent.Executors;
@@ -59,7 +61,7 @@ class WorkerPolicyMysqlTest {
                 worker_ip_runtime_id VARCHAR(128),takeover_count INT DEFAULT 0,recovery_action VARCHAR(64),
                 phase VARCHAR(32),lease_owner VARCHAR(160),lease_until DATETIME(3),fencing_generation BIGINT DEFAULT 0,
                 heartbeat_at DATETIME(3),started_at DATETIME(3),spool_bytes BIGINT DEFAULT 0,last_error VARCHAR(1024),
-                target_fence_generation BIGINT,fence_published_at DATETIME(3))
+                target_fence_generation BIGINT,fence_published_at DATETIME(3),flush_started_epoch VARCHAR(36) NULL)
                 """);
         execute("""
                 CREATE TABLE sync_worker_registry (instance_name VARCHAR(128) PRIMARY KEY,worker_ip VARCHAR(64),
@@ -185,7 +187,7 @@ class WorkerPolicyMysqlTest {
                             .claimRouted("SYNC_RESUME", "second", "worker-b", 30, true);
                 }
             });
-            awaitJobLock(competing);
+            awaitRowLock(competing, "async_job");
             first.commit();
             assertEquals(0, competing.get(5, TimeUnit.SECONDS));
         }
@@ -215,7 +217,7 @@ class WorkerPolicyMysqlTest {
                 }
                 return null;
             });
-            awaitJobLock(completion);
+            awaitRowLock(completion, "async_job");
             // The expiry is later than the waiting statement's frozen CURRENT_TIMESTAMP, but
             // no longer in the future when it gets the lock and starts a second statement.
             Thread.sleep(5); // Cross the DATETIME(3) precision boundary after observing the lock wait.
@@ -230,23 +232,216 @@ class WorkerPolicyMysqlTest {
         assertEquals(1, jobs.claim("SYNC_START", "claim-b", 30, "other", 60, true));
     }
 
-    private void awaitJobLock(Future<?> competing) throws Exception {
+    private void awaitRowLock(Future<?> competing, String table) throws Exception {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-        while (!waitingForJobLock()) {
-            assertFalse(competing.isDone(), "the competing statement did not wait for the held job row");
-            assertTrue(System.nanoTime() < deadline, "the competing statement never reached the held job row");
-            Thread.sleep(10);
+        try (var statement = session.getConnection().prepareStatement("""
+                SELECT 1 FROM performance_schema.data_locks
+                WHERE OBJECT_SCHEMA=DATABASE() AND OBJECT_NAME=? AND LOCK_STATUS='WAITING' LIMIT 1
+                """)) {
+            statement.setString(1, table);
+            while (true) {
+                try (var rows = statement.executeQuery()) {
+                    if (rows.next())
+                        return;
+                }
+                assertFalse(competing.isDone(), "the competing statement did not wait for the held " + table + " row");
+                assertTrue(System.nanoTime() < deadline,
+                        "the competing statement never reached the held " + table + " row");
+                Thread.sleep(10);
+            }
         }
     }
 
-    private boolean waitingForJobLock() throws SQLException {
+    private static final String FLUSH_INTENT = """
+            UPDATE sync_task SET status='STARTING',desired_action='START',reset_mode='FLUSH',
+              target_cluster_id=12,target_db=3,full_sync_epoch='epoch-a'
+            """;
+
+    private WorkerSyncTask prepareFlush() throws Exception {
+        insert(1, "{}");
+        execute(FLUSH_INTENT);
+        var tasks = session.getMapper(WorkerSyncMapper.class);
+        assertEquals(1, tasks.claimRuntime(1, "first", "worker-a", 60, "10.0.0.1"));
+        return tasks.findTask(1);
+    }
+
+    private boolean beginFlush(WorkerSyncTask expected, String runtime, String owner) throws SQLException {
+        try (var tx = sessions.openSession(false)) {
+            tx.getConnection().setCatalog(database);
+            var repository = new WorkerMyBatisSyncRepository(tx.getMapper(WorkerSyncMapper.class), "10.0.0.1");
+            boolean registered = repository.beginTargetFlush(expected, runtime, owner);
+            tx.commit(true);
+            return registered;
+        }
+    }
+
+    @Test
+    void flushRegistrationSurvivesTakeoverAndRejectsRepetitionEvenAfterALimitsEdit() throws Exception {
+        var expected = prepareFlush();
+        var tasks = session.getMapper(WorkerSyncMapper.class);
+        execute("UPDATE sync_task SET version=version+1,desired_action='RATE_LIMIT'");
+        assertTrue(beginFlush(expected, "first", "worker-a"));
+        assertEquals(1, tasks.renewRuntime(1, "first", "worker-a", 60, "PREPARED", 0));
+        assertEquals(1, tasks.releaseRuntime(1, "first", "worker-a", "FAILED", "interrupted"));
+        assertEquals(1, tasks.claimRuntime(1, "next", "worker-b", 60, "10.0.0.2"));
+        assertThrows(SyncRuntimeLeasedException.class, () -> beginFlush(expected, "first", "worker-a"));
+
+        // No event table yet. A failed event insert must also roll back the FAILED transition.
+        var failure = assertThrows(PersistenceException.class, () -> beginFlush(expected, "next", "worker-b"));
+        assertTrue(failure.getMessage().contains("insertEvent"));
+        assertEquals("STARTING", tasks.findTask(1).status().name());
+        execute("""
+                CREATE TABLE sync_task_event (task_id BIGINT,from_status VARCHAR(32),to_status VARCHAR(32),
+                  operator_id VARCHAR(128),message TEXT)
+                """);
+        assertFalse(beginFlush(expected, "next", "worker-b"));
         try (var statement = session.getConnection().createStatement();
                 var rows = statement.executeQuery("""
-                        SELECT 1 FROM performance_schema.data_locks
-                        WHERE OBJECT_SCHEMA=DATABASE() AND OBJECT_NAME='async_job' AND LOCK_STATUS='WAITING'
-                        LIMIT 1
+                        SELECT t.status,t.version,t.last_error,e.from_status,e.to_status,e.message,r.flush_started_epoch
+                        FROM sync_task t JOIN sync_task_event e ON t.id=e.task_id JOIN sync_runtime r ON r.task_id=t.id
                         """)) {
-            return rows.next();
+            assertTrue(rows.next());
+            assertEquals("FAILED", rows.getString(1));
+            assertEquals(2, rows.getLong(2));
+            assertEquals(WorkerSyncStatePort.FLUSH_OUTCOME_UNKNOWN, rows.getString(3));
+            assertEquals("STARTING", rows.getString(4));
+            assertEquals("FAILED", rows.getString(5));
+            assertEquals(WorkerSyncStatePort.FLUSH_OUTCOME_UNKNOWN, rows.getString(6));
+            assertEquals("epoch-a", rows.getString(7));
+            assertFalse(rows.next());
+        }
+
+        execute("UPDATE sync_task SET status='RESUMING',desired_action='RESTART_FULL',full_sync_epoch='epoch-b'");
+        session.clearCache();
+        var next = tasks.findTask(1);
+        execute("UPDATE sync_task SET desired_action='RESUME'");
+        assertThrows(SyncRuntimeLeasedException.class, () -> beginFlush(next, "next", "worker-b"));
+        execute("UPDATE sync_task SET desired_action='RESTART_FULL'");
+        assertTrue(beginFlush(next, "next", "worker-b"));
+    }
+
+    @Test
+    void changedFlushIntentAndStaleClaimsLeaveTheEpochAvailableToItsCurrentOwner() throws Exception {
+        var expected = prepareFlush();
+        for (String change : List.of("target_cluster_id=13", "target_db=4", "reset_mode='PRESERVE'",
+                "full_sync_epoch='epoch-b'", "status='CANCELLED'", "desired_action='CANCEL'")) {
+            execute("UPDATE sync_task SET " + change);
+            assertThrows(SyncRuntimeLeasedException.class, () -> beginFlush(expected, "first", "worker-a"), change);
+            execute(FLUSH_INTENT);
+        }
+        assertThrows(SyncRuntimeLeasedException.class, () -> beginFlush(expected, "FIRST", "worker-a"));
+        assertThrows(SyncRuntimeLeasedException.class, () -> beginFlush(expected, "first", "WORKER-A"));
+        assertTrue(beginFlush(expected, "first", "worker-a"));
+    }
+
+    @Test
+    void startupPublicationRequiresTheLiveClaimEvenWhenATakeoverKeptTheTaskVersion() throws Exception {
+        var expected = prepareFlush();
+        execute("""
+                CREATE TABLE sync_task_event (task_id BIGINT,from_status VARCHAR(32),to_status VARCHAR(32),
+                  operator_id VARCHAR(128),message TEXT)
+                """);
+        var tasks = session.getMapper(WorkerSyncMapper.class);
+        assertEquals(1, tasks.releaseRuntime(1, "first", "worker-a", "FAILED", "interrupted"));
+        assertEquals(1, tasks.claimRuntime(1, "second", "worker-b", 60, "10.0.0.2"));
+        try (var tx = sessions.openSession(false)) {
+            tx.getConnection().setCatalog(database);
+            var repository = new WorkerMyBatisSyncRepository(tx.getMapper(WorkerSyncMapper.class), "10.0.0.1");
+            for (String runtime : new String[]{null, "first", "SECOND", "second"}) {
+                String owner = "SECOND".equals(runtime) ? "worker-b" : "worker-a";
+                assertThrows(SyncRuntimeLeasedException.class, () -> repository.startupTransition(1,
+                        expected.version(), SyncContractStatus.FAILED, runtime, owner, "late", "failed"));
+            }
+            repository.startupTransition(1, expected.version(), SyncContractStatus.FULL_SYNCING, "second",
+                    "worker-b", null, "started");
+            tx.commit(true);
+        }
+        session.clearCache();
+        assertEquals(SyncContractStatus.FULL_SYNCING, tasks.findTask(1).status());
+        assertEquals(expected.version() + 1, tasks.findTask(1).version());
+    }
+
+    @Test
+    void flushRechecksLeaseOnDatabaseClockAfterLockWait() throws Exception {
+        var expected = prepareFlush();
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor(); var holder = sessions.openSession(false)) {
+            holder.getConnection().setCatalog(database);
+            try (var statement = holder.getConnection().createStatement()) {
+                statement.executeUpdate("UPDATE sync_runtime SET phase='PREPARED' WHERE task_id=1");
+                var waiting = executor.submit(() -> assertThrows(SyncRuntimeLeasedException.class,
+                        () -> beginFlush(expected, "first", "worker-a")));
+                awaitRowLock(waiting, "sync_runtime");
+                Thread.sleep(5); // Cross DATETIME(3) precision after the competing statement starts.
+                statement.executeUpdate("UPDATE sync_runtime SET lease_until=CURRENT_TIMESTAMP(3) WHERE task_id=1");
+                holder.commit(true);
+                waiting.get(5, TimeUnit.SECONDS);
+            }
+        }
+        assertEquals(1, session.getMapper(WorkerSyncMapper.class).claimRuntime(1, "next", "worker-b", 60, "10.0.0.2"));
+        assertTrue(beginFlush(expected, "next", "worker-b"));
+    }
+
+    @Test
+    void orphanedPauseRechecksBothLeasesAndNeverTreatsAHeartbeatAsConfirmation() throws Exception {
+        execute("""
+                CREATE TABLE sync_task_event (task_id BIGINT,from_status VARCHAR(32),to_status VARCHAR(32),
+                  operator_id VARCHAR(160) NOT NULL,message TEXT)
+                """);
+        insert(1, "{}");
+        execute("UPDATE sync_task SET status='PAUSING',desired_action='PAUSE',version=3");
+        execute("UPDATE async_job SET job_type='SYNC_PAUSE'");
+        execute("UPDATE sync_runtime SET phase='PAUSED',spool_bytes=900,fencing_generation=11,"
+                + "lease_until=DATE_ADD(CURRENT_TIMESTAMP(3),INTERVAL 1 MINUTE)");
+        var jobs = session.getMapper(WorkerControlJobMapper.class);
+        var tasks = session.getMapper(WorkerSyncMapper.class);
+        assertEquals(0, jobs.claimRouted("SYNC_PAUSE", "other", "new-worker", 60, true));
+        assertEquals(1, jobs.claimRouted("SYNC_PAUSE", "original", "old-worker", 60, true));
+        var original = jobs.findClaimed("original");
+        var state = new WorkerMyBatisSyncRepository(tasks, "10.0.0.12");
+        assertTrue(state.pauseCurrent(original, "old-runtime", "old-worker"));
+        assertFalse(state.pauseCurrent(original, "old-runtime", "OLD-WORKER"));
+        execute("UPDATE sync_runtime SET lease_until=DATE_SUB(CURRENT_TIMESTAMP(3),INTERVAL 1 MINUTE)");
+        assertEquals(0, jobs.claimRouted("SYNC_PAUSE", "other", "new-worker", 60, true));
+        assertTrue(tasks.findExpiredRecoverableTasks(10).isEmpty());
+        execute("UPDATE async_job SET lease_until=DATE_SUB(CURRENT_TIMESTAMP(3),INTERVAL 1 MINUTE)");
+        assertEquals(1, jobs.claimRouted("SYNC_PAUSE", "other", "new-worker", 60, true));
+        var other = jobs.findClaimed("other");
+
+        try (var tx = sessions.openSession(false)) {
+            tx.getConnection().setCatalog(database);
+            var repository = new WorkerMyBatisSyncRepository(tx.getMapper(WorkerSyncMapper.class), "10.0.0.12");
+            repository.finishPause(original, "old-runtime", "old-worker");
+            tx.commit(true);
+            // Another live owner appeared between routing and settlement, even with a parked phase.
+            execute("UPDATE sync_runtime SET lease_owner='third',phase='SHUTDOWN',"
+                    + "lease_until=DATE_ADD(CURRENT_TIMESTAMP(3),INTERVAL 1 MINUTE)");
+            assertThrows(SyncRuntimeLeasedException.class, () -> repository.finishPause(other, null, "new-worker"));
+            tx.rollback(true);
+            assertEquals("RUNNING", jobs.status(1));
+            execute("UPDATE sync_runtime SET phase='PAUSED',lease_until=DATE_SUB(CURRENT_TIMESTAMP(3),INTERVAL 1 MINUTE)");
+            repository.finishPause(other, null, "new-worker");
+            tx.commit();
+        }
+        session.clearCache();
+        assertEquals("SUCCEEDED", jobs.status(1));
+        assertTrue(tasks.findExpiredRecoverableTasks(10).isEmpty());
+        try (var statement = session.getConnection().createStatement();
+                var row = statement.executeQuery("""
+                        SELECT t.status,t.blocked_reason,t.version,e.from_status,e.to_status,
+                          r.lease_owner,r.runtime_id,r.fencing_generation,r.spool_bytes
+                        FROM sync_task t JOIN sync_task_event e ON t.id=e.task_id JOIN sync_runtime r ON r.task_id=t.id
+                        """)) {
+            assertTrue(row.next());
+            assertEquals("BLOCKED", row.getString(1));
+            assertEquals("BLOCKED_PAUSE_UNCONFIRMED", row.getString(2));
+            assertEquals(4, row.getLong(3));
+            assertEquals("PAUSING", row.getString(4));
+            assertEquals("BLOCKED", row.getString(5));
+            assertEquals("third", row.getString(6));
+            assertEquals("old-runtime", row.getString(7));
+            assertEquals(11, row.getLong(8));
+            assertEquals(900, row.getLong(9));
+            assertFalse(row.next());
         }
     }
 
@@ -463,6 +658,40 @@ class WorkerPolicyMysqlTest {
             assertEquals(23, rows.getLong(1));
             assertEquals(87, rows.getLong(2));
         }
+    }
+
+    @Test
+    void reportedLocationDoesNotReserveOrDelayUnassignedJobs() throws Exception {
+        var jobs = session.getMapper(WorkerControlJobMapper.class);
+        insert(1, "{}");
+        execute("ALTER TABLE sync_worker_registry ADD region_code VARCHAR(64), ADD idc_code VARCHAR(64),"
+                + " ADD location_reported_at DATETIME(3)");
+        execute("INSERT INTO sync_worker_registry(instance_name,heartbeat_at,region_code,idc_code,location_reported_at)"
+                + " VALUES ('located',CURRENT_TIMESTAMP(3),'east','a',CURRENT_TIMESTAMP(3)),"
+                + " ('unknown',CURRENT_TIMESTAMP(3),NULL,NULL,NULL)");
+        assertEquals(0, jobs.claim("SYNC_START", "full", 30, "located", 60, false));
+        assertEquals(1, jobs.claim("SYNC_START", "available", 30, "unknown", 60, true));
+        execute("UPDATE async_job SET job_type='SYNC_PRECHECK',status='PENDING',attempts=0,lease_until=NULL,"
+                + "lease_owner=NULL,created_at=CURRENT_TIMESTAMP(3),next_run_at=created_at");
+        execute("UPDATE sync_task SET assigned_worker='unknown'");
+        assertEquals(0, jobs.claim("SYNC_PRECHECK", "other", 30, "located", 60, true));
+        assertEquals(1, jobs.claim("SYNC_PRECHECK", "manual", 30, "unknown", 60, false));
+    }
+
+    @Test
+    void originalWorkerPreferenceIsBoundedAndFilteredBeforePaging() throws Exception {
+        insert(1, "{\"policyVersion\":\"v1\"}");
+        insert(2, "{\"policyVersion\":\"v1\"}");
+        execute("UPDATE sync_runtime SET lease_owner=CONCAT('worker-east-',UUID()) WHERE task_id=1");
+        execute("INSERT INTO sync_worker_registry(instance_name,heartbeat_at) VALUES ('worker-east',CURRENT_TIMESTAMP(3))");
+        var tasks = session.getMapper(WorkerSyncMapper.class);
+        assertEquals(2, tasks.findExpiredRecoverableTasks(5).size());
+        assertEquals(2, tasks.findRecoverableWithPreference(5, "worker-east", 120000, 60).size());
+        assertEquals(2L, tasks.findRecoverableWithPreference(1, "worker", 120000, 60).getFirst().id());
+        assertEquals(2, tasks.findRecoverableWithPreference(5, "worker", 1000, 60).size());
+        execute("UPDATE sync_worker_registry SET heartbeat_at=DATE_SUB(CURRENT_TIMESTAMP(3),INTERVAL 2 MINUTE)");
+        session.clearCache();
+        assertEquals(2, tasks.findRecoverableWithPreference(5, "worker", 120000, 60).size());
     }
 
     private void insert(long id, String policy) throws Exception {

@@ -49,7 +49,7 @@ sync:
   engine:
     enabled: true
     instance-id: ${SYNC_ENGINE_INSTANCE_ID:${HOSTNAME:local-sync}}
-    # Optional asset codes reported by heartbeat. Leave empty when unknown. Scheduling is unchanged.
+    # Optional asset codes reported by heartbeat. Leave empty when unknown. Initial placement preference is opt-in on Platform.
     region-code: ${SYNC_ENGINE_REGION_CODE:}
     idc-code: ${SYNC_ENGINE_IDC_CODE:}
     # Empty detects this process's IP address; containers can explicitly report their deployment node.
@@ -60,10 +60,13 @@ sync:
     heartbeat-interval-ms: ${SYNC_ENGINE_HEARTBEAT_INTERVAL_MS:15000}
     assignment-stale-seconds: ${SYNC_ENGINE_ASSIGNMENT_STALE_SECONDS:60}
     poll-interval-ms: ${SYNC_ENGINE_POLL_INTERVAL_MS:500}
+    precheck-concurrency: ${SYNC_ENGINE_PRECHECK_CONCURRENCY:1}
     control-lease-seconds: ${SYNC_ENGINE_CONTROL_LEASE_SECONDS:30}
     lease-seconds: ${SYNC_ENGINE_LEASE_SECONDS:30}
     lease-renew-interval-ms: ${SYNC_ENGINE_LEASE_RENEW_INTERVAL_MS:5000}
     lease-safety-margin-ms: ${SYNC_ENGINE_LEASE_SAFETY_MARGIN_MS:2000}
+    recovery-scan-batch-size: ${SYNC_ENGINE_RECOVERY_SCAN_BATCH_SIZE:10}
+    recovery-affinity-ms: ${SYNC_ENGINE_RECOVERY_AFFINITY_MS:0}
     recovery-scan-interval-ms: ${SYNC_ENGINE_RECOVERY_SCAN_INTERVAL_MS:2000}
     # A resume asks the source to continue every channel before it re-applies anything (ADR-052).
     # A channel whose source can no longer continue it and whose target has no cursor starts its

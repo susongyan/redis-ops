@@ -30,7 +30,7 @@ class SyncApplyLimitsTest {
                         "rateLimitOps=0 rateSource=UNLIMITED", "bandwidthBytesPerSecond=0 bandwidthSource=UNLIMITED",
                         "effectiveBatchCommands=1000 batchSource=WORKER",
                         "ioChunking=MULTI ioChunkCommands=1000 ioChunkBytes=1048576",
-                        "pipelineWait=SINGLE_TARGET_MULTI setConcurrency=SINGLE_TARGET",
+                        "pipelineWait=SINGLE_TARGET_MULTI targetConcurrency=SINGLE_TARGET",
                         "fullConcurrencyPerChannel=4 fullConcurrencySource=WORKER fullBatchCommands=90 fullBatchSource=WORKER",
                         "fullBatchBytes=8192 spoolBytesPerChannel=131072 segmentBytes=65536 fsyncIntervalMs=0 fsyncBatchBytes=16384",
                         "spoolHighWaterBytes=117964 connectTimeoutMs=10000 targetSocketTimeoutMs=300000")
@@ -47,7 +47,7 @@ class SyncApplyLimitsTest {
                         "bandwidthBytesPerSecond=104857600 bandwidthSource=TASK",
                         "effectiveBatchCommands=512 batchSource=TASK",
                         "maxFrameBytes=8192 transactionMaxCommands=100 transactionMaxBytes=16384 ioChunking=NONE",
-                        "pipelineWait=NODE_BATCH setConcurrency=BATCH_MASTERS",
+                        "pipelineWait=SOURCE_PREFIX_OR_BATCH targetConcurrency=SHARED_TARGET_MASTERS",
                         "fullConcurrencyPerChannel=8 fullConcurrencySource=TASK fullBatchCommands=60 fullBatchSource=TASK",
                         "spoolBytesPerChannel=262144", "spoolHighWaterBytes=235929")
                 .doesNotContain("private", "ioChunkCommands=", "ioChunkBytes=", "overlapWindowBytes=",

@@ -13,8 +13,18 @@ public class NativeSyncRecoveryWorker {
     private static final Logger log = LoggerFactory.getLogger(NativeSyncRecoveryWorker.class);
     private final WorkerSyncStatePort sync;
     private final NativeSyncCoordinator coordinator;
+    private final int scanBatchSize;
 
     public NativeSyncRecoveryWorker(WorkerSyncStatePort sync, NativeSyncCoordinator coordinator) {
+        this(sync, coordinator, 10);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public NativeSyncRecoveryWorker(WorkerSyncStatePort sync, NativeSyncCoordinator coordinator,
+            @org.springframework.beans.factory.annotation.Value("${sync.engine.recovery-scan-batch-size:10}") int scanBatchSize) {
+        if (scanBatchSize < 1)
+            throw new IllegalArgumentException("sync.engine.recovery-scan-batch-size must be positive");
+        this.scanBatchSize = scanBatchSize;
         this.sync = sync;
         this.coordinator = coordinator;
     }
@@ -23,7 +33,7 @@ public class NativeSyncRecoveryWorker {
     public void recoverExpiredRuntimes() {
         if (coordinator.isAtCapacity())
             return;
-        for (var task : sync.findExpiredRecoverableTasks(10)) {
+        for (var task : sync.findExpiredRecoverableTasks(scanBatchSize)) {
             if (coordinator.isAtCapacity())
                 return;
             try {

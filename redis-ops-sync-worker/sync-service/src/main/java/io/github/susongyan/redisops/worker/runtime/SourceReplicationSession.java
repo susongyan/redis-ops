@@ -46,7 +46,7 @@ public final class SourceReplicationSession implements AutoCloseable {
     /** Whether {@link #acknowledgeUpTo} bound this session to a spool and a target. */
     private volatile boolean acknowledgementBounded;
     private volatile LeaseGuard acknowledgementLease;
-    /** Where the command stream of this link starts: everything up to it is accounted for elsewhere. */
+    /** Last proven baseline. An in-process reconnect can start reading ahead of this position. */
     private volatile long streamBaseOffset = -1;
     /** The end acknowledged on this link, and when: the same one is not repeated per command. */
     private volatile long lastAcknowledged = Long.MIN_VALUE;
@@ -160,7 +160,7 @@ public final class SourceReplicationSession implements AutoCloseable {
     public long spoolRdb(ReplicationReply.FullResync reply, EncryptedSpool spool, LongConsumer progress)
             throws IOException {
         long bytes = spool.writeRdb(input, reply.transfer().length(), reply.transfer().eofMarker(), progress);
-        startCommands(reply.offset());
+        startCommands(reply.offset(), reply.offset());
         behindDisklessRdb = reply.transfer().diskless();
         return bytes;
     }
@@ -174,15 +174,17 @@ public final class SourceReplicationSession implements AutoCloseable {
         this.maxArguments = maxArguments;
     }
 
+    /** Start at an already durable or applied position. */
     public void continueCommands(long initialOffset) {
-        startCommands(initialOffset);
+        startCommands(initialOffset, initialOffset);
     }
 
-    private void startCommands(long initialOffset) {
+    /** Resume at received, even if the previous link left an unflushed or memory-only tail. */
+    void startCommands(long initialOffset, long confirmedBase) {
         CountingInputStream counting = new CountingInputStream(input);
         commands = new ReplicationCommandReader(new RespCodec(counting, output), counting, initialOffset,
                 maxFrameBytes, maxArguments);
-        streamBaseOffset = initialOffset;
+        streamBaseOffset = Math.min(initialOffset, confirmedBase);
     }
 
     /**

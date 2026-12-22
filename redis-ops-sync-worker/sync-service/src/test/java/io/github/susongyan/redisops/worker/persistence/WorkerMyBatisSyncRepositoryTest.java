@@ -4,9 +4,11 @@ import io.github.susongyan.redisops.sync.contract.SyncContractStatus;
 import io.github.susongyan.redisops.worker.domain.WorkerRuntimeObservation;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncPrecheckReport;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncTask;
+import io.github.susongyan.redisops.worker.runtime.SyncRuntimeLeasedException;
 import io.github.susongyan.redisops.worker.runtime.WorkerControlJob;
 import org.junit.jupiter.api.Test;
 import org.mockito.InOrder;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
@@ -93,6 +95,98 @@ class WorkerMyBatisSyncRepositoryTest {
     private final WorkerControlJob precheck = new WorkerControlJob(41, "SYNC_PRECHECK", 7, "claim-A", null);
 
     @Test
+    void firstFlushCommitsIndependentlyAndDuplicateFailsAtTheLockedVersion() throws NoSuchMethodException {
+        var transaction = WorkerMyBatisSyncRepository.class
+                .getMethod("beginTargetFlush", WorkerSyncTask.class, String.class, String.class)
+                .getAnnotation(Transactional.class);
+        assertThat(transaction.propagation()).isEqualTo(Propagation.REQUIRES_NEW);
+        var expected = task(SyncContractStatus.STARTING, 2, "FLUSH", "START", "epoch");
+        when(mapper.lockTargetFlushIntent(expected)).thenReturn(
+                new WorkerSyncMapper.FlushIntent(false, 3), new WorkerSyncMapper.FlushIntent(true, 4));
+        when(mapper.markTargetFlush(7, "runtime", "worker", "epoch")).thenReturn(1);
+        String reason = WorkerSyncStatePort.FLUSH_OUTCOME_UNKNOWN;
+        when(mapper.failRepeatedFlush(7, "next", "takeover", "epoch", 4, reason)).thenReturn(1);
+
+        assertThat(repository.beginTargetFlush(expected, "runtime", "worker")).isTrue();
+        assertThat(repository.beginTargetFlush(expected, "next", "takeover")).isFalse();
+
+        var order = inOrder(mapper);
+        order.verify(mapper).lockTargetFlushIntent(expected);
+        order.verify(mapper).markTargetFlush(7, "runtime", "worker", "epoch");
+        order.verify(mapper).lockTargetFlushIntent(expected);
+        order.verify(mapper).failRepeatedFlush(7, "next", "takeover", "epoch", 4, reason);
+        order.verify(mapper).insertEvent(7, "STARTING", "FAILED", "sync:takeover", reason);
+        verifyNoMoreInteractions(mapper);
+    }
+
+    @Test
+    void repeatedFlushCanRecordTheRuntimeWhenTheOwnerWouldOverflowTheEvent() {
+        var expected = task(SyncContractStatus.RESUMING, 2, "FLUSH", "RESTART_FULL", "epoch");
+        var owner = "w".repeat(160);
+        String reason = WorkerSyncStatePort.FLUSH_OUTCOME_UNKNOWN;
+        when(mapper.lockTargetFlushIntent(expected)).thenReturn(new WorkerSyncMapper.FlushIntent(true, 2));
+        when(mapper.failRepeatedFlush(7, "next", owner, "epoch", 2, reason)).thenReturn(1);
+        assertThat(repository.beginTargetFlush(expected, "next", owner)).isFalse();
+        verify(mapper).insertEvent(7, "RESUMING", "FAILED", "sync:runtime:next", reason);
+    }
+
+    @Test
+    void lostIntentOrLeaseCannotStartAFlushOrFailItsSuccessor() {
+        var expected = task(SyncContractStatus.RESUMING, 2, "FLUSH", "RESTART_FULL", "epoch");
+        when(mapper.lockTargetFlushIntent(expected)).thenReturn(null,
+                new WorkerSyncMapper.FlushIntent(false, 2), new WorkerSyncMapper.FlushIntent(true, 2));
+        for (int i = 0; i < 3; i++)
+            assertThatThrownBy(() -> repository.beginTargetFlush(expected, "old", "worker"))
+                    .isInstanceOf(SyncRuntimeLeasedException.class);
+        verify(mapper).markTargetFlush(7, "old", "worker", "epoch");
+        verify(mapper).failRepeatedFlush(7, "old", "worker", "epoch", 2, WorkerSyncStatePort.FLUSH_OUTCOME_UNKNOWN);
+        verify(mapper, never()).insertEvent(anyLong(), any(), any(), any(), any());
+    }
+
+    @Test
+    void refusesPreserveOrdinaryResumeAndMissingEpochBeforeRegistration() {
+        for (WorkerSyncTask expected : java.util.List.of(
+                task(SyncContractStatus.STARTING, 2, "PRESERVE", "START", "epoch"),
+                task(SyncContractStatus.RESUMING, 2, "FLUSH", "RESUME", "epoch"),
+                task(SyncContractStatus.RESUMING, 2, "FLUSH", "RATE_LIMIT", "epoch"),
+                task(SyncContractStatus.STARTING, 2, "FLUSH", "START", " ")))
+            assertThatThrownBy(() -> repository.beginTargetFlush(expected, "runtime", "worker"))
+                    .isInstanceOf(SyncRuntimeLeasedException.class);
+        verifyNoInteractions(mapper);
+    }
+
+    @Test
+    void startupLocksBeforeCheckingTheLeaseAndPublishesStateAndEventTogether() throws Exception {
+        when(mapper.lockStartupVersion(7, 3)).thenReturn(3L);
+        when(mapper.ownsStartup(7, "runtime", "worker")).thenReturn(true);
+        when(mapper.findTask(7)).thenReturn(task(SyncContractStatus.STARTING, 3));
+        when(mapper.transitionTask(7, 3, "FULL_SYNCING", null, null, null)).thenReturn(1);
+        repository.startupTransition(7, 3, SyncContractStatus.FULL_SYNCING, "runtime", "worker", null, "start");
+        InOrder order = inOrder(mapper);
+        order.verify(mapper).lockStartupVersion(7, 3);
+        order.verify(mapper).ownsStartup(7, "runtime", "worker");
+        order.verify(mapper).transitionTask(7, 3, "FULL_SYNCING", null, null, null);
+        order.verify(mapper).insertEvent(7, "STARTING", "FULL_SYNCING", "sync:worker", "start");
+        assertThat(WorkerMyBatisSyncRepository.class
+                .getMethod("startupTransition", long.class, long.class, SyncContractStatus.class, String.class,
+                        String.class, String.class, String.class)
+                .isAnnotationPresent(Transactional.class)).isTrue();
+    }
+
+    @Test
+    void expiredOrReplacedClaimsCannotPublishSuccessOrFailureForTheSameTaskVersion() {
+        when(mapper.lockStartupVersion(7, 3)).thenReturn(3L);
+        for (var status : java.util.List.of(SyncContractStatus.FAILED, SyncContractStatus.FULL_SYNCING,
+                SyncContractStatus.RESUMING)) {
+            for (String runtime : new String[]{null, "previous"})
+                assertThatThrownBy(() -> repository.startupTransition(7, 3, status, runtime, "old", null, "late"))
+                        .isInstanceOf(SyncRuntimeLeasedException.class);
+        }
+        verify(mapper, never()).transitionTask(anyLong(), anyLong(), anyString(), any(), any(), any());
+        verify(mapper, never()).insertEvent(anyLong(), any(), any(), any(), any());
+    }
+
+    @Test
     void rejectsIllegalTransitionWithoutWriting() {
         when(mapper.findTask(7)).thenReturn(task(SyncContractStatus.CREATED, 3));
 
@@ -146,6 +240,66 @@ class WorkerMyBatisSyncRepositoryTest {
         verify(mapper).ensureRuntime(7, "runtime");
         verify(mapper).parkRuntime(7, "runtime", "worker-a", "SHUTDOWN", null);
         verify(mapper).releaseRuntime(7, "runtime", "worker-a", "STOPPED", null);
+    }
+
+    @Test
+    void pauseOnlyPublishesForTheLockedLiveRunnerAndCurrentJob() throws NoSuchMethodException {
+        var pause = new WorkerControlJob(41, "SYNC_PAUSE", 7, "p", null);
+        when(mapper.pauseCurrent(pause)).thenReturn(true);
+        when(mapper.ownsStartup(7, "runtime", "worker")).thenReturn(true, false, true);
+        assertThat(repository.pauseCurrent(pause, "runtime", "worker")).isTrue();
+        when(mapper.lockPauseJob(pause)).thenReturn(41L);
+        when(mapper.lockPausingVersion(7)).thenReturn(9L);
+        when(mapper.latestPauseJob(pause)).thenReturn(true);
+        assertThatThrownBy(() -> repository.finishPause(pause, "runtime", "worker"))
+                .isInstanceOf(SyncRuntimeLeasedException.class);
+        verify(mapper, never()).completePause(any());
+        when(mapper.completePause(pause)).thenReturn(1);
+        when(mapper.transitionTask(7, 9, "PAUSED", null, null, null)).thenReturn(1);
+        repository.finishPause(pause, "runtime", "worker");
+        verify(mapper).insertEvent(eq(7L), eq("PAUSING"), eq("PAUSED"), eq("sync:worker"), contains("paused"));
+        assertThat(WorkerMyBatisSyncRepository.class
+                .getMethod("finishPause", WorkerControlJob.class, String.class, String.class)
+                .isAnnotationPresent(Transactional.class)).isTrue();
+    }
+
+    @Test
+    void onlyAnUnownedRuntimeAllowsTheClaimantToBlockAnUnconfirmedPause() {
+        var pause = new WorkerControlJob(41, "SYNC_PAUSE", 7, "p", null);
+        when(mapper.lockPauseJob(pause)).thenReturn(41L);
+        when(mapper.lockPausingVersion(7)).thenReturn(9L);
+        when(mapper.latestPauseJob(pause)).thenReturn(true);
+        when(mapper.pauseLeaseAbsent(7)).thenReturn(false, true);
+        assertThatThrownBy(() -> repository.finishPause(pause, null, "other"))
+                .isInstanceOf(SyncRuntimeLeasedException.class);
+        verify(mapper, never()).completePause(any());
+        when(mapper.completePause(pause)).thenReturn(1);
+        when(mapper.transitionTask(eq(7L), eq(9L), eq("BLOCKED"), isNull(), eq("BLOCKED_PAUSE_UNCONFIRMED"),
+                contains("unconfirmed"))).thenReturn(1);
+        repository.finishPause(pause, null, "other");
+        verify(mapper).insertEvent(eq(7L), eq("PAUSING"), eq("BLOCKED"), eq("sync:other"), contains("manual resume"));
+        verify(mapper, never()).releaseRuntime(anyLong(), any(), any(), any(), any());
+        verify(mapper, never()).claimRuntime(anyLong(), any(), any(), anyLong(), any());
+    }
+
+    @Test
+    void lostSupersededOrWithdrawnPausesCannotPublishAnOutcome() {
+        var pause = new WorkerControlJob(41, "SYNC_PAUSE", 7, "p", null);
+        repository.finishPause(precheck, null, "other");
+        verifyNoInteractions(mapper);
+        when(mapper.lockPauseJob(pause)).thenReturn(null, 41L);
+        when(mapper.lockPausingVersion(7)).thenReturn(null, 9L);
+        when(mapper.latestPauseJob(pause)).thenReturn(false, true);
+        when(mapper.pauseLeaseAbsent(7)).thenReturn(true);
+        when(mapper.completePause(pause)).thenReturn(1, 1, 0);
+        for (int i = 0; i < 4; i++)
+            repository.finishPause(pause, null, "other");
+        verify(mapper, times(4)).lockPauseJob(pause);
+        verify(mapper, times(3)).lockPausingVersion(7);
+        verify(mapper, times(2)).latestPauseJob(pause);
+        verify(mapper).pauseLeaseAbsent(7);
+        verify(mapper, times(3)).completePause(pause);
+        verifyNoMoreInteractions(mapper);
     }
 
     @Test
@@ -307,10 +461,14 @@ class WorkerMyBatisSyncRepositoryTest {
     }
 
     private static WorkerSyncTask task(SyncContractStatus status, long version) {
+        return task(status, version, "PRESERVE", "START", null);
+    }
+
+    private static WorkerSyncTask task(SyncContractStatus status, long version, String mode, String action,
+            String epoch) {
         Instant now = Instant.now();
         return new WorkerSyncTask(7L, "SYNC-7", null, 1, 2, "MIGRATION", "FULL_AND_INCREMENTAL", status,
-                "NATIVE_JAVA", 0, 0, "[]", "[]", "{}", "PRESERVE", 0, 0, 1, 1, 1, 1, "SPOOL", "START", true, null, null,
-                null,
-                null, null, version, now, now, null);
+                "NATIVE_JAVA", 0, 0, "[]", "[]", "{}", mode, 0, 0, 1, 1, 1, 1, "SPOOL", action, true, null, null,
+                epoch, null, null, version, now, now, null);
     }
 }

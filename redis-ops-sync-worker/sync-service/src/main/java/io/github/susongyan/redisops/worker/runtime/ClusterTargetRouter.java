@@ -33,6 +33,7 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
     private final Duration connectTimeout;
     private final Duration socketTimeout;
     private final TargetBatchApplier.Events events;
+    private final ClusterWriteWindow.Sender shared;
     private final MasterConnection[] slots = new MasterConnection[16384];
     private final Map<RedisEndpoint, MasterConnection> connections = new LinkedHashMap<>();
     private volatile List<MasterConnection> allMasters = List.of();
@@ -49,6 +50,13 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
     ClusterTargetRouter(WorkerRedisConnectionProfile profile, RedisDataEndpointResolver endpoints, long taskId,
             String channel, Duration connectTimeout, Duration socketTimeout, TargetBatchApplier.Events events,
             List<RedisDataEndpointResolver.ClusterMaster> masters) {
+        this(profile, endpoints, taskId, channel, connectTimeout, socketTimeout, events, masters, null);
+    }
+
+    ClusterTargetRouter(WorkerRedisConnectionProfile profile, RedisDataEndpointResolver endpoints, long taskId,
+            String channel, Duration connectTimeout, Duration socketTimeout, TargetBatchApplier.Events events,
+            List<RedisDataEndpointResolver.ClusterMaster> masters, ClusterWriteWindow.Sender shared) {
+        this.shared = shared;
         this.profile = profile;
         this.endpoints = endpoints;
         this.taskId = taskId;
@@ -170,9 +178,9 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
 
     /**
      * One incremental batch (ADR-040 §3): anchor read and validation, one pipeline per target
-     * master (concurrent for SET batches, ADR-057), then the anchor cursor write. The whole recovery of ADR-040 §5 and
-     * §6 is
-     * {@link TargetBatchApplier}'s, with this router as the thing it rebuilds.
+     * master, then the anchor cursor write. Task runners use the same per-master sender for
+     * mixed commands, planned transactions and broadcasts as for the progressive window (ADR-075).
+     * The source owns all retries, confirmations and cursor recovery.
      */
     TargetCheckpoint apply(List<CommandPlan.PlannedCommand> commands, TargetCheckpoint checkpoint, TargetFence fence,
             LeaseGuard leaseGuard) throws IOException {
@@ -254,8 +262,20 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
             throw new CancellationException("Cluster target router closed");
     }
 
-    private TargetBatchApplier applier() {
+    TargetBatchApplier applier() {
         return new TargetBatchApplier(this, events);
+    }
+
+    RedisEndpoint targetForSlot(int slot) {
+        return connection(slot).endpoint;
+    }
+
+    TargetCommandSession.ControlState readWindowState(LeaseGuard lease) throws IOException {
+        return anchorSession().readControlState(lease);
+    }
+
+    void writeWindowCursor(TargetCheckpoint checkpoint, LeaseGuard lease) throws IOException {
+        anchorSession().writeCursor(checkpoint, lease);
     }
 
     private MasterConnection connection(int slot) {
@@ -297,8 +317,8 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
         private int confirmedDeliveries;
 
         private ClusterBatch(List<CommandPlan.PlannedCommand> commands) {
-            // A mixed batch stays serial even if only SETs remain after the first attempt.
-            this.parallelSets = commands.size() > 1 && commands.stream().allMatch(
+            // Only a router without task-owned channels needs the original local socket path.
+            this.parallelSets = shared == null && commands.size() > 1 && commands.stream().allMatch(
                     command -> command.slot() >= 0 && "SET".equals(command.commandName()));
             this.pending = new ArrayList<>();
             for (int i = 0; i < commands.size(); i++)
@@ -330,7 +350,7 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
 
         @Override
         public TargetCommandSession.ControlState readControlState(LeaseGuard leaseGuard) throws IOException {
-            return anchorSession().readControlState(leaseGuard);
+            return readWindowState(leaseGuard);
         }
 
         private Map<MasterConnection, List<Indexed>> pendingByNode() {
@@ -354,7 +374,10 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
         public void prepareRetry(LeaseGuard leaseGuard) throws IOException {
             for (MasterConnection master : pendingByNode().keySet()) {
                 leaseGuard.assertValid();
-                master.node();
+                if (shared == null)
+                    master.node();
+                else
+                    shared.prepare(master.endpoint, master.bootstrapSlot);
             }
         }
 
@@ -362,7 +385,9 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
         public void send(TargetFence fence, LeaseGuard leaseGuard) throws IOException {
             var byNode = pendingByNode();
             try {
-                if (byNode.size() > 1 && parallelSets) {
+                if (shared != null) {
+                    sendShared(new ArrayList<>(byNode.entrySet()), leaseGuard);
+                } else if (byNode.size() > 1 && parallelSets) {
                     sendParallel(new ArrayList<>(byNode.entrySet()), leaseGuard);
                 } else {
                     for (var group : byNode.entrySet()) {
@@ -419,46 +444,104 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
                     return null;
                 }).toList());
                 guard.assertValid();
-                // invokeAll joins all the sends. A later node can succeed even when the first
-                // loses its reply. Do not retry it, or reopen any sessions while still in use.
-                Throwable failure = null;
-                for (int i = 0; i < results.size(); i++) {
-                    try {
-                        results.get(i).get();
-                        confirm(groups.get(i));
-                    } catch (ExecutionException failed) {
-                        Throwable cause = failed.getCause();
-                        if (cause instanceof TargetCommandRejectedException rejected)
-                            confirmedDeliveries += groups.get(i).getValue().size() - rejected.rejected();
-                        if (failure == null || priority(cause) > priority(failure))
-                            failure = cause;
-                    }
-                }
-                if (failure instanceof IOException io)
-                    throw io;
-                if (failure instanceof RuntimeException runtime)
-                    throw runtime;
-                if (failure instanceof Error error)
-                    throw error;
-                if (failure != null)
-                    throw new IllegalStateException(failure);
+                collect(groups, results);
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
                 throw new CancellationException("interrupted sending Cluster batch");
             }
         }
 
+        /**
+         * Enqueue every target before waiting. The writer preserves group order, including
+         * a planned transaction or a broadcast at its original position on each node.
+         */
+        private void sendShared(List<Map.Entry<MasterConnection, List<Indexed>>> groups, LeaseGuard guard)
+                throws IOException {
+            guard.assertValid();
+            var results = new ArrayList<CompletableFuture<Void>>(groups.size());
+            for (var group : groups) {
+                var master = group.getKey();
+                results.add(shared.submit(master.endpoint, master.bootstrapSlot,
+                        group.getValue().stream().map(Indexed::command).toList()));
+            }
+            try {
+                collect(groups, results);
+                guard.assertValid();
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new CancellationException("interrupted awaiting Cluster target replies");
+            }
+        }
+
+        /** Settle every submitted node before considering a retry, even if the first one failed. */
+        private void collect(List<Map.Entry<MasterConnection, List<Indexed>>> groups,
+                List<? extends Future<?>> results) throws InterruptedException, IOException {
+            Throwable failure = null;
+            for (int i = 0; i < results.size(); i++) {
+                try {
+                    results.get(i).get();
+                    confirm(groups.get(i));
+                } catch (ExecutionException failed) {
+                    Throwable cause = failed.getCause();
+                    var group = groups.get(i);
+                    if (cause instanceof TargetCommandRejectedException rejected) {
+                        int applied = group.getValue().size() - rejected.rejected();
+                        confirmedDeliveries += applied;
+                        if (shared != null) {
+                            var indexed = rejected.atIndex(group.getValue().get(rejected.index()).index())
+                                    .onNode(group.getKey().address()).beside(applied);
+                            cause = indexed;
+                            if (applied > 0 && indexed.errorClass() == TargetErrorClass.TRANSIENT
+                                    && !canRepeat(group.getValue())) {
+                                events.event(indexed.eventLine());
+                                cause = new SyncBlockedException("BLOCKED_TARGET_COMMAND_REJECTED",
+                                        "partial target group cannot be replayed without repeating a write", indexed);
+                            }
+                        }
+                    } else if (shared != null
+                            && (cause instanceof IOException || cause instanceof RespProtocolException)
+                            && !(cause instanceof ClusterTargetChannels.NotSentException)
+                            && !canRepeat(group.getValue())) {
+                        cause = new SyncBlockedException("BLOCKED_TARGET_UNREACHABLE",
+                                "target write outcome unknown, inspect the target before resuming", cause);
+                    }
+                    if (failure == null || priority(cause) > priority(failure))
+                        failure = cause;
+                }
+            }
+            if (failure instanceof IOException io)
+                throw io;
+            if (failure instanceof RuntimeException runtime)
+                throw runtime;
+            if (failure instanceof Error error)
+                throw error;
+            if (failure != null)
+                throw new IllegalStateException(failure);
+        }
+
+        /**
+         * An error can affect one group while other masters have already succeeded.
+         * Only retry an uncertain group if the whole group can be safely repeated in order.
+         */
+        private boolean canRepeat(List<Indexed> commands) {
+            var family = commands.getFirst().command().replayFamily();
+            return family != CommandPlan.PlannedCommand.ReplayFamily.NONE
+                    && commands.stream().allMatch(item -> item.command().replayFamily() == family);
+        }
+
         private static int priority(Throwable failure) {
+            if (failure instanceof SyncBlockedException)
+                return 3;
             if (failure instanceof TargetCommandRejectedException rejected)
-                return rejected.errorClass() == TargetErrorClass.PERMANENT ? 3 : 1;
+                return rejected.errorClass() == TargetErrorClass.PERMANENT ? 4 : 1;
             if (failure instanceof IOException || failure instanceof RespProtocolException)
                 return 2;
-            return 4; // Lease loss, cancellation and unexpected failures cannot enter retry.
+            return 5; // Lease loss, cancellation and unexpected failures cannot enter retry.
         }
 
         @Override
         public void writeCursor(TargetCheckpoint next, LeaseGuard leaseGuard) throws IOException {
-            anchorSession().writeCursor(next, leaseGuard);
+            writeWindowCursor(next, leaseGuard);
         }
     }
 

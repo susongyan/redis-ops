@@ -104,6 +104,7 @@ class WorkerMyBatisControlJobRepositoryTest {
                 .getSql();
         assertThat(claimSql).contains("capability_task.assigned_worker=?").contains("?=TRUE")
                 .contains("capability_task.assigned_worker IS NULL");
+        assertThat(claimSql).doesNotContain("region_code", "idc_code", "location_reported_at");
 
         String claimedSql = configuration.getMappedStatement(WorkerControlJobMapper.class.getName() + ".findClaimed")
                 .getBoundSql(java.util.Map.of("owner", "w")).getSql();
@@ -116,6 +117,7 @@ class WorkerMyBatisControlJobRepositoryTest {
                         "leaseSeconds", 30L, "allowExpiredRuntime", true))
                 .getSql();
         // S4: routed claims must also reclaim expired RUNNING jobs.
+        assertThat(routedSql).doesNotContain("region_code", "idc_code", "location_reported_at");
         assertThat(routedSql).contains("j.status IN ('PENDING','RETRY','RUNNING')")
                 .contains("j.lease_until IS NULL OR j.lease_until<CURRENT_TIMESTAMP(3)");
         assertThat(routedSql.substring(routedSql.indexOf("candidate)"))).contains("job_type=?",

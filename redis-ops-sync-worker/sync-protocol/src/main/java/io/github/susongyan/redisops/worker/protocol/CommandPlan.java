@@ -48,6 +48,59 @@ public record CommandPlan(Disposition disposition, List<PlannedCommand> commands
                     ? ""
                     : new String(arguments.get(0), StandardCharsets.US_ASCII).toUpperCase(Locale.ROOT);
         }
+        /** An unconditional SET key value must reply OK. Other commands have their own reply types. */
+        public boolean isPlainSet() {
+            return slot >= 0 && arguments.size() == 3 && "SET".equals(commandName());
+        }
+
+        public enum ReplayFamily {
+            STRING, HASH, SET, ZSET, GENERIC, NONE
+        }
+
+        /**
+         * ADR-075. Classify the final wire command after policy, expiry and dialect rewrites. The
+         * caller still enforces one-to-one planning, transaction boundaries and a single family
+         * per window. Replaying EXPIREAT followed by PERSIST after the old deadline could delete
+         * the value. Only SET with an absolute deadline carries the value needed to replay it.
+         */
+        public ReplayFamily replayFamily() {
+            if (slot < 0)
+                return ReplayFamily.NONE;
+            int size = arguments.size();
+            return switch (commandName()) {
+                case "SET" -> size == 3 || size == 5 && absoluteSetExpiry() ? ReplayFamily.STRING : ReplayFamily.NONE;
+                case "HSET", "HMSET" -> size >= 4 && size % 2 == 0 ? ReplayFamily.HASH : ReplayFamily.NONE;
+                case "HDEL" -> size >= 3 ? ReplayFamily.HASH : ReplayFamily.NONE;
+                case "SADD", "SREM" -> size >= 3 ? ReplayFamily.SET : ReplayFamily.NONE;
+                case "ZADD" -> size >= 4 && size % 2 == 0 && plainScores() ? ReplayFamily.ZSET : ReplayFamily.NONE;
+                case "ZREM" -> size >= 3 ? ReplayFamily.ZSET : ReplayFamily.NONE;
+                case "DEL", "UNLINK", "PERSIST" -> size == 2 ? ReplayFamily.GENERIC : ReplayFamily.NONE;
+                default -> ReplayFamily.NONE;
+            };
+        }
+
+        private boolean absoluteSetExpiry() {
+            String option = TargetDialectRewriter.asciiUpper(arguments.get(3));
+            byte[] timestamp = arguments.get(4);
+            if (!("EXAT".equals(option) || "PXAT".equals(option)) || timestamp.length == 0
+                    || timestamp.length > 19 || timestamp[0] < '1' || timestamp[0] > '9')
+                return false;
+            try {
+                long value = Long.parseLong(new String(timestamp, StandardCharsets.US_ASCII));
+                return "PXAT".equals(option) || value <= Long.MAX_VALUE / 1000;
+            } catch (NumberFormatException invalid) {
+                return false;
+            }
+        }
+
+        private boolean plainScores() {
+            // A pair of options (e.g. XX INCR) can look like another score/member pair by arity.
+            for (int i = 2; i < arguments.size(); i += 2)
+                if (!CommandKeySemantics.validScore(arguments.get(i)))
+                    return false;
+            return true;
+        }
+
         /** RESP wire size without cloning arguments. */
         public long encodedBytes() {
             long size = 3L + ReplicationCommand.asciiDigits(arguments.size());

@@ -216,9 +216,13 @@ final class IncrementalInbox {
         // lock stay short. Every command is on disk by the time received names it - or, in the memory
         // phase, queued: the lock-time phase decides, so a switch between the two puts the command on
         // disk behind the switch point, where the spool is not read, and in the queue as well.
-        boolean spooled = phase == Phase.SPOOL;
-        if (spooled)
-            spool.append(command);
+        if (phase == Phase.SPOOL) {
+            try {
+                spool.append(command);
+            } catch (IOException failure) {
+                throw spoolWriteFailure(failure);
+            }
+        }
         // The index's predicate reads the command's own arrays and allocates nothing (ADR-053); whether
         // to note at all is read here, as the switch may be turned while the task runs.
         boolean noting = clocked.getAsBoolean();
@@ -240,6 +244,21 @@ final class IncrementalInbox {
         }
         if (noting)
             snapshotIfDue();
+    }
+
+    void sealForPressure() {
+        try {
+            spool.sealActiveSegment();
+        } catch (IOException failure) {
+            throw spoolWriteFailure(failure);
+        }
+    }
+
+    // A failed force can follow a complete record. A new PSYNC from the previous received
+    // offset could append the same command twice or append behind a torn record.
+    private static SyncBlockedException spoolWriteFailure(IOException failure) {
+        return new SyncBlockedException("BLOCKED_SOURCE_READER_EXITED",
+                "source reader stopped because the incremental spool could not be written", failure);
     }
 
     /**
@@ -656,12 +675,30 @@ final class IncrementalInbox {
      *             lies in that hole cannot be applied after what follows it
      */
     List<ReplicationCommand> next(int maxCommands, long timeoutNanos) throws InterruptedException, IOException {
+        return next(maxCommands, timeoutNanos, () -> false);
+    }
+
+    /** Signal after publishing a change to the applier's stopWaiting predicate. */
+    void wakeApplier() {
+        lock.lock();
+        try {
+            changed.signal();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** Check under the publisher's lock before taking any commands, including after each wakeup. */
+    List<ReplicationCommand> next(int maxCommands, long timeoutNanos, BooleanSupplier stopWaiting)
+            throws InterruptedException, IOException {
         if (maxCommands < 1)
             throw new IllegalArgumentException("an incremental batch has at least one command");
         long deadline = nanoTime.getAsLong() + timeoutNanos;
         lock.lockInterruptibly();
         try {
             while (true) {
+                if (stopWaiting.getAsBoolean())
+                    return List.of();
                 long after = Math.max(applied.getAsLong(), handedThrough);
                 long through = received.get();
                 if (after < through) {

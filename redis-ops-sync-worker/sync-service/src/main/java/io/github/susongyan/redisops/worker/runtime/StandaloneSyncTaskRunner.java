@@ -118,6 +118,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     private SourceTransactionPlanner transactionPlanner;
     private KeyFilter filter;
     private long lastSummaryNanos;
+    private final SpoolPressure spoolPressure = new SpoolPressure();
     private long lastMetricNanos;
     private long lastMetricReceived;
     private long lastMetricApplied;
@@ -839,9 +840,9 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                 // seals comes back as soon as it is applied; the idle applier asks for it.
                 if (!inbox.insideTransaction())
                     while (!cancelled.get() && !stoppedByFailure.get() && !finishing
-                            && spool.bytes() >= SyncApplyLimits.highWaterBytes(limits.spoolLimitBytes())) {
+                            && spool.bytes() >= spoolHighWaterBytes()) {
                         leaseGuard.assertValid();
-                        spool.sealActiveSegment();
+                        inbox.sealForPressure();
                         Thread.sleep(100);
                     }
                 updateChannelThrottled("RUNNING");
@@ -1268,7 +1269,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         }
         if (reply instanceof ReplicationReply.Continue continued && continued.replicationId() != null)
             replicationId = continued.replicationId();
-        session.continueCommands(offset);
+        session.startCommands(offset, appliedOffset.get());
         session.readTimeout(Duration.ofSeconds(1));
     }
 
@@ -1305,6 +1306,10 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         saveMetric();
     }
 
+    private long spoolHighWaterBytes() {
+        return SyncApplyLimits.highWaterBytes(limits.spoolLimitBytes());
+    }
+
     private void saveMetric() {
         Instant now = Instant.now();
         long elapsedMillis = Math.max(1, Duration.between(lastMetricAt, now).toMillis());
@@ -1318,6 +1323,10 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         // applied, which are more than the reader has taken in so far.
         long gap = Math.max(0, currentReceived - currentApplied);
         SourceOffsetWatermark.Watermark reading = watermark == null ? null : watermark.watermark();
+        if (live && !inbox.inMemoryPhase())
+            spoolPressure.observe(originalTask.id(), CHANNEL, spoolHighWaterBytes(), new SpoolPressure.Sample(
+                    System.nanoTime(), now, spool.usage(), currentReceived, currentApplied, persistedOffset,
+                    replicationId, reading));
         long outstanding = Math.max(gap,
                 SourceOffsetWatermark.outstanding(reading, replicationId, currentApplied));
         boolean provenZero = live
@@ -1594,7 +1603,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                 originalTask.id(), CHANNEL, blocked ? "blocked" : "failed", failedIn, receivedOffset.get(),
                 appliedOffset.get(), lastFailure, error);
         if (error instanceof TargetCommandSession.FencingException
-                || error instanceof LeaseGuard.LeaseLostException) {
+                || error instanceof LeaseGuard.LeaseLostException || generation > 0 && !leaseGuard.valid()) {
             phase = "LEASE_LOST";
             leaseGuard.revoke();
             try {

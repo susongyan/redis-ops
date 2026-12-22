@@ -1,5 +1,15 @@
 # Architecture Decision Records
 
+- [ADR-075 Cluster 增量共用目标通道，发送与重放分开判断](ADR-075-sync-shared-command-transport.md)
+- [ADR-074 Worker 预检任务并发显式配置](ADR-074-sync-precheck-concurrency.md)
+- [ADR-073 运行租约过期后优先尝试原实例](ADR-073-sync-recovery-affinity.md)
+- [ADR-072 自动接管启动失败后保留过期租约记录](ADR-072-sync-takeover-retry.md)
+- [ADR-071 暂停中失去运行实例时保留恢复边界](ADR-071-sync-orphaned-pause.md)
+- [ADR-070 启动和重新全量不阻塞其他任务的控制轮询](ADR-070-sync-start-dispatch.md)
+- [ADR-069 Cluster 增量写入按任务共享目标通道](ADR-069-sync-target-channels.md)
+- [ADR-068 同一目标库的清空冲突检查](ADR-068-sync-target-flush-conflict.md)
+- [ADR-067 Worker 位置仅作预留字段](ADR-067-sync-worker-preference.md)
+- [ADR-066 清空目标库时的中断恢复](ADR-066-sync-flush-recovery.md)
 - [ADR-065 同步 Worker 心跳上报部署位置](ADR-065-sync-worker-location.md)
 - [ADR-064 各 Spool 独立执行定时刷盘](ADR-064-spool-flush-isolation.md)
 - [ADR-063 预检独立执行与控制作业续租](ADR-063-sync-control-precheck-lease.md)

@@ -12,6 +12,7 @@ import org.springframework.stereotype.Component;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -28,7 +29,7 @@ public class NativeSyncRunnerManager {
     private final Map<Long, ManagedRunner> active = new ConcurrentHashMap<>();
     private final int maxConcurrentTasks;
     private final Object slotLock = new Object();
-    private int preparingSlots;
+    private final Set<Long> preparing = new HashSet<>();
     private final Set<ManagedRunner> closing = ConcurrentHashMap.newKeySet();
     private final long renewIntervalMillis;
     private final long shutdownDrainMillis;
@@ -81,32 +82,43 @@ public class NativeSyncRunnerManager {
                 renewIntervalMillis, TimeUnit.MILLISECONDS);
     }
 
-    public synchronized String prepare(WorkerSyncTask task, String owner, long leaseSeconds, boolean recovery) {
+    private enum Preparation {
+        FRESH, RESUME, TAKEOVER
+    }
+
+    public String prepare(WorkerSyncTask task, String owner, long leaseSeconds, boolean recovery) {
+        return prepare(task, owner, leaseSeconds, recovery ? Preparation.TAKEOVER : Preparation.FRESH);
+    }
+
+    private String prepare(WorkerSyncTask task, String owner, long leaseSeconds, Preparation mode) {
         if (leaseSeconds < 1)
             throw new IllegalArgumentException("leaseSeconds must be positive");
+        String runtimeId = java.util.UUID.randomUUID().toString();
+        ManagedRunner existing;
         synchronized (slotLock) {
-            ManagedRunner existing = active.get(task.id());
+            // A second local attempt must not open the same spool or claim with the same worker owner.
+            if (preparing.contains(task.id()) || closing.stream().anyMatch(m -> m.taskId() == task.id()))
+                throw new SyncRuntimeLeasedException();
+            existing = active.get(task.id());
             if (existing != null) {
-                if (existing.owner().equals(owner)) {
-                    if (recovery)
-                        return existing.runtimeId();
-                    // A concurrent preparation must never hand its reset authority to a duplicate start.
+                if (mode != Preparation.RESUME || !existing.owner().equals(owner))
                     throw new SyncRuntimeLeasedException();
-                }
-                throw new IllegalStateException("sync task is already managed by another runner");
+                if (existing.runner().resumableInPlace())
+                    return existing.runtimeId();
             }
             if (occupiedSlotsLocked() >= maxConcurrentTasks)
                 throw new SyncCapacityException();
-            preparingSlots++;
+            preparing.add(task.id());
         }
 
         SyncTaskRunner runner = null;
         boolean installed = false;
         boolean claimed = false;
-        String runtimeId = java.util.UUID.randomUUID().toString();
         try {
+            if (existing != null)
+                remove(existing, existing.runner().phase(), "rebuilding torn-down runner for resume", false);
             long starting = System.nanoTime();
-            runner = runners.create(task, recovery);
+            runner = runners.create(task, mode != Preparation.FRESH);
             runner.prepare();
             long prepared = System.nanoTime();
             if (!sync.claimRuntime(task.id(), runtimeId, owner, leaseSeconds))
@@ -121,11 +133,11 @@ public class NativeSyncRunnerManager {
             synchronized (slotLock) {
                 if (active.putIfAbsent(task.id(), managed) != null)
                     throw new IllegalStateException("sync task was concurrently prepared");
-                preparingSlots--;
+                preparing.remove(task.id());
                 installed = true;
             }
             // A target scan may outlast one lease. Let the renewal thread see this runner first.
-            if (!recovery) {
+            if (mode == Preparation.FRESH) {
                 long claimedAt = System.nanoTime();
                 prepareFreshTarget(managed, task.flushTarget());
                 log.info("SYNC_START taskId={} prepareMs={} claimMs={} reservedKeysMs={} ownKeyCleanup={}", task.id(),
@@ -138,13 +150,16 @@ public class NativeSyncRunnerManager {
         } finally {
             if (!installed) {
                 try {
-                    if (claimed)
+                    if (claimed && mode == Preparation.TAKEOVER)
+                        sync.parkRuntime(task.id(), runtimeId, owner, terminalPhase(runner),
+                                "runner initialization failed");
+                    else if (claimed)
                         sync.releaseRuntime(task.id(), runtimeId, owner, terminalPhase(runner),
                                 "runner initialization failed");
                 } finally {
                     closeQuietly(runner);
                     synchronized (slotLock) {
-                        preparingSlots--;
+                        preparing.remove(task.id());
                     }
                 }
             }
@@ -193,25 +208,39 @@ public class NativeSyncRunnerManager {
 
     void abortPrepared(long taskId, String runtimeId, Throwable error) {
         ManagedRunner managed = active.get(taskId);
-        if (managed != null && managed.runtimeId().equals(runtimeId))
-            remove(managed, "FAILED", safe(error), false);
-    }
-
-    public void start(long taskId, String runtimeId) {
-        ManagedRunner managed = prepared(taskId, runtimeId);
-        try {
-            managed.runner().start();
-            renewOrLose(managed);
-        } catch (RuntimeException error) {
-            fail(managed, terminalPhase(managed.runner()), error);
-            throw error;
+        if (managed != null && managed.runtimeId().equals(runtimeId)) {
+            // A rejected claim may have expired while waiting for the task lock. Do not
+            // clear the runtime row the recovery scanner needs to see.
+            remove(managed, terminalPhase(managed.runner()), safe(error), error instanceof SyncRuntimeLeasedException);
         }
     }
 
-    public void pause(long taskId) {
-        ManagedRunner managed = required(taskId);
-        managed.runner().pause();
+    /** An automatic takeover has no control job to retry it. Keep this exact claim visible to expiry scans. */
+    void abortRecovery(long taskId, String runtimeId, Throwable error) {
+        ManagedRunner managed = active.get(taskId);
+        if (managed != null && managed.runtimeId().equals(runtimeId))
+            removeParked(managed, terminalPhase(managed.runner()), safe(error));
+    }
+
+    // The coordinator must record synchronous failure while it still owns this exact claim,
+    // then abortPrepared in its cleanup path. Early release could race a same-epoch takeover.
+    void start(long taskId, String runtimeId) {
+        ManagedRunner managed = prepared(taskId, runtimeId);
+        managed.runner().start();
         renewOrLose(managed);
+    }
+
+    public void pause(long taskId, String runtimeId) {
+        ManagedRunner managed = prepared(taskId, runtimeId);
+        try {
+            managed.runner().pause();
+            renewOrLose(managed);
+        } catch (RuntimeException error) {
+            // A lost lease may surface as an interrupted pause or a failed renewal. Defer
+            // the control job so the new claimant can settle it without touching a successor.
+            prepared(taskId, runtimeId);
+            throw error;
+        }
     }
 
     /**
@@ -221,45 +250,40 @@ public class NativeSyncRunnerManager {
      * <em>before</em> discarding the local zombie so its runtime lease and spool affinity survive
      * while waiting for a free slot.
      */
-    public synchronized void prepareForResume(WorkerSyncTask task, String owner, long leaseSeconds) {
-        ManagedRunner existing = active.get(task.id());
-        if (existing != null && existing.runner().resumableInPlace()) {
-            if (existing.owner().equals(owner))
-                return;
-            throw new IllegalStateException("sync task is already managed by another runner");
-        }
-        if (atCapacity())
-            throw new SyncCapacityException();
-        if (existing != null)
-            discardTornDown(task.id(), "rebuilding torn-down runner for resume");
-        prepare(task, owner, leaseSeconds, true);
+    public void prepareForResume(WorkerSyncTask task, String owner, long leaseSeconds) {
+        String runtimeId = prepare(task, owner, leaseSeconds, Preparation.RESUME);
+        // This process may have woken up after its paused runner lost the lease. Never
+        // reuse it before the next renewal tick just because its phase still says PAUSED.
+        prepared(task.id(), runtimeId);
     }
 
     public void resume(WorkerSyncTask task, String owner, long leaseSeconds) {
         prepareForResume(task, owner, leaseSeconds);
-        resumePrepared(required(task.id()));
+        resumePrepared(task.id());
     }
 
-    public synchronized String prepareRecovery(WorkerSyncTask task, String owner, long leaseSeconds) {
-        if (active.containsKey(task.id()))
-            throw new SyncRuntimeLeasedException();
-        return prepare(task, owner, leaseSeconds, true);
+    public String prepareRecovery(WorkerSyncTask task, String owner, long leaseSeconds) {
+        return prepare(task, owner, leaseSeconds, Preparation.TAKEOVER);
     }
 
     public void resumePrepared(long taskId) {
-        resumePrepared(required(taskId));
+        resumePrepared(required(taskId), false);
     }
 
+    /** The recovery scanner resumes only the specific claim it just acquired. */
     void resumePrepared(long taskId, String runtimeId) {
-        resumePrepared(prepared(taskId, runtimeId));
+        resumePrepared(prepared(taskId, runtimeId), true);
     }
 
-    private void resumePrepared(ManagedRunner managed) {
+    private void resumePrepared(ManagedRunner managed, boolean takeover) {
         try {
             managed.runner().resume();
             renewOrLose(managed);
         } catch (RuntimeException error) {
-            fail(managed, terminalPhase(managed.runner()), error);
+            if (takeover)
+                removeParked(managed, terminalPhase(managed.runner()), safe(error));
+            else
+                fail(managed, terminalPhase(managed.runner()), error);
             throw error;
         }
     }
@@ -358,7 +382,7 @@ public class NativeSyncRunnerManager {
             if (managed.runner().occupiesSlot())
                 live++;
         }
-        return preparingSlots + closing.size() + live;
+        return preparing.size() + closing.size() + live;
     }
 
     public boolean atCapacity() {
@@ -425,18 +449,18 @@ public class NativeSyncRunnerManager {
                 managed.runner().revokeLease();
                 managed.runner().cancel();
             } finally {
-                removeParked(managed);
+                removeParked(managed, "SHUTDOWN", null);
             }
         }
     }
 
     /**
-     * Shutdown removal parks the runtime instead of releasing it: the lease expires on its own
+     * Shutdown and failed takeover park the runtime (ADR-072): the lease expires on its own
      * within one lease period, after which any worker's recovery scan re-adopts the task.
      * Releasing here (lease_owner to NULL) made the row invisible to
      * findExpiredRecoverableTasks and stranded running tasks on every worker restart.
      */
-    private void removeParked(ManagedRunner managed) {
+    private void removeParked(ManagedRunner managed, String phase, String error) {
         boolean trackedClosing;
         synchronized (slotLock) {
             if (!active.remove(managed.taskId(), managed))
@@ -447,7 +471,7 @@ public class NativeSyncRunnerManager {
         }
         try {
             managed.runner().revokeLease();
-            sync.parkRuntime(managed.taskId(), managed.runtimeId(), managed.owner(), "SHUTDOWN", null);
+            sync.parkRuntime(managed.taskId(), managed.runtimeId(), managed.owner(), phase, error);
         } finally {
             try {
                 closeQuietly(managed.runner());
@@ -477,7 +501,8 @@ public class NativeSyncRunnerManager {
             return true;
         } catch (LeaseGuard.LeaseLostException error) {
             managed.runner().revokeLease();
-            sync.releaseRuntime(managed.taskId(), managed.runtimeId(), managed.owner(), "LEASE_LOST", safe(error));
+            // Keep the expired claim visible to the recovery scan until another owner replaces it.
+            sync.parkRuntime(managed.taskId(), managed.runtimeId(), managed.owner(), "LEASE_LOST", safe(error));
             return false;
         }
     }

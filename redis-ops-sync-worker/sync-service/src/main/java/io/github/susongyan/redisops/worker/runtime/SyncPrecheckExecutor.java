@@ -89,24 +89,24 @@ public class SyncPrecheckExecutor {
         Masters masters = new Masters();
         List<Map<String, Object>> checks = run.checks;
         boolean passed = true;
-        passed &= run.check("DISTINCT_CLUSTERS", () -> distinct(task));
-        passed &= run.check("SOURCE_ASSET", () -> active(task.sourceClusterId()));
-        passed &= run.check("TARGET_ASSET", () -> active(task.targetClusterId()));
+        passed &= run.check("DISTINCT_CLUSTERS", () -> distinct(task, masters));
+        passed &= run.check("SOURCE_ASSET", () -> active(masters.asset(task.sourceClusterId())));
+        passed &= run.check("TARGET_ASSET", () -> active(masters.asset(task.targetClusterId())));
         VersionVerdict version = versionCheck(checks, task, masters);
         run.completed("VERSION_COMPATIBILITY");
         passed &= !version.failed();
-        passed &= run.check("DATABASE_MAPPING", () -> validDatabases(task));
+        passed &= run.check("DATABASE_MAPPING", () -> validDatabases(task, masters));
         passed &= run.check("RUNNER_TOPOLOGY", () -> supportedTopology(task, masters));
-        passed &= run.check("COMMAND_POLICY", () -> commandPolicySummary(task));
-        passed &= run.check("SOURCE_CONNECTION", () -> discover(task.sourceClusterId()));
-        passed &= run.check("TARGET_CONNECTION", () -> discover(task.targetClusterId()));
+        passed &= run.check("COMMAND_POLICY", () -> commandPolicySummary(task, masters));
+        passed &= run.check("SOURCE_CONNECTION", () -> discover(task.sourceClusterId(), masters));
+        passed &= run.check("TARGET_CONNECTION", () -> discover(task.targetClusterId(), masters));
         // Keep the report and timings in their established order. Run the only mutating check last.
         int namespacePosition = checks.size();
         run.durations.put("RESERVED_NAMESPACE", 0L);
         passed &= run.check("TARGET_RESET_MODE", () -> targetResetMode(task, masters));
         passed &= run.check("WORKER_SPOOL_STORAGE", this::spoolStorage);
         SourceCommands source = sourceCommands(task, masters);
-        commandHistoryRisk(checks, task, source);
+        commandHistoryRisk(checks, task, source, masters);
         run.completed("SOURCE_COMMAND_HISTORY");
         downgradeRisk(checks, version, source);
         run.completed("DOWNGRADE_RISK");
@@ -138,22 +138,25 @@ public class SyncPrecheckExecutor {
         if (Thread.currentThread().isInterrupted() || !current.getAsBoolean())
             throw new CancellationException("precheck control job is no longer current");
     }
-    private String active(long id) {
-        WorkerClusterView cluster = clusters.get(id);
+    private String active(WorkerClusterView cluster) {
         if (!cluster.active())
             throw new IllegalStateException(cluster.label() + " is not ACTIVE");
         return cluster.label() + " " + cluster.mode() + " " + cluster.redisVersion();
     }
-    private String discover(long id) {
-        WorkerClusterView cluster = clusters.get(id);
-        try (WorkerRedisConnectionProfile ignored = profiles.get(id)) {
-            return cluster.label() + ": " + topology.discover(cluster).size() + " nodes";
+    private String discover(long id, Masters masters) {
+        WorkerClusterView cluster = masters.asset(id);
+        // The version read already authenticated against every master. Preserve the inventory
+        // count in the report, but do not decrypt the credentials again just to discard them.
+        if (!masters.verifiedMasters.containsKey(id)) {
+            // Preserve independent profile errors when the version probe failed or was skipped.
+            profiles.get(id).close();
         }
+        return cluster.label() + ": " + topology.discover(cluster).size() + " nodes";
     }
-    private String distinct(WorkerSyncTask task) {
+    private String distinct(WorkerSyncTask task, Masters masters) {
         if (task.sourceClusterId() == task.targetClusterId())
             throw new IllegalStateException("source and target clusters must differ");
-        return clusters.get(task.sourceClusterId()).label() + " -> " + clusters.get(task.targetClusterId()).label();
+        return masters.asset(task.sourceClusterId()).label() + " -> " + masters.asset(task.targetClusterId()).label();
     }
     /** VERSION_COMPATIBILITY; the live version pair also feeds DOWNGRADE_RISK and SOURCE_KEY_SAMPLE. */
     private VersionVerdict versionCheck(List<Map<String, Object>> checks, WorkerSyncTask task, Masters masters) {
@@ -308,6 +311,12 @@ public class SyncPrecheckExecutor {
         }
 
         private final Map<Route, List<RedisEndpoint>> resolved = new HashMap<>();
+        private final Map<Long, WorkerClusterView> assets = new HashMap<>();
+        private final Map<Long, Integer> verifiedMasters = new HashMap<>();
+
+        WorkerClusterView asset(long clusterId) {
+            return assets.computeIfAbsent(clusterId, clusters::get);
+        }
 
         List<RedisEndpoint> get(WorkerRedisConnectionProfile profile) throws java.io.IOException {
             Route route = new Route(profile.clusterId(), profile.mode(), profile.seedEndpoints(),
@@ -325,6 +334,7 @@ public class SyncPrecheckExecutor {
         }
 
         void invalidate(long clusterId) {
+            verifiedMasters.remove(clusterId);
             resolved.keySet().removeIf(route -> route.id() == clusterId);
         }
     }
@@ -340,7 +350,7 @@ public class SyncPrecheckExecutor {
             List<RedisEndpoint> masters = lookup.get(profile);
             if (masters.isEmpty())
                 throw new IllegalStateException(side + " version probe requires at least one master node");
-            return readMasters(masters, master -> {
+            var versions = readMasters(masters, master -> {
                 try {
                     return endpoints.readServerVersion(profile, master);
                 } catch (Exception error) {
@@ -352,22 +362,24 @@ public class SyncPrecheckExecutor {
                             + " version probe failed: " + reason);
                 }
             });
+            lookup.verifiedMasters.put(clusterId, masters.size());
+            return versions;
         } catch (IllegalStateException error) {
             throw error;
         } catch (Exception error) {
             throw new IllegalStateException(side + " version probe failed; check credentials and topology");
         }
     }
-    private String validDatabases(WorkerSyncTask task) {
-        WorkerClusterView source = clusters.get(task.sourceClusterId());
-        WorkerClusterView target = clusters.get(task.targetClusterId());
+    private String validDatabases(WorkerSyncTask task, Masters masters) {
+        WorkerClusterView source = masters.asset(task.sourceClusterId());
+        WorkerClusterView target = masters.asset(task.targetClusterId());
         validateDatabase(source.mode(), task.sourceDb(), "sourceDb");
         validateDatabase(target.mode(), task.targetDb(), "targetDb");
         return task.sourceDb() + " -> " + task.targetDb();
     }
     private String supportedTopology(WorkerSyncTask task, Masters masters) throws Exception {
-        WorkerClusterView source = clusters.get(task.sourceClusterId());
-        WorkerClusterView target = clusters.get(task.targetClusterId());
+        WorkerClusterView source = masters.asset(task.sourceClusterId());
+        WorkerClusterView target = masters.asset(task.targetClusterId());
         int sourceMasters = clusterMasters(task.sourceClusterId(), source.mode(), masters);
         int targetMasters = clusterMasters(task.targetClusterId(), target.mode(), masters);
         return source.mode() + " (" + sourceMasters + " channels) -> " + target.mode()
@@ -376,6 +388,9 @@ public class SyncPrecheckExecutor {
     private int clusterMasters(long clusterId, WorkerClusterMode mode, Masters masters) throws Exception {
         if (mode != WorkerClusterMode.CLUSTER)
             return 1;
+        Integer verified = masters.verifiedMasters.get(clusterId);
+        if (verified != null)
+            return verified;
         try (WorkerRedisConnectionProfile profile = profiles.get(clusterId)) {
             return masters.get(profile).size();
         }
@@ -691,25 +706,28 @@ public class SyncPrecheckExecutor {
         long maxRestoreBytes = split.settings().maxRestoreBytes();
         long hardCapBytes = split.settings().hardCapBytes();
         int budget = split.precheckSampleKeys();
-        long scannedKeys = 0;
-        long inScopeKeys = 0;
-        long splitPath = 0;
-        long fallback = 0;
-        Map<String, long[]> findings = new LinkedHashMap<>(); // "kind|type" -> {count, maxBytes}
-        int nodes = 0;
+        record NodeSample(long scanned, long inScope, long splitPath, long fallback, Map<String, long[]> findings) {
+        }
+        // Resolve once on the caller. The compiled filter is read-only. Each socket keeps its own
+        // SCAN cursor, budget and aggregates, and no sampled keys escape the node's read.
+        List<NodeSample> samples;
         try (WorkerRedisConnectionProfile profile = profiles.get(task.sourceClusterId())) {
-            for (RedisEndpoint node : masters.get(profile)) {
+            samples = readMasters(masters.get(profile), node -> {
                 try (TargetCommandSession source = session(profile, node, task.id(), task.sourceDb(),
                         "precheck-source")) {
-                    nodes++;
-                    long nodeScanned = 0;
+                    long nodeScanned = 0, inScopeKeys = 0, splitPath = 0, fallback = 0;
+                    Map<String, long[]> findings = new LinkedHashMap<>(); // "kind|type" -> {count, maxBytes}
                     String cursor = "0";
                     do {
-                        TargetCommandSession.ScanPage page = source.scanPage(cursor, 1000);
+                        // COUNT is only a hint. Never issue TYPE and MEMORY for the excess
+                        // of a page. Filtered keys spend the same per-master sampling budget.
+                        int remaining = budget - (int) nodeScanned;
+                        var page = source.scanPage(cursor, Math.min(1000, remaining));
                         cursor = page.nextCursor();
-                        nodeScanned += page.keys().size();
+                        int sampled = Math.min(remaining, page.keys().size());
+                        nodeScanned += sampled;
                         List<byte[]> inScope = new ArrayList<>();
-                        for (byte[] key : page.keys())
+                        for (byte[] key : page.keys().subList(0, sampled))
                             if (filter.accepts(key))
                                 inScope.add(key);
                         if (inScope.isEmpty())
@@ -734,9 +752,20 @@ public class SyncPrecheckExecutor {
                             }
                         }
                     } while (!"0".equals(cursor) && nodeScanned < budget);
-                    scannedKeys += nodeScanned;
+                    return new NodeSample(nodeScanned, inScopeKeys, splitPath, fallback, findings);
                 }
-            }
+            });
+        }
+        int nodes = samples.size();
+        long scannedKeys = 0, inScopeKeys = 0, splitPath = 0, fallback = 0;
+        Map<String, long[]> findings = new LinkedHashMap<>();
+        for (NodeSample sample : samples) {
+            scannedKeys += sample.scanned();
+            inScopeKeys += sample.inScope();
+            splitPath += sample.splitPath();
+            fallback += sample.fallback();
+            sample.findings().forEach((type, counts) -> findings.merge(type, counts,
+                    (a, b) -> new long[]{a[0] + b[0], Math.max(a[1], b[1])}));
         }
         long warningCount = findings.values().stream().mapToLong(aggregate -> aggregate[0]).sum();
         long[] streams = findings.get(SampleClass.UNSUPPORTED_TYPE + "|stream");
@@ -847,9 +876,9 @@ public class SyncPrecheckExecutor {
     private static final com.fasterxml.jackson.core.type.TypeReference<List<String>> STRING_LIST = new com.fasterxml.jackson.core.type.TypeReference<>() {
     };
 
-    private String commandPolicySummary(WorkerSyncTask task) throws Exception {
+    private String commandPolicySummary(WorkerSyncTask task, Masters masters) throws Exception {
         SyncCommandPolicy policy = commandPolicy(task);
-        WorkerClusterView target = clusters.get(task.targetClusterId());
+        WorkerClusterView target = masters.asset(task.targetClusterId());
         long blocked = SyncCommandCapabilities.all(target.mode() == WorkerClusterMode.CLUSTER, policy).stream()
                 .filter(SyncCommandCapability::currentlyBlocked)
                 .count();
@@ -933,10 +962,15 @@ public class SyncPrecheckExecutor {
 
     void commandHistoryRisk(List<Map<String, Object>> checks, WorkerSyncTask task,
             SourceCommands source) {
+        commandHistoryRisk(checks, task, source, new Masters());
+    }
+
+    private void commandHistoryRisk(List<Map<String, Object>> checks, WorkerSyncTask task,
+            SourceCommands source, Masters masters) {
         try {
             if (source.failure() != null)
                 throw source.failure();
-            WorkerClusterView targetCluster = clusters.get(task.targetClusterId());
+            WorkerClusterView targetCluster = masters.asset(task.targetClusterId());
             SyncCommandPolicy policy = commandPolicy(task);
             boolean clusterTarget = targetCluster.mode() == WorkerClusterMode.CLUSTER;
             Set<String> evaluated = new HashSet<>(source.replicatingCommands());

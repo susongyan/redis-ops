@@ -2,6 +2,7 @@ package io.github.susongyan.redisops.worker.runtime;
 
 import io.github.susongyan.redisops.worker.domain.WorkerClusterView;
 import io.github.susongyan.redisops.worker.persistence.WorkerAssetReadPort;
+import io.lettuce.core.ClientOptions;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisURI;
 import org.springframework.stereotype.Component;
@@ -85,7 +86,10 @@ public class TargetResetter {
                 builder.withPassword(profile.password());
         }
         RedisClient client = RedisClient.create(builder.build());
+        // A lost reply must never cause Lettuce to replay FLUSHDB on a new socket (ADR-066).
+        client.setOptions(ClientOptions.builder().autoReconnect(false).build());
         boolean checkingAuthority = false;
+        boolean attempted = false;
         try (var connection = client.connect()) {
             // FLUSHDB is O(N) and blocks the server; the URI timeout that covers the handshake would
             // abort a large flush client-side while the server keeps flushing. Probe DBSIZE (O(1))
@@ -95,13 +99,17 @@ public class TargetResetter {
             checkingAuthority = true;
             checkLease.run();
             checkingAuthority = false;
+            attempted = true;
             return ResetResult.fromReply(endpoint, database, connection.sync().flushdb());
         } catch (RuntimeException error) {
             // A rejected or unreadable control decision stops the whole walk. Only a Redis
             // failure is an endpoint result that allows the remaining masters to be visited.
             if (checkingAuthority)
                 throw error;
-            return new ResetResult(endpoint, database, false, safe(error), Instant.now());
+            String reason = attempted && !(error instanceof io.lettuce.core.RedisCommandExecutionException)
+                    ? "FLUSHDB outcome unknown, inspect target before retrying: " + safe(error)
+                    : safe(error);
+            return new ResetResult(endpoint, database, false, reason, Instant.now());
         } finally {
             client.shutdown();
         }

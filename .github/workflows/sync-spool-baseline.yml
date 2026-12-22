@@ -33,7 +33,7 @@ jobs:
           trap 'docker rm -f "$container" >/dev/null' EXIT
           timeout 120 bash -c 'until docker exec "$1" mysqladmin --protocol=tcp ping --silent; do sleep 2; done' _ "$container"
           export SYNC_POLICY_TEST_MYSQL='jdbc:mysql://127.0.0.1:13306/'
-          mvn -B -ntp -pl sync-service -am -Dtest=WorkerPolicyMysqlTest,WorkerRegistryMysqlTest,WorkerHeartbeatTest,WorkerIdentityTest,WorkerMyBatisControlJobRepositoryTest,WorkerMyBatisSyncRepositoryTest,SyncControlWorkerTest,NativeSyncCoordinatorTest,SyncPrecheckExecutorTest,ClusterTargetRouterTest,TargetCommandSessionChunkingTest \
+          mvn -B -ntp -pl sync-service -am -Dtest=WorkerPolicyMysqlTest,WorkerRegistryMysqlTest,WorkerHeartbeatTest,WorkerIdentityTest,WorkerMyBatisControlJobRepositoryTest,WorkerMyBatisSyncRepositoryTest,SyncControlWorkerTest,NativeSyncCoordinatorTest,SyncPrecheckExecutorTest,ClusterTargetRouterTest,TargetCommandSessionChunkingTest,ClusterSharedBatchTest,RunnerFailureBoundaryTest,SourceReplicationSessionTest,ClusterTargetChannelsTest,ClusterWriteWindowTest,TargetResetterTest \
             -Dsurefire.failIfNoSpecifiedTests=false test
           for suite in WorkerPolicyMysqlTest WorkerRegistryMysqlTest; do
             grep -Eq 'Tests run: [1-9][0-9]*, Failures: 0, Errors: 0, Skipped: 0' sync-service/target/surefire-reports/*"$suite".txt
@@ -68,8 +68,8 @@ jobs:
         shell: bash
         run: |
           probes=redis-ops-sync-worker/sync-service/src/test/java/io/github/susongyan/redisops/worker/runtime
-          # Each version has the same precheck fixture with its own constructor signature.
-          cp "$probes"/{ActiveSpool,ClusterPipeline,ClusterRouter,ReplicationAllocation}BaselineTest.java "original/$probes/"
+          # Each version wires its own router and precheck constructors to the same loopback fixtures.
+          cp "$probes"/{ActiveSpool,ClusterPipeline,ReplicationAllocation}BaselineTest.java "original/$probes/"
           for version in original candidate; do
             root="$GITHUB_WORKSPACE"
             if [[ "$version" == original ]]; then root="$root/original"; fi
@@ -91,11 +91,15 @@ jobs:
             test "$(grep -c '^SYNC_PRECHECK_BASELINE ' "$RUNNER_TEMP/$version.txt")" -eq 1
           done
       - name: Measure the same producer against a fresh source without replication
+        env:
+          SYNC_PROBE_SECONDS: '8'
         shell: bash
         run: |
           ./scripts/sync-cluster-it.sh --source-baseline | tee "$RUNNER_TEMP/source.log"
           for size in 1024 1280; do
             grep -E "^SYNC_SOURCE_BASELINE size_KiB=$size .*verified_keys=72$" "$RUNNER_TEMP/source.log" >> "$RUNNER_TEMP/source.txt"
+            grep -E "^SYNC_LOAD_(SAMPLE|RESULT) mode=SOURCE size_KiB=$size " "$RUNNER_TEMP/source.log" >> "$RUNNER_TEMP/source.txt"
+            grep -Eq "^SYNC_LOAD_RESULT mode=SOURCE size_KiB=$size seconds=8 .*verified_keys=72$" "$RUNNER_TEMP/source.txt"
           done
       - name: Compare rate limits on different slot layouts and verify outage recovery
         env:
@@ -122,7 +126,7 @@ jobs:
           grep -E '^SYNC_(CLUSTER|RATE|LARGE)_BASELINE ' "$RUNNER_TEMP/cluster.log" >> "$RUNNER_TEMP/candidate.txt"
           test "$(grep -c '^SYNC_RATE_BASELINE ' "$RUNNER_TEMP/candidate.txt")" -eq 2
           for size in 1024 1280; do
-            grep -Eq "^SYNC_LARGE_BASELINE size_KiB=$size limit_Bps=1048576000 .*segment_MiB=256 fixed=true tmpfs=false .*pacer_wait_ms=[0-9.]+ .*verified_keys=72 final_gap_bytes=0$" "$RUNNER_TEMP/candidate.txt"
+            grep -Eq "^SYNC_LARGE_BASELINE size_KiB=$size limit_Bps=1048576000 .*segment_MiB=256 fixed=true tmpfs=false .*pacer_wait_ms=[0-9.]+ .*target_flushes=[1-9][0-9]* .*verified_keys=72 final_gap_bytes=0$" "$RUNNER_TEMP/candidate.txt"
           done
           grep -Eo 'SYNC_FULL_STAGE taskId=901 channel=slot-[0-9]+ stage=[A-Z_]+ elapsedMs=[0-9]+' "$RUNNER_TEMP/cluster.log" >> "$RUNNER_TEMP/cluster.txt"
           for stage in PSYNC_SETUP PSYNC_REPLY RDB_HEADER; do
@@ -140,11 +144,14 @@ jobs:
           SYNC_PROBE_FIXED: 'true'
           SYNC_PROBE_SEGMENT_MIB: '256'
           SYNC_PROBE_BANDWIDTH_MIB: '2000'
+          SYNC_PROBE_SECONDS: '8'
         shell: bash
         run: |
           ./scripts/sync-cluster-it.sh --spool-baseline | tee "$RUNNER_TEMP/high.log"
           for size in 1024 1280; do
             grep -E "^SYNC_LARGE_BASELINE size_KiB=$size limit_Bps=2097152000 .*segment_MiB=256 fixed=true tmpfs=false .*pacer_wait_ms=[0-9.]+ .*verified_keys=72 final_gap_bytes=0$" "$RUNNER_TEMP/high.log" >> "$RUNNER_TEMP/high.txt"
+            grep -E "^SYNC_LOAD_(SAMPLE|RESULT) mode=SPOOL size_KiB=$size " "$RUNNER_TEMP/high.log" >> "$RUNNER_TEMP/high.txt"
+            grep -Eq "^SYNC_LOAD_RESULT mode=SPOOL size_KiB=$size seconds=8 .*verified_keys=72$" "$RUNNER_TEMP/high.txt"
           done
       - name: Report aggregate measurements
         if: always()
@@ -153,6 +160,7 @@ jobs:
           {
             echo "### Sync baseline · 4030d39 vs $GITHUB_SHA"
             echo "One hosted runner. Warm spool reads. Loopback delayed replies. Fresh loopback Redis clusters with different slot layouts. Source alone, original and candidate at 1000 MiB/s, candidate at 2000 MiB/s."
+            echo "The 8-second load windows count successful source replies before the deadline. INSUFFICIENT_INPUT means the run cannot establish sustained 1000 OPS. Gap slope excludes drain time."
             for version in source original candidate high cluster; do
               echo
               echo "#### $version"

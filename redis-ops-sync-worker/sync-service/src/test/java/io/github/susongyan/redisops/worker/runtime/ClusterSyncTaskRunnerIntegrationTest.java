@@ -110,6 +110,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
     /** The split settings of the runners over an owned sync port: splitting off, as everywhere here. */
     private static final SplitKeySettings SPLIT = new SplitKeySettings(0, 64 * 1024, 128, 0, false);
     private static final boolean FIXED = Boolean.parseBoolean(System.getenv("SYNC_PROBE_FIXED"));
+    private static final int PROBE_SECONDS = Integer.parseInt(System.getenv().getOrDefault("SYNC_PROBE_SECONDS", "0"));
     private static final boolean LARGE = FIXED || Boolean.parseBoolean(System.getenv("SYNC_CLUSTER_LARGE_PROBE"));
     private static final boolean TMPFS = Boolean.parseBoolean(System.getenv("SYNC_PROBE_TMPFS"));
 
@@ -222,6 +223,12 @@ class ClusterSyncTaskRunnerIntegrationTest {
                 runner.updateLimits(limits);
                 largeBurst(runner, limits, source, target, masters, 1024, segmentMiB, spoolDirectory);
                 largeBurst(runner, limits, source, target, masters, 1280, segmentMiB, spoolDirectory);
+                if (PROBE_SECONDS > 0) {
+                    for (int sizeKiB : new int[]{1024, 1280}) {
+                        runner.leaseRenewed(Duration.ofMinutes(3));
+                        sustainedBurst(runner, limits, source, target, masters, sizeKiB);
+                    }
+                }
             }
         } finally {
             sourceClient.shutdown();
@@ -319,6 +326,8 @@ class ClusterSyncTaskRunnerIntegrationTest {
                         sizeKiB, writes.frames * 1e9 / (written - start), writes.frames,
                         (long) writes.frames * sizeKiB * 1024, (written - start) / 1e6, writes.timings(),
                         writes.keys.length);
+                if (PROBE_SECONDS > 0)
+                    sustainedBurst(null, null, source, null, masters, sizeKiB);
             }
         } finally {
             client.shutdown();
@@ -357,7 +366,12 @@ class ClusterSyncTaskRunnerIntegrationTest {
         void sample(long start, int sample, boolean sourceOnly) throws Exception {
             long window = start + TimeUnit.MILLISECONDS.toNanos((long) sample * perSample);
             long until = FIXED ? start + TimeUnit.SECONDS.toNanos(45) : window + TimeUnit.SECONDS.toNanos(1);
-            for (int tick = 0; tick < perSample; tick++) {
+            send(window, until, perSample, sourceOnly, null);
+        }
+
+        void send(long window, long until, int count, boolean sourceOnly, AtomicInteger acknowledged)
+                throws Exception {
+            for (int tick = 0; tick < count; tick++) {
                 if (pending.size() == 12) {
                     long before = System.nanoTime();
                     assertEquals("OK", pending.removeFirst().get(10, TimeUnit.SECONDS));
@@ -370,14 +384,20 @@ class ClusterSyncTaskRunnerIntegrationTest {
                 while ((wait = due - System.nanoTime()) > 0)
                     LockSupport.parkNanos(wait);
                 if (System.nanoTime() >= until) {
-                    if (FIXED)
+                    if (FIXED && acknowledged == null)
                         fail("timed out submitting fixed workload");
                     break;
                 }
                 // By the next revolution this buffer's source reply has already been checked.
                 int slot = frames % keys.length;
-                java.nio.ByteBuffer.wrap(values[slot]).putInt(frames);
-                pending.addLast(source.async().set(keys[slot], values[slot]));
+                java.nio.ByteBuffer.wrap(values[slot]).putInt(acknowledged == null ? frames : ~frames);
+                var reply = source.async().set(keys[slot], values[slot]);
+                if (acknowledged != null)
+                    reply.thenAccept(result -> {
+                        if ("OK".equals(result) && System.nanoTime() <= until)
+                            acknowledged.incrementAndGet();
+                    });
+                pending.addLast(reply);
                 frames++;
             }
             long before = System.nanoTime();
@@ -419,6 +439,90 @@ class ClusterSyncTaskRunnerIntegrationTest {
         }
     }
 
+    /** Sample while producing. An empty cursor gap after writes stop says nothing about the slope under load. */
+    private void sustainedBurst(ClusterSyncTaskRunner runner, WorkerSyncTask limits,
+            StatefulRedisClusterConnection<byte[], byte[]> source,
+            StatefulRedisClusterConnection<byte[], byte[]> target,
+            List<ClusterMaster> masters, int sizeKiB) throws Exception {
+        assertTrue(PROBE_SECONDS >= 3, "need at least two in-load samples");
+        boolean sourceOnly = runner == null;
+        var writes = new LargeWrites(source, masters, sizeKiB);
+        var cursors = sourceOnly
+                ? List.<byte[]>of()
+                : masters.stream()
+                        .map(m -> ClusterSlotKeyspace.cursor(limits.id(), channelId(m), m.slotStart())).toList();
+        if (!sourceOnly)
+            awaitLargeCursors(runner, target, cursors, offsets(writes));
+        var acknowledged = new AtomicInteger();
+        int offered = Math.multiplyExact(PROBE_SECONDS, 1000);
+        long start = System.nanoTime();
+        long until = start + TimeUnit.SECONDS.toNanos(PROBE_SECONDS);
+        long written;
+        long confirmed;
+        List<LoadSample> samples;
+        try (var executor = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            var observations = executor.submit(() -> {
+                var points = new ArrayList<LoadSample>();
+                for (int second = 1; second < PROBE_SECONDS; second++) {
+                    long due = start + TimeUnit.SECONDS.toNanos(second);
+                    long wait;
+                    while ((wait = due - System.nanoTime()) > 0)
+                        TimeUnit.NANOSECONDS.sleep(wait);
+                    int replies = acknowledged.get();
+                    long gap = sourceOnly ? 0 : cursorGapBytes(target, cursors, offsets(writes));
+                    long now = System.nanoTime();
+                    if (now >= until)
+                        break;
+                    points.add(new LoadSample(now - start, replies, gap, sourceOnly ? 0 : runner.spoolBytes()));
+                }
+                return points;
+            });
+            try {
+                writes.send(start, until, offered, sourceOnly, acknowledged);
+                written = System.nanoTime();
+                if (!sourceOnly)
+                    awaitLargeCursors(runner, target, cursors, offsets(writes));
+                confirmed = System.nanoTime();
+                samples = observations.get();
+            } finally {
+                observations.cancel(true);
+            }
+        }
+        writes.verify(sourceOnly ? source : target);
+        assertTrue(samples.size() >= 2, "insufficient in-load samples");
+        var first = samples.getFirst();
+        var last = samples.getLast();
+        double slope = (last.gap() - first.gap()) * 1e9 / (last.nanos() - first.nanos());
+        for (var point : samples)
+            System.out.printf(Locale.ROOT,
+                    "SYNC_LOAD_SAMPLE mode=%s size_KiB=%d elapsed_ms=%.3f source_acks=%d gap_bytes=%d spool_bytes=%d%n",
+                    sourceOnly ? "SOURCE" : "SPOOL", sizeKiB, point.nanos() / 1e6, point.replies(), point.gap(),
+                    point.spool());
+        System.out.printf(Locale.ROOT,
+                "SYNC_LOAD_RESULT mode=%s size_KiB=%d seconds=%d limit_Bps=%d offered_ops=1000 submitted=%d "
+                        + "source_acks=%d actual_ops=%.2f input=%s guard_ms=%.3f%s "
+                        + "gap_slope_Bps=%s sampled_peak_gap_bytes=%d catchup_ms=%.3f verified_keys=%d%n",
+                sourceOnly ? "SOURCE" : "SPOOL", sizeKiB, PROBE_SECONDS,
+                sourceOnly ? 0 : limits.bandwidthLimitBytesPerSecond(), writes.frames, acknowledged.get(),
+                (double) acknowledged.get() / PROBE_SECONDS,
+                acknowledged.get() == offered ? "MET" : "INSUFFICIENT_INPUT", writes.held / 1e6, writes.timings(),
+                sourceOnly ? "NA" : String.format(Locale.ROOT, "%.1f", slope),
+                samples.stream().mapToLong(LoadSample::gap).max().orElseThrow(), (confirmed - written) / 1e6,
+                writes.keys.length);
+    }
+
+    private record LoadSample(long nanos, int replies, long gap, long spool) {
+    }
+
+    private static long[] offsets(LargeWrites writes) {
+        return writes.nodes.stream().mapToLong(ClusterSyncTaskRunnerIntegrationTest::masterOffset).toArray();
+    }
+
+    private long count(String name) {
+        var summary = probeMeters.find(name).summary();
+        return summary == null ? 0 : summary.count();
+    }
+
     /** Sample in thirds by frame count or by time. Reuse 24 keys per source with a unique sequence in each payload. */
     private void largeBurst(ClusterSyncTaskRunner runner, WorkerSyncTask limits,
             StatefulRedisClusterConnection<byte[], byte[]> source,
@@ -436,6 +540,11 @@ class ClusterSyncTaskRunnerIntegrationTest {
         var gaps = new java.util.StringJoiner(",");
         var elapsed = new java.util.StringJoiner(",");
         long initialExecs = targetExecs(target);
+        var flushes = probeMeters.find("sync_cluster_target_flush_commands").summary();
+        long initialFlushes = flushes == null ? 0 : flushes.count();
+        double initialSent = flushes == null ? 0 : flushes.totalAmount();
+        long initialReads = count("sync_cluster_window_source_commands");
+        long initialWindows = count("sync_cluster_window_checkpoint_commands");
         var pacer = probeMeters.find("sync_apply_pacer_wait").timer();
         long beforeParks = pacer == null ? 0 : pacer.count();
         double beforeWait = pacer == null ? 0 : pacer.totalTime(TimeUnit.MILLISECONDS);
@@ -484,6 +593,16 @@ class ClusterSyncTaskRunnerIntegrationTest {
         long bytes = (long) frames * sizeKiB * 1024;
         long execs = targetExecs(target) - initialExecs;
         assertTrue(execs > 0, "no target cursor transactions observed");
+        if (flushes != null) {
+            long sent = Math.round(flushes.totalAmount() - initialSent);
+            long flushCount = flushes.count() - initialFlushes;
+            assertEquals(frames, sent, "each synthetic SET must traverse the shared target channel once");
+            assertTrue(flushCount > 0);
+            pacing += String.format(Locale.ROOT,
+                    " target_flushes=%d frames_per_flush=%.2f window_reads=%d window_checkpoints=%d",
+                    flushCount, (double) sent / flushCount, count("sync_cluster_window_source_commands") - initialReads,
+                    count("sync_cluster_window_checkpoint_commands") - initialWindows);
+        }
         System.out.printf(Locale.ROOT,
                 "SYNC_LARGE_BASELINE size_KiB=%d limit_Bps=%d spool_limit_bytes=%d offered_ops=1000 "
                         + "actual_ops=%.2f frames=%d payload_bytes=%d source_write_ms=%.3f replica_guard_ms=%.3f "
@@ -727,7 +846,22 @@ class ClusterSyncTaskRunnerIntegrationTest {
                 sourceCommands.incr("{orders}:counter");
                 sourceCommands.lpush("{events}:queue", "received");
                 sourceCommands.set("{accounts}:incremental", "copied");
-                await(() -> "1".equals(targetCommands.get("{orders}:counter"))
+                // Exercise the actual shared transport with different reply types and a value
+                // larger than the retired 1 MiB chunk. Never print the payload on mismatch.
+                String large = "a".repeat(1280 * 1024);
+                sourceCommands.set("{accounts}:ttl", large, io.lettuce.core.SetArgs.Builder.px(120_000));
+                sourceCommands.hset("{accounts}:profile", "state", "active");
+                sourceCommands.sadd("{events}:members", "m1", "m2");
+                sourceCommands.srem("{events}:members", "m1");
+                sourceCommands.zadd("{orders}:ranking", 12, "m2");
+                sourceCommands.del("{binary}:value");
+                await(() -> large.equals(targetCommands.get("{accounts}:ttl"))
+                        && targetCommands.pttl("{accounts}:ttl") > 0
+                        && "active".equals(targetCommands.hget("{accounts}:profile", "state"))
+                        && java.util.Set.of("m2").equals(targetCommands.smembers("{events}:members"))
+                        && Double.valueOf(12).equals(targetCommands.zscore("{orders}:ranking", "m2"))
+                        && targetCommands.get("{binary}:value") == null
+                        && "1".equals(targetCommands.get("{orders}:counter"))
                         && List.of("received", "created", "paid")
                                 .equals(targetCommands.lrange("{events}:queue", 0, -1))
                         && "copied".equals(targetCommands.get("{accounts}:incremental")), runner);

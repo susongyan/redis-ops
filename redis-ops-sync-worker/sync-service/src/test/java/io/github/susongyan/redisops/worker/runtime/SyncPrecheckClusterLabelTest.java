@@ -7,6 +7,8 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.times;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -30,6 +32,7 @@ import org.junit.jupiter.api.io.TempDir;
 class SyncPrecheckClusterLabelTest {
     @TempDir
     Path data;
+    private final AtomicInteger profilesRead = new AtomicInteger();
     private final WorkerAssetReadPort clusters = mock(WorkerAssetReadPort.class);
     private final WorkerTopologyPort topology = mock(WorkerTopologyPort.class);
     private final RedisDataEndpointResolver endpoints = mock(RedisDataEndpointResolver.class);
@@ -53,8 +56,11 @@ class SyncPrecheckClusterLabelTest {
                 .when(endpoints).resolvePrimary(any());
         doReturn("7.0.10").when(endpoints).readServerVersion(any(), eq(source));
         doReturn("5.0.7").when(endpoints).readServerVersion(any(), eq(target));
-        return new SyncPrecheckExecutor(clusters, id -> new WorkerRedisConnectionProfile(id,
-                mode, List.of("127.0.0.1:" + (1 + id)), null, null, "NONE", null), topology,
+        return new SyncPrecheckExecutor(clusters, id -> {
+            profilesRead.incrementAndGet();
+            return new WorkerRedisConnectionProfile(id, mode, List.of("127.0.0.1:" + (1 + id)), null, null, "NONE",
+                    null);
+        }, topology,
                 null, new ObjectMapper(), endpoints,
                 new SplitKeySettingsConfig(0, 0, 128, 4 * 1024 * 1024L, 0, 0, "FAIL", 0), data, 1024, 30000, true,
                 new MemoryInboxConfig(0, MemoryInboxSettings.DEFAULT_SWITCH_BYTES,
@@ -76,6 +82,10 @@ class SyncPrecheckClusterLabelTest {
             assertEquals("FAILED", executor.execute(task()).status());
             assertEquals(run, sourceReads.get());
             assertEquals(2 * run, targetReads.get());
+            verify(clusters, times(run)).get(1L);
+            verify(clusters, times(run)).get(2L);
+            // Two live versions, the 7.x -> 5.x FUNCTION probe, history, size and the fresh namespace check.
+            assertEquals(6 * run, profilesRead.get());
         }
     }
 

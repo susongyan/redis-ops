@@ -5,6 +5,7 @@ import io.github.susongyan.redisops.worker.protocol.RedisErrorException;
 import io.github.susongyan.redisops.worker.protocol.RespCodec;
 import io.github.susongyan.redisops.worker.protocol.RespProtocolException;
 import io.github.susongyan.redisops.worker.protocol.RespValue;
+import io.github.susongyan.redisops.worker.protocol.TargetErrorClass;
 
 import java.io.*;
 import java.net.InetSocketAddress;
@@ -1066,16 +1067,26 @@ public final class TargetCommandSession implements AutoCloseable, SourceOffsetWa
 
     private void writePipeline(List<CommandPlan.PlannedCommand> commands, LeaseGuard leaseGuard)
             throws IOException {
+        writePipelineBuffered(commands, leaseGuard);
+        flushPipeline(leaseGuard);
+    }
+
+    /** ADR-075: one writer may put multiple ordered business groups in one flush. */
+    void writePipelineBuffered(List<CommandPlan.PlannedCommand> commands, LeaseGuard leaseGuard)
+            throws IOException {
         for (var command : commands) {
-            checkWriter(leaseGuard);
+            checkPipeline(leaseGuard);
             codec.writeCommandBuffered(command);
         }
+    }
+
+    void flushPipeline(LeaseGuard leaseGuard) throws IOException {
         // Large arguments may have gone straight to the socket. Never flush a buffered tail after lease loss.
-        checkWriter(leaseGuard);
+        checkPipeline(leaseGuard);
         codec.flush();
     }
 
-    private static void checkWriter(LeaseGuard leaseGuard) {
+    private static void checkPipeline(LeaseGuard leaseGuard) {
         leaseGuard.assertValid();
         if (Thread.currentThread().isInterrupted())
             throw new CancellationException("cluster pipeline interrupted");
@@ -1084,16 +1095,29 @@ public final class TargetCommandSession implements AutoCloseable, SourceOffsetWa
     /** Drain the entire group, including replies after the first Redis rejection, before reusing the socket. */
     private TargetCommandRejectedException readPipelineReplies(List<CommandPlan.PlannedCommand> commands)
             throws IOException {
-        TargetCommandRejectedException first = null;
+        return readPipelineReplies(commands, null);
+    }
+
+    /** The shared socket can carry any planned command. Only plain SET requires an OK reply. */
+    TargetCommandRejectedException readPipelineReplies(List<CommandPlan.PlannedCommand> commands, LeaseGuard lease)
+            throws IOException {
+        TargetCommandRejectedException rejected = null;
         int count = 0;
         for (int i = 0; i < commands.size(); i++) {
-            if (codec.read() instanceof RespValue.Error reply) {
+            if (lease != null)
+                checkPipeline(lease);
+            RespValue response = codec.read();
+            if (response instanceof RespValue.Error reply) {
                 count++;
-                if (first == null)
-                    first = TargetCommandRejectedException.execTime(i, commands.get(i), reply);
-            }
+                // A later permanent error must veto a retry even when a MOVED came first.
+                if (rejected == null || (rejected.errorClass() == TargetErrorClass.TRANSIENT
+                        && TargetErrorClass.of(reply) == TargetErrorClass.PERMANENT))
+                    rejected = TargetCommandRejectedException.execTime(i, commands.get(i), reply);
+            } else if (lease != null && commands.get(i).isPlainSet()
+                    && !(response instanceof RespValue.Simple ok && "OK".equals(ok.value())))
+                throw new RespProtocolException("unexpected Cluster SET response");
         }
-        return first == null ? null : first.withRejected(count);
+        return rejected == null ? null : rejected.withRejected(count);
     }
 
     private TargetCommandRejectedException duplexPipeline(List<CommandPlan.PlannedCommand> commands,
@@ -1166,7 +1190,7 @@ public final class TargetCommandSession implements AutoCloseable, SourceOffsetWa
         assertTransaction(result, operation);
     }
 
-    private static void rejectDestructive(List<CommandPlan.PlannedCommand> commands) {
+    static void rejectDestructive(List<CommandPlan.PlannedCommand> commands) {
         for (var planned : commands) {
             if (io.github.susongyan.redisops.sync.contract.SyncCommandCapabilities.destructive(planned.commandName()))
                 throw new SyncBlockedException("BLOCKED_DESTRUCTIVE_BATCH_CONFIRMATION",
