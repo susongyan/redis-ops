@@ -6,6 +6,7 @@
 
 | 现象 | 查找内容 | 能确认什么 |
 |---|---|---|
+| 预检或启动迟迟不开始 | `SYNC_CONTROL` 的 action、attempt、ageMs、dueMs、executeMs、outcome | 作业总年龄、距计划执行的时间、Worker 本次执行与结算耗时 |
 | 预检久 | `precheck passed=`、`totalMs`、`checksMs` | 最慢检查。看不到完成记录时先核对控制作业领取、延后与 Worker 在线情况 |
 | 启动久 | `SYNC_START`、`SYNC_TARGET_RESET` | 资源准备、领取、旧保留键处理及已确认的目标重置耗时。`ownKeyCleanup=SKIPPED_PENDING_FLUSH` 只表示跳过同任务旧键扫描，重置结果另见逐节点 `TARGET_FLUSH` |
 | Cluster 进入全量久 | `SYNC_FULL_STAGE` | 按通道分别看 SOURCE_OPEN、HANDSHAKE_TO_RDB_HEADER、RDB_RECEIVE_AND_SPOOL、RDB_APPLY_AND_CHECKPOINT。通道并行，比较最慢通道 |
@@ -25,6 +26,31 @@ Cluster 启动准备阶段只取一次目标槽表，用于版本探测和各通
 每个 Worker 单独执行当前预检，扫描期间继续轮询其他控制操作。下一项预检仍留在 MySQL 等待领取。
 预检报告、任务状态、事件和作业完成在同一事务提交，过期或被替代的结果不能生效。
 运行租约 `SYNC_ENGINE_LEASE_SECONDS` 与控制作业租约各自生效，详见 [ADR-063](adr/ADR-063-sync-control-precheck-lease.md)。
+
+### 排队与全量握手
+
+`SYNC_CONTROL` 在每次控制作业结束时输出。ageMs、dueMs 在领取时由数据库时钟计算，
+分别相对创建时间、最近计划执行时间。主动延后会更新计划时间。旧作业过期重领时，
+dueMs 可能包含上次执行，不能全部当作排队。executeMs 用本地单调时钟计算。
+RETURNED 只说明调用已返回，预检是否通过以本次报告为准，启动后继续按通道查全量日志。
+
+`SYNC_FULL_STAGE` 的 HANDSHAKE_TO_RDB_HEADER 包含以下三段，不能与子项重复相加。
+
+| 阶段 | 耗时范围 |
+|---|---|
+| PSYNC_SETUP | 认证、PING、REPLCONF 到 PSYNC 发出 |
+| PSYNC_REPLY | 等待 FULLRESYNC 回复，包含期间的心跳 |
+| RDB_HEADER | 收到 FULLRESYNC 后，等待 RDB 长度或 EOF 标记，包含期间的心跳 |
+
+子项结束时记录 outcome。超时或协议异常可以定位到 FAILED 的子项。尚未完成的等待要看最后完成的阶段。
+
+### 限速与持久化
+
+Micrometer 计时器 `sync_apply_pacer_wait` 记录增量应用实际进入限速休眠的次数和耗时。
+同时受 OPS 与字节率影响。动态调速或中断可能提前唤醒，线程调度和 GC 也可能延长休眠。
+它按进程汇总，多个通道的等待可以重叠，累计值不能直接从整轮耗时中扣除。
+各通道独立定时刷盘，达到刷盘字节阈值时，源线程仍可能主动刷盘，详见
+[ADR-064](adr/ADR-064-spool-flush-isolation.md)。
 
 ## 如何读 SYNC_LIMITS
 
@@ -69,7 +95,11 @@ SPOOL 和 MEMORY 在有积压时均可取满任务配置的条数。源事务与
 需要性能对照时，在本次推送的最后一条提交消息中加入 `[sync-bench]`，另开独立的性能任务。
 工作流也保留了 `workflow_dispatch` 入口。性能任务只使用合成数据和临时 Redis 集群。
 
-对照基准固定在 `1ce0eac`，两版在同一台运行器上先后执行，源和目标使用不同的槽边界。
+对照基准固定在 `4030d39`，两版在同一台运行器上先后执行，源和目标使用不同的槽边界。
+同一发生器先在无 Worker 的源集群上测量，再用 1000 MiB/s 比较两版，最后给新版单独设 2000 MiB/s。
+每次使用新集群。大值固定 Pipeline 1000、磁盘 Spool 分段 256 MiB。无 Worker 一档不包含复制开销。
+测试输出 `pacer_wait_ms` 为发生器写入到追平期间所有通道限速休眠之和，旧版未采集时输出 NA。
+`info_ms`、`head_wait_ms`、`drain_ms` 分别是发生器检查副本进度、等待队首回复和采样点排空请求的耗时。
 看 `actual_ops` 确认发生器实际写入速度，看 `confirmed_ops` 确认从开始写到目标游标追平的平均速度。
 `frames_per_exec` 是源命令数与各目标节点 EXEC 次数的比值，只在隔离的 SET 测试中近似反映单次游标提交批量。
 `jvm_heap_sample_max_MiB` 包含压测客户端和测试代码，是采样值。内存盘仅用于区分刷盘成本。

@@ -36,6 +36,18 @@ class WorkerIdentityTest {
     }
 
     @Test
+    void invalidLocationCodesAreUnknownWithoutTruncatingOrDiscardingTheOtherCode() {
+        String maximum = "a".repeat(64);
+        WorkerIdentity partial = new WorkerIdentity("worker-1", "10.0.0.1", 8081, -1,
+                " " + maximum + " ", maximum + "x");
+        assertEquals(maximum, partial.regionCode());
+        assertEquals("", partial.idcCode());
+        WorkerIdentity absent = new WorkerIdentity("worker-1", "10.0.0.1", 8081, -1, maximum + "x", null);
+        assertEquals("", absent.regionCode());
+        assertEquals("", absent.idcCode());
+    }
+
+    @Test
     void trimsConfiguredInstanceName() {
         assertEquals("worker-1", new WorkerIdentity("  worker-1  ", "", 8081, -1).instanceName());
     }

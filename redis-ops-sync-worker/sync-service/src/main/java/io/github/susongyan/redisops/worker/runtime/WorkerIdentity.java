@@ -37,8 +37,14 @@ public class WorkerIdentity {
         this.instanceName = instanceId == null || instanceId.isBlank() ? "local-sync" : instanceId.trim();
         this.workerIp = WorkerMyBatisSyncRepository.resolveIp(workerIp);
         this.workerPort = managementPort > 0 ? managementPort : serverPort;
-        this.regionCode = regionCode.trim();
-        this.idcCode = idcCode.trim();
+        this.regionCode = locationCode(regionCode);
+        this.idcCode = locationCode(idcCode);
+    }
+
+    /** Match the asset codes' VARCHAR(64). Truncation could identify a different site. */
+    private static String locationCode(String value) {
+        String code = value == null ? "" : value.strip();
+        return code.codePointCount(0, code.length()) <= 64 ? code : "";
     }
 
     public String instanceName() {

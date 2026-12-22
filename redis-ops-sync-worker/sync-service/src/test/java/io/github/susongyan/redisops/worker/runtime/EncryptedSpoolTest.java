@@ -19,6 +19,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.LongSupplier;
@@ -415,6 +416,43 @@ class EncryptedSpoolTest {
             for (int i = 1; i <= 8; i++) {
                 spool.append(command("SET", "big", i, i, value));
                 assertEquals(-1, spool.durableEndOffset(), "record " + i);
+            }
+        }
+    }
+
+    @Test
+    void aBlockedTimerOnOneSpoolDoesNotHoldBackAnotherSpoolsDurableOffset(@TempDir Path path)
+            throws Exception {
+        var blocked = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var flushed = new CountDownLatch(1);
+        var calls = new AtomicInteger();
+        try (var slow = plain(path, 114, 1024 * 1024); var other = plain(path, 115, 1024 * 1024)) {
+            slow.fsyncPolicy(10, Long.MAX_VALUE);
+            other.fsyncPolicy(10, Long.MAX_VALUE);
+            slow.onTimerFlush(() -> {
+                calls.incrementAndGet();
+                blocked.countDown();
+                try {
+                    release.await();
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            other.onTimerFlush(() -> {
+                if (other.durableEndOffset() == 9)
+                    flushed.countDown();
+            });
+            slow.prepare();
+            try {
+                assertTrue(blocked.await(3, TimeUnit.SECONDS));
+                other.prepare();
+                other.append(command("INCR", "counter", 9, 9));
+                assertTrue(flushed.await(3, TimeUnit.SECONDS), "unrelated spool waiting for the blocked timer");
+                assertEquals(9, other.durableEndOffset());
+                assertEquals(1, calls.get(), "the blocked channel must not overlap its own flushes");
+            } finally {
+                release.countDown();
             }
         }
     }

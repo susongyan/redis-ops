@@ -1,6 +1,7 @@
 package io.github.susongyan.redisops.worker.runtime;
 
 import io.github.susongyan.redisops.worker.protocol.ReplicationCommand;
+import io.micrometer.core.instrument.Timer;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.LockSupport;
@@ -24,6 +25,7 @@ final class ApplyPacer {
 
     private final LongSupplier nanoTime;
     private final LongConsumer parker;
+    private final Timer waitTimer;
     /** Start of the slice the next batch may take. Guarded by {@code this}. */
     private long nextFreeNanos = Long.MIN_VALUE;
     /** Last claimed slice, so {@link #limitsUpdated} can shorten an already-scheduled wait when limits rise. */
@@ -35,9 +37,29 @@ final class ApplyPacer {
         this(System::nanoTime, LockSupport::parkNanos);
     }
 
+    ApplyPacer(Timer waitTimer) {
+        this(System::nanoTime, LockSupport::parkNanos, waitTimer);
+    }
+
     ApplyPacer(LongSupplier nanoTime, LongConsumer parker) {
+        this(nanoTime, parker, null);
+    }
+
+    ApplyPacer(LongSupplier nanoTime, LongConsumer parker, Timer waitTimer) {
         this.nanoTime = nanoTime;
         this.parker = parker;
+        this.waitTimer = waitTimer;
+    }
+
+    /** Only time actual parks. A reservation can be shortened by interrupt or extended by scheduling. */
+    private void park(long nanos) {
+        if (waitTimer == null) {
+            parker.accept(nanos);
+            return;
+        }
+        long start = nanoTime.getAsLong();
+        parker.accept(nanos);
+        waitTimer.record(nanoTime.getAsLong() - start, TimeUnit.NANOSECONDS);
     }
 
     /**
@@ -64,7 +86,7 @@ final class ApplyPacer {
             wait = start - now;
         }
         if (wait > 0)
-            parker.accept(wait);
+            park(wait);
     }
 
     /**
@@ -93,7 +115,7 @@ final class ApplyPacer {
                 }
                 wait = nextFreeNanos - now;
             }
-            parker.accept(Math.min(wait, MAX_PARK_SLICE_NANOS));
+            park(Math.min(wait, MAX_PARK_SLICE_NANOS));
         }
     }
 

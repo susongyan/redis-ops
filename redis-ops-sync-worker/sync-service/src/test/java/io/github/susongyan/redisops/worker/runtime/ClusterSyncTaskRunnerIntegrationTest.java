@@ -88,7 +88,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 
 /**
- * Disposable instances only: tests other than the spool baseline and its outage probe FLUSH their fixtures.
+ * Disposable instances only: tests other than the source/spool baselines and outage probe FLUSH their fixtures.
  * The Cluster masters come from {@code SYNC_IT_CLUSTER_SOURCE_PORTS} and {@code SYNC_IT_CLUSTER_TARGET_PORTS} (three
  * each,
  * by ascending slot range), the standalone instances of the mixed-topology cases from
@@ -115,6 +115,8 @@ class ClusterSyncTaskRunnerIntegrationTest {
 
     @TempDir
     Path dataDirectory;
+
+    private final io.micrometer.core.instrument.simple.SimpleMeterRegistry probeMeters = new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
 
     /** Only the disposable baseline spool moves to tmpfs. JUnit owns and cleans the new directory. */
     static final class ProbeDirectory implements TempDirFactory {
@@ -215,7 +217,8 @@ class ClusterSyncTaskRunnerIntegrationTest {
                 rateBurst(runner, burstLimits(task, 1000), source, target, masters, values);
             }
             if (LARGE) {
-                var limits = burstLimits(task, 1000);
+                long largeLimit = Long.parseLong(System.getenv().getOrDefault("SYNC_PROBE_BANDWIDTH_MIB", "1000"));
+                var limits = burstLimits(task, largeLimit);
                 runner.updateLimits(limits);
                 largeBurst(runner, limits, source, target, masters, 1024, segmentMiB, spoolDirectory);
                 largeBurst(runner, limits, source, target, masters, 1280, segmentMiB, spoolDirectory);
@@ -288,35 +291,154 @@ class ClusterSyncTaskRunnerIntegrationTest {
                 (written - start) / 1e6, visibleAtWrite, (visible - written) / 1e6, frames);
     }
 
+    /** Only the script's fresh, disposable loopback source cluster. No runner or target is started here. */
+    @Test
+    @EnabledIfEnvironmentVariable(named = "SYNC_SPOOL_BASELINE", matches = "true")
+    @EnabledIfEnvironmentVariable(named = "SYNC_SOURCE_ONLY_PROBE", matches = "true")
+    @EnabledIfEnvironmentVariable(named = "SYNC_PROBE_FIXED", matches = "true")
+    void largeValueSourceBaseline() throws Exception {
+        assertEquals("7101,7102,7103", System.getenv("SYNC_IT_CLUSTER_SOURCE_PORTS"));
+        var masters = emptyLocalMasters(new RedisDataEndpointResolver(5000), clusterProfiles().get(1), SOURCE_PORTS);
+        var client = clusterClient(SOURCE_PORTS);
+        try (var source = client.connect(ByteArrayCodec.INSTANCE)) {
+            for (int sizeKiB : new int[]{1024, 1280}) {
+                var writes = new LargeWrites(source, masters, sizeKiB);
+                long start = System.nanoTime();
+                long written = start;
+                for (int sample = 0; sample < 3; sample++) {
+                    writes.sample(start, sample, true);
+                    written = System.nanoTime();
+                    for (var node : writes.nodes)
+                        masterOffset(node);
+                }
+                assertEquals(writes.perSample * 3, writes.frames);
+                writes.verify(source);
+                System.out.printf(Locale.ROOT,
+                        "SYNC_SOURCE_BASELINE size_KiB=%d offered_ops=1000 actual_ops=%.2f frames=%d "
+                                + "payload_bytes=%d source_write_ms=%.3f%s verified_keys=%d%n",
+                        sizeKiB, writes.frames * 1e9 / (written - start), writes.frames,
+                        (long) writes.frames * sizeKiB * 1024, (written - start) / 1e6, writes.timings(),
+                        writes.keys.length);
+            }
+        } finally {
+            client.shutdown();
+        }
+    }
+
+    /** Both runs use the same Lettuce connection pattern, key ring, payloads and submission schedule. */
+    private static final class LargeWrites {
+        private final StatefulRedisClusterConnection<byte[], byte[]> source;
+        private final List<StatefulRedisConnection<byte[], byte[]>> nodes;
+        private final byte[][] keys;
+        private final byte[][] values;
+        private final int perSample;
+        private final ArrayDeque<RedisFuture<String>> pending = new ArrayDeque<>();
+        private int frames;
+        private long held;
+        private long infoNanos;
+        private long headWaitNanos;
+        private long drainNanos;
+
+        LargeWrites(StatefulRedisClusterConnection<byte[], byte[]> source, List<ClusterMaster> masters, int sizeKiB) {
+            this.source = source;
+            nodes = masters.stream().map(m -> source.getConnection(m.endpoint().host(), m.endpoint().port()))
+                    .toList();
+            perSample = FIXED ? (sizeKiB == 1024 ? 384 : 320) : 1000;
+            keys = new byte[24 * masters.size()][];
+            values = new byte[keys.length][sizeKiB * 1024];
+            var random = new Random(901);
+            for (int i = 0; i < keys.length; i++) {
+                keys[i] = keyOn(masters.get(i % masters.size()), "large-" + i)
+                        .getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+                random.nextBytes(values[i]);
+            }
+        }
+
+        void sample(long start, int sample, boolean sourceOnly) throws Exception {
+            long window = start + TimeUnit.MILLISECONDS.toNanos((long) sample * perSample);
+            long until = FIXED ? start + TimeUnit.SECONDS.toNanos(45) : window + TimeUnit.SECONDS.toNanos(1);
+            for (int tick = 0; tick < perSample; tick++) {
+                if (pending.size() == 12) {
+                    long before = System.nanoTime();
+                    assertEquals("OK", pending.removeFirst().get(10, TimeUnit.SECONDS));
+                    headWaitNanos += System.nanoTime() - before;
+                }
+                if (frames % 48 == 0)
+                    awaitReplicaRoom(until, sourceOnly);
+                long due = window + TimeUnit.MILLISECONDS.toNanos(tick);
+                long wait;
+                while ((wait = due - System.nanoTime()) > 0)
+                    LockSupport.parkNanos(wait);
+                if (System.nanoTime() >= until) {
+                    if (FIXED)
+                        fail("timed out submitting fixed workload");
+                    break;
+                }
+                // By the next revolution this buffer's source reply has already been checked.
+                int slot = frames % keys.length;
+                java.nio.ByteBuffer.wrap(values[slot]).putInt(frames);
+                pending.addLast(source.async().set(keys[slot], values[slot]));
+                frames++;
+            }
+            long before = System.nanoTime();
+            while (!pending.isEmpty())
+                assertEquals("OK", pending.removeFirst().get(10, TimeUnit.SECONDS));
+            drainNanos += System.nanoTime() - before;
+        }
+
+        // Preserve the replica output-buffer safety margin. Only the control run has no replica.
+        private void awaitReplicaRoom(long until, boolean sourceOnly) throws InterruptedException {
+            for (var node : nodes) {
+                while (System.nanoTime() < until) {
+                    long before = System.nanoTime();
+                    String info = node.sync().info("replication");
+                    infoNanos += System.nanoTime() - before;
+                    if (sourceOnly) {
+                        assertEquals("0", infoField(info, "connected_slaves"));
+                        break;
+                    }
+                    long end = Long.parseLong(infoField(info, "master_repl_offset"));
+                    if (end - replicaAck(info) < 128L * 1024 * 1024)
+                        break;
+                    before = System.nanoTime();
+                    Thread.sleep(10);
+                    held += System.nanoTime() - before;
+                }
+            }
+        }
+
+        void verify(StatefulRedisClusterConnection<byte[], byte[]> connection) {
+            assertTrue(frames >= keys.length, "large probe did not fill the key ring");
+            for (int i = 0; i < keys.length; i++)
+                assertTrue(Arrays.equals(values[i], connection.sync().get(keys[i])), "large payload mismatch");
+        }
+
+        String timings() {
+            return String.format(Locale.ROOT, " info_ms=%.3f head_wait_ms=%.3f drain_ms=%.3f",
+                    infoNanos / 1e6, headWaitNanos / 1e6, drainNanos / 1e6);
+        }
+    }
+
     /** Sample in thirds by frame count or by time. Reuse 24 keys per source with a unique sequence in each payload. */
     private void largeBurst(ClusterSyncTaskRunner runner, WorkerSyncTask limits,
             StatefulRedisClusterConnection<byte[], byte[]> source,
             StatefulRedisClusterConnection<byte[], byte[]> target, List<ClusterMaster> masters,
             int sizeKiB, int segmentMiB, Path spoolDirectory) throws Exception {
-        var nodes = masters.stream().map(m -> source.getConnection(m.endpoint().host(), m.endpoint().port()))
-                .toList();
+        var writes = new LargeWrites(source, masters, sizeKiB);
+        var nodes = writes.nodes;
         var cursors = masters.stream().map(m -> ClusterSlotKeyspace.cursor(limits.id(), channelId(m),
                 m.slotStart())).toList();
-        byte[][] keys = new byte[24 * masters.size()][];
-        byte[][] values = new byte[keys.length][sizeKiB * 1024];
-        var random = new Random(901);
-        for (int i = 0; i < keys.length; i++) {
-            keys[i] = keyOn(masters.get(i % masters.size()), "large-" + i)
-                    .getBytes(java.nio.charset.StandardCharsets.US_ASCII);
-            random.nextBytes(values[i]);
-        }
         long[] ends = new long[nodes.size()];
         for (int i = 0; i < nodes.size(); i++)
             ends[i] = masterOffset(nodes.get(i));
         awaitLargeCursors(runner, target, cursors, ends);
-        var pending = new ArrayDeque<RedisFuture<String>>();
         var cumulative = new java.util.StringJoiner(",");
         var gaps = new java.util.StringJoiner(",");
         var elapsed = new java.util.StringJoiner(",");
-        int frames = 0;
-        long held = 0;
-        int perSample = FIXED ? (sizeKiB == 1024 ? 384 : 320) : 1000;
         long initialExecs = targetExecs(target);
+        var pacer = probeMeters.find("sync_apply_pacer_wait").timer();
+        long beforeParks = pacer == null ? 0 : pacer.count();
+        double beforeWait = pacer == null ? 0 : pacer.totalTime(TimeUnit.MILLISECONDS);
         var heap = java.lang.management.ManagementFactory.getMemoryMXBean();
         long sampledHeap = heap.getHeapMemoryUsage().getUsed();
         long start;
@@ -332,33 +454,10 @@ class ClusterSyncTaskRunnerIntegrationTest {
             start = System.nanoTime();
             written = start;
             for (int sample = 0; sample < 3; sample++) {
-                long window = start + TimeUnit.MILLISECONDS.toNanos((long) sample * perSample);
-                long until = FIXED ? start + TimeUnit.SECONDS.toNanos(45) : window + TimeUnit.SECONDS.toNanos(1);
-                for (int tick = 0; tick < perSample; tick++) {
-                    if (pending.size() == 12)
-                        assertEquals("OK", pending.removeFirst().get(10, TimeUnit.SECONDS));
-                    if (frames % 48 == 0)
-                        held += awaitReplicaRoom(nodes, until);
-                    long due = window + TimeUnit.MILLISECONDS.toNanos(tick);
-                    long wait;
-                    while ((wait = due - System.nanoTime()) > 0)
-                        LockSupport.parkNanos(wait);
-                    if (System.nanoTime() >= until) {
-                        if (FIXED)
-                            fail("timed out submitting fixed workload");
-                        break;
-                    }
-                    // By the next revolution this buffer's source reply has already been checked.
-                    int slot = frames % keys.length;
-                    java.nio.ByteBuffer.wrap(values[slot]).putInt(frames);
-                    pending.addLast(source.async().set(keys[slot], values[slot]));
-                    frames++;
-                }
-                while (!pending.isEmpty())
-                    assertEquals("OK", pending.removeFirst().get(10, TimeUnit.SECONDS));
+                writes.sample(start, sample, false);
                 written = System.nanoTime();
                 elapsed.add(Long.toString(TimeUnit.NANOSECONDS.toMillis(written - start)));
-                cumulative.add(Integer.toString(frames));
+                cumulative.add(Integer.toString(writes.frames));
                 for (int i = 0; i < nodes.size(); i++)
                     ends[i] = masterOffset(nodes.get(i));
                 gaps.add(Long.toString(cursorGapBytes(target, cursors, ends)));
@@ -369,14 +468,19 @@ class ClusterSyncTaskRunnerIntegrationTest {
             sampledHeap = Math.max(sampledHeap, heap.getHeapMemoryUsage().getUsed());
             if (recording != null) {
                 recording.stop();
-                assertEquals(perSample * 3, frames);
+                assertEquals(writes.perSample * 3, writes.frames);
                 forces = spoolForces(recording, spoolDirectory, dataDirectory.resolve("force-" + sizeKiB + ".jfr"),
                         sampledHeap);
             }
         }
-        assertTrue(frames >= keys.length, "large probe did not fill the key ring");
-        for (int i = 0; i < keys.length; i++)
-            assertTrue(Arrays.equals(values[i], target.sync().get(keys[i])), "large payload mismatch");
+        String pacing = pacer == null
+                ? " pacer_wait_ms=NA pacer_parks=NA"
+                : String.format(Locale.ROOT, " pacer_wait_ms=%.3f pacer_parks=%d",
+                        pacer.totalTime(TimeUnit.MILLISECONDS) - beforeWait, pacer.count() - beforeParks);
+        writes.verify(target);
+        var keys = writes.keys;
+        int frames = writes.frames;
+        long held = writes.held;
         long bytes = (long) frames * sizeKiB * 1024;
         long execs = targetExecs(target) - initialExecs;
         assertTrue(execs > 0, "no target cursor transactions observed");
@@ -390,7 +494,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
                 frames * 1e9 / (written - start),
                 frames, bytes, (written - start) / 1e6, held / 1e6, elapsed, cumulative, gaps,
                 (confirmed - written) / 1e6, segmentMiB, FIXED, TMPFS, frames * 1e9 / (confirmed - start),
-                bytes * 1e9 / (confirmed - start) / (1024 * 1024), forces,
+                bytes * 1e9 / (confirmed - start) / (1024 * 1024), forces + writes.timings() + pacing,
                 limits.incrementalApplyPipelineSize(), execs, frames / (double) execs, keys.length);
     }
 
@@ -425,7 +529,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
             all.accept(nanos);
             var thread = event.getThread();
             String name = thread == null ? null : thread.getJavaName();
-            if ("sync-spool-fsync".equals(name))
+            if (name != null && name.startsWith("sync-spool-fsync"))
                 timer.accept(nanos);
             else if (name != null && name.startsWith("redis-cluster-sync-"))
                 reader.accept(nanos);
@@ -437,25 +541,6 @@ class ClusterSyncTaskRunnerIntegrationTest {
                 sampledHeap / 1048576.0, all.getCount(), all.getSum() / 1e6, all.getMax() / 1e6,
                 timer.getCount(), timer.getSum() / 1e6,
                 reader.getCount(), reader.getSum() / 1e6);
-    }
-
-    // Keep Redis's replica output buffer below its disconnect threshold even on a slow shared runner.
-    // The replica ACK controls only this safety margin. It is never counted as target progress.
-    private static long awaitReplicaRoom(List<StatefulRedisConnection<byte[], byte[]>> nodes, long until)
-            throws InterruptedException {
-        long held = 0;
-        for (var node : nodes) {
-            while (System.nanoTime() < until) {
-                String info = node.sync().info("replication");
-                long end = Long.parseLong(infoField(info, "master_repl_offset"));
-                if (end - replicaAck(info) < 128L * 1024 * 1024)
-                    break;
-                long start = System.nanoTime();
-                Thread.sleep(10);
-                held += System.nanoTime() - start;
-            }
-        }
-        return held;
     }
 
     private static long cursorGapBytes(StatefulRedisClusterConnection<byte[], byte[]> target,
@@ -2282,7 +2367,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
                 new SpoolKeyProvider(keyRing), resolver, new ObjectMapper(),
                 spoolDirectory, segmentBytes, Duration.ofSeconds(5), Duration.ofSeconds(10), 4, 32, 8, 100,
                 4 * 1024 * 1024L, 64 * 1024 * 1024L, Duration.ofSeconds(2), Duration.ofMillis(200), split,
-                new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
+                probeMeters);
     }
 
     /**

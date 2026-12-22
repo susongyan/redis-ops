@@ -10,7 +10,9 @@ import org.springframework.context.event.EventListener;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
+import java.sql.SQLException;
 import java.time.Instant;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Publishes this worker's liveness to the registry consumed by the platform assignment UI
@@ -26,6 +28,7 @@ public class WorkerHeartbeat {
     private final WorkerIdentity identity;
     private final String version;
     private final Instant startedAt = Instant.now();
+    private final AtomicBoolean legacyRegistry = new AtomicBoolean();
 
     public WorkerHeartbeat(WorkerRegistryMapper registry, WorkerIdentity identity,
             ObjectProvider<org.springframework.boot.info.BuildProperties> build) {
@@ -43,10 +46,32 @@ public class WorkerHeartbeat {
     @Scheduled(fixedDelayString = "${sync.engine.heartbeat-interval-ms:15000}")
     public void beat() {
         try {
-            registry.upsert(identity.instanceName(), identity.workerIp(), identity.workerPort(), version,
-                    startedAt);
+            publish();
         } catch (RuntimeException error) {
             log.warn("worker heartbeat upsert failed: {}", error.getMessage());
         }
+    }
+
+    private void publish() {
+        try {
+            registry.upsertWithLocation(identity.instanceName(), identity.workerIp(), identity.workerPort(), version,
+                    startedAt, identity.regionCode(), identity.idcCode());
+            legacyRegistry.set(false);
+        } catch (RuntimeException error) {
+            if (!missingColumn(error))
+                throw error;
+            // Keep liveness working if this worker arrived before V51. Retry the new statement
+            // on the next heartbeat so a migration takes effect without a process restart.
+            if (legacyRegistry.compareAndSet(false, true))
+                log.warn("Worker location columns are unavailable. Reporting liveness only until V51 is applied.");
+            registry.upsert(identity.instanceName(), identity.workerIp(), identity.workerPort(), version, startedAt);
+        }
+    }
+
+    private static boolean missingColumn(Throwable error) {
+        for (Throwable cause = error; cause != null; cause = cause.getCause())
+            if (cause instanceof SQLException sql && sql.getErrorCode() == 1054 && "42S22".equals(sql.getSQLState()))
+                return true;
+        return false;
     }
 }

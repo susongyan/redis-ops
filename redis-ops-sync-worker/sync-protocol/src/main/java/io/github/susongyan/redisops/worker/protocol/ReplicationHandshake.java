@@ -7,6 +7,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 
 public final class ReplicationHandshake {
+    private static final Runnable NOOP = () -> {
+    };
     private final RespCodec codec;
     public ReplicationHandshake(RespCodec codec) {
         this.codec = codec;
@@ -14,6 +16,12 @@ public final class ReplicationHandshake {
 
     public ReplicationReply start(String username, char[] password, String replicationId, long offset)
             throws IOException {
+        return start(username, password, replicationId, offset, NOOP, NOOP);
+    }
+
+    /** Notify the caller before each wait, without exposing command arguments or server replies. */
+    public ReplicationReply start(String username, char[] password, String replicationId, long offset,
+            Runnable psyncSent, Runnable fullResyncReceived) throws IOException {
         if (password != null) {
             byte[] encoded = encode(password);
             try {
@@ -29,6 +37,7 @@ public final class ReplicationHandshake {
         commandExpectOk("REPLCONF", "listening-port", "0");
         commandExpectOk("REPLCONF", "capa", "eof", "capa", "psync2");
         codec.writeCommand("PSYNC", replicationId == null ? "?" : replicationId, Long.toString(offset));
+        psyncSent.run();
         RespValue psyncReply = readPsyncReply();
         if (psyncReply instanceof RespValue.Error error && transientSourceCondition(error.value()))
             throw new TransientReplicationException("Redis error: " + error.value());
@@ -37,7 +46,9 @@ public final class ReplicationHandshake {
             String[] parts = response.split(" ");
             if (parts.length != 3)
                 throw new RespProtocolException("invalid FULLRESYNC response");
-            return new ReplicationReply.FullResync(parts[1], Long.parseLong(parts[2]), readRdbHeader());
+            long baseOffset = Long.parseLong(parts[2]);
+            fullResyncReceived.run();
+            return new ReplicationReply.FullResync(parts[1], baseOffset, readRdbHeader());
         }
         if (response.startsWith("CONTINUE")) {
             String[] parts = response.split(" ");

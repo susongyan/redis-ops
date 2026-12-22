@@ -36,6 +36,23 @@ class ApplyPacerTest {
     }
 
     @Test
+    void measuredWaitCountsOnlyParksAndUsesElapsedTimeInsteadOfTheRequestedDelay() {
+        var registry = new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+        var timer = registry.timer("sync_apply_pacer_wait");
+        var now = new AtomicLong();
+        var pacer = new ApplyPacer(now::get, requested -> now.addAndGet(requested + MILLI), timer);
+        assertTrue(pacer.acquire(1, MIB, OFF, 10 * MIB, () -> false));
+        assertEquals(0, timer.count());
+        assertFalse(pacer.acquire(1, MIB, OFF, 10 * MIB, () -> true));
+        assertEquals(0, timer.count());
+        now.addAndGet(20 * MILLI);
+        assertTrue(pacer.acquire(1, MIB, OFF, 10 * MIB, () -> false));
+        assertEquals(1, timer.count());
+        assertEquals(81, timer.totalTime(TimeUnit.MILLISECONDS), 0.001);
+        registry.close();
+    }
+
+    @Test
     void unlimitedRateNeverWaits() {
         Clock clock = new Clock();
         clock.pacer.acquire(1000, 132_000, OFF, OFF);

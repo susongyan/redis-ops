@@ -13,6 +13,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 
 @Component
 @ConditionalOnProperty(name = "sync.engine.enabled", havingValue = "true", matchIfMissing = true)
@@ -123,12 +124,15 @@ public class SyncControlWorker {
     }
 
     private void execute(WorkerControlJob job) {
+        long started = System.nanoTime();
+        String outcome = "ERROR";
         String lease = job.leaseOwner();
         Thread renewal = Thread.ofVirtual().name("sync-control-lease-" + job.id()).start(() -> renew(job));
         try {
             switch (job.type()) {
                 case "SYNC_PRECHECK" -> {
                     coordinator.precheck(job);
+                    outcome = "RETURNED";
                     return; // finishPrecheck closes the job in the report transaction.
                 }
                 case "SYNC_START" -> coordinator.start(job.taskId(), job.fullSyncEpoch());
@@ -141,6 +145,7 @@ public class SyncControlWorker {
                 default -> throw new IllegalArgumentException("unsupported sync control job: " + job.type());
             }
             jobs.complete(job.id(), lease);
+            outcome = "RETURNED";
         } catch (SyncCapacityException capacity) {
             long delaySeconds = capacity.suggestedDelaySeconds() > 0
                     ? capacity.suggestedDelaySeconds()
@@ -151,12 +156,14 @@ public class SyncControlWorker {
             jobs.defer(job.id(), lease, Duration.ofSeconds(delaySeconds), detail);
             if (capacity.suggestedDelaySeconds() <= 0)
                 coordinator.recordWaitEventThrottled(job.taskId(), "WAITING_FOR_SLOT", detail);
+            outcome = "DEFERRED_CAPACITY";
         } catch (SyncRuntimeLeasedException leased) {
             String detail = safe(leased);
             log.info("sync control job {} for task {} deferred {}s (runtime leased elsewhere): jobId={} reason={}",
                     job.type(), job.taskId(), capacityDeferSeconds, job.id(), detail);
             jobs.defer(job.id(), lease, Duration.ofSeconds(capacityDeferSeconds), detail);
             coordinator.recordWaitEventThrottled(job.taskId(), "WAITING_FOR_LEASE", detail);
+            outcome = "DEFERRED_LEASE";
         } catch (RuntimeException error) {
             // The failure reason also lands in the async_job row via retryOrFail, but the worker
             // runtime package is otherwise log-silent — this line is the only ELK trace for
@@ -165,10 +172,15 @@ public class SyncControlWorker {
             log.error("sync control job {} for task {} failed; retryOrFail jobId={}", job.type(), job.taskId(),
                     job.id(), error);
             boolean exhausted = jobs.retryOrFail(job.id(), lease, detail);
+            outcome = exhausted ? "FAILED" : "RETRY";
             if (exhausted && BRING_UP_TYPES.contains(job.type()))
                 coordinator.recordControlJobExhausted(job.taskId(), job.type(), detail);
         } finally {
             renewal.interrupt();
+            // A normal return can also be a failed precheck verdict or a stale request.
+            log.info("SYNC_CONTROL taskId={} jobId={} action={} attempt={} ageMs={} dueMs={} executeMs={} outcome={}",
+                    job.taskId(), job.id(), job.type(), job.attempt(), job.ageMs(), job.dueMs(),
+                    TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started), outcome);
         }
     }
 

@@ -49,7 +49,7 @@ sync:
   engine:
     enabled: true
     instance-id: ${SYNC_ENGINE_INSTANCE_ID:${HOSTNAME:local-sync}}
-    # Optional local placement metadata, not yet reported to the registry or used for scheduling.
+    # Optional asset codes reported by heartbeat. Leave empty when unknown. Scheduling is unchanged.
     region-code: ${SYNC_ENGINE_REGION_CODE:}
     idc-code: ${SYNC_ENGINE_IDC_CODE:}
     # Empty detects this process's IP address; containers can explicitly report their deployment node.

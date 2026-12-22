@@ -29,7 +29,7 @@ sync:
   engine:
     enabled: true
     instance-id: worker-pro-01
-    # Optional local metadata only. Omit these properties to use the environment variables.
+    # Optional heartbeat labels matching the asset codes. Omit to use the environment variables.
     # region-code: cn-east
     # idc-code: sh-idc-01
     worker-ip: "" # Automatically detect IP address; set the deployment machine IP when containerized.

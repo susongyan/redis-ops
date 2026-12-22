@@ -1,5 +1,7 @@
 # Architecture Decision Records
 
+- [ADR-065 同步 Worker 心跳上报部署位置](ADR-065-sync-worker-location.md)
+- [ADR-064 各 Spool 独立执行定时刷盘](ADR-064-spool-flush-isolation.md)
 - [ADR-063 预检独立执行与控制作业续租](ADR-063-sync-control-precheck-lease.md)
 - [ADR-062 已确认清空目标库时省去启动前本任务旧键扫描](ADR-062-sync-flush-preparation.md)
 - [ADR-061 Cluster 收发以逻辑批次为界](ADR-061-cluster-pipeline-window.md)

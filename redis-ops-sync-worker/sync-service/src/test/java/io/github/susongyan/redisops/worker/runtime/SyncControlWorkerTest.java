@@ -1,14 +1,21 @@
 package io.github.susongyan.redisops.worker.runtime;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
+import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.*;
@@ -17,6 +24,45 @@ import static org.mockito.Mockito.*;
 class SyncControlWorkerTest {
     private static WorkerIdentity identity(String name) {
         return new WorkerIdentity(name, "", 8081, -1);
+    }
+
+    @Test
+    void reportsClaimAndExecutionTimesOnPrecheckReturnAndStartFailureWithoutTokensOrPayloads() throws Exception {
+        var jobs = mock(WorkerControlJobPort.class);
+        var coordinator = mock(NativeSyncCoordinator.class);
+        var check = new WorkerControlJob(12, "SYNC_PRECHECK", 4, "scan-token", null, 1, 60000, 240);
+        var start = new WorkerControlJob(13, "SYNC_START", 5, "start-token", "epoch", 3, 85000, 175);
+        when(jobs.claim(eq(check.type()), anyString(), any(), anyString(), anyLong(), anyBoolean()))
+                .thenReturn(Optional.of(check));
+        when(jobs.claim(eq(start.type()), anyString(), any(), anyString(), anyLong(), anyBoolean()))
+                .thenReturn(Optional.of(start));
+        var scan = new CompletableFuture<Thread>();
+        doAnswer(call -> {
+            scan.complete(Thread.currentThread());
+            return null;
+        }).when(coordinator).precheck(check);
+        doThrow(new IllegalStateException("probe failure")).when(coordinator).start(5, "epoch");
+        when(jobs.retryOrFail(eq(13L), eq("start-token"), anyString())).thenReturn(true);
+        Logger logger = (Logger) LoggerFactory.getLogger(SyncControlWorker.class);
+        var messages = new ListAppender<ILoggingEvent>();
+        messages.start();
+        logger.addAppender(messages);
+        try {
+            new SyncControlWorker(jobs, coordinator, identity("worker-1"), 60).poll();
+            assertTrue(scan.get(3, TimeUnit.SECONDS).join(Duration.ofSeconds(3)));
+            var timings = messages.list.stream().map(ILoggingEvent::getFormattedMessage)
+                    .filter(line -> line.startsWith("SYNC_CONTROL "))
+                    .map(line -> line.replaceFirst("executeMs=[0-9]+", "executeMs=<ms>")).sorted().toList();
+            assertEquals(List.of(
+                    "SYNC_CONTROL taskId=4 jobId=12 action=SYNC_PRECHECK attempt=1 ageMs=60000 dueMs=240 "
+                            + "executeMs=<ms> outcome=RETURNED",
+                    "SYNC_CONTROL taskId=5 jobId=13 action=SYNC_START attempt=3 ageMs=85000 dueMs=175 "
+                            + "executeMs=<ms> outcome=FAILED"),
+                    timings);
+        } finally {
+            logger.detachAppender(messages);
+            messages.stop();
+        }
     }
 
     @Test

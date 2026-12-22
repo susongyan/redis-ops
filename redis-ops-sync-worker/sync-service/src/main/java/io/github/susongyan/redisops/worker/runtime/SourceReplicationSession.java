@@ -1,6 +1,8 @@
 package io.github.susongyan.redisops.worker.runtime;
 
 import io.github.susongyan.redisops.worker.protocol.*;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.*;
 import java.net.InetSocketAddress;
@@ -13,6 +15,7 @@ import java.util.function.LongConsumer;
 import java.util.function.LongSupplier;
 
 public final class SourceReplicationSession implements AutoCloseable {
+    private static final Logger log = LoggerFactory.getLogger(SourceReplicationSession.class);
     /**
      * Links a continuation opens at the most: the PSYNC at the channel's offset, then one at
      * {@code offset + 1} for every FULLRESYNC the source answers past it.
@@ -48,7 +51,7 @@ public final class SourceReplicationSession implements AutoCloseable {
     /** The end acknowledged on this link, and when: the same one is not repeated per command. */
     private volatile long lastAcknowledged = Long.MIN_VALUE;
     private volatile long lastAcknowledgedNanos = Long.MIN_VALUE;
-    /** The clock of the acknowledgement heartbeat; replaced by the tests. */
+    /** Monotonic clock for handshake stages and acknowledgement heartbeats. */
     LongSupplier nanoTime = System::nanoTime;
     /** The read timeout the caller asked for, which a read behind a diskless RDB polls within. */
     private volatile int readTimeoutMillis;
@@ -90,6 +93,36 @@ public final class SourceReplicationSession implements AutoCloseable {
     public ReplicationReply start(WorkerRedisConnectionProfile profile, String replicationId, long offset)
             throws IOException {
         return handshake.start(profile.username(), profile.password(), replicationId, offset);
+    }
+
+    /** Time a fresh full sync only. A master can send keepalives on either side of FULLRESYNC. */
+    ReplicationReply startFull(long taskId, String channel) throws IOException {
+        class Stages {
+            String stage = "PSYNC_SETUP";
+            long started = nanoTime.getAsLong();
+
+            void next(String waitingFor) {
+                finish("OK");
+                stage = waitingFor;
+                started = nanoTime.getAsLong();
+            }
+
+            void finish(String outcome) {
+                log.info("SYNC_FULL_STAGE taskId={} channel={} stage={} elapsedMs={} outcome={}",
+                        taskId, channel, stage, TimeUnit.NANOSECONDS.toMillis(nanoTime.getAsLong() - started),
+                        outcome);
+            }
+        }
+        var stages = new Stages();
+        try {
+            var reply = handshake.start(profile.username(), profile.password(), null, -1,
+                    () -> stages.next("PSYNC_REPLY"), () -> stages.next("RDB_HEADER"));
+            stages.finish(reply instanceof ReplicationReply.FullResync ? "OK" : "CONTINUE");
+            return reply;
+        } catch (IOException | RuntimeException failure) {
+            stages.finish("FAILED");
+            throw failure;
+        }
     }
 
     /**

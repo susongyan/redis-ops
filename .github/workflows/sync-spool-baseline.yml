@@ -33,9 +33,11 @@ jobs:
           trap 'docker rm -f "$container" >/dev/null' EXIT
           timeout 120 bash -c 'until docker exec "$1" mysqladmin --protocol=tcp ping --silent; do sleep 2; done' _ "$container"
           export SYNC_POLICY_TEST_MYSQL='jdbc:mysql://127.0.0.1:13306/'
-          mvn -B -ntp -pl sync-service -am -Dtest=WorkerPolicyMysqlTest,WorkerMyBatisControlJobRepositoryTest,WorkerMyBatisSyncRepositoryTest,SyncControlWorkerTest,NativeSyncCoordinatorTest,SyncPrecheckExecutorTest,ClusterTargetRouterTest,TargetCommandSessionChunkingTest \
+          mvn -B -ntp -pl sync-service -am -Dtest=WorkerPolicyMysqlTest,WorkerRegistryMysqlTest,WorkerHeartbeatTest,WorkerIdentityTest,WorkerMyBatisControlJobRepositoryTest,WorkerMyBatisSyncRepositoryTest,SyncControlWorkerTest,NativeSyncCoordinatorTest,SyncPrecheckExecutorTest,ClusterTargetRouterTest,TargetCommandSessionChunkingTest \
             -Dsurefire.failIfNoSpecifiedTests=false test
-          grep -Eq 'Tests run: [1-9][0-9]*, Failures: 0, Errors: 0, Skipped: 0' sync-service/target/surefire-reports/*WorkerPolicyMysqlTest.txt
+          for suite in WorkerPolicyMysqlTest WorkerRegistryMysqlTest; do
+            grep -Eq 'Tests run: [1-9][0-9]*, Failures: 0, Errors: 0, Skipped: 0' sync-service/target/surefire-reports/*"$suite".txt
+          done
 
   baseline:
     name: Performance comparison on disposable clusters
@@ -57,7 +59,7 @@ jobs:
       - name: Check out the original Worker on the same runner
         uses: actions/checkout@v7
         with:
-          ref: 1ce0eac953ba6eb9380acf93e27a4c025ecc0797
+          ref: 4030d3972bfd1e9071f3b1331ce258749a367678
           path: original
           persist-credentials: false
       - name: Compare spool, target writes and cluster precheck against the original Worker
@@ -88,14 +90,22 @@ jobs:
             test "$(grep -c '^SYNC_ALLOCATION_BASELINE .*verified_frames=24$' "$RUNNER_TEMP/$version.txt")" -eq 3
             test "$(grep -c '^SYNC_PRECHECK_BASELINE ' "$RUNNER_TEMP/$version.txt")" -eq 1
           done
+      - name: Measure the same producer against a fresh source without replication
+        shell: bash
+        run: |
+          ./scripts/sync-cluster-it.sh --source-baseline | tee "$RUNNER_TEMP/source.log"
+          for size in 1024 1280; do
+            grep -E "^SYNC_SOURCE_BASELINE size_KiB=$size .*verified_keys=72$" "$RUNNER_TEMP/source.log" >> "$RUNNER_TEMP/source.txt"
+          done
       - name: Compare rate limits on different slot layouts and verify outage recovery
         env:
           SYNC_CLUSTER_RATE_PROBE: 'true'
           SYNC_PROBE_FIXED: 'true'
           SYNC_PROBE_SEGMENT_MIB: '256'
+          SYNC_PROBE_BANDWIDTH_MIB: '1000'
         shell: bash
         run: |
-          # The same fixture and workload on both sides of the Pipeline change.
+          # Identical payloads and generator on both revisions. The old Worker has no pacer meter.
           fixture=redis-ops-sync-worker/sync-service/src/test/java/io/github/susongyan/redisops/worker/runtime/ClusterSyncTaskRunnerIntegrationTest.java
           cp "$fixture" "original/$fixture"
           SYNC_TEST_WORKER_POM="$GITHUB_WORKSPACE/original/redis-ops-sync-worker/pom.xml" \
@@ -103,7 +113,7 @@ jobs:
           grep -E '^SYNC_(CLUSTER|RATE|LARGE)_BASELINE ' "$RUNNER_TEMP/cluster-original.log" >> "$RUNNER_TEMP/original.txt"
           test "$(grep -c '^SYNC_RATE_BASELINE ' "$RUNNER_TEMP/original.txt")" -eq 2
           for size in 1024 1280; do
-            grep -Eq "^SYNC_LARGE_BASELINE size_KiB=$size .*segment_MiB=256 fixed=true tmpfs=false .*verified_keys=72 final_gap_bytes=0$" "$RUNNER_TEMP/original.txt"
+            grep -Eq "^SYNC_LARGE_BASELINE size_KiB=$size limit_Bps=1048576000 .*segment_MiB=256 fixed=true tmpfs=false .*verified_keys=72 final_gap_bytes=0$" "$RUNNER_TEMP/original.txt"
           done
           SYNC_CLUSTER_OUTAGE_PROBE=true ./scripts/sync-cluster-it.sh --spool-baseline | tee "$RUNNER_TEMP/cluster.log"
           grep '^SYNC_CLUSTER_BASELINE ' "$RUNNER_TEMP/cluster.log" > "$RUNNER_TEMP/cluster.txt"
@@ -112,50 +122,38 @@ jobs:
           grep -E '^SYNC_(CLUSTER|RATE|LARGE)_BASELINE ' "$RUNNER_TEMP/cluster.log" >> "$RUNNER_TEMP/candidate.txt"
           test "$(grep -c '^SYNC_RATE_BASELINE ' "$RUNNER_TEMP/candidate.txt")" -eq 2
           for size in 1024 1280; do
-            grep -Eq "^SYNC_LARGE_BASELINE size_KiB=$size .*segment_MiB=256 fixed=true tmpfs=false .*verified_keys=72 final_gap_bytes=0$" "$RUNNER_TEMP/candidate.txt"
+            grep -Eq "^SYNC_LARGE_BASELINE size_KiB=$size limit_Bps=1048576000 .*segment_MiB=256 fixed=true tmpfs=false .*pacer_wait_ms=[0-9.]+ .*verified_keys=72 final_gap_bytes=0$" "$RUNNER_TEMP/candidate.txt"
           done
           grep -Eo 'SYNC_FULL_STAGE taskId=901 channel=slot-[0-9]+ stage=[A-Z_]+ elapsedMs=[0-9]+' "$RUNNER_TEMP/cluster.log" >> "$RUNNER_TEMP/cluster.txt"
+          for stage in PSYNC_SETUP PSYNC_REPLY RDB_HEADER; do
+            grep -q "stage=$stage " "$RUNNER_TEMP/cluster.txt"
+          done
           reports=redis-ops-sync-worker/sync-service/target/surefire-reports
           grep -Eq 'Tests run: [1-9][0-9]*, Failures: 0, Errors: 0, Skipped: 0' "$reports"/*ClusterBatchRecoveryRedisTest.txt
           grep -q 'name="spoolsThroughAnAnchorOutageAndResumes"' "$reports"/TEST-*ClusterSyncTaskRunnerIntegrationTest.xml
           grep -q 'Tests run: 1, Failures: 0, Errors: 0, Skipped: 0' "$reports"/*ClusterSyncTaskRunnerIntegrationTest.txt
           grep '^SYNC_OUTAGE ' "$RUNNER_TEMP/cluster.log" >> "$RUNNER_TEMP/cluster.txt"
           test "$(grep -c '^SYNC_OUTAGE ' "$RUNNER_TEMP/cluster.txt")" -eq 1
-      - name: Isolate segment rotation and storage latency on fresh clusters
+      - name: Repeat the candidate at 2000 MiB per second on fresh clusters
         env:
           SYNC_CLUSTER_RATE_PROBE: 'true'
           SYNC_PROBE_FIXED: 'true'
+          SYNC_PROBE_SEGMENT_MIB: '256'
+          SYNC_PROBE_BANDWIDTH_MIB: '2000'
         shell: bash
         run: |
-          # Same warm-up, workload, fsync and cursor checks as the candidate. tmpfs is a
-          # disposable I/O control only, never a durable Worker configuration.
-          df -h "$RUNNER_TEMP" /dev/shm
-          for storage in disk16 tmpfs256; do
-            segment=16
-            memory=false
-            if [[ "$storage" == tmpfs256 ]]; then
-              segment=256
-              memory=true
-              test "$(stat -f -c %T /dev/shm)" = tmpfs
-              if (( $(df -B1 --output=avail /dev/shm | tail -1) < 3 * 1024 * 1024 * 1024 )); then
-                echo "tmpfs control skipped due to insufficient free space" >> "$RUNNER_TEMP/storage.txt"
-                continue
-              fi
-            fi
-            SYNC_PROBE_SEGMENT_MIB="$segment" SYNC_PROBE_TMPFS="$memory" \
-              ./scripts/sync-cluster-it.sh --spool-baseline | tee "$RUNNER_TEMP/$storage.log"
-            for size in 1024 1280; do
-              grep -E "^SYNC_LARGE_BASELINE size_KiB=$size .*segment_MiB=$segment fixed=true tmpfs=$memory .*verified_keys=72 final_gap_bytes=0$" "$RUNNER_TEMP/$storage.log" >> "$RUNNER_TEMP/storage.txt"
-            done
+          ./scripts/sync-cluster-it.sh --spool-baseline | tee "$RUNNER_TEMP/high.log"
+          for size in 1024 1280; do
+            grep -E "^SYNC_LARGE_BASELINE size_KiB=$size limit_Bps=2097152000 .*segment_MiB=256 fixed=true tmpfs=false .*pacer_wait_ms=[0-9.]+ .*verified_keys=72 final_gap_bytes=0$" "$RUNNER_TEMP/high.log" >> "$RUNNER_TEMP/high.txt"
           done
       - name: Report aggregate measurements
         if: always()
         shell: bash
         run: |
           {
-            echo "### Sync baseline · 1ce0eac vs $GITHUB_SHA"
-            echo "One hosted runner. Warm spool reads. Loopback delayed replies. Two disposable Redis clusters with different slot layouts."
-            for version in original candidate cluster storage; do
+            echo "### Sync baseline · 4030d39 vs $GITHUB_SHA"
+            echo "One hosted runner. Warm spool reads. Loopback delayed replies. Fresh loopback Redis clusters with different slot layouts. Source alone, original and candidate at 1000 MiB/s, candidate at 2000 MiB/s."
+            for version in source original candidate high cluster; do
               echo
               echo "#### $version"
               echo
@@ -174,6 +172,7 @@ jobs:
             ${{ runner.temp }}/original.txt
             ${{ runner.temp }}/candidate.txt
             ${{ runner.temp }}/cluster.txt
-            ${{ runner.temp }}/storage.txt
+            ${{ runner.temp }}/source.txt
+            ${{ runner.temp }}/high.txt
           retention-days: 7
           if-no-files-found: warn

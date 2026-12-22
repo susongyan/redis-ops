@@ -72,7 +72,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
     private final AtomicBoolean paused = new AtomicBoolean();
     private final AtomicInteger activeApplies = new AtomicInteger();
     private final Object applyGate = new Object();
-    private final ApplyPacer applyPacer = new ApplyPacer();
+    private final ApplyPacer applyPacer;
     private final List<Channel> channels = new CopyOnWriteArrayList<>();
     private final AtomicLong lastRpoMirrorNanos = new AtomicLong();
     private volatile WorkerSyncTask limits;
@@ -135,6 +135,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         this.metricInterval = metricInterval;
         this.splitSettings = splitSettings;
         this.meters = meters;
+        this.applyPacer = new ApplyPacer(meters.timer("sync_apply_pacer_wait"));
         this.leaseGuard = new LeaseGuard(leaseSafetyMargin);
         this.limits = task;
     }
@@ -801,9 +802,9 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             long started = System.nanoTime();
             source = openSource();
             logFullStage("SOURCE_OPEN", started);
-            // start() includes authentication, REPLCONF, PSYNC and the wait for the RDB bulk header.
+            // startFull() includes authentication, REPLCONF, PSYNC and the wait for the RDB bulk header.
             started = System.nanoTime();
-            ReplicationReply reply = source.start(sourceProfile, null, -1);
+            ReplicationReply reply = source.startFull(task.id(), logChannel);
             if (!(reply instanceof ReplicationReply.FullResync full))
                 throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC", refusal);
             logFullStage("HANDSHAKE_TO_RDB_HEADER", started);

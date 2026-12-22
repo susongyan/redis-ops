@@ -1,10 +1,15 @@
 package io.github.susongyan.redisops.worker.runtime;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import io.github.susongyan.redisops.worker.protocol.ReplicationCommand;
 import io.github.susongyan.redisops.worker.protocol.ReplicationReply;
 import io.github.susongyan.redisops.worker.protocol.RdbTransferReader;
+import io.github.susongyan.redisops.worker.protocol.RespProtocolException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.slf4j.LoggerFactory;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -30,6 +35,44 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class SourceReplicationSessionTest {
     private static final String REPLICATION_ID = "8f3a1c9d0b7e6a5f4c3d2b1a0f9e8d7c";
+
+    @Test
+    void freshFullSyncReportsSeparateWaitsAndOnlyTheFailingStageWithoutReplyData() throws Exception {
+        String prefix = "SYNC_FULL_STAGE taskId=7 channel=slot-0 stage=";
+        String setup = prefix + "PSYNC_SETUP elapsedMs=5 outcome=OK";
+        String psync = prefix + "PSYNC_REPLY elapsedMs=30 outcome=";
+        String rdb = prefix + "RDB_HEADER elapsedMs=180000 outcome=";
+        String full = "\r\n+FULLRESYNC " + REPLICATION_ID + " 42\r\n\n\n";
+        assertEquals(List.of(setup, psync + "OK", rdb + "OK"), fullSyncLog(full + "$3\r\nrdb", false));
+        assertEquals(List.of(setup, psync + "FAILED"), fullSyncLog("-ERR private reply\r\n", true));
+        assertEquals(List.of(setup, psync + "OK", rdb + "FAILED"), fullSyncLog(full + "$private\r\n", true));
+    }
+
+    private static List<String> fullSyncLog(String response, boolean fails) throws Exception {
+        var logger = (Logger) LoggerFactory.getLogger(SourceReplicationSession.class);
+        var messages = new ListAppender<ILoggingEvent>();
+        messages.start();
+        logger.addAppender(messages);
+        try (var master = new ScriptedMaster();
+                var profile = profile(master);
+                var session = new SourceReplicationSession(profile, Duration.ofSeconds(5))) {
+            master.answerPsyncWith(response, new byte[0]);
+            session.readTimeout(Duration.ofSeconds(2));
+            // Independent start/end timestamps for each stage, including three minutes of RDB generation.
+            var times = List.of(0, 5, 10, 40, 50, 180_050).iterator();
+            session.nanoTime = () -> TimeUnit.MILLISECONDS.toNanos(times.next());
+            if (fails)
+                assertThrows(RespProtocolException.class, () -> session.startFull(7, "slot-0"));
+            else
+                assertEquals(3, session.drainRdb(assertInstanceOf(ReplicationReply.FullResync.class,
+                        session.startFull(7, "slot-0"))));
+            assertEquals(List.of("PSYNC ? -1"), master.psyncsSoFar());
+            return messages.list.stream().map(ILoggingEvent::getFormattedMessage).toList();
+        } finally {
+            logger.detachAppender(messages);
+            messages.stop();
+        }
+    }
 
     @Test
     void anExpiredLeaseStopsAcknowledgementsEvenWhenTheSafeOffsetAdvances() throws Exception {

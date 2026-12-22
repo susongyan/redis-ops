@@ -68,13 +68,15 @@ class WorkerMyBatisControlJobRepositoryTest {
 
     @Test
     void claimsUnroutedJobPassingAllowUnassignedFlag() {
-        WorkerControlJob job = new WorkerControlJob(9, "SYNC_START", 7, "worker-a", "epoch");
+        WorkerControlJob job = new WorkerControlJob(9, "SYNC_START", 7, "worker-a", "epoch", 1, 30000, 120);
         when(mapper.claim("SYNC_START", "worker-a", 30, "inst-a", 60, false)).thenReturn(1);
         when(mapper.findClaimed("worker-a")).thenReturn(job);
 
         assertThat(repository.claim("SYNC_START", "worker-a", Duration.ofSeconds(30), "inst-a", 60, false))
                 .contains(job);
         verify(mapper).claim("SYNC_START", "worker-a", 30, "inst-a", 60, false);
+        verify(mapper).findClaimed("worker-a");
+        verifyNoMoreInteractions(mapper);
     }
 
     @Test
@@ -102,6 +104,12 @@ class WorkerMyBatisControlJobRepositoryTest {
                 .getSql();
         assertThat(claimSql).contains("capability_task.assigned_worker=?").contains("?=TRUE")
                 .contains("capability_task.assigned_worker IS NULL");
+
+        String claimedSql = configuration.getMappedStatement(WorkerControlJobMapper.class.getName() + ".findClaimed")
+                .getBoundSql(java.util.Map.of("owner", "w")).getSql();
+        assertThat(claimedSql).contains("attempts AS attempt",
+                "TIMESTAMPDIFF(MICROSECOND,created_at,CURRENT_TIMESTAMP(3)) DIV 1000",
+                "TIMESTAMPDIFF(MICROSECOND,next_run_at,CURRENT_TIMESTAMP(3)) DIV 1000");
 
         String routedSql = configuration.getMappedStatement(WorkerControlJobMapper.class.getName() + ".claimRouted")
                 .getBoundSql(java.util.Map.of("type", "SYNC_RESUME", "owner", "w", "runtimeOwner", "r",

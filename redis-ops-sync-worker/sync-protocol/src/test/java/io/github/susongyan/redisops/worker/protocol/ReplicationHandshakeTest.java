@@ -1,15 +1,37 @@
 package io.github.susongyan.redisops.worker.protocol;
 
 import org.junit.jupiter.api.Test;
+import java.io.BufferedOutputStream;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.PushbackInputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import static org.junit.jupiter.api.Assertions.*;
 
 class ReplicationHandshakeTest {
     private static RespCodec codec(String script) {
         return new RespCodec(new ByteArrayInputStream(script.getBytes(StandardCharsets.US_ASCII)),
                 new ByteArrayOutputStream());
+    }
+
+    @Test
+    void reportsBothWaitsBeforeConsumingTheirKeepalives() throws Exception {
+        String header = "\n\n$3\r\nrdb";
+        String response = "\r\n+FULLRESYNC repl 42\r\n" + header;
+        var input = new ByteArrayInputStream(
+                ("+PONG\r\n+OK\r\n+OK\r\n" + response).getBytes(StandardCharsets.US_ASCII));
+        var output = new ByteArrayOutputStream();
+        var codec = new RespCodec(new PushbackInputStream(input), new BufferedOutputStream(output));
+        var remaining = new ArrayList<Integer>();
+        var reply = new ReplicationHandshake(codec).start(null, null, null, -1, () -> {
+            assertTrue(output.toString(StandardCharsets.US_ASCII).endsWith("PSYNC\r\n$1\r\n?\r\n$2\r\n-1\r\n"));
+            remaining.add(input.available());
+        }, () -> remaining.add(input.available()));
+        assertEquals(List.of(response.length(), header.length()), remaining);
+        assertEquals(42, assertInstanceOf(ReplicationReply.FullResync.class, reply).offset());
+        assertEquals(3, input.available());
     }
 
     @Test

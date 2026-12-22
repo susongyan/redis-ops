@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if (( $# > 1 )) || [[ $# == 1 && "$1" != --spool-baseline ]]; then
-  echo "Usage: $0 [--spool-baseline]" >&2
+if (( $# > 1 )) || [[ $# == 1 && "$1" != --spool-baseline && "$1" != --source-baseline ]]; then
+  echo "Usage: $0 [--spool-baseline|--source-baseline]" >&2
   exit 2
 fi
 selector=ClusterSyncTaskRunnerIntegrationTest
@@ -10,6 +10,10 @@ if [[ "${1:-}" == --spool-baseline ]]; then
   selector+='#largeValueSpoolBaseline'
   export SYNC_SPOOL_BASELINE=true
   export SYNC_IT_CLUSTER_SOURCE_PORTS=7101,7102,7103 SYNC_IT_CLUSTER_TARGET_PORTS=7201,7202,7203
+elif [[ "${1:-}" == --source-baseline ]]; then
+  selector+='#largeValueSourceBaseline'
+  export SYNC_SPOOL_BASELINE=true SYNC_SOURCE_ONLY_PROBE=true SYNC_PROBE_FIXED=true
+  export SYNC_IT_CLUSTER_SOURCE_PORTS=7101,7102,7103
 fi
 
 source_container="redis-ops-sync-cluster-source-$$"

@@ -51,7 +51,7 @@ class WorkerPolicyMysqlTest {
         execute("""
                 CREATE TABLE async_job (id BIGINT PRIMARY KEY,job_type VARCHAR(64),biz_id BIGINT,status VARCHAR(32),payload_json JSON,
                 lease_owner VARCHAR(160),lease_until DATETIME(3),attempts INT DEFAULT 0,
-                max_attempts INT DEFAULT 3,last_error TEXT,
+                max_attempts INT DEFAULT 3,last_error TEXT,created_at DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3),
                 next_run_at DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3),updated_at DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3))
                 """);
         execute("""
@@ -103,6 +103,35 @@ class WorkerPolicyMysqlTest {
         assertEquals(1, jobs.claimRouted("SYNC_RESUME", "reclaimed-route", "worker", 30, true));
         assertEquals(100, jobs.findClaimed("reclaimed-route").taskId());
     }
+    @Test
+    void claimTimingKeepsTheOriginalAgeAndTracksTheLatestDueDateAcrossDeferralAndReclaim() throws Exception {
+        insert(1, "{}");
+        execute("""
+                UPDATE async_job SET created_at=DATE_SUB(CURRENT_TIMESTAMP(3),INTERVAL 120 SECOND),
+                  next_run_at=DATE_SUB(CURRENT_TIMESTAMP(3),INTERVAL 60 SECOND)
+                """);
+        var jobs = session.getMapper(WorkerControlJobMapper.class);
+        assertEquals(1, jobs.claim("SYNC_START", "first", 60, "me", 60, true));
+        var first = jobs.findClaimed("first");
+        assertEquals(1, first.attempt());
+        assertTrue(first.dueMs() >= 60_000);
+        assertEquals(60_000, first.ageMs() - first.dueMs());
+
+        assertEquals(1, jobs.defer(1, "first", 5, "capacity"));
+        // Move the due date into the past without sleeping. Deferral returns the attempt.
+        execute("UPDATE async_job SET next_run_at=DATE_SUB(CURRENT_TIMESTAMP(3),INTERVAL 2 SECOND)");
+        assertEquals(1, jobs.claim("SYNC_START", "later", 60, "me", 60, true));
+        var later = jobs.findClaimed("later");
+        assertEquals(1, later.attempt());
+        assertTrue(later.ageMs() - later.dueMs() >= 118_000);
+
+        execute("UPDATE async_job SET lease_until=DATE_SUB(CURRENT_TIMESTAMP(3),INTERVAL 1 SECOND)");
+        assertEquals(1, jobs.claim("SYNC_START", "reclaimed", 60, "me", 60, true));
+        var reclaimed = jobs.findClaimed("reclaimed");
+        assertEquals(2, reclaimed.attempt());
+        assertEquals(later.ageMs() - later.dueMs(), reclaimed.ageMs() - reclaimed.dueMs());
+    }
+
     @Test
     void onlyTheCurrentUnexpiredControlTokenCanRenewAndRuntimeIsUntouched() throws Exception {
         insert(1, "{}");

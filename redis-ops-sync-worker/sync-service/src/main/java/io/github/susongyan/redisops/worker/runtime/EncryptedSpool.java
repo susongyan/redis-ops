@@ -23,9 +23,7 @@ import java.nio.channels.OverlappingFileLockException;
 import java.nio.file.*;
 import java.security.SecureRandom;
 import java.util.*;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.function.LongConsumer;
 import java.util.function.LongSupplier;
@@ -77,15 +75,6 @@ public final class EncryptedSpool implements AutoCloseable {
      */
     public static final long DEFAULT_FSYNC_BATCH_BYTES = 64L * 1024 * 1024;
     private static final long PRUNE_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(1);
-    /**
-     * One thread for every spool of the process: a record nobody appends behind is made durable by the
-     * timer alone, so each spool's trailing records must not wait for an append to be flushed.
-     */
-    private static final ScheduledExecutorService FSYNC_TIMER = Executors.newSingleThreadScheduledExecutor(runnable -> {
-        Thread thread = new Thread(runnable, "sync-spool-fsync");
-        thread.setDaemon(true);
-        return thread;
-    });
     private static final Logger log = LoggerFactory.getLogger(EncryptedSpool.class);
 
     private Path directory;
@@ -119,12 +108,12 @@ public final class EncryptedSpool implements AutoCloseable {
     /** When an appended record is made durable (ADR-048 §2): 0 = with every record. */
     private long fsyncIntervalMillis = DEFAULT_FSYNC_INTERVAL_MILLIS;
     private long fsyncBatchBytes = DEFAULT_FSYNC_BATCH_BYTES;
-    private ScheduledFuture<?> fsyncTimer;
+    // Wake a sleeping timer on close without interrupting an in-flight FileChannel.force.
+    private final CountDownLatch stopTimer = new CountDownLatch(1);
     /**
      * Run on the timer's thread behind each of its flushes (ADR-053): the receive-time index writes
      * itself there, so that it is as fresh as the records the timer made durable, and the last notes
-     * of an idle tail do not wait for a command that may not come. Never delays the timer for long:
-     * its flushes are shared by every spool of the process.
+     * of an idle tail do not wait for a command that may not come.
      */
     private volatile Runnable timerFlushListener;
     /** End offset of the last record appended, and of the last one known to be on disk: -1 until one is. */
@@ -256,8 +245,8 @@ public final class EncryptedSpool implements AutoCloseable {
             segment = existingSegments().stream().mapToInt(this::segmentNumber).max().orElse(-1) + 1;
             prepared = true;
             if (fsyncIntervalMillis > 0)
-                fsyncTimer = FSYNC_TIMER.scheduleWithFixedDelay(this::flushOnTimer, fsyncIntervalMillis,
-                        fsyncIntervalMillis, TimeUnit.MILLISECONDS);
+                Thread.ofVirtual().name("sync-spool-fsync-" + taskId + (channel == null ? "" : "-" + channel))
+                        .start(this::runFlushTimer);
         } catch (IOException | RuntimeException failure) {
             closeLock();
             throw failure;
@@ -606,7 +595,7 @@ public final class EncryptedSpool implements AutoCloseable {
     }
 
     /**
-     * When an appended record is made durable (ADR-048 §2): fdatasync runs on the shared timer every
+     * When an appended record is made durable (ADR-048 §2): fdatasync runs on the spool timer every
      * {@code intervalMillis}, from the append path once {@code batchBytes} are appended without one,
      * and before close. {@code intervalMillis == 0} fdatasyncs every record before append returns.
      * Set before {@link #prepare()}: the timer is armed there.
@@ -1150,13 +1139,7 @@ public final class EncryptedSpool implements AutoCloseable {
 
     @Override
     public void close() {
-        ScheduledFuture<?> timer;
-        synchronized (this) {
-            timer = fsyncTimer;
-            fsyncTimer = null;
-        }
-        if (timer != null)
-            timer.cancel(false);
+        stopTimer.countDown();
         synchronized (this) {
             closed = true;
             boolean durable = true;
@@ -1343,9 +1326,8 @@ public final class EncryptedSpool implements AutoCloseable {
     /**
      * fdatasync of what has been appended so far, then the durable end is published. Appends go on
      * meanwhile; a segment rotated or closed under the force is retried on the one now active. What
-     * arrives behind the capture waits for the next flush: one pass is one force, so a reader that
-     * never stops cannot keep the shared timer on a single spool. Never called with the append lock
-     * held: the disk's latency is not the applier's or the reader's.
+     * arrives behind the capture waits for the next flush. Never hold the append lock across this
+     * force. A byte-triggered flush may still wait on the reader thread (ADR-048).
      */
     void flushDurable() throws IOException {
         while (true) {
@@ -1364,7 +1346,7 @@ public final class EncryptedSpool implements AutoCloseable {
             } catch (ClosedChannelException closed) {
                 synchronized (this) {
                     // Rotation replaces the channel. Retrying a closed current file would spin forever
-                    // and starve every other spool sharing this timer.
+                    // and prevent later flushes.
                     if (commandFile != null && commandFile.getChannel() == channel)
                         throw closed;
                 }
@@ -1380,12 +1362,17 @@ public final class EncryptedSpool implements AutoCloseable {
         }
     }
 
-    /**
-     * The timer's flush: a failed one is logged and the next tick tries again; the acknowledgements wait where the disk
-     * is. Behind it, what listens in is run, and a failure of its own is logged and swallowed: the
-     * timer is one thread for every spool of the process, and it must see the next tick. Called by
-     * the tests as the tick itself.
-     */
+    /** Fixed delay per spool (ADR-064). A slow force or sidecar cannot queue ticks behind it. */
+    private void runFlushTimer() {
+        try {
+            while (!stopTimer.await(fsyncIntervalMillis, TimeUnit.MILLISECONDS))
+                flushOnTimer();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /** Failed flushes leave the durable offset in place. A failed listener must not stop the timer. */
     void flushOnTimer() {
         try {
             flushDurable();

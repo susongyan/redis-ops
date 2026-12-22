@@ -47,10 +47,22 @@ interface WorkerControlJobMapper {
 
     @Select("""
             SELECT id,job_type AS type,biz_id AS taskId,lease_owner AS leaseOwner,
-              JSON_UNQUOTE(JSON_EXTRACT(payload_json,'$.fullSyncEpoch')) AS fullSyncEpoch
+              JSON_UNQUOTE(JSON_EXTRACT(payload_json,'$.fullSyncEpoch')) AS fullSyncEpoch,attempts AS attempt,
+              GREATEST(0,TIMESTAMPDIFF(MICROSECOND,created_at,CURRENT_TIMESTAMP(3)) DIV 1000) AS ageMs,
+              GREATEST(0,TIMESTAMPDIFF(MICROSECOND,next_run_at,CURRENT_TIMESTAMP(3)) DIV 1000) AS dueMs
             FROM async_job WHERE lease_owner=CAST(#{owner} AS BINARY) AND status='RUNNING'
               AND lease_until>CURRENT_TIMESTAMP(3) ORDER BY updated_at DESC LIMIT 1
             """)
+    @ConstructorArgs({
+            @Arg(column = "id", javaType = long.class),
+            @Arg(column = "type", javaType = String.class),
+            @Arg(column = "taskId", javaType = long.class),
+            @Arg(column = "leaseOwner", javaType = String.class),
+            @Arg(column = "fullSyncEpoch", javaType = String.class),
+            @Arg(column = "attempt", javaType = int.class),
+            @Arg(column = "ageMs", javaType = long.class),
+            @Arg(column = "dueMs", javaType = long.class)
+    })
     WorkerControlJob findClaimed(@Param("owner") String owner);
 
     String LIVE_CLAIM = """
