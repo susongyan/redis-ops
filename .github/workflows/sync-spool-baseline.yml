@@ -41,9 +41,11 @@ jobs:
 
   baseline:
     name: Performance comparison on disposable clusters
-    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[sync-bench]')
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[sync-bench]') || contains(github.event.head_commit.message, '[sync-storage]')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    env:
+      STORAGE_ONLY: ${{ contains(github.event.head_commit.message, '[sync-storage]') }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -57,12 +59,14 @@ jobs:
         working-directory: redis-ops-sync-contract
         run: mvn -B -ntp install
       - name: Check out the original Worker on the same runner
+        if: env.STORAGE_ONLY != 'true'
         uses: actions/checkout@v7
         with:
           ref: 4030d3972bfd1e9071f3b1331ce258749a367678
           path: original
           persist-credentials: false
       - name: Compare spool, target writes and cluster precheck against the original Worker
+        if: env.STORAGE_ONLY != 'true'
         env:
           SYNC_SPOOL_BASELINE: 'true'
         shell: bash
@@ -91,6 +95,7 @@ jobs:
             test "$(grep -c '^SYNC_PRECHECK_BASELINE ' "$RUNNER_TEMP/$version.txt")" -eq 1
           done
       - name: Measure the same producer against a fresh source without replication
+        if: env.STORAGE_ONLY != 'true'
         env:
           SYNC_PROBE_SECONDS: '8'
         shell: bash
@@ -102,6 +107,7 @@ jobs:
             grep -Eq "^SYNC_LOAD_RESULT mode=SOURCE size_KiB=$size seconds=8 .*verified_keys=72$" "$RUNNER_TEMP/source.txt"
           done
       - name: Compare rate limits on different slot layouts and verify outage recovery
+        if: env.STORAGE_ONLY != 'true'
         env:
           SYNC_CLUSTER_RATE_PROBE: 'true'
           SYNC_PROBE_FIXED: 'true'
@@ -138,7 +144,7 @@ jobs:
           grep -q 'Tests run: 1, Failures: 0, Errors: 0, Skipped: 0' "$reports"/*ClusterSyncTaskRunnerIntegrationTest.txt
           grep '^SYNC_OUTAGE ' "$RUNNER_TEMP/cluster.log" >> "$RUNNER_TEMP/cluster.txt"
           test "$(grep -c '^SYNC_OUTAGE ' "$RUNNER_TEMP/cluster.txt")" -eq 1
-      - name: Repeat the candidate at 2000 MiB per second on fresh clusters
+      - name: Measure the candidate at 2000 MiB per second on fresh clusters
         env:
           SYNC_CLUSTER_RATE_PROBE: 'true'
           SYNC_PROBE_FIXED: 'true'
@@ -147,21 +153,40 @@ jobs:
           SYNC_PROBE_SECONDS: '8'
         shell: bash
         run: |
-          ./scripts/sync-cluster-it.sh --spool-baseline | tee "$RUNNER_TEMP/high.log"
-          for size in 1024 1280; do
-            grep -E "^SYNC_LARGE_BASELINE size_KiB=$size limit_Bps=2097152000 .*segment_MiB=256 fixed=true tmpfs=false .*pacer_wait_ms=[0-9.]+ .*verified_keys=72 final_gap_bytes=0$" "$RUNNER_TEMP/high.log" >> "$RUNNER_TEMP/high.txt"
-            grep -E "^SYNC_LOAD_(SAMPLE|RESULT) mode=SPOOL size_KiB=$size " "$RUNNER_TEMP/high.log" >> "$RUNNER_TEMP/high.txt"
-            grep -Eq "^SYNC_LOAD_RESULT mode=SPOOL size_KiB=$size seconds=8 .*verified_keys=72$" "$RUNNER_TEMP/high.txt"
+          modes=(high)
+          if [[ "$STORAGE_ONLY" == true ]]; then
+            test "$(findmnt -n -o FSTYPE -T /dev/shm)" = tmpfs
+            df -h /dev/shm "$RUNNER_TEMP"
+            modes+=(tmpfs)
+          fi
+          for mode in "${modes[@]}"; do
+            export SYNC_PROBE_TMPFS=false
+            if [[ "$mode" == tmpfs ]]; then export SYNC_PROBE_TMPFS=true; fi
+            log="$RUNNER_TEMP/$mode.log"
+            report="$RUNNER_TEMP/$mode.txt"
+            ./scripts/sync-cluster-it.sh --spool-baseline | tee "$log"
+            for size in 1024 1280; do
+              grep -E "^SYNC_LARGE_BASELINE size_KiB=$size limit_Bps=2097152000 .*segment_MiB=256 fixed=true tmpfs=$SYNC_PROBE_TMPFS .*pacer_wait_ms=[0-9.]+ .*target_flushes=[1-9][0-9]* .*verified_keys=72 final_gap_bytes=0$" "$log" >> "$report"
+              grep -E "^SYNC_LOAD_(SAMPLE|RESULT) mode=SPOOL size_KiB=$size " "$log" >> "$report"
+              grep -Eq "^SYNC_LOAD_RESULT mode=SPOOL size_KiB=$size seconds=8 .*verified_keys=72$" "$report"
+            done
           done
       - name: Report aggregate measurements
         if: always()
         shell: bash
         run: |
           {
-            echo "### Sync baseline · 4030d39 vs $GITHUB_SHA"
-            echo "One hosted runner. Warm spool reads. Loopback delayed replies. Fresh loopback Redis clusters with different slot layouts. Source alone, original and candidate at 1000 MiB/s, candidate at 2000 MiB/s."
+            if [[ "$STORAGE_ONLY" == true ]]; then
+              echo "### Spool storage comparison · $GITHUB_SHA"
+              echo "Same runner and Worker at 2000 MiB/s. Fresh clusters for disk (high) and volatile tmpfs. Diagnostic only."
+              versions=(high tmpfs)
+            else
+              echo "### Sync baseline · 4030d39 vs $GITHUB_SHA"
+              echo "One hosted runner. Warm spool reads. Loopback delayed replies. Fresh loopback Redis clusters with different slot layouts. Source alone, original and candidate at 1000 MiB/s, candidate at 2000 MiB/s."
+              versions=(source original candidate high cluster)
+            fi
             echo "The 8-second load windows count successful source replies before the deadline. INSUFFICIENT_INPUT means the run cannot establish sustained 1000 OPS. Gap slope excludes drain time."
-            for version in source original candidate high cluster; do
+            for version in "${versions[@]}"; do
               echo
               echo "#### $version"
               echo
@@ -182,5 +207,6 @@ jobs:
             ${{ runner.temp }}/cluster.txt
             ${{ runner.temp }}/source.txt
             ${{ runner.temp }}/high.txt
+            ${{ runner.temp }}/tmpfs.txt
           retention-days: 7
           if-no-files-found: warn
