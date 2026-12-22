@@ -254,27 +254,42 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                                     + SourceOffsetWatermark.describe(failure)),
                     meters.counter("sync_source_clock_unavailable_total", "channel", CHANNEL));
             target.assertReservedNamespaceAvailable();
-            if (!recovery)
-                // A fresh start carries a new full sync epoch and supersedes the finished attempt.
-                target.deleteOwnReservedKeys();
-            Optional<TargetCheckpoint> checkpoint = target.checkpoint();
-            if (checkpoint.isPresent()) {
-                TargetCheckpoint value = checkpoint.get();
-                if (!value.epoch().equals(originalTask.fullSyncEpoch()))
-                    throw new SyncBlockedException("BLOCKED_RESERVED_NAMESPACE",
-                            "target checkpoint belongs to another full sync epoch");
-                replicationId = value.replicationId();
-                appliedOffset.set(value.appliedOffset());
-                receivedOffset.set(value.appliedOffset());
-                persistedOffset = value.appliedOffset();
-                sourceDatabase = value.sourceDatabase();
-            }
+            if (recovery)
+                loadCheckpoint();
             phase = "PREPARED";
         } catch (IOException error) {
             throw new UncheckedIOException("cannot prepare standalone sync runner", error);
         } catch (RuntimeException error) {
             close();
             throw error;
+        }
+    }
+
+    @Override
+    public void prepareFreshTarget() {
+        requirePrepared();
+        if (recovery || !"PREPARED".equals(phase))
+            throw new IllegalStateException("only a fresh full sync can clear target metadata");
+        try {
+            target.deleteOwnReservedKeys(leaseGuard);
+            loadCheckpoint();
+        } catch (IOException error) {
+            throw new UncheckedIOException("cannot prepare fresh standalone target", error);
+        }
+    }
+
+    private void loadCheckpoint() throws IOException {
+        Optional<TargetCheckpoint> checkpoint = target.checkpoint();
+        if (checkpoint.isPresent()) {
+            TargetCheckpoint value = checkpoint.get();
+            if (!value.epoch().equals(originalTask.fullSyncEpoch()))
+                throw new SyncBlockedException("BLOCKED_RESERVED_NAMESPACE",
+                        "target checkpoint belongs to another full sync epoch");
+            replicationId = value.replicationId();
+            appliedOffset.set(value.appliedOffset());
+            receivedOffset.set(value.appliedOffset());
+            persistedOffset = value.appliedOffset();
+            sourceDatabase = value.sourceDatabase();
         }
     }
 

@@ -24,6 +24,14 @@ public interface SyncTaskRunner extends AutoCloseable {
     }
 
     /**
+     * Clear superseded task metadata on a fresh full sync only. The manager has already
+     * registered the leased runner for renewal, and the optional target reset follows this step.
+     */
+    default void prepareFreshTarget() {
+        // Optional for runners that do not write target data.
+    }
+
+    /**
      * Extends the process-local lease safety deadline after MySQL confirms a renewal.
      */
     default void leaseRenewed(Duration duration) {

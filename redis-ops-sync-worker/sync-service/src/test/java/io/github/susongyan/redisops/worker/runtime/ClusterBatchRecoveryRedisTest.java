@@ -7,6 +7,8 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.time.*;
 import java.util.*;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 import org.junit.jupiter.api.*;
@@ -119,6 +121,118 @@ class ClusterBatchRecoveryRedisTest {
         assertEquals("1", value(call(nodes.get(2), "GET", key(third, "counter"))));
         // The accepted boundary of ADR-040 §4: the node whose reply was lost repeated once.
         assertEquals("2", value(call(nodes.get(1), "GET", cutKey)));
+    }
+
+    @Test
+    void parallelSetsWaitForBothMastersAndResendOnlyTheLostReply() throws Exception {
+        var masters = resolver.resolveClusterMasters(profile);
+        // Keep the anchor on master 0. The other two proxies each see a business connection only.
+        int second = masters.get(1).slotStart();
+        int third = masters.get(2).slotStart();
+        String cutKey = key(second, "cut");
+        String otherKey = key(third, "other");
+        var batch = List.of(planned(second, "SET", cutKey, "a"), planned(third, "SET", otherKey, "b"));
+        var inFlight = new CyclicBarrier(2);
+        var retries = new AtomicInteger();
+        // Neither proxy forwards a SET until both have seen one. Serial dispatch cannot pass the barrier.
+        try (var cut = new TargetFaultProxy(nodes.get(1).port(), (ordinal, args) -> {
+            assertEquals("SET", name(args));
+            inFlight.await(5, TimeUnit.SECONDS);
+            return Action.CUT_AFTER;
+        }); var other = new TargetFaultProxy(nodes.get(2).port(), (ordinal, args) -> {
+            assertEquals("SET", name(args));
+            inFlight.await(5, TimeUnit.SECONDS);
+            return Action.FORWARD;
+        }); var retry = new TargetFaultProxy(nodes.get(1).port(), (ordinal, args) -> {
+            assertEquals("SET", name(args));
+            assertEquals("a", value(call(nodes.get(1), "GET", cutKey)));
+            retries.incrementAndGet();
+            return Action.FORWARD;
+        }); var confirmed = new TargetFaultProxy(nodes.get(2).port(), (ordinal, args) -> {
+            assertNotEquals("SET", name(args), "a confirmed master must not receive the retry");
+            return Action.FORWARD;
+        })) {
+            routes.set(1, RedisEndpoint.parse(cut.endpoint()));
+            routes.set(2, RedisEndpoint.parse(other.endpoint()));
+            try (var router = router()) {
+                router.publishFences(ALL, fence, guard);
+                router.initializeFullCheckpoint(ALL, checkpoint(0, 1), fence, guard);
+                // The next topology lookup follows the cut. The successful master comes last in the batch.
+                routes.set(1, RedisEndpoint.parse(retry.endpoint()));
+                routes.set(2, RedisEndpoint.parse(confirmed.endpoint()));
+                assertEquals(100, router.apply(batch, checkpoint(100, 1), fence, guard).appliedOffset());
+                assertEquals(100, router.checkpoint().orElseThrow().appliedOffset());
+            }
+        }
+        assertEquals(1, retries.get());
+        assertEquals(List.of("TARGET_BATCH_RESENT commands=1 nodes=1 reason=connection"), events);
+        assertEquals("a", value(call(nodes.get(1), "GET", cutKey)));
+        assertEquals("b", value(call(nodes.get(2), "GET", otherKey)));
+    }
+
+    @Test
+    void parallelSetRefusalKeepsTheCursorAndReportsTheBatchIndexAndPartialWrite() throws Exception {
+        var masters = resolver.resolveClusterMasters(profile);
+        int first = masters.get(0).slotStart();
+        int second = masters.get(1).slotStart();
+        int third = masters.get(2).slotStart();
+        String invalidKey = key(second, "invalid");
+        // PX 0 is a permanent Redis error at node-local index 0, global index 1.
+        var batch = List.of(planned(first, "SET", key(first, "before"), "a"),
+                planned(second, "SET", invalidKey, "b", "PX", "0"),
+                planned(third, "SET", key(third, "after"), "c"));
+        try (var router = router()) {
+            router.publishFences(ALL, fence, guard);
+            router.initializeFullCheckpoint(ALL, checkpoint(0, 1), fence, guard);
+            var blocked = assertThrows(SyncBlockedException.class,
+                    () -> router.apply(batch, checkpoint(100, 1), fence, guard));
+            assertEquals("BLOCKED_TARGET_COMMAND_REJECTED", blocked.reason());
+            assertTrue(blocked.getMessage().contains("SET at index 1 (ERR, after other commands took effect"));
+            assertEquals(0, router.checkpoint().orElseThrow().appliedOffset());
+        }
+        assertEquals(1, events.size());
+        assertTrue(events.get(0).startsWith("TARGET_COMMAND_REJECTED key=" + invalidKey
+                + " command=SET error=ERR index=1 rejected=1 node=" + nodes.get(1).host() + ":" + nodes.get(1).port()));
+        assertEquals("a", value(call(nodes.get(0), "GET", key(first, "before"))));
+        assertEquals(RespValue.NullValue.INSTANCE, call(nodes.get(1), "GET", invalidKey));
+        assertEquals("c", value(call(nodes.get(2), "GET", key(third, "after"))));
+    }
+
+    @Test
+    void mixedBatchRetryStaysSerialWhenOnlySetsRemain() throws Exception {
+        var masters = resolver.resolveClusterMasters(profile);
+        int first = masters.get(0).slotStart();
+        int second = masters.get(1).slotStart();
+        int third = masters.get(2).slotStart();
+        String counter = key(first, "counter");
+        String invalidKey = key(second, "invalid");
+        String unsentKey = key(third, "unsent");
+        var batch = List.of(planned(first, "INCR", counter),
+                planned(second, "SET", invalidKey, "b", "PX", "0"),
+                planned(third, "SET", unsentKey, "c"));
+        // The INCR is confirmed before the cut. On retry the first remaining SET is refused,
+        // and the original mixed batch must still stop before the next master.
+        try (var proxy = new TargetFaultProxy(nodes.get(1).port(), (ordinal, args) -> {
+            assertEquals("SET", name(args));
+            routes.set(1, nodes.get(1));
+            return Action.CUT_BEFORE;
+        })) {
+            routes.set(1, RedisEndpoint.parse(proxy.endpoint()));
+            try (var router = router()) {
+                router.publishFences(ALL, fence, guard);
+                router.initializeFullCheckpoint(ALL, checkpoint(0, 1), fence, guard);
+                var blocked = assertThrows(SyncBlockedException.class,
+                        () -> router.apply(batch, checkpoint(100, 1), fence, guard));
+                assertEquals("BLOCKED_TARGET_COMMAND_REJECTED", blocked.reason());
+                assertEquals(0, router.checkpoint().orElseThrow().appliedOffset());
+            }
+        }
+        assertEquals(2, events.size());
+        assertEquals("TARGET_BATCH_RESENT commands=2 nodes=2 reason=connection", events.get(0));
+        assertTrue(events.get(1).startsWith("TARGET_COMMAND_REJECTED key=" + invalidKey
+                + " command=SET error=ERR index=1 rejected=1"));
+        assertEquals("1", value(call(nodes.get(0), "GET", counter)));
+        assertEquals(RespValue.NullValue.INSTANCE, call(nodes.get(2), "GET", unsentKey));
     }
 
     @Test

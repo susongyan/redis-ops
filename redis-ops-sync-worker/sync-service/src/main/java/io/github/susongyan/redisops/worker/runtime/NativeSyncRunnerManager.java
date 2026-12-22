@@ -101,8 +101,10 @@ public class NativeSyncRunnerManager {
         boolean claimed = false;
         String runtimeId = java.util.UUID.randomUUID().toString();
         try {
+            long starting = System.nanoTime();
             runner = runners.create(task, recovery);
             runner.prepare();
+            long prepared = System.nanoTime();
             if (!sync.claimRuntime(task.id(), runtimeId, owner, leaseSeconds))
                 throw new SyncRuntimeLeasedException();
             claimed = true;
@@ -118,6 +120,15 @@ public class NativeSyncRunnerManager {
                 preparingSlots--;
                 installed = true;
             }
+            // A target scan may outlast one lease. Let the renewal thread see this runner first.
+            if (!recovery) {
+                long claimedAt = System.nanoTime();
+                prepareFreshTarget(managed);
+                log.info("SYNC_START taskId={} prepareMs={} claimMs={} reservedKeysMs={}", task.id(),
+                        TimeUnit.NANOSECONDS.toMillis(prepared - starting),
+                        TimeUnit.NANOSECONDS.toMillis(claimedAt - prepared),
+                        TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - claimedAt));
+            }
         } finally {
             if (!installed) {
                 try {
@@ -131,6 +142,25 @@ public class NativeSyncRunnerManager {
                     }
                 }
             }
+        }
+    }
+
+    private void prepareFreshTarget(ManagedRunner managed) {
+        SyncTaskRunner runner = managed.runner();
+        try {
+            runner.assertLeaseValid();
+            try {
+                runner.prepareFreshTarget();
+            } finally {
+                // A lost lease can also surface as a socket error when renewal closes the runner.
+                runner.assertLeaseValid();
+            }
+        } catch (LeaseGuard.LeaseLostException lost) {
+            remove(managed, "LEASE_LOST", safe(lost), true);
+            throw new SyncRuntimeLeasedException();
+        } catch (RuntimeException error) {
+            fail(managed, terminalPhase(runner), error);
+            throw error;
         }
     }
 

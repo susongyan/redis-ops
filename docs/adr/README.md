@@ -1,5 +1,6 @@
 # Architecture Decision Records
 
+- [ADR-057 Cluster 增量按目标 Master 并发写入 SET](ADR-057-cluster-parallel-set.md)
 - [ADR-056 Cluster 增量在同一批内重叠分块收发](ADR-056-cluster-incremental-pipeline.md)
 - [ADR-055 任务级可选的增量内存直通：追平之后增量命令只在内存里转接，不再落盘](ADR-055-task-level-memory-incremental-buffer.md)
 - [ADR-054 砍掉增量内存队列：读线程只写 spool，写线程只用游标回放](ADR-054-spool-only-incremental-inbox.md)

@@ -158,9 +158,6 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             if (sourceProfile.mode() == WorkerClusterMode.CLUSTER && task.sourceDb() != 0
                     || targetProfile.mode() == WorkerClusterMode.CLUSTER && task.targetDb() != 0)
                 throw new SyncBlockedException("BLOCKED_INVALID_DATABASE", "Redis Cluster supports DB 0 only");
-            if (!recovery)
-                // A fresh start carries a new full sync epoch and supersedes the finished attempt.
-                clearSupersededTargetState();
             KeyFilter filter = new KeyFilter(patterns(task.includePatternsJson()),
                     patterns(task.excludePatternsJson()));
             List<SourceSpec> sources = sourceSpecs();
@@ -203,9 +200,17 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
      * slots and channels) are stale state that would block fence publication or checkpoint
      * writes. Recovery must never clean - it continues the current attempt.
      */
-    private void clearSupersededTargetState() throws IOException {
-        SyncReservedKeyJanitor.deleteOwnReservedKeys(targetProfile, task, endpoints, connectTimeout,
-                fullApplySocketTimeout);
+    @Override
+    public void prepareFreshTarget() {
+        requirePrepared();
+        if (recovery || !"PREPARED".equals(phase))
+            throw new IllegalStateException("only a fresh full sync can clear target metadata");
+        try {
+            SyncReservedKeyJanitor.deleteOwnReservedKeys(targetProfile, task, endpoints, connectTimeout,
+                    fullApplySocketTimeout, leaseGuard);
+        } catch (IOException error) {
+            throw new UncheckedIOException("cannot prepare fresh Cluster target", error);
+        }
     }
 
     @Override

@@ -90,16 +90,51 @@ class SyncReservedKeyJanitorTest {
     }
 
     @Test
+    void standaloneTargetSendsNoDeleteIfTheLeaseIsRevokedWhileScanning() throws Exception {
+        try (var pool = Executors.newSingleThreadExecutor();
+                var server = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+            server.setSoTimeout(5_000);
+            var endpoint = new RedisEndpoint("127.0.0.1", server.getLocalPort());
+            var timeout = Duration.ofSeconds(5);
+            var lease = new LeaseGuard(Duration.ZERO);
+            lease.grant(Duration.ofSeconds(30));
+            var result = pool.submit(() -> {
+                try (var session = new TargetCommandSession(profile(WorkerClusterMode.STANDALONE, endpoint.address()),
+                        endpoint, 0, 1L, timeout, timeout)) {
+                    return session.deleteOwnReservedKeys(lease);
+                }
+            });
+            try (var peer = server.accept()) {
+                peer.setSoTimeout(5_000);
+                var codec = new RespCodec(peer.getInputStream(), peer.getOutputStream());
+                assertEquals("SELECT", string(codec.readCommandArguments(1024, 2).get(0)));
+                peer.getOutputStream().write("+OK\r\n".getBytes(StandardCharsets.US_ASCII));
+                assertEquals("SCAN", string(codec.readCommandArguments(1024, 6).get(0)));
+                lease.revoke();
+                replyScan(peer, "__redis_ops_sync_fence__:{1}:standalone".getBytes(StandardCharsets.US_ASCII));
+                assertEquals(-1, peer.getInputStream().read());
+            }
+            var failure = assertThrows(ExecutionException.class, () -> result.get(5, TimeUnit.SECONDS));
+            assertInstanceOf(LeaseGuard.LeaseLostException.class, failure.getCause());
+        }
+    }
+
+    @Test
     void freshStartScansDistinctMastersTogetherThenDeletesOnlyTheirOwnKeysInOrder() throws Exception {
-        exerciseFreshStart(false);
+        exerciseFreshStart(false, false);
     }
 
     @Test
     void aFailedMasterScanStopsFreshStartBeforeAnyDelete() throws Exception {
-        exerciseFreshStart(true);
+        exerciseFreshStart(true, false);
     }
 
-    private static void exerciseFreshStart(boolean failSecondScan) throws Exception {
+    @Test
+    void losingTheLeaseDuringScansStopsFreshStartBeforeAnyDelete() throws Exception {
+        exerciseFreshStart(false, true);
+    }
+
+    private static void exerciseFreshStart(boolean failSecondScan, boolean revokeDuringScan) throws Exception {
         var loopback = InetAddress.getByName("127.0.0.1");
         try (var pool = Executors.newSingleThreadExecutor();
                 var first = new ServerSocket(0, 4, loopback);
@@ -114,9 +149,11 @@ class SyncReservedKeyJanitorTest {
                     new RedisDataEndpointResolver.ClusterMaster(b, "b", 5000, 9999),
                     new RedisDataEndpointResolver.ClusterMaster(a, "a", 10000, 16383)));
             var timeout = Duration.ofSeconds(5);
+            LeaseGuard lease = new LeaseGuard(Duration.ZERO);
+            lease.grant(Duration.ofSeconds(30));
             var result = pool.submit(() -> SyncReservedKeyJanitor.deleteOwnReservedKeys(
                     profile(WorkerClusterMode.CLUSTER, a.address()), task(SyncContractStatus.STARTING),
-                    resolver, timeout, timeout));
+                    resolver, timeout, timeout, lease));
             byte[] firstKey = ClusterSlotKeyspace.cursor(1L, "master-a", 0);
             byte[] secondKey = ClusterSlotKeyspace.cursor(1L, "master-b", 5000);
             // Require both SCAN commands before answering either one.
@@ -126,11 +163,18 @@ class SyncReservedKeyJanitorTest {
                     var codec = new RespCodec(peer.getInputStream(), peer.getOutputStream());
                     assertEquals("SCAN", string(codec.readCommandArguments(1024, 6).get(0)));
                 }
+                if (revokeDuringScan)
+                    lease.revoke();
                 replyScan(left, firstKey);
                 if (failSecondScan)
                     right.getOutputStream().write("-ERR scan failed\r\n".getBytes(StandardCharsets.US_ASCII));
                 else
                     replyScan(right, secondKey);
+            }
+            if (revokeDuringScan) {
+                var failure = assertThrows(ExecutionException.class, () -> result.get(5, TimeUnit.SECONDS));
+                assertInstanceOf(LeaseGuard.LeaseLostException.class, failure.getCause());
+                return;
             }
             if (failSecondScan) {
                 var failure = assertThrows(ExecutionException.class, () -> result.get(5, TimeUnit.SECONDS));

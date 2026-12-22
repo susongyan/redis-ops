@@ -11,6 +11,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -54,6 +55,68 @@ class NativeSyncRunnerManagerTest {
         verify(sync, atLeast(5)).renewRuntime(eq(1L), eq(runner.runtimeId), eq("worker-1"), eq(30L), anyString(),
                 eq(12L));
         verify(sync).releaseRuntime(1L, runner.runtimeId, "worker-1", "FINISHED", null);
+    }
+
+    @Test
+    void freshTargetPreparationRunsUnderARenewableClaimAndRecoverySkipsIt() {
+        WorkerSyncStatePort sync = mock(WorkerSyncStatePort.class);
+        stubRuntimeClaim(sync);
+        when(sync.renewRuntime(anyLong(), anyString(), anyString(), anyLong(), anyString(), anyLong()))
+                .thenReturn(true);
+        FakeRunner first = new FakeRunner(null);
+        FakeRunner recovered = new FakeRunner(null);
+        NativeSyncRunnerManager manager = new NativeSyncRunnerManager(sync,
+                (task, recovery) -> recovery ? recovered : first, 1);
+        first.onFreshTarget = () -> {
+            assertNotNull(first.runtimeId);
+            assertEquals(1, manager.activeCount());
+            assertDoesNotThrow(() -> {
+                CompletableFuture.runAsync(manager::renewLeases).get(5, TimeUnit.SECONDS);
+            });
+            verify(sync).renewRuntime(1L, first.runtimeId, "worker", 30L, "PREPARED", 12L);
+        };
+
+        manager.prepare(task(1), "worker", 30, false);
+        assertEquals(1, first.freshTargets.get());
+        manager.cancel(1);
+        manager.prepareRecovery(task(1), "worker", 30);
+        assertEquals(0, recovered.freshTargets.get());
+        manager.cancel(1);
+    }
+
+    @Test
+    void lossDuringFreshTargetPreparationDefersWithoutFailingTheTaskOrHoldingASlot() {
+        WorkerSyncStatePort sync = mock(WorkerSyncStatePort.class);
+        stubRuntimeClaim(sync);
+        FakeRunner runner = new FakeRunner(null);
+        runner.onFreshTarget = () -> {
+            throw new LeaseGuard.LeaseLostException("lease expired during target scan");
+        };
+        NativeSyncRunnerManager manager = new NativeSyncRunnerManager(sync, (task, recovery) -> runner, 1);
+
+        assertThrows(SyncRuntimeLeasedException.class, () -> manager.prepare(task(1), "worker", 30, false));
+
+        assertTrue(runner.closed.get());
+        assertEquals(0, manager.occupiedSlots());
+        verify(sync, never()).releaseRuntime(anyLong(), anyString(), anyString(), anyString(), any());
+    }
+
+    @Test
+    void failedFreshTargetPreparationReleasesTheClaimAndTheSlot() {
+        WorkerSyncStatePort sync = mock(WorkerSyncStatePort.class);
+        stubRuntimeClaim(sync);
+        FakeRunner runner = new FakeRunner(null);
+        runner.onFreshTarget = () -> {
+            throw new IllegalStateException("target scan failed");
+        };
+        NativeSyncRunnerManager manager = new NativeSyncRunnerManager(sync, (task, recovery) -> runner, 1);
+
+        var failure = assertThrows(IllegalStateException.class, () -> manager.prepare(task(1), "worker", 30, false));
+
+        assertEquals("target scan failed", failure.getMessage());
+        assertTrue(runner.closed.get());
+        assertEquals(0, manager.occupiedSlots());
+        verify(sync).releaseRuntime(eq(1L), eq(runner.runtimeId), eq("worker"), eq("FAILED"), anyString());
     }
 
     @Test
@@ -273,6 +336,7 @@ class NativeSyncRunnerManagerTest {
                 () -> manager.prepare(task(1), "worker-1", 30, false));
 
         assertEquals("sync runtime is already leased", error.getMessage());
+        assertEquals(0, runner.freshTargets.get());
         // Nothing was claimed, so the lease of its real holder is left untouched.
         assertTrue(runner.closed.get());
         assertEquals(0, manager.activeCount());
@@ -647,6 +711,7 @@ class NativeSyncRunnerManagerTest {
 
     private static final class FakeRunner implements SyncTaskRunner {
         private final AtomicInteger prepared = new AtomicInteger();
+        private final AtomicInteger freshTargets = new AtomicInteger();
         private final AtomicInteger started = new AtomicInteger();
         private final AtomicInteger paused = new AtomicInteger();
         private final AtomicInteger resumed = new AtomicInteger();
@@ -664,6 +729,7 @@ class NativeSyncRunnerManagerTest {
         private String phase = "PREPARED";
         private volatile Boolean occupiesSlotOverride;
         private volatile Runnable onClose;
+        private Runnable onFreshTarget;
         private String runtimeId;
         private String phaseAfterLease;
         private RuntimeException leaseError;
@@ -686,6 +752,13 @@ class NativeSyncRunnerManagerTest {
                 phase = phaseAfterLease;
             if (leaseError != null)
                 throw leaseError;
+        }
+
+        @Override
+        public void prepareFreshTarget() {
+            freshTargets.incrementAndGet();
+            if (onFreshTarget != null)
+                onFreshTarget.run();
         }
 
         @Override

@@ -108,6 +108,7 @@ class StandaloneSyncTaskRunnerIntegrationTest {
             try {
                 runner.prepare();
                 runner.leaseAcquired(runtime(task.id(), 1));
+                runner.prepareFreshTarget();
                 runner.start();
                 await(() -> "ready".equals(target.sync().get("baseline")), runner);
                 source.sync().eval("redis.call('INCR',KEYS[1]); redis.call('INCR',KEYS[2]); return 1",
@@ -143,6 +144,7 @@ class StandaloneSyncTaskRunnerIntegrationTest {
             try {
                 runner.prepare();
                 runner.leaseAcquired(runtime(task.id(), 1));
+                runner.prepareFreshTarget();
                 runner.start();
                 await(() -> "base".equals(target.sync().get("biz:base")), runner);
                 assertNull(target.sync().get("other:base"));
@@ -217,6 +219,7 @@ class StandaloneSyncTaskRunnerIntegrationTest {
             try {
                 runner.prepare();
                 runner.leaseAcquired(runtime(task.id(), 1));
+                runner.prepareFreshTarget();
                 runner.start();
 
                 await(() -> "INCR_SYNCING".equals(runner.phase()) || "CAUGHT_UP".equals(runner.phase()), runner);
@@ -287,6 +290,7 @@ class StandaloneSyncTaskRunnerIntegrationTest {
             try {
                 runner.prepare();
                 runner.leaseAcquired(runtime(task.id(), 1));
+                runner.prepareFreshTarget();
                 runner.start();
 
                 await(() -> "redis-ops".equals(target.sync().get("name"))
@@ -458,6 +462,7 @@ class StandaloneSyncTaskRunnerIntegrationTest {
             try {
                 runner.prepare();
                 runner.leaseAcquired(runtime(task.id(), 1));
+                runner.prepareFreshTarget();
                 runner.start();
 
                 await(() -> "INCR_SYNCING".equals(runner.phase()) || "CAUGHT_UP".equals(runner.phase()), runner);
@@ -549,6 +554,7 @@ class StandaloneSyncTaskRunnerIntegrationTest {
             try {
                 runner.prepare();
                 runner.leaseAcquired(runtime(task.id(), 1));
+                runner.prepareFreshTarget();
                 runner.start();
 
                 long deadline = System.nanoTime() + Duration.ofSeconds(20).toNanos();
@@ -610,6 +616,7 @@ class StandaloneSyncTaskRunnerIntegrationTest {
             try {
                 runner.prepare();
                 runner.leaseAcquired(runtime(task.id(), 1));
+                runner.prepareFreshTarget();
                 runner.start();
                 await(() -> "copied".equals(target.sync().get("plain")), runner);
 
@@ -678,6 +685,7 @@ class StandaloneSyncTaskRunnerIntegrationTest {
             try {
                 runner.prepare();
                 runner.leaseAcquired(runtime(task.id(), 1));
+                runner.prepareFreshTarget();
                 runner.start();
                 await(() -> "copied".equals(target.sync().get("plain")), runner);
 
@@ -751,6 +759,7 @@ class StandaloneSyncTaskRunnerIntegrationTest {
             try {
                 runner.prepare();
                 runner.leaseAcquired(runtime(task.id(), 1));
+                runner.prepareFreshTarget();
                 runner.start();
                 await(() -> "copied".equals(target.sync().get("plain")), runner);
 
@@ -861,6 +870,7 @@ class StandaloneSyncTaskRunnerIntegrationTest {
             try {
                 runner.prepare();
                 runner.leaseAcquired(runtime(task.id(), 1));
+                runner.prepareFreshTarget();
                 runner.start();
                 await(() -> "copied".equals(target.sync().get("plain")), runner);
 
@@ -919,6 +929,7 @@ class StandaloneSyncTaskRunnerIntegrationTest {
             try {
                 runner.prepare();
                 runner.leaseAcquired(runtime(205, 1));
+                runner.prepareFreshTarget();
                 runner.start();
                 await(() -> "copied".equals(target.sync().get("plain")), runner);
 
@@ -989,6 +1000,7 @@ class StandaloneSyncTaskRunnerIntegrationTest {
             try {
                 runner.prepare();
                 runner.leaseAcquired(runtime(207, 1));
+                runner.prepareFreshTarget();
                 runner.start();
                 await(() -> "copied".equals(target.sync().get("plain")), runner);
                 source.sync().xadd("dg:st", Map.of("f", "one"));
@@ -1073,6 +1085,7 @@ class StandaloneSyncTaskRunnerIntegrationTest {
             try {
                 runner.prepare();
                 runner.leaseAcquired(runtime(task.id(), 1));
+                runner.prepareFreshTarget();
                 runner.start();
                 await(() -> "copied".equals(target.sync().get("plain")), runner);
 
@@ -1148,6 +1161,7 @@ class StandaloneSyncTaskRunnerIntegrationTest {
             try {
                 runner.prepare();
                 runner.leaseAcquired(runtime(208, 1));
+                runner.prepareFreshTarget();
                 runner.start();
                 await(() -> "hello world".equals(target.sync().get("adr:str")), runner);
 
@@ -1250,6 +1264,7 @@ class StandaloneSyncTaskRunnerIntegrationTest {
             try {
                 runner.prepare();
                 runner.leaseAcquired(runtime(210, 1));
+                runner.prepareFreshTarget();
                 runner.start();
                 await(() -> "ready".equals(target.sync().get("adr:script")) && "CAUGHT_UP".equals(runner.phase()),
                         runner);
@@ -1310,6 +1325,7 @@ class StandaloneSyncTaskRunnerIntegrationTest {
             try {
                 runner.prepare();
                 runner.leaseAcquired(runtime(209, 1));
+                runner.prepareFreshTarget();
                 runner.start();
                 await(() -> "copied".equals(target.sync().get("plain")), runner);
 
@@ -1403,6 +1419,7 @@ class StandaloneSyncTaskRunnerIntegrationTest {
                 try {
                     runner.prepare();
                     runner.leaseAcquired(runtime(task.id(), 1));
+                    runner.prepareFreshTarget();
                     runner.start();
                     writer = new Thread(() -> bufferedWriter(sourceClient, writerFailure), "diskless-writer");
                     writer.start();
@@ -1524,6 +1541,7 @@ class StandaloneSyncTaskRunnerIntegrationTest {
                 try {
                     runner.prepare();
                     runner.leaseAcquired(runtime(task.id(), 1));
+                    runner.prepareFreshTarget();
                     runner.start();
                     await(() -> "copied".equals(target.sync().get("kept:full"))
                             && ("INCR_SYNCING".equals(runner.phase()) || "CAUGHT_UP".equals(runner.phase())), runner);
@@ -1598,6 +1616,7 @@ class StandaloneSyncTaskRunnerIntegrationTest {
             try {
                 runner.prepare();
                 runner.leaseAcquired(runtime(94, 1));
+                runner.prepareFreshTarget();
                 runner.start();
                 await(() -> "copied".equals(target.sync().get("base"))
                         && ("INCR_SYNCING".equals(runner.phase()) || "CAUGHT_UP".equals(runner.phase())), runner);
@@ -1655,6 +1674,7 @@ class StandaloneSyncTaskRunnerIntegrationTest {
             try {
                 runner.prepare();
                 runner.leaseAcquired(runtime(task.id(), 1));
+                runner.prepareFreshTarget();
                 runner.start();
                 await(() -> "copied".equals(target.sync().get("spill:full"))
                         && "CAUGHT_UP".equals(runner.phase()), runner);
@@ -1745,6 +1765,7 @@ class StandaloneSyncTaskRunnerIntegrationTest {
             try {
                 runner.prepare();
                 runner.leaseAcquired(runtime(task.id(), 1));
+                runner.prepareFreshTarget();
                 runner.start();
                 await(() -> "copied".equals(target.sync().get("limit:full"))
                         && "CAUGHT_UP".equals(runner.phase()), runner);
@@ -1837,6 +1858,7 @@ class StandaloneSyncTaskRunnerIntegrationTest {
             try {
                 runner.prepare();
                 runner.leaseAcquired(runtime(task.id(), 1));
+                runner.prepareFreshTarget();
                 runner.start();
                 await(() -> "copied".equals(target.sync().get("limit:full"))
                         && "CAUGHT_UP".equals(runner.phase()), runner);
@@ -2172,6 +2194,7 @@ class StandaloneSyncTaskRunnerIntegrationTest {
         try {
             first.prepare();
             first.leaseAcquired(runtime(task.id(), 1));
+            first.prepareFreshTarget();
             first.pause();
             first.start();
             awaitFile(dataDirectory.resolve(Long.toString(task.id())).resolve("epoch-" + task.fullSyncEpoch())
@@ -2245,6 +2268,7 @@ class StandaloneSyncTaskRunnerIntegrationTest {
         try {
             first.prepare();
             first.leaseAcquired(runtime(task.id(), 1));
+            first.prepareFreshTarget();
             first.start();
             await(() -> "copied".equals(target.get("full"))
                     && ("INCR_SYNCING".equals(first.phase()) || "CAUGHT_UP".equals(first.phase())), first);
@@ -2282,6 +2306,7 @@ class StandaloneSyncTaskRunnerIntegrationTest {
             try {
                 first.prepare();
                 first.leaseAcquired(runtime(task.id(), 1));
+                first.prepareFreshTarget();
                 first.start();
                 await(() -> "CAUGHT_UP".equals(first.phase()), first);
                 // One propagated write behind the RDB: the resume continues from inside the backlog.
@@ -2356,6 +2381,7 @@ class StandaloneSyncTaskRunnerIntegrationTest {
             try {
                 runner.prepare();
                 runner.leaseAcquired(runtime(185, 1));
+                runner.prepareFreshTarget();
                 runner.start();
                 await(() -> "copied".equals(target.sync().get("base")) && "CAUGHT_UP".equals(runner.phase()),
                         runner);
@@ -2427,6 +2453,7 @@ class StandaloneSyncTaskRunnerIntegrationTest {
             try {
                 runner.prepare();
                 runner.leaseAcquired(runtime(186, 1));
+                runner.prepareFreshTarget();
                 runner.start();
                 await(() -> "copied".equals(target.sync().get("base")) && "CAUGHT_UP".equals(runner.phase()),
                         runner);
@@ -2497,6 +2524,7 @@ class StandaloneSyncTaskRunnerIntegrationTest {
             try {
                 runner.prepare();
                 runner.leaseAcquired(runtime(task.id(), 1));
+                runner.prepareFreshTarget();
                 runner.start();
                 await(() -> "copied".equals(target.sync().get("plain")) && "CAUGHT_UP".equals(runner.phase()),
                         runner);
@@ -2675,6 +2703,7 @@ class StandaloneSyncTaskRunnerIntegrationTest {
             try {
                 runner.prepare();
                 runner.leaseAcquired(runtime(task.id(), 1));
+                runner.prepareFreshTarget();
                 runner.start();
                 await(() -> "full".equals(target.sync().get("acl-key")), runner);
                 source.sync().incr("acl-counter");

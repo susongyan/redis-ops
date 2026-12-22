@@ -110,7 +110,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
         var resolver = new RedisDataEndpointResolver(5000);
         var profiles = clusterProfiles();
         var masters = emptyLocalMasters(resolver, profiles.get(1), SOURCE_PORTS);
-        emptyLocalMasters(resolver, profiles.get(2), TARGET_PORTS);
+        var destinations = emptyLocalMasters(resolver, profiles.get(2), TARGET_PORTS);
 
         // Nine SETs per batch, one of each size on each master. Prepare the bytes outside the timers.
         int[] sizesKiB = {100, 512, 1024};
@@ -128,6 +128,18 @@ class ClusterSyncTaskRunnerIntegrationTest {
             bytes += values[i].length;
         }
 
+        // Count source streams that actually send the fixture to multiple destination masters.
+        int splitStreams = 0;
+        for (int source = 0; source < masters.size(); source++) {
+            Set<RedisEndpoint> owners = new HashSet<>();
+            for (int i = source; i < count; i += masters.size()) {
+                int slot = RedisSlot.of(keys[i]);
+                owners.add(destinations.stream().filter(range -> range.slotStart() <= slot && slot <= range.slotEnd())
+                        .findFirst().orElseThrow().endpoint());
+            }
+            if (owners.size() > 1)
+                splitStreams++;
+        }
         var task = task(901, 1, 2, "epoch-cluster-spool-baseline");
         RedisClusterClient sourceClient = clusterClient(SOURCE_PORTS);
         RedisClusterClient targetClient = clusterClient(TARGET_PORTS);
@@ -138,6 +150,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
             long start = System.nanoTime();
             runner.prepare();
             runner.leaseAcquired(runtime(task.id(), 1));
+            runner.prepareFreshTarget();
             runner.start();
             awaitPhase(runner, "CAUGHT_UP");
             long ready = System.nanoTime();
@@ -161,8 +174,9 @@ class ClusterSyncTaskRunnerIntegrationTest {
                 assertTrue(Arrays.equals(values[i], target.sync().get(keys[i])), "target content mismatch");
             System.out.printf(Locale.ROOT,
                     "SYNC_CLUSTER_BASELINE frames=%d payload_bytes=%d startup_ms=%.3f source_write_ms=%.3f "
-                            + "tail_visible_ms=%.3f%n",
-                    count, bytes, (ready - start) / 1e6, (written - ready) / 1e6, (visible - written) / 1e6);
+                            + "tail_visible_ms=%.3f split_streams=%d%n",
+                    count, bytes, (ready - start) / 1e6, (written - ready) / 1e6, (visible - written) / 1e6,
+                    splitStreams);
         } finally {
             sourceClient.shutdown();
             targetClient.shutdown();
@@ -211,6 +225,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
             try {
                 runner.prepare();
                 runner.leaseAcquired(runtime(task.id(), 1));
+                runner.prepareFreshTarget();
                 runner.start();
                 await(() -> "order-1".equals(targetCommands.get("{orders}:one"))
                         && "redis-ops".equals(targetCommands.hget("{accounts}:profile", "name"))
@@ -292,6 +307,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
             try {
                 runner.prepare();
                 runner.leaseAcquired(runtime(task.id(), 1));
+                runner.prepareFreshTarget();
                 runner.start();
                 await(() -> "n1".equals(target.sync().get("{north}:one"))
                         && "s1".equals(target.sync().get("{south}:one"))
@@ -352,6 +368,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
             try {
                 runner.prepare();
                 runner.leaseAcquired(runtime(task.id(), 1));
+                runner.prepareFreshTarget();
                 runner.start();
 
                 await(() -> "plain".equals(targetCommands.get("{a}:str")), runner);
@@ -397,6 +414,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
             try {
                 failing.prepare();
                 failing.leaseAcquired(runtime(streamTask.id(), 1));
+                failing.prepareFreshTarget();
                 failing.start();
                 awaitPhase(failing, "FAILED");
                 String stream = "cannot deliver RDB type "
@@ -453,6 +471,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
             try {
                 runner.prepare();
                 runner.leaseAcquired(runtime(task.id(), 1));
+                runner.prepareFreshTarget();
                 runner.start();
                 await(() -> "plain".equals(targetCommands.get("{a}:str"))
                         && "CAUGHT_UP".equals(runner.phase()), runner);
@@ -521,6 +540,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
             try {
                 runner.prepare();
                 runner.leaseAcquired(runtime(task.id(), 1));
+                runner.prepareFreshTarget();
                 runner.start();
                 await(() -> "ok".equals(targetCommands.get("{a}:plain"))
                         && "CAUGHT_UP".equals(runner.phase()), runner);
@@ -580,6 +600,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
             try {
                 runner.prepare();
                 runner.leaseAcquired(runtime(task.id(), 1));
+                runner.prepareFreshTarget();
                 runner.start();
                 await(() -> "a1".equals(target.sync().get("{alpha}:full"))
                         && "b1".equals(target.sync().hget("{beta}:hash", "field"))
@@ -636,6 +657,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
             try {
                 runner.prepare();
                 runner.leaseAcquired(runtime(task.id(), 1));
+                runner.prepareFreshTarget();
                 runner.start();
 
                 await(() -> "ok".equals(targetCommands.get("small:str"))
@@ -708,6 +730,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
                 try {
                     runner.prepare();
                     runner.leaseAcquired(runtime(task.id(), 1));
+                    runner.prepareFreshTarget();
                     runner.start();
                     await(() -> "copied".equals(targetCommands.get("kept:{defer}:full")), runner);
                     sourceCommands.set("kept:{defer}:incremental", "copied");
@@ -797,6 +820,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
                 try {
                     runner.prepare();
                     runner.leaseAcquired(runtime(task.id(), 1));
+                    runner.prepareFreshTarget();
                     runner.start();
                     await(() -> "copied".equals(targetCommands.get("{batch}:full")), runner);
 
@@ -858,6 +882,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
             try {
                 runner.prepare();
                 runner.leaseAcquired(runtime(task.id(), 1));
+                runner.prepareFreshTarget();
                 runner.start();
                 await(() -> "copied".equals(targetCommands.get("{spill}:full"))
                         && "CAUGHT_UP".equals(runner.phase()), runner);
@@ -962,6 +987,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
             try {
                 runner.prepare();
                 runner.leaseAcquired(runtime(task.id(), 1));
+                runner.prepareFreshTarget();
                 runner.start();
                 await(() -> "copied".equals(targetCommands.get("{limit}:full"))
                         && "CAUGHT_UP".equals(runner.phase()), runner);
@@ -1040,6 +1066,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
                 try {
                     runner.prepare();
                     runner.leaseAcquired(runtime(task.id(), 1));
+                    runner.prepareFreshTarget();
                     runner.start();
                     await(() -> "copied".equals(targetCommands.get("{fence}:full")), runner);
                     sourceCommands.incr("{fence}:counter");
@@ -1113,6 +1140,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
                 try {
                     runner.prepare();
                     runner.leaseAcquired(runtime(task.id(), 1));
+                    runner.prepareFreshTarget();
                     runner.start();
                     await(() -> "copied".equals(targetCommands.get("{fence}:full")), runner);
                     sourceCommands.incr("{fence}:counter");
@@ -1302,6 +1330,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
                 try {
                     first.prepare();
                     first.leaseAcquired(runtime(task.id(), 1));
+                    first.prepareFreshTarget();
                     first.pause();
                     first.start();
                     for (String channel : channelIds)
@@ -1451,6 +1480,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
             try {
                 first.prepare();
                 first.leaseAcquired(runtime(task.id(), 1));
+                first.prepareFreshTarget();
                 first.start();
                 await(() -> "copied".equals(targetCommands.get("{quiet}:full"))
                         && "CAUGHT_UP".equals(first.phase()), first);
@@ -1587,6 +1617,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
             try {
                 runner.prepare();
                 runner.leaseAcquired(runtime(task.id(), 1));
+                runner.prepareFreshTarget();
                 runner.start();
                 await(() -> "hello world".equals(targetCommands.get("{adr}:str")), runner);
 
@@ -1687,6 +1718,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
             try {
                 runner.prepare();
                 runner.leaseAcquired(runtime(task.id(), 1));
+                runner.prepareFreshTarget();
                 runner.start();
                 await(() -> "ready".equals(targetCommands.get("{adr}:script")) && "CAUGHT_UP".equals(runner.phase()),
                         runner);

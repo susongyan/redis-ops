@@ -452,6 +452,7 @@ class ClusterSourceFailureIntegrationTest {
         void startAndCatchUp() throws Exception {
             runner.prepare();
             runner.leaseAcquired(runtime(taskId, 1));
+            runner.prepareFreshTarget();
             runner.start();
             source().set("seed:" + taskId, "value");
             awaitHealthy(() -> "value".equals(target().get("seed:" + taskId))

@@ -85,9 +85,22 @@ done
 docker exec "${source_container}" redis-cli --cluster create \
   127.0.0.1:7101 127.0.0.1:7102 127.0.0.1:7103 \
   --cluster-replicas 0 --cluster-yes >/dev/null
-docker exec "${target_container}" redis-cli --cluster create \
-  127.0.0.1:7201 127.0.0.1:7202 127.0.0.1:7203 \
-  --cluster-replicas 0 --cluster-yes >/dev/null
+if [[ "${1:-}" == --spool-baseline ]]; then
+  # Split the second and third source ranges over two destinations each, before adding data.
+  for port in 7201 7202 7203; do
+    docker exec "${target_container}" redis-cli -e -p "${port}" cluster set-config-epoch "$((port - 7200))"
+  done
+  docker exec "${target_container}" redis-cli -e -p 7201 cluster addslotsrange 0 8191
+  docker exec "${target_container}" redis-cli -e -p 7202 cluster addslotsrange 8192 13652
+  docker exec "${target_container}" redis-cli -e -p 7203 cluster addslotsrange 13653 16383
+  for port in 7202 7203; do
+    docker exec "${target_container}" redis-cli -e -p 7201 cluster meet 127.0.0.1 "${port}"
+  done
+else
+  docker exec "${target_container}" redis-cli --cluster create \
+    127.0.0.1:7201 127.0.0.1:7202 127.0.0.1:7203 \
+    --cluster-replicas 0 --cluster-yes >/dev/null
+fi
 
 # A successful cluster create can precede the last master's transition to state ok.
 wait_for_cluster() {
@@ -113,3 +126,9 @@ done
 
 REDIS_SYNC_CLUSTER_IT=true mvn -B -ntp -f "${SYNC_TEST_WORKER_POM:-redis-ops-sync-worker/pom.xml}" -pl sync-service -am \
   -Dtest="${selector}" -Dsurefire.failIfNoSpecifiedTests=false test
+
+if [[ "${1:-}" == --spool-baseline ]]; then
+  SYNC_BATCH_TEST_CLUSTER_MASTERS=127.0.0.1:7201,127.0.0.1:7202,127.0.0.1:7203 \
+    mvn -B -ntp -f "${SYNC_TEST_WORKER_POM:-redis-ops-sync-worker/pom.xml}" -pl sync-service -am \
+    -Dtest=ClusterBatchRecoveryRedisTest -Dsurefire.failIfNoSpecifiedTests=false test
+fi

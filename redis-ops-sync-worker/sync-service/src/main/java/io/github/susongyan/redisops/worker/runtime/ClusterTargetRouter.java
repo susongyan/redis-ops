@@ -8,7 +8,7 @@ import io.github.susongyan.redisops.worker.protocol.TargetErrorClass;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.*;
-import java.util.concurrent.TimeUnit;
+import java.util.concurrent.*;
 import java.util.concurrent.locks.LockSupport;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -26,6 +26,7 @@ import org.slf4j.LoggerFactory;
 class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect {
     private static final Logger log = LoggerFactory.getLogger(ClusterTargetRouter.class);
 
+    private static final int MAX_PARALLEL_MASTERS = 4;
     private final WorkerRedisConnectionProfile profile;
     private final RedisDataEndpointResolver endpoints;
     private final long taskId;
@@ -35,6 +36,8 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
     private final TargetBatchApplier.Events events;
     private final MasterConnection[] slots = new MasterConnection[16384];
     private final Map<RedisEndpoint, MasterConnection> connections = new LinkedHashMap<>();
+    private volatile List<MasterConnection> allMasters = List.of();
+    private volatile boolean closed;
     private int anchorSlot = -1;
 
     ClusterTargetRouter(WorkerRedisConnectionProfile profile, RedisDataEndpointResolver endpoints, long taskId,
@@ -51,6 +54,7 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
     }
 
     synchronized void refreshTopology() throws IOException {
+        requireOpen();
         List<RedisDataEndpointResolver.ClusterMaster> masters = endpoints.resolveClusterMasters(profile);
         MasterConnection[] refreshed = new MasterConnection[16384];
         for (RedisDataEndpointResolver.ClusterMaster master : masters) {
@@ -63,6 +67,7 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
             if (refreshed[slot] == null)
                 throw new IllegalStateException("target Cluster has no owner for slot " + slot);
         System.arraycopy(refreshed, 0, slots, 0, slots.length);
+        allMasters = Arrays.stream(refreshed).distinct().toList();
     }
 
     /**
@@ -156,7 +161,8 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
 
     /**
      * One incremental batch (ADR-040 §3): anchor read and validation, one pipeline per target
-     * master, anchor cursor write; N+2 round trips. The whole recovery of ADR-040 §5 and §6 is
+     * master (concurrent for SET batches, ADR-057), then the anchor cursor write. The whole recovery of ADR-040 §5 and
+     * §6 is
      * {@link TargetBatchApplier}'s, with this router as the thing it rebuilds.
      */
     TargetCheckpoint apply(List<CommandPlan.PlannedCommand> commands, TargetCheckpoint checkpoint, TargetFence fence,
@@ -174,7 +180,7 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
     }
 
     void loadFunction(byte[] payload, LeaseGuard leaseGuard) throws IOException {
-        for (MasterConnection connection : new LinkedHashSet<>(Arrays.asList(slots)))
+        for (MasterConnection connection : allMasters)
             connection.loadFunction(payload, leaseGuard);
     }
 
@@ -216,6 +222,7 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
      */
     @Override
     public synchronized void reopen() throws IOException {
+        requireOpen();
         for (MasterConnection connection : connections.values())
             connection.close();
         refreshTopology();
@@ -223,9 +230,15 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
 
     @Override
     public synchronized void close() {
+        closed = true;
         for (MasterConnection connection : connections.values())
             connection.close();
         connections.clear();
+    }
+
+    private void requireOpen() {
+        if (closed)
+            throw new CancellationException("Cluster target router closed");
     }
 
     private TargetBatchApplier applier() {
@@ -256,17 +269,20 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
         }
 
         private final List<Indexed> pending;
+        private final boolean parallelSets;
         /** Masters that have already confirmed each {@link CommandPlan#ALL_MASTERS_SLOT} command. */
         private final Map<Integer, Set<RedisEndpoint>> broadcastConfirmed = new HashMap<>();
-        /** Size of the whole batch: with {@code pending} it tells how many were confirmed already. */
-        private final int batchSize;
+        // Only the caller mutates confirmation state, after all in-flight sends in a round finish.
+        private final BitSet confirmed = new BitSet();
         private int confirmedDeliveries;
 
         private ClusterBatch(List<CommandPlan.PlannedCommand> commands) {
+            // A mixed batch stays serial even if only SETs remain after the first attempt.
+            this.parallelSets = commands.size() > 1 && commands.stream().allMatch(
+                    command -> command.slot() >= 0 && "SET".equals(command.commandName()));
             this.pending = new ArrayList<>();
             for (int i = 0; i < commands.size(); i++)
                 pending.add(new Indexed(i, commands.get(i)));
-            this.batchSize = commands.size();
         }
 
         @Override
@@ -278,7 +294,6 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
         public String resendDetail() {
             if (pending.isEmpty())
                 return "";
-            Set<MasterConnection> allMasters = new LinkedHashSet<>(Arrays.asList(slots));
             Set<MasterConnection> nodes = new HashSet<>();
             for (Indexed command : pending) {
                 if (command.command().slot() == CommandPlan.ALL_MASTERS_SLOT) {
@@ -301,7 +316,6 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
 
         @Override
         public void send(TargetFence fence, LeaseGuard leaseGuard) throws IOException {
-            Set<MasterConnection> allMasters = new LinkedHashSet<>(Arrays.asList(slots));
             Map<MasterConnection, List<Indexed>> byNode = new LinkedHashMap<>();
             for (Indexed command : pending) {
                 if (command.command().slot() == CommandPlan.ALL_MASTERS_SLOT) {
@@ -315,40 +329,102 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
                             .add(command);
                 }
             }
-            for (Map.Entry<MasterConnection, List<Indexed>> entry : byNode.entrySet()) {
-                MasterConnection node = entry.getKey();
-                List<Indexed> group = entry.getValue();
-                try {
-                    node.applyPipeline(group.stream().map(Indexed::command).toList(), leaseGuard);
-                } catch (TargetCommandRejectedException rejected) {
-                    // Replies all read, commands of this node applied: it stays pending for a
-                    // resend, the nodes before it were confirmed and do not repeat. A transient
-                    // answer (MOVED, ASK, READONLY, CLUSTERDOWN) means the slot mapping moved, so
-                    // the resend groups against a fresh one.
-                    if (rejected.errorClass() == TargetErrorClass.TRANSIENT)
-                        refreshTopology();
-                    // The nodes before this one were confirmed; on this node every command the
-                    // target did not refuse went through, a pipeline being no transaction.
-                    int applied = Math.max(batchSize - pending.size(), confirmedDeliveries)
-                            + group.size() - rejected.rejected();
-                    int rejectedBatchIndex = rejected.index() >= 0 && rejected.index() < group.size()
-                            ? group.get(rejected.index()).index()
-                            : group.get(0).index() + rejected.index();
-                    throw rejected.atIndex(rejectedBatchIndex).beside(applied)
-                            .onNode(node.address());
+            try {
+                if (byNode.size() > 1 && parallelSets) {
+                    sendParallel(new ArrayList<>(byNode.entrySet()), leaseGuard);
+                } else {
+                    for (var group : byNode.entrySet()) {
+                        try {
+                            sendNode(group, leaseGuard);
+                        } catch (TargetCommandRejectedException rejected) {
+                            confirmedDeliveries += group.getValue().size() - rejected.rejected();
+                            throw rejected;
+                        }
+                        confirm(group);
+                    }
                 }
-                confirmedDeliveries += group.size();
-                for (Indexed item : group) {
-                    if (item.command().slot() == CommandPlan.ALL_MASTERS_SLOT)
-                        broadcastConfirmed.get(item.index()).add(node.endpoint);
-                    else
-                        pending.remove(item);
-                }
+            } catch (TargetCommandRejectedException rejected) {
+                if (rejected.errorClass() == TargetErrorClass.TRANSIENT)
+                    refreshTopology();
+                throw rejected.beside(confirmedDeliveries);
+            } finally {
+                pending.removeIf(item -> confirmed.get(item.index()));
             }
             pending.removeIf(item -> item.command().slot() == CommandPlan.ALL_MASTERS_SLOT
                     && allMasters.stream().allMatch(
                             master -> broadcastConfirmed.getOrDefault(item.index(), Set.of())
                                     .contains(master.endpoint)));
+        }
+
+        private void sendNode(Map.Entry<MasterConnection, List<Indexed>> group, LeaseGuard guard)
+                throws IOException {
+            var commands = group.getValue();
+            guard.assertValid();
+            try {
+                group.getKey().applyPipeline(commands.stream().map(Indexed::command).toList(), guard);
+            } catch (TargetCommandRejectedException rejected) {
+                int index = commands.get(rejected.index()).index();
+                throw rejected.atIndex(index).onNode(group.getKey().address());
+            }
+        }
+
+        private void confirm(Map.Entry<MasterConnection, List<Indexed>> group) {
+            confirmedDeliveries += group.getValue().size();
+            for (Indexed item : group.getValue()) {
+                if (item.command().slot() == CommandPlan.ALL_MASTERS_SLOT)
+                    broadcastConfirmed.get(item.index()).add(group.getKey().endpoint);
+                else
+                    confirmed.set(item.index());
+            }
+        }
+
+        private void sendParallel(List<Map.Entry<MasterConnection, List<Indexed>>> groups, LeaseGuard guard)
+                throws IOException {
+            try (var sends = Executors.newVirtualThreadPerTaskExecutor()) {
+                for (int from = 0; from < groups.size(); from += MAX_PARALLEL_MASTERS) {
+                    guard.assertValid();
+                    var round = groups.subList(from, Math.min(groups.size(), from + MAX_PARALLEL_MASTERS));
+                    var results = sends.invokeAll(round.stream().<Callable<Void>>map(group -> () -> {
+                        sendNode(group, guard);
+                        return null;
+                    }).toList());
+                    guard.assertValid();
+                    // invokeAll joins the entire round. A later node can succeed even when the first
+                    // loses its reply. Do not retry it, or reopen any sessions while still in use.
+                    Throwable failure = null;
+                    for (int i = 0; i < results.size(); i++) {
+                        try {
+                            results.get(i).get();
+                            confirm(round.get(i));
+                        } catch (ExecutionException failed) {
+                            Throwable cause = failed.getCause();
+                            if (cause instanceof TargetCommandRejectedException rejected)
+                                confirmedDeliveries += round.get(i).getValue().size() - rejected.rejected();
+                            if (failure == null || priority(cause) > priority(failure))
+                                failure = cause;
+                        }
+                    }
+                    if (failure instanceof IOException io)
+                        throw io;
+                    if (failure instanceof RuntimeException runtime)
+                        throw runtime;
+                    if (failure instanceof Error error)
+                        throw error;
+                    if (failure != null)
+                        throw new IllegalStateException(failure);
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new CancellationException("interrupted sending Cluster batch");
+            }
+        }
+
+        private static int priority(Throwable failure) {
+            if (failure instanceof TargetCommandRejectedException rejected)
+                return rejected.errorClass() == TargetErrorClass.PERMANENT ? 3 : 1;
+            if (failure instanceof IOException || failure instanceof RespProtocolException)
+                return 2;
+            return 4; // Lease loss, cancellation and unexpected failures cannot enter retry.
         }
 
         @Override
@@ -405,7 +481,10 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
          * A lost connection costs this master's sessions (the anchor's WATCH window with them),
          * which is what the reopen that follows does to every master anyway.
          */
-        synchronized void applyPipeline(List<CommandPlan.PlannedCommand> commands, LeaseGuard leaseGuard)
+        // Incremental apply has one writer per node, after full restore has drained. Keep only
+        // session acquisition and replacement synchronized: holding a monitor during socket I/O
+        // or a reply-reader join would pin the virtual writer on Java 21.
+        void applyPipeline(List<CommandPlan.PlannedCommand> commands, LeaseGuard leaseGuard)
                 throws IOException {
             try {
                 node().applyPipeline(commands, leaseGuard);
@@ -453,7 +532,8 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
             return node().protoMaxBulkLen();
         }
 
-        private TargetCommandSession node() throws IOException {
+        private synchronized TargetCommandSession node() throws IOException {
+            requireOpen();
             if (node == null)
                 node = TargetCommandSession.clusterSlot(profile, endpoint, taskId, connectTimeout, socketTimeout,
                         channel, bootstrapSlot);
@@ -461,6 +541,7 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
         }
 
         private TargetCommandSession anchor(int slot) throws IOException {
+            requireOpen();
             if (anchor == null || anchorSlot != slot) {
                 closeQuietly(anchor);
                 anchor = TargetCommandSession.clusterSlot(profile, endpoint, taskId, connectTimeout, socketTimeout,
@@ -470,7 +551,7 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
             return anchor;
         }
 
-        private void reconnect() {
+        private synchronized void reconnect() {
             closeQuietly(node);
             closeQuietly(anchor);
             node = null;

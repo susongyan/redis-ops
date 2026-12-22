@@ -205,8 +205,8 @@ public class NativeSyncCoordinator {
                 // slot) may still hold the runtime lease and prepare() no-ops on same-owner — abort first.
                 runners.abort(taskId, new IllegalStateException("full resync restart requested"));
             }
-            // recovery=false: fresh prepare clears this task's fence/checkpoint keys and claims the
-            // runtime with an incremented fencing generation, fencing out any old writer.
+            // Fresh prepare claims the runtime with a new fencing generation before clearing
+            // this task's superseded fence/checkpoint keys.
             runners.prepare(task, instanceId, leaseSeconds, false);
             resetTarget(task);
             // Publish before starting channels: a runner may report its phase synchronously.
@@ -353,6 +353,7 @@ public class NativeSyncCoordinator {
         }
     }
     private void resetTarget(WorkerSyncTask task) {
+        long start = System.nanoTime();
         long taskId = task.id();
         if (task.flushTarget()) {
             List<TargetResetter.ResetResult> resetResults = resetter.flush(task.targetClusterId(),
@@ -379,6 +380,8 @@ public class NativeSyncCoordinator {
                             + "the source before this task started will remain on the target",
                     "sync:" + instanceId);
         }
+        log.info("SYNC_TARGET_RESET taskId={} flush={} elapsedMs={}", taskId, task.flushTarget(),
+                java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
     }
     private void transition(long taskId, SyncContractStatus status, String message) {
         WorkerSyncTask task = service.get(taskId);

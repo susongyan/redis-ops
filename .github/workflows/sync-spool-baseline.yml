@@ -30,32 +30,36 @@ jobs:
           ref: 34dc6cd68316774d8c10b87bd9e1344a6440c228
           path: original
           persist-credentials: false
-      - name: Compare spool and delayed replies against the original Worker
+      - name: Compare spool, target writes and cluster precheck against the original Worker
         env:
           SYNC_SPOOL_BASELINE: 'true'
         shell: bash
         run: |
-          probe=redis-ops-sync-worker/sync-service/src/test/java/io/github/susongyan/redisops/worker/runtime/ClusterPipelineBaselineTest.java
-          cp "$probe" "original/$probe"
+          probes=redis-ops-sync-worker/sync-service/src/test/java/io/github/susongyan/redisops/worker/runtime
+          cp "$probes"/{ClusterPipeline,ClusterRouter,SyncPrecheck}BaselineTest.java "original/$probes/"
           for version in original candidate; do
             root="$GITHUB_WORKSPACE"
             if [[ "$version" == original ]]; then root="$root/original"; fi
             (
               cd "$root/redis-ops-sync-worker"
-              mvn -B -ntp -pl sync-service -am -Dtest=SpoolBaselineTest,ClusterPipelineBaselineTest \
+              mvn -B -ntp -pl sync-service -am -Dtest=SpoolBaselineTest,ClusterPipelineBaselineTest,ClusterRouterBaselineTest,SyncPrecheckBaselineTest \
                 -Dsurefire.failIfNoSpecifiedTests=false test
             ) | tee "$RUNNER_TEMP/$version.log"
-            grep -E '^SYNC_(SPOOL|PIPELINE)_BASELINE ' "$RUNNER_TEMP/$version.log" > "$RUNNER_TEMP/$version.txt"
+            grep -E '^SYNC_(SPOOL|PIPELINE|ROUTER|PRECHECK)_BASELINE ' "$RUNNER_TEMP/$version.log" > "$RUNNER_TEMP/$version.txt"
             test "$(grep -c '^SYNC_SPOOL_BASELINE ' "$RUNNER_TEMP/$version.txt")" -eq 4
             test "$(grep -c '^SYNC_PIPELINE_BASELINE ' "$RUNNER_TEMP/$version.txt")" -eq 3
+            test "$(grep -c '^SYNC_ROUTER_BASELINE ' "$RUNNER_TEMP/$version.txt")" -eq 1
+            test "$(grep -c '^SYNC_PRECHECK_BASELINE ' "$RUNNER_TEMP/$version.txt")" -eq 1
           done
-      - name: Replicate a bounded burst on disposable Redis clusters
+      - name: Verify different slot layouts, dropped replies and checkpoint recovery
         shell: bash
         run: |
           ./scripts/sync-cluster-it.sh --spool-baseline | tee "$RUNNER_TEMP/cluster.log"
           grep '^SYNC_CLUSTER_BASELINE ' "$RUNNER_TEMP/cluster.log" > "$RUNNER_TEMP/cluster.txt"
           test "$(wc -l < "$RUNNER_TEMP/cluster.txt")" -eq 1
-          grep -Eo 'SYNC_FULL_STAGE taskId=901 channel=slot-[0-9]+ stage=[A-Z_]+ elapsedMs=[0-9]+' "$RUNNER_TEMP/cluster.log" >> "$RUNNER_TEMP/cluster.txt" || true
+          grep -Eq 'split_streams=[1-9]' "$RUNNER_TEMP/cluster.txt"
+          grep -Eo 'SYNC_FULL_STAGE taskId=901 channel=slot-[0-9]+ stage=[A-Z_]+ elapsedMs=[0-9]+' "$RUNNER_TEMP/cluster.log" >> "$RUNNER_TEMP/cluster.txt"
+          grep -Eq 'Tests run: [1-9][0-9]*, Failures: 0, Errors: 0, Skipped: 0' redis-ops-sync-worker/sync-service/target/surefire-reports/*ClusterBatchRecoveryRedisTest.txt
       - name: Verify runtime ownership on a disposable MySQL instance
         working-directory: redis-ops-sync-worker
         shell: bash
@@ -73,7 +77,7 @@ jobs:
         run: |
           {
             echo "### Sync baseline · 34dc6cd vs $GITHUB_SHA"
-            echo "One hosted runner. Spool reads use warm pages. Delayed replies simulate one node. Cluster uses disposable Redis."
+            echo "One hosted runner. Warm spool reads. Loopback delayed replies. Two disposable Redis clusters with different slot layouts."
             for version in original candidate cluster; do
               echo
               echo "#### $version"

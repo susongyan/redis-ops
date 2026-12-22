@@ -127,7 +127,13 @@ public final class TargetCommandSession implements AutoCloseable, SourceOffsetWa
      * current attempt rather than superseding it.
      */
     public long deleteOwnReservedKeys() throws IOException {
-        return deleteKeys(ownReservedKeys());
+        return deleteOwnReservedKeys(null);
+    }
+
+    long deleteOwnReservedKeys(LeaseGuard freshLease) throws IOException {
+        if (freshLease != null)
+            freshLease.assertValid();
+        return deleteKeys(ownReservedKeys(), freshLease);
     }
 
     List<byte[]> ownReservedKeys() throws IOException {
@@ -447,13 +453,23 @@ public final class TargetCommandSession implements AutoCloseable, SourceOffsetWa
     }
 
     public long deleteKeys(List<byte[]> keys) throws IOException {
+        return deleteKeys(keys, null);
+    }
+
+    long deleteKeys(List<byte[]> keys, LeaseGuard freshLease) throws IOException {
         long deleted = 0;
         // Pipelined in chunks, one DEL per key: a cluster target rejects a multi-key DEL whose
         // keys hash to different slots (CROSSSLOT), and reserved keys rarely share a hash tag.
         for (int start = 0; start < keys.size(); start += DELETE_PIPELINE) {
             List<byte[]> chunk = keys.subList(start, Math.min(keys.size(), start + DELETE_PIPELINE));
-            for (byte[] key : chunk)
+            // A buffered write can itself flush on a full buffer. Check before enqueueing each DEL.
+            for (byte[] key : chunk) {
+                if (freshLease != null)
+                    freshLease.assertValid();
                 codec.writeCommandBuffered(bytes("DEL"), key);
+            }
+            if (freshLease != null)
+                freshLease.assertValid();
             codec.flush();
             for (int i = 0; i < chunk.size(); i++) {
                 RespValue response = codec.read();
@@ -464,6 +480,8 @@ public final class TargetCommandSession implements AutoCloseable, SourceOffsetWa
                     throw new RespProtocolException("DEL returned an unexpected response");
             }
         }
+        if (freshLease != null)
+            freshLease.assertValid();
         return deleted;
     }
 

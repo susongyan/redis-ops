@@ -63,6 +63,7 @@ class FencePublicationRedisTest {
                 try {
                     first.prepare();
                     first.leaseAcquired(runtime(1));
+                    first.prepareFreshTarget();
                     first.start();
                     await(() -> "copied".equals(target.sync().get("base")) && settled(first), first);
                     source.sync().incr("counter");
@@ -138,6 +139,7 @@ class FencePublicationRedisTest {
                 try {
                     first.prepare();
                     first.leaseAcquired(runtime(1));
+                    first.prepareFreshTarget();
                     first.start();
                     await(() -> "copied".equals(target.sync().get("base")) && settled(first), first);
                     source.sync().incr("counter");
@@ -215,6 +217,7 @@ class FencePublicationRedisTest {
                 try {
                     first.prepare();
                     first.leaseAcquired(runtime(1));
+                    first.prepareFreshTarget();
                     first.start();
                     await(() -> "copied".equals(target.sync().get("base")) && settled(first), first);
                     first.pause();

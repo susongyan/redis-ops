@@ -70,7 +70,7 @@ public class SyncReservedKeyJanitor {
     public long purge(WorkerSyncTask task) {
         long removed;
         try (WorkerRedisConnectionProfile target = profiles.get(task.targetClusterId())) {
-            removed = deleteOwnReservedKeys(target, task, endpoints, connectTimeout, socketTimeout, false);
+            removed = purgeOwnedKeys(target, task, endpoints, connectTimeout, socketTimeout, null);
         } catch (IOException | RuntimeException error) {
             log.warn("sync task {} reserved keys were left on the target: cleanup failed", task.id(), error);
             return 0;
@@ -85,34 +85,37 @@ public class SyncReservedKeyJanitor {
 
     /** Called only on a fresh start. Terminal cleanup keeps its sequential connection and scan pattern. */
     static long deleteOwnReservedKeys(WorkerRedisConnectionProfile target, WorkerSyncTask task,
-            RedisDataEndpointResolver endpoints, Duration connectTimeout, Duration socketTimeout) throws IOException {
-        return deleteOwnReservedKeys(target, task, endpoints, connectTimeout, socketTimeout, true);
+            RedisDataEndpointResolver endpoints, Duration connectTimeout, Duration socketTimeout, LeaseGuard lease)
+            throws IOException {
+        lease.assertValid();
+        return purgeOwnedKeys(target, task, endpoints, connectTimeout, socketTimeout, lease);
     }
 
-    private static long deleteOwnReservedKeys(WorkerRedisConnectionProfile target, WorkerSyncTask task,
-            RedisDataEndpointResolver endpoints, Duration connectTimeout, Duration socketTimeout, boolean freshStart)
+    private static long purgeOwnedKeys(WorkerRedisConnectionProfile target, WorkerSyncTask task,
+            RedisDataEndpointResolver endpoints, Duration connectTimeout, Duration socketTimeout, LeaseGuard freshLease)
             throws IOException {
         long removed = 0;
         if (target.mode() == WorkerClusterMode.CLUSTER) {
             var masters = endpoints.resolveClusterMasters(target).stream()
                     .map(RedisDataEndpointResolver.ClusterMaster::endpoint).distinct().toList();
-            if (freshStart && masters.size() > 1)
-                return clearSupersededKeys(target, task.id(), masters, connectTimeout, socketTimeout);
+            if (freshLease != null && masters.size() > 1)
+                return clearSupersededKeys(target, task.id(), masters, connectTimeout, socketTimeout, freshLease);
             for (RedisEndpoint master : masters)
                 try (TargetCommandSession session = TargetCommandSession.clusterSlot(target, master, task.id(),
                         connectTimeout, socketTimeout, "cleanup", 0)) {
-                    removed += session.deleteOwnReservedKeys();
+                    removed += session.deleteOwnReservedKeys(freshLease);
                 }
             return removed;
         }
         try (TargetCommandSession session = new TargetCommandSession(target, endpoints.resolvePrimary(target),
                 task.targetDb(), task.id(), connectTimeout, socketTimeout)) {
-            return session.deleteOwnReservedKeys();
+            return session.deleteOwnReservedKeys(freshLease);
         }
     }
 
     private static long clearSupersededKeys(WorkerRedisConnectionProfile target, long taskId,
-            List<RedisEndpoint> masters, Duration connectTimeout, Duration socketTimeout) throws IOException {
+            List<RedisEndpoint> masters, Duration connectTimeout, Duration socketTimeout, LeaseGuard lease)
+            throws IOException {
         // The scan socket lives only for the walk. Do not hold an idle socket per master on a large cluster.
         List<Callable<List<byte[]>>> scans = new ArrayList<>();
         for (RedisEndpoint master : masters)
@@ -134,11 +137,12 @@ public class SyncReservedKeyJanitor {
         // Only after every scan succeeded, delete on the original endpoints in the original order.
         long removed = 0;
         for (int i = 0; i < masters.size(); i++) {
+            lease.assertValid();
             if (keys.get(i).isEmpty())
                 continue;
             try (var session = TargetCommandSession.clusterSlot(target, masters.get(i), taskId, connectTimeout,
                     socketTimeout, "cleanup", 0)) {
-                removed += session.deleteKeys(keys.get(i));
+                removed += session.deleteKeys(keys.get(i), lease);
             }
         }
         return removed;
