@@ -147,7 +147,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
         boolean probe = Boolean.parseBoolean(System.getenv("SYNC_CLUSTER_RATE_PROBE"));
         var task = task(901, 1, 2, "epoch-cluster-spool-baseline");
         if (probe)
-            task = burstLimits(task, 100_000_000L);
+            task = burstLimits(task, 100);
         RedisClusterClient sourceClient = clusterClient(SOURCE_PORTS);
         RedisClusterClient targetClient = clusterClient(TARGET_PORTS);
         try (var source = sourceClient.connect(ByteArrayCodec.INSTANCE);
@@ -188,7 +188,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
                     splitStreams);
             if (probe) {
                 rateBurst(runner, task, source, target, masters, values);
-                rateBurst(runner, burstLimits(task, 1_000_000_000L), source, target, masters, values);
+                rateBurst(runner, burstLimits(task, 1000), source, target, masters, values);
             }
         } finally {
             sourceClient.shutdown();
@@ -196,10 +196,11 @@ class ClusterSyncTaskRunnerIntegrationTest {
         }
     }
 
-    private static WorkerSyncTask burstLimits(WorkerSyncTask base, long bandwidth) {
+    // Use the same MiB/s scale as the task limits form.
+    private static WorkerSyncTask burstLimits(WorkerSyncTask base, long mibPerSecond) {
         return task(base.id(), base.sourceClusterId(), base.targetClusterId(), base.fullSyncEpoch(),
                 base.commandPolicyJson(), base.includePatternsJson(), base.incrementalApplyPipelineSize(),
-                base.rateLimitOps(), 512L * 1024 * 1024, bandwidth);
+                base.rateLimitOps(), 512L * 1024 * 1024, mibPerSecond * 1024 * 1024);
     }
 
     /** A short 540 ms offered burst, not a sustained throughput test. Reuse the warm-up's mixed-size samples. */
