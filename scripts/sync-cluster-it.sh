@@ -1,6 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if (( $# > 1 )) || [[ $# == 1 && "$1" != --spool-baseline ]]; then
+  echo "Usage: $0 [--spool-baseline]" >&2
+  exit 2
+fi
+selector=ClusterSyncTaskRunnerIntegrationTest
+if [[ "${1:-}" == --spool-baseline ]]; then
+  selector+='#largeValueSpoolBaseline'
+  export SYNC_SPOOL_BASELINE=true
+  export SYNC_IT_CLUSTER_SOURCE_PORTS=7101,7102,7103 SYNC_IT_CLUSTER_TARGET_PORTS=7201,7202,7203
+fi
+
 source_container="redis-ops-sync-cluster-source-$$"
 target_container="redis-ops-sync-cluster-target-$$"
 standalone_container="redis-ops-sync-cluster-standalone-$$"
@@ -78,5 +89,27 @@ docker exec "${target_container}" redis-cli --cluster create \
   127.0.0.1:7201 127.0.0.1:7202 127.0.0.1:7203 \
   --cluster-replicas 0 --cluster-yes >/dev/null
 
-REDIS_SYNC_CLUSTER_IT=true mvn -f "${SYNC_TEST_WORKER_POM:-redis-ops-sync-worker/pom.xml}" -pl sync-service -am \
-  -Dtest=ClusterSyncTaskRunnerIntegrationTest -Dsurefire.failIfNoSpecifiedTests=false test
+# A successful cluster create can precede the last master's transition to state ok.
+wait_for_cluster() {
+  local container="$1" port="$2" info attempts=0
+  while (( attempts < 100 )); do
+    info=$(docker exec "${container}" redis-cli -p "${port}" cluster info | tr -d '\r')
+    if grep -qx 'cluster_state:ok' <<< "${info}" && grep -qx 'cluster_slots_ok:16384' <<< "${info}"; then
+      return 0
+    fi
+    attempts=$((attempts + 1))
+    sleep 0.2
+  done
+  echo "Cluster master on ${port} did not become ready" >&2
+  return 1
+}
+
+for port in 7101 7102 7103; do
+  wait_for_cluster "${source_container}" "${port}"
+done
+for port in 7201 7202 7203; do
+  wait_for_cluster "${target_container}" "${port}"
+done
+
+REDIS_SYNC_CLUSTER_IT=true mvn -B -ntp -f "${SYNC_TEST_WORKER_POM:-redis-ops-sync-worker/pom.xml}" -pl sync-service -am \
+  -Dtest="${selector}" -Dsurefire.failIfNoSpecifiedTests=false test

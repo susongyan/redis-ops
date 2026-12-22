@@ -1,0 +1,67 @@
+name: Sync spool baseline
+
+on:
+  # Bootstrap the first run on the isolated branch. No trigger on main or pull requests.
+  push:
+    branches: [codex/sync-spool-baseline]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  baseline:
+    if: github.event_name == 'workflow_dispatch' || github.event.created
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: Install the shared contract
+        working-directory: redis-ops-sync-contract
+        run: mvn -B -ntp install
+      - name: Measure append, force and replay on synthetic frames
+        working-directory: redis-ops-sync-worker
+        env:
+          SYNC_SPOOL_BASELINE: 'true'
+        shell: bash
+        run: |
+          mvn -B -ntp -pl sync-service -am -Dtest=SpoolBaselineTest -Dsurefire.failIfNoSpecifiedTests=false test \
+            | tee "$RUNNER_TEMP/spool.log"
+          grep '^SYNC_SPOOL_BASELINE ' "$RUNNER_TEMP/spool.log" > "$RUNNER_TEMP/spool.txt"
+          test "$(wc -l < "$RUNNER_TEMP/spool.txt")" -eq 4
+      - name: Replicate a bounded burst on disposable Redis clusters
+        shell: bash
+        run: |
+          ./scripts/sync-cluster-it.sh --spool-baseline | tee "$RUNNER_TEMP/cluster.log"
+          grep '^SYNC_CLUSTER_BASELINE ' "$RUNNER_TEMP/cluster.log" > "$RUNNER_TEMP/cluster.txt"
+          test "$(wc -l < "$RUNNER_TEMP/cluster.txt")" -eq 1
+      - name: Report only aggregate measurements
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### Sync spool baseline · $GITHUB_SHA"
+            echo "Single hosted runner, synthetic data, warm page cache. Missing rows indicate an incomplete run."
+            echo
+            for result in "$RUNNER_TEMP/spool.txt" "$RUNNER_TEMP/cluster.txt"; do
+              if [[ -s "$result" ]]; then
+                sed 's/^/    /' "$result"
+              fi
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: sync-baseline
+          path: |
+            ${{ runner.temp }}/spool.txt
+            ${{ runner.temp }}/cluster.txt
+          retention-days: 7
+          if-no-files-found: warn

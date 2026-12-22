@@ -23,6 +23,7 @@ import io.lettuce.core.XAddArgs;
 import io.lettuce.core.XReadArgs;
 import io.lettuce.core.cluster.RedisClusterClient;
 import io.lettuce.core.api.StatefulRedisConnection;
+import io.lettuce.core.codec.ByteArrayCodec;
 import io.lettuce.core.codec.StringCodec;
 import io.lettuce.core.output.IntegerOutput;
 import io.lettuce.core.output.StatusOutput;
@@ -46,7 +47,9 @@ import java.util.Base64;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -73,7 +76,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 
 /**
- * Disposable instances only: every test FLUSHes its source and target. The Cluster masters come
+ * Disposable instances only: tests other than the spool baseline FLUSH their fixtures. The Cluster masters come
  * from {@code SYNC_IT_CLUSTER_SOURCE_PORTS} and {@code SYNC_IT_CLUSTER_TARGET_PORTS} (three each,
  * by ascending slot range), the standalone instances of the mixed-topology cases from
  * {@code SYNC_IT_CLUSTER_STANDALONE_SOURCE} and {@code SYNC_IT_CLUSTER_STANDALONE_TARGET}; the
@@ -96,6 +99,94 @@ class ClusterSyncTaskRunnerIntegrationTest {
 
     @TempDir
     Path dataDirectory;
+
+    /** Fresh local clusters only. Time visibility on every source channel before reading back the payloads. */
+    @Test
+    @EnabledIfEnvironmentVariable(named = "SYNC_SPOOL_BASELINE", matches = "true")
+    void largeValueSpoolBaseline() throws Exception {
+        assertNotNull(System.getenv("SYNC_IT_CLUSTER_SOURCE_PORTS"));
+        assertNotNull(System.getenv("SYNC_IT_CLUSTER_TARGET_PORTS"));
+        assertTrue(java.util.Collections.disjoint(SOURCE_PORTS, TARGET_PORTS));
+        var resolver = new RedisDataEndpointResolver(5000);
+        var profiles = clusterProfiles();
+        var masters = emptyLocalMasters(resolver, profiles.get(1), SOURCE_PORTS);
+        emptyLocalMasters(resolver, profiles.get(2), TARGET_PORTS);
+
+        // Nine SETs per batch, one of each size on each master. Prepare the bytes outside the timers.
+        int[] sizesKiB = {100, 512, 1024};
+        int batchSize = sizesKiB.length * masters.size();
+        int count = 9 * batchSize;
+        byte[][] keys = new byte[count][];
+        byte[][] values = new byte[count][];
+        Random random = new Random(42);
+        long bytes = 0;
+        for (int i = 0; i < count; i++) {
+            keys[i] = keyOn(masters.get(i % masters.size()), "baseline-" + i)
+                    .getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+            values[i] = new byte[sizesKiB[(i % batchSize) / masters.size()] * 1024];
+            random.nextBytes(values[i]);
+            bytes += values[i].length;
+        }
+
+        var task = task(901, 1, 2, "epoch-cluster-spool-baseline");
+        RedisClusterClient sourceClient = clusterClient(SOURCE_PORTS);
+        RedisClusterClient targetClient = clusterClient(TARGET_PORTS);
+        try (var source = sourceClient.connect(ByteArrayCodec.INSTANCE);
+                var target = targetClient.connect(ByteArrayCodec.INSTANCE);
+                var runner = runner(task, false, profiles, keyRing(), mock(WorkerSyncExecutionPort.class),
+                        mock(SyncRunnerStateReporter.class), resolver, SPLIT, 16L * 1024 * 1024)) {
+            long start = System.nanoTime();
+            runner.prepare();
+            runner.leaseAcquired(runtime(task.id(), 1));
+            runner.start();
+            awaitPhase(runner, "CAUGHT_UP");
+            long ready = System.nanoTime();
+            for (int first = 0; first < count; first += batchSize) {
+                List<RedisFuture<String>> replies = new ArrayList<>(batchSize);
+                for (int i = first; i < first + batchSize; i++)
+                    replies.add(source.async().set(keys[i], values[i]));
+                for (var reply : replies)
+                    assertEquals("OK", reply.get(10, java.util.concurrent.TimeUnit.SECONDS));
+            }
+            long written = System.nanoTime();
+            long deadline = written + Duration.ofSeconds(20).toNanos();
+            for (int i = count - masters.size(); i < count; i++) {
+                while (target.sync().strlen(keys[i]) != values[i].length) {
+                    assertTrue(System.nanoTime() < deadline, "timed out waiting for the last batch");
+                    Thread.sleep(2);
+                }
+            }
+            long visible = System.nanoTime();
+            for (int i = 0; i < count; i++)
+                assertTrue(Arrays.equals(values[i], target.sync().get(keys[i])), "target content mismatch");
+            System.out.printf(Locale.ROOT,
+                    "SYNC_CLUSTER_BASELINE frames=%d payload_bytes=%d startup_ms=%.3f source_write_ms=%.3f "
+                            + "tail_visible_ms=%.3f%n",
+                    count, bytes, (ready - start) / 1e6, (written - ready) / 1e6, (visible - written) / 1e6);
+        } finally {
+            sourceClient.shutdown();
+            targetClient.shutdown();
+        }
+    }
+
+    private static List<ClusterMaster> emptyLocalMasters(RedisDataEndpointResolver resolver,
+            WorkerRedisConnectionProfile profile, List<Integer> ports) throws IOException {
+        try (profile) {
+            var masters = resolver.resolveClusterMasters(profile);
+            assertEquals(3, masters.size());
+            assertEquals(Set.copyOf(endpoints(ports)),
+                    Set.copyOf(masters.stream().map(master -> master.endpoint().address()).toList()));
+            for (int port : ports) {
+                RedisClient client = RedisClient.create("redis://127.0.0.1:" + port);
+                try (var connection = client.connect()) {
+                    assertEquals(0L, connection.sync().dbsize(), "baseline requires empty masters");
+                } finally {
+                    client.shutdown();
+                }
+            }
+            return masters;
+        }
+    }
 
     @Test
     void copiesAllSourceMastersAndRecoversFromClusterCheckpoints() throws Exception {
@@ -1741,9 +1832,16 @@ class ClusterSyncTaskRunnerIntegrationTest {
     private ClusterSyncTaskRunner runner(WorkerSyncTask task, boolean recovery,
             WorkerRedisConnectionProfilePort profiles, String keyRing, WorkerSyncExecutionPort sync,
             SyncRunnerStateReporter reporter, RedisDataEndpointResolver resolver, SplitKeySettings split) {
+        return runner(task, recovery, profiles, keyRing, sync, reporter, resolver, split, 1024 * 1024);
+    }
+
+    private ClusterSyncTaskRunner runner(WorkerSyncTask task, boolean recovery,
+            WorkerRedisConnectionProfilePort profiles, String keyRing, WorkerSyncExecutionPort sync,
+            SyncRunnerStateReporter reporter, RedisDataEndpointResolver resolver, SplitKeySettings split,
+            long segmentBytes) {
         return new ClusterSyncTaskRunner(task, recovery, profiles, sync, reporter,
                 new SpoolKeyProvider(keyRing), resolver, new ObjectMapper(),
-                dataDirectory, 1024 * 1024, Duration.ofSeconds(5), Duration.ofSeconds(10), 4, 32, 8, 100,
+                dataDirectory, segmentBytes, Duration.ofSeconds(5), Duration.ofSeconds(10), 4, 32, 8, 100,
                 4 * 1024 * 1024L, 64 * 1024 * 1024L, Duration.ofSeconds(2), Duration.ofMillis(200), split,
                 new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
     }
