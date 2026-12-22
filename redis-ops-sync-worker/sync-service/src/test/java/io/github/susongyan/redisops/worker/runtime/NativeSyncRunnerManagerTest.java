@@ -62,7 +62,7 @@ class NativeSyncRunnerManagerTest {
         manager.resume(task, "worker-1", 30);
         manager.updateLimits(task);
         manager.renewLeases();
-        manager.finish(task.id());
+        manager.finish(task.id(), runtimeId);
 
         assertEquals(1, runner.prepared.get());
         assertEquals(1, runner.started.get());
@@ -76,6 +76,37 @@ class NativeSyncRunnerManagerTest {
         verify(sync, atLeast(5)).renewRuntime(eq(1L), eq(runner.runtimeId), eq("worker-1"), eq(30L), anyString(),
                 eq(12L));
         verify(sync).releaseRuntime(1L, runner.runtimeId, "worker-1", "FINISHED", null);
+    }
+
+    @Test
+    void finishRetainsBlockedOutcomeEvenWhenTheDrainWrappedIt() {
+        WorkerSyncStatePort sync = mock(WorkerSyncStatePort.class);
+        stubRuntimeClaim(sync);
+        SyncTaskRunner runner = mock(SyncTaskRunner.class);
+        var manager = new NativeSyncRunnerManager(sync, (task, recovery) -> runner, 1);
+        String runtimeId = manager.prepare(task(1), "worker", 30, true);
+        when(runner.phase()).thenReturn("BLOCKED");
+        doThrow(new IllegalStateException("channel stopped")).when(runner).finish();
+
+        assertThrows(SyncBlockedException.class, () -> manager.finish(1, runtimeId));
+        verify(sync).releaseRuntime(eq(1L), eq(runtimeId), eq("worker"), eq("BLOCKED"), anyString());
+        assertEquals(0, manager.activeCount());
+    }
+
+    @Test
+    void finishRejectsStaleRuntimeAndRechecksTheLeaseAfterDraining() {
+        WorkerSyncStatePort sync = mock(WorkerSyncStatePort.class);
+        stubRuntimeClaim(sync);
+        SyncTaskRunner runner = mock(SyncTaskRunner.class);
+        var manager = new NativeSyncRunnerManager(sync, (task, recovery) -> runner, 1);
+        String runtimeId = manager.prepare(task(1), "worker", 30, true);
+        assertThrows(SyncRuntimeLeasedException.class, () -> manager.finish(1, "previous"));
+        verify(runner, never()).finish();
+        doNothing().doThrow(new LeaseGuard.LeaseLostException("expired")).when(runner).assertLeaseValid();
+        assertThrows(SyncRuntimeLeasedException.class, () -> manager.finish(1, runtimeId));
+        verify(runner).finish();
+        verify(sync, never()).releaseRuntime(anyLong(), anyString(), anyString(), anyString(), any());
+        assertEquals(0, manager.activeCount());
     }
 
     @Test

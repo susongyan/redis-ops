@@ -137,6 +137,57 @@ class EncryptedSpoolTest {
     }
 
     @Test
+    void pressureFreesOnlyConfirmedSealedSegmentsBetweenDirectoryScans(@TempDir Path path) throws Exception {
+        for (SpoolEncryption mode : MODES) {
+            try (EncryptedSpool spool = new EncryptedSpool(forMode(path, mode), 39, KEY, mode,
+                    TWO_RECORD_SEGMENT_BYTES, 2 * TWO_RECORD_SEGMENT_BYTES)) {
+                spool.nanoTime = new Clock();
+                spool.prepare();
+                spool.pruneCommandsThrough(0);
+                for (int i = 1; i <= 4; i++)
+                    spool.append(sized(i, i));
+                long held = spool.bytes();
+                spool.pruneCommandsThrough(1);
+                assertEquals(held, spool.bytes(), "only half of the first segment was confirmed");
+                // Twenty rotations at the same instant. Waiting for the next scan would block append #5.
+                for (int end = 2; end <= 40; end += 2) {
+                    spool.pruneCommandsThrough(end);
+                    assertEquals(held / 2, spool.bytes());
+                    spool.append(sized(end + 3, end + 3));
+                    spool.append(sized(end + 4, end + 4));
+                }
+                spool.pruneCommandsThrough(44);
+                assertEquals(held / 2, spool.bytes(), "the active segment must remain");
+                spool.sealActiveSegment();
+                spool.pruneCommandsThrough(44);
+                assertEquals(0, spool.bytes(), "the same cursor now covers a newly sealed segment");
+                assertEquals(1, spool.pruneDirectoryScans);
+                assertTrue(segments(spool.directory()).isEmpty());
+            }
+        }
+    }
+
+    @Test
+    void pressureReusesTheValidatedInheritedPathAcrossEncryptionChanges(@TempDir Path path) throws Exception {
+        try (EncryptedSpool writer = plain(path, 40)) {
+            writer.prepare();
+            for (int i = 1; i <= 4; i++)
+                writer.append(sized(i, i));
+        }
+        try (EncryptedSpool spool = new EncryptedSpool(path, 40, KEY, SpoolEncryption.AES_GCM,
+                TWO_RECORD_SEGMENT_BYTES, 2 * TWO_RECORD_SEGMENT_BYTES)) {
+            spool.nanoTime = new Clock();
+            spool.prepare();
+            spool.pruneCommandsThrough(0);
+            spool.limitCommandRecordReads(32); // a second read of the inherited records would fail
+            spool.pruneCommandsThrough(2);
+            assertEquals(List.of("commands-00000001.pseg"), segments(spool.directory()));
+            assertEquals(Files.size(spool.directory().resolve("commands-00000001.pseg")), spool.bytes());
+            assertEquals(1, spool.pruneDirectoryScans);
+        }
+    }
+
+    @Test
     void aSealedActiveSegmentGivesItsSpaceBackOnceApplied(@TempDir Path path) throws Exception {
         for (SpoolEncryption mode : MODES) {
             Path directory = forMode(path, mode);

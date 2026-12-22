@@ -270,7 +270,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             paused.set(true);
         }
         long deadline = System.nanoTime() + timeout.toNanos();
-        if (!awaitIdleApplies(timeout))
+        if (!awaitIdleApplies(timeout) || channels.stream().anyMatch(channel -> channel.outage.unconfirmedWrite()))
             return false;
         // Each paused channel writes a cursor a skipped batch deferred before anything else; after
         // the drain the lease is revoked, so this is the last chance (ADR-040 §3).
@@ -667,6 +667,8 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         /** Where the target cursor was last confirmed: the spool is pruned no further than this. */
         private volatile long persisted = -1;
         private final AtomicBoolean stopped = new AtomicBoolean();
+        private final SpoolTargetRecovery outage = new SpoolTargetRecovery(leaseGuard, applyGate, activeApplies,
+                paused, () -> finishing || cancelled.get() || stopped.get(), this::saveMetric);
         private volatile boolean incremental;
         /**
          * The full data is on the target and the applier works on the stream: only now does {@code applied}
@@ -857,6 +859,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                 sourceDatabase = targetCheckpoint.sourceDatabase();
                 applied.set(targetCheckpoint.appliedOffset());
                 persisted = targetCheckpoint.appliedOffset();
+                outage.confirmed(targetCheckpoint);
                 // Its full sync ended earlier in this epoch: it counts for the phase once every
                 // channel does.
                 incremental = true;
@@ -1063,12 +1066,12 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             else
                 applySingleRdb();
             TargetCheckpoint checkpoint = checkpoint(baseOffset);
-            if (routedTarget != null)
-                routedTarget.initializeFullCheckpoint(spec.slots(), checkpoint, channelFence, leaseGuard);
-            else
-                singleTarget.apply(List.of(), checkpoint, channelFence, leaseGuard);
-            applied.set(baseOffset);
-            persisted = baseOffset;
+            TargetCheckpoint confirmed = routedTarget != null
+                    ? routedTarget.initializeFullCheckpoint(spec.slots(), checkpoint, channelFence, leaseGuard)
+                    : singleTarget.apply(List.of(), checkpoint, channelFence, leaseGuard);
+            outage.confirmed(confirmed);
+            applied.set(confirmed.appliedOffset());
+            persisted = confirmed.appliedOffset();
             logFullStage("RDB_APPLY_AND_CHECKPOINT", applyStarted);
             fullProgress.completed();
             spool.discardFullRdb();
@@ -1212,6 +1215,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                             return;
                     }
                     ReplicationCommand command = source.readCommand();
+                    leaseGuard.assertValid();
                     inbox.publish(command);
                     source.acknowledge(command.endOffset());
                     watermark.read();
@@ -1224,7 +1228,9 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                     // the idle applier asks for it. Nine tenths of this channel's own limit, the one
                     // its spool is held to: of the task's, the spool's would have blocked first.
                     if (!inbox.insideTransaction())
-                        while (!cancelled.get() && spool.bytes() >= spoolLimit * 9 / 10) {
+                        while (!cancelled.get() && !stopped.get() && !finishing
+                                && spool.bytes() >= spoolLimit * 9 / 10) {
+                            leaseGuard.assertValid();
                             spool.sealActiveSegment();
                             Thread.sleep(100);
                         }
@@ -1623,7 +1629,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             SourceReplicationSession session = new SourceReplicationSession(sourceProfile, sourceEndpoint,
                     connectTimeout);
             session.configureFrameLimits(replicationLimits.maxFrameBytes(), replicationLimits.maxArguments());
-            session.acknowledgeUpTo(spool, applied::get);
+            session.acknowledgeUpTo(spool, applied::get, leaseGuard);
             return session;
         }
 
@@ -1725,13 +1731,43 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                 return true;
             }
             TargetCheckpoint checkpoint = checkpoint(endOffset);
-            TargetCheckpoint confirmed = routedTarget != null
-                    ? routedTarget.apply(planned, checkpoint, channelFence, leaseGuard)
-                    : singleTarget.apply(planned, checkpoint, channelFence, leaseGuard);
+            TargetCheckpoint confirmed = applyIncremental(planned, checkpoint);
             persisted = confirmed.appliedOffset();
             deferredCursor.written(confirmed.appliedOffset());
             applied.set(confirmed.appliedOffset());
             return false;
+        }
+
+        private TargetCheckpoint applyIncremental(List<CommandPlan.PlannedCommand> commands,
+                TargetCheckpoint next) throws IOException {
+            if (!live || memoryPool != null || outage.previous() == null)
+                return routedTarget != null
+                        ? routedTarget.apply(commands, next, channelFence, leaseGuard)
+                        : singleTarget.apply(commands, next, channelFence, leaseGuard);
+
+            TargetCheckpoint confirmed;
+            if (routedTarget != null) {
+                confirmed = routedTarget.apply(commands, next, channelFence, leaseGuard, outage.previous(),
+                        this::awaitTarget);
+            } else {
+                // Cluster to single used to send once. Keep that bound even on a lost EXEC reply.
+                var applier = new TargetBatchApplier(this::reopenTarget, this::targetEvent, 0);
+                confirmed = applier.apply(new TargetBatchApplier.SessionBatch(() -> singleTarget, commands),
+                        next, channelFence, leaseGuard, outage.previous(), this::awaitTarget);
+            }
+            outage.confirmed(confirmed);
+            return confirmed;
+        }
+
+        private void awaitTarget(int attempt, boolean pendingWrite) {
+            if (attempt == 1) {
+                caughtUp = false;
+                rpoProvenZero = false;
+                if ("CAUGHT_UP".equals(phase))
+                    channelIncremental();
+                log.warn("Cluster sync task {} channel {} waiting for target connectivity", task.id(), logChannel);
+            }
+            outage.await(attempt, pendingWrite);
         }
 
         private boolean cursorDeferred() {
@@ -1755,9 +1791,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             activeApplies.incrementAndGet();
             try {
                 TargetCheckpoint checkpoint = checkpoint(deferredCursor.offset());
-                TargetCheckpoint confirmed = routedTarget != null
-                        ? routedTarget.apply(List.of(), checkpoint, channelFence, leaseGuard)
-                        : singleTarget.apply(List.of(), checkpoint, channelFence, leaseGuard);
+                TargetCheckpoint confirmed = applyIncremental(List.of(), checkpoint);
                 persisted = confirmed.appliedOffset();
                 deferredCursor.written(confirmed.appliedOffset());
                 spool.pruneCommandsThrough(persisted);
@@ -1813,7 +1847,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                     && SourceOffsetWatermark.provesZero(reading, replicationId, appliedNow, now);
             Long eta = targetRate > sourceRate ? outstanding / Math.max(1, targetRate - sourceRate) : null;
             sync.saveMetric(new WorkerSyncMetricSnapshot(task.id(), spec.channel(), provenZero ? 0L : null,
-                    targetRate == 0 ? null : outstanding / targetRate, gap, 0, sourceRate, targetRate, eta,
+                    targetRate == 0 ? null : outstanding / targetRate, gap, outstanding, sourceRate, targetRate, eta,
                     provenZero ? "OFFSET_WATERMARK" : "OFFSET_THROUGHPUT", provenZero ? "HIGH" : "MEDIUM",
                     now));
             lastMetricAt = now;
@@ -1859,8 +1893,13 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                 }
                 if (pipeline != null)
                     pipeline.get(60, TimeUnit.SECONDS);
-                if (applied.get() < received.get() || deferredCursor.dirty())
-                    throw new IllegalStateException("Cluster channel did not drain");
+                if (TORN_DOWN_PHASES.contains(phase) || applied.get() < received.get() || deferredCursor.dirty())
+                    throw new SyncBlockedException("BLOCKED_FINAL_OFFSET_UNCONFIRMED", "Cluster channel did not drain");
+            } catch (TimeoutException error) {
+                throw new SyncBlockedException("BLOCKED_FINAL_OFFSET_UNCONFIRMED", "Cluster channel drain timed out",
+                        error);
+            } catch (SyncBlockedException blocked) {
+                throw blocked;
             } catch (Exception error) {
                 throw new IllegalStateException("cannot finish Cluster channel " + spec.channel(), error);
             }

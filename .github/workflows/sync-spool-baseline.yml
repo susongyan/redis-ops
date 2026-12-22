@@ -42,6 +42,7 @@ jobs:
             if [[ "$version" == original ]]; then root="$root/original"; fi
             (
               cd "$root/redis-ops-sync-worker"
+              if [[ "$version" == candidate ]]; then export SYNC_ALL_MASTERS_PROBE=true; fi
               mvn -B -ntp -pl sync-service -am -Dtest=SpoolBaselineTest,ActiveSpoolBaselineTest,ClusterPipelineBaselineTest,ClusterRouterBaselineTest,SyncPrecheckBaselineTest \
                 -Dsurefire.failIfNoSpecifiedTests=false test
             ) | tee "$RUNNER_TEMP/$version.log"
@@ -49,12 +50,16 @@ jobs:
             test "$(grep -c '^SYNC_SPOOL_BASELINE ' "$RUNNER_TEMP/$version.txt")" -eq 4
             test "$(grep -c '^SYNC_ACTIVE_SPOOL_BASELINE ' "$RUNNER_TEMP/$version.txt")" -eq 2
             test "$(grep -c '^SYNC_PIPELINE_BASELINE ' "$RUNNER_TEMP/$version.txt")" -eq 3
-            test "$(grep -c '^SYNC_ROUTER_BASELINE ' "$RUNNER_TEMP/$version.txt")" -eq 1
+            test "$(grep -c '^SYNC_ROUTER_BASELINE ' "$RUNNER_TEMP/$version.txt")" -eq 2
+            if [[ "$version" == candidate ]]; then
+              grep '^SYNC_ALL_MASTERS masters=6 frames=6 before_first_reply=6$' "$RUNNER_TEMP/$version.log" >> "$RUNNER_TEMP/$version.txt"
+            fi
             test "$(grep -c '^SYNC_PRECHECK_BASELINE ' "$RUNNER_TEMP/$version.txt")" -eq 1
           done
-      - name: Compare rate limits on different slot layouts and verify checkpoint recovery
+      - name: Compare rate limits on different slot layouts and verify outage recovery
         env:
           SYNC_CLUSTER_RATE_PROBE: 'true'
+          SYNC_CLUSTER_LARGE_PROBE: 'true'
         shell: bash
         run: |
           # The original Worker did its fresh cleanup inside prepare(). Adapt only that test call.
@@ -62,16 +67,27 @@ jobs:
           sed '/\.prepareFreshTarget();/d' "$fixture" > "original/$fixture"
           SYNC_TEST_WORKER_POM="$GITHUB_WORKSPACE/original/redis-ops-sync-worker/pom.xml" \
             ./scripts/sync-cluster-it.sh --spool-baseline | tee "$RUNNER_TEMP/cluster-original.log"
-          grep -E '^SYNC_(CLUSTER|RATE)_BASELINE ' "$RUNNER_TEMP/cluster-original.log" >> "$RUNNER_TEMP/original.txt"
+          grep -E '^SYNC_(CLUSTER|RATE|LARGE)_BASELINE ' "$RUNNER_TEMP/cluster-original.log" >> "$RUNNER_TEMP/original.txt"
           test "$(grep -c '^SYNC_RATE_BASELINE ' "$RUNNER_TEMP/original.txt")" -eq 2
-          ./scripts/sync-cluster-it.sh --spool-baseline | tee "$RUNNER_TEMP/cluster.log"
+          for size in 1024 1280; do
+            grep -Eq "^SYNC_LARGE_BASELINE size_KiB=$size .*verified_keys=72 final_gap_bytes=0$" "$RUNNER_TEMP/original.txt"
+          done
+          SYNC_CLUSTER_OUTAGE_PROBE=true ./scripts/sync-cluster-it.sh --spool-baseline | tee "$RUNNER_TEMP/cluster.log"
           grep '^SYNC_CLUSTER_BASELINE ' "$RUNNER_TEMP/cluster.log" > "$RUNNER_TEMP/cluster.txt"
           test "$(wc -l < "$RUNNER_TEMP/cluster.txt")" -eq 1
           grep -Eq 'split_streams=[1-9]' "$RUNNER_TEMP/cluster.txt"
-          grep -E '^SYNC_(CLUSTER|RATE)_BASELINE ' "$RUNNER_TEMP/cluster.log" >> "$RUNNER_TEMP/candidate.txt"
+          grep -E '^SYNC_(CLUSTER|RATE|LARGE)_BASELINE ' "$RUNNER_TEMP/cluster.log" >> "$RUNNER_TEMP/candidate.txt"
           test "$(grep -c '^SYNC_RATE_BASELINE ' "$RUNNER_TEMP/candidate.txt")" -eq 2
+          for size in 1024 1280; do
+            grep -Eq "^SYNC_LARGE_BASELINE size_KiB=$size .*verified_keys=72 final_gap_bytes=0$" "$RUNNER_TEMP/candidate.txt"
+          done
           grep -Eo 'SYNC_FULL_STAGE taskId=901 channel=slot-[0-9]+ stage=[A-Z_]+ elapsedMs=[0-9]+' "$RUNNER_TEMP/cluster.log" >> "$RUNNER_TEMP/cluster.txt"
-          grep -Eq 'Tests run: [1-9][0-9]*, Failures: 0, Errors: 0, Skipped: 0' redis-ops-sync-worker/sync-service/target/surefire-reports/*ClusterBatchRecoveryRedisTest.txt
+          reports=redis-ops-sync-worker/sync-service/target/surefire-reports
+          grep -Eq 'Tests run: [1-9][0-9]*, Failures: 0, Errors: 0, Skipped: 0' "$reports"/*ClusterBatchRecoveryRedisTest.txt
+          grep -q 'name="spoolsThroughAnAnchorOutageAndResumes"' "$reports"/TEST-*ClusterSyncTaskRunnerIntegrationTest.xml
+          grep -q 'Tests run: 1, Failures: 0, Errors: 0, Skipped: 0' "$reports"/*ClusterSyncTaskRunnerIntegrationTest.txt
+          grep '^SYNC_OUTAGE ' "$RUNNER_TEMP/cluster.log" >> "$RUNNER_TEMP/cluster.txt"
+          test "$(grep -c '^SYNC_OUTAGE ' "$RUNNER_TEMP/cluster.txt")" -eq 1
       - name: Verify runtime ownership on a disposable MySQL instance
         working-directory: redis-ops-sync-worker
         shell: bash

@@ -32,6 +32,59 @@ class SourceReplicationSessionTest {
     private static final String REPLICATION_ID = "8f3a1c9d0b7e6a5f4c3d2b1a0f9e8d7c";
 
     @Test
+    void anExpiredLeaseStopsAcknowledgementsEvenWhenTheSafeOffsetAdvances() throws Exception {
+        try (var master = new ScriptedMaster(); var session = connect(master, 4242)) {
+            var clock = new AtomicLong();
+            var lease = new LeaseGuard(clock::get, Duration.ZERO);
+            lease.grant(Duration.ofSeconds(1));
+            var applied = new AtomicLong(4242);
+            session.acknowledgeUpTo(null, applied::get, lease);
+            session.acknowledge(4242);
+            assertEquals("REPLCONF ACK 4242", master.nextCommand(2000));
+            clock.set(TimeUnit.SECONDS.toNanos(1));
+            applied.incrementAndGet();
+            assertThrows(LeaseGuard.LeaseLostException.class, () -> session.acknowledge(4243));
+            assertNull(master.nextCommand(100));
+        }
+    }
+
+    @Test
+    void anIdleReadChecksTheLeaseAfterComputingTheHeartbeatOffset() throws Exception {
+        try (var master = new ScriptedMaster(); var session = connect(master, 4242)) {
+            var lease = new LeaseGuard(Duration.ZERO);
+            lease.grant(Duration.ofMinutes(1));
+            session.acknowledgeUpTo(null, () -> {
+                lease.revoke();
+                return 4242;
+            }, lease);
+            assertThrows(LeaseGuard.LeaseLostException.class, session::readCommand);
+            assertNull(master.nextCommand(100));
+        }
+    }
+
+    @Test
+    void aRevokedLeaseStopsBothTheInitialDisklessAckAndTheFirstPoll() throws Exception {
+        try (var master = new ScriptedMaster();
+                var profile = profile(master);
+                var session = new SourceReplicationSession(profile, Duration.ofSeconds(5))) {
+            String marker = "0123456789abcdef0123456789abcdef01234567";
+            master.answerPsyncWith("+FULLRESYNC " + REPLICATION_ID + " 4242\r\n",
+                    ("$EOF:" + marker + "\r\nrdb" + marker).getBytes(StandardCharsets.US_ASCII));
+            var lease = new LeaseGuard(Duration.ZERO);
+            lease.grant(Duration.ofMinutes(1));
+            session.acknowledgeUpTo(null, null, lease);
+            session.readTimeout(Duration.ofSeconds(2));
+            var full = (ReplicationReply.FullResync) session.start(profile, null, -1);
+            assertEquals(3, session.drainRdb(full));
+            session.continueCommands(full.offset());
+            lease.revoke();
+            assertThrows(LeaseGuard.LeaseLostException.class, () -> session.acknowledge(full.offset()));
+            assertThrows(LeaseGuard.LeaseLostException.class, session::readCommand);
+            assertNull(master.nextCommand(100));
+        }
+    }
+
+    @Test
     void acknowledgesAnIdleLinkWithTheLastCompleteOffset() throws Exception {
         try (ScriptedMaster master = new ScriptedMaster()) {
             SourceReplicationSession session = connect(master, 4242);

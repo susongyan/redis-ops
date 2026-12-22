@@ -26,7 +26,6 @@ import org.slf4j.LoggerFactory;
 class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect {
     private static final Logger log = LoggerFactory.getLogger(ClusterTargetRouter.class);
 
-    private static final int MAX_PARALLEL_MASTERS = 4;
     private final WorkerRedisConnectionProfile profile;
     private final RedisDataEndpointResolver endpoints;
     private final long taskId;
@@ -88,10 +87,10 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
      * no commands: a lost cursor reply after minutes of restoring costs one re-read, not the
      * full sync.
      */
-    void initializeFullCheckpoint(BitSet ownedSlots, TargetCheckpoint checkpoint, TargetFence fence,
+    TargetCheckpoint initializeFullCheckpoint(BitSet ownedSlots, TargetCheckpoint checkpoint, TargetFence fence,
             LeaseGuard leaseGuard) throws IOException {
         requireAnchor();
-        applier().apply(new ClusterBatch(List.of()), checkpoint, fence, leaseGuard);
+        return applier().apply(new ClusterBatch(List.of()), checkpoint, fence, leaseGuard);
     }
 
     void restore(TargetCommandSession.RestoreRequest request, LeaseGuard leaseGuard) throws IOException {
@@ -167,11 +166,16 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
      */
     TargetCheckpoint apply(List<CommandPlan.PlannedCommand> commands, TargetCheckpoint checkpoint, TargetFence fence,
             LeaseGuard leaseGuard) throws IOException {
+        return apply(commands, checkpoint, fence, leaseGuard, null, null);
+    }
+
+    TargetCheckpoint apply(List<CommandPlan.PlannedCommand> commands, TargetCheckpoint checkpoint, TargetFence fence,
+            LeaseGuard leaseGuard, TargetCheckpoint previous, TargetBatchApplier.OutageWait outage) throws IOException {
         for (CommandPlan.PlannedCommand command : commands)
             if (command.slot() < 0 && command.slot() != CommandPlan.ALL_MASTERS_SLOT)
                 throw new SyncBlockedException("BLOCKED_CLUSTER_COMMAND",
                         "target Cluster command does not have a Redis slot");
-        return applier().apply(new ClusterBatch(commands), checkpoint, fence, leaseGuard);
+        return applier().apply(new ClusterBatch(commands), checkpoint, fence, leaseGuard, previous, outage);
     }
 
     Optional<TargetCheckpoint> checkpoint() throws IOException {
@@ -314,8 +318,7 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
             return connection(anchorSlot).readControlState(leaseGuard, anchorSlot);
         }
 
-        @Override
-        public void send(TargetFence fence, LeaseGuard leaseGuard) throws IOException {
+        private Map<MasterConnection, List<Indexed>> pendingByNode() {
             Map<MasterConnection, List<Indexed>> byNode = new LinkedHashMap<>();
             for (Indexed command : pending) {
                 if (command.command().slot() == CommandPlan.ALL_MASTERS_SLOT) {
@@ -329,6 +332,20 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
                             .add(command);
                 }
             }
+            return byNode;
+        }
+
+        @Override
+        public void prepareRetry(LeaseGuard leaseGuard) throws IOException {
+            for (MasterConnection master : pendingByNode().keySet()) {
+                leaseGuard.assertValid();
+                master.node();
+            }
+        }
+
+        @Override
+        public void send(TargetFence fence, LeaseGuard leaseGuard) throws IOException {
+            var byNode = pendingByNode();
             try {
                 if (byNode.size() > 1 && parallelSets) {
                     sendParallel(new ArrayList<>(byNode.entrySet()), leaseGuard);
@@ -381,38 +398,35 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
         private void sendParallel(List<Map.Entry<MasterConnection, List<Indexed>>> groups, LeaseGuard guard)
                 throws IOException {
             try (var sends = Executors.newVirtualThreadPerTaskExecutor()) {
-                for (int from = 0; from < groups.size(); from += MAX_PARALLEL_MASTERS) {
-                    guard.assertValid();
-                    var round = groups.subList(from, Math.min(groups.size(), from + MAX_PARALLEL_MASTERS));
-                    var results = sends.invokeAll(round.stream().<Callable<Void>>map(group -> () -> {
-                        sendNode(group, guard);
-                        return null;
-                    }).toList());
-                    guard.assertValid();
-                    // invokeAll joins the entire round. A later node can succeed even when the first
-                    // loses its reply. Do not retry it, or reopen any sessions while still in use.
-                    Throwable failure = null;
-                    for (int i = 0; i < results.size(); i++) {
-                        try {
-                            results.get(i).get();
-                            confirm(round.get(i));
-                        } catch (ExecutionException failed) {
-                            Throwable cause = failed.getCause();
-                            if (cause instanceof TargetCommandRejectedException rejected)
-                                confirmedDeliveries += round.get(i).getValue().size() - rejected.rejected();
-                            if (failure == null || priority(cause) > priority(failure))
-                                failure = cause;
-                        }
+                guard.assertValid();
+                var results = sends.invokeAll(groups.stream().<Callable<Void>>map(group -> () -> {
+                    sendNode(group, guard);
+                    return null;
+                }).toList());
+                guard.assertValid();
+                // invokeAll joins all the sends. A later node can succeed even when the first
+                // loses its reply. Do not retry it, or reopen any sessions while still in use.
+                Throwable failure = null;
+                for (int i = 0; i < results.size(); i++) {
+                    try {
+                        results.get(i).get();
+                        confirm(groups.get(i));
+                    } catch (ExecutionException failed) {
+                        Throwable cause = failed.getCause();
+                        if (cause instanceof TargetCommandRejectedException rejected)
+                            confirmedDeliveries += groups.get(i).getValue().size() - rejected.rejected();
+                        if (failure == null || priority(cause) > priority(failure))
+                            failure = cause;
                     }
-                    if (failure instanceof IOException io)
-                        throw io;
-                    if (failure instanceof RuntimeException runtime)
-                        throw runtime;
-                    if (failure instanceof Error error)
-                        throw error;
-                    if (failure != null)
-                        throw new IllegalStateException(failure);
                 }
+                if (failure instanceof IOException io)
+                    throw io;
+                if (failure instanceof RuntimeException runtime)
+                    throw runtime;
+                if (failure instanceof Error error)
+                    throw error;
+                if (failure != null)
+                    throw new IllegalStateException(failure);
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
                 throw new CancellationException("interrupted sending Cluster batch");

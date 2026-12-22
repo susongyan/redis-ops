@@ -54,8 +54,10 @@ import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.LockSupport;
+import java.util.function.IntSupplier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -80,8 +82,9 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 
 /**
- * Disposable instances only: tests other than the spool baseline FLUSH their fixtures. The Cluster masters come
- * from {@code SYNC_IT_CLUSTER_SOURCE_PORTS} and {@code SYNC_IT_CLUSTER_TARGET_PORTS} (three each,
+ * Disposable instances only: tests other than the spool baseline and its outage probe FLUSH their fixtures.
+ * The Cluster masters come from {@code SYNC_IT_CLUSTER_SOURCE_PORTS} and {@code SYNC_IT_CLUSTER_TARGET_PORTS} (three
+ * each,
  * by ascending slot range), the standalone instances of the mixed-topology cases from
  * {@code SYNC_IT_CLUSTER_STANDALONE_SOURCE} and {@code SYNC_IT_CLUSTER_STANDALONE_TARGET}; the
  * defaults are the local dev clusters of the first author. {@code SYNC_IT_POLICY_VERSION=v3}
@@ -145,9 +148,10 @@ class ClusterSyncTaskRunnerIntegrationTest {
                 splitStreams++;
         }
         boolean probe = Boolean.parseBoolean(System.getenv("SYNC_CLUSTER_RATE_PROBE"));
+        boolean large = Boolean.parseBoolean(System.getenv("SYNC_CLUSTER_LARGE_PROBE"));
         var task = task(901, 1, 2, "epoch-cluster-spool-baseline");
-        if (probe)
-            task = burstLimits(task, 100);
+        if (probe || large)
+            task = burstLimits(task, probe ? 100 : 1000);
         RedisClusterClient sourceClient = clusterClient(SOURCE_PORTS);
         RedisClusterClient targetClient = clusterClient(TARGET_PORTS);
         try (var source = sourceClient.connect(ByteArrayCodec.INSTANCE);
@@ -157,7 +161,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
             long start = System.nanoTime();
             runner.prepare();
             runner.leaseAcquired(runtime(task.id(), 1));
-            if (probe)
+            if (probe || large)
                 runner.leaseRenewed(Duration.ofMinutes(3));
             runner.prepareFreshTarget();
             runner.start();
@@ -190,6 +194,12 @@ class ClusterSyncTaskRunnerIntegrationTest {
                 rateBurst(runner, task, source, target, masters, values);
                 rateBurst(runner, burstLimits(task, 1000), source, target, masters, values);
             }
+            if (large) {
+                var limits = burstLimits(task, 1000);
+                runner.updateLimits(limits);
+                largeBurst(runner, limits, source, target, masters, 1024);
+                largeBurst(runner, limits, source, target, masters, 1280);
+            }
         } finally {
             sourceClient.shutdown();
             targetClient.shutdown();
@@ -198,9 +208,11 @@ class ClusterSyncTaskRunnerIntegrationTest {
 
     // Use the same MiB/s scale as the task limits form.
     private static WorkerSyncTask burstLimits(WorkerSyncTask base, long mibPerSecond) {
+        // The large probe offers up to 3750 MiB. Leave room for sealed segments between prunes.
+        long spoolMiB = Boolean.parseBoolean(System.getenv("SYNC_CLUSTER_LARGE_PROBE")) ? 4096 : 512;
         return task(base.id(), base.sourceClusterId(), base.targetClusterId(), base.fullSyncEpoch(),
                 base.commandPolicyJson(), base.includePatternsJson(), base.incrementalApplyPipelineSize(),
-                base.rateLimitOps(), 512L * 1024 * 1024, mibPerSecond * 1024 * 1024);
+                base.rateLimitOps(), spoolMiB * 1024 * 1024, mibPerSecond * 1024 * 1024);
     }
 
     /** A short 540 ms offered burst, not a sustained throughput test. Reuse the warm-up's mixed-size samples. */
@@ -255,23 +267,249 @@ class ClusterSyncTaskRunnerIntegrationTest {
                 (written - start) / 1e6, visibleAtWrite, (visible - written) / 1e6, frames);
     }
 
-    private static List<ClusterMaster> emptyLocalMasters(RedisDataEndpointResolver resolver,
+    /** Three one-second windows. Reuse 24 keys per source, with a unique sequence in each payload. */
+    private static void largeBurst(ClusterSyncTaskRunner runner, WorkerSyncTask limits,
+            StatefulRedisClusterConnection<byte[], byte[]> source,
+            StatefulRedisClusterConnection<byte[], byte[]> target, List<ClusterMaster> masters,
+            int sizeKiB) throws Exception {
+        var nodes = masters.stream().map(m -> source.getConnection(m.endpoint().host(), m.endpoint().port()))
+                .toList();
+        var cursors = masters.stream().map(m -> ClusterSlotKeyspace.cursor(limits.id(), channelId(m),
+                m.slotStart())).toList();
+        byte[][] keys = new byte[24 * masters.size()][];
+        byte[][] values = new byte[keys.length][sizeKiB * 1024];
+        var random = new Random(901);
+        for (int i = 0; i < keys.length; i++) {
+            keys[i] = keyOn(masters.get(i % masters.size()), "large-" + i)
+                    .getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+            random.nextBytes(values[i]);
+        }
+        long[] ends = new long[nodes.size()];
+        for (int i = 0; i < nodes.size(); i++)
+            ends[i] = masterOffset(nodes.get(i));
+        awaitLargeCursors(runner, target, cursors, ends);
+        var pending = new ArrayDeque<RedisFuture<String>>();
+        var cumulative = new java.util.StringJoiner(",");
+        var gaps = new java.util.StringJoiner(",");
+        var elapsed = new java.util.StringJoiner(",");
+        int frames = 0;
+        long held = 0;
+        long start = System.nanoTime();
+        long written = start;
+        for (int second = 0; second < 3; second++) {
+            long window = start + TimeUnit.SECONDS.toNanos(second);
+            long until = window + TimeUnit.SECONDS.toNanos(1);
+            for (int tick = 0; tick < 1000; tick++) {
+                if (pending.size() == 12)
+                    assertEquals("OK", pending.removeFirst().get(10, TimeUnit.SECONDS));
+                if (frames % 48 == 0)
+                    held += awaitReplicaRoom(nodes, until);
+                long due = window + TimeUnit.MILLISECONDS.toNanos(tick);
+                long wait;
+                while ((wait = due - System.nanoTime()) > 0)
+                    LockSupport.parkNanos(wait);
+                if (System.nanoTime() >= until)
+                    break;
+                // By the next revolution this buffer's source reply has already been checked.
+                int slot = frames % keys.length;
+                java.nio.ByteBuffer.wrap(values[slot]).putInt(frames);
+                pending.addLast(source.async().set(keys[slot], values[slot]));
+                frames++;
+            }
+            while (!pending.isEmpty())
+                assertEquals("OK", pending.removeFirst().get(10, TimeUnit.SECONDS));
+            written = System.nanoTime();
+            elapsed.add(Long.toString(TimeUnit.NANOSECONDS.toMillis(written - start)));
+            cumulative.add(Integer.toString(frames));
+            for (int i = 0; i < nodes.size(); i++)
+                ends[i] = masterOffset(nodes.get(i));
+            gaps.add(Long.toString(cursorGapBytes(target, cursors, ends)));
+        }
+        awaitLargeCursors(runner, target, cursors, ends);
+        long confirmed = System.nanoTime();
+        assertTrue(frames >= keys.length, "large probe did not fill the key ring");
+        for (int i = 0; i < keys.length; i++)
+            assertTrue(Arrays.equals(values[i], target.sync().get(keys[i])), "large payload mismatch");
+        long bytes = (long) frames * sizeKiB * 1024;
+        System.out.printf(Locale.ROOT,
+                "SYNC_LARGE_BASELINE size_KiB=%d limit_Bps=%d spool_limit_bytes=%d offered_ops=1000 "
+                        + "actual_ops=%.2f frames=%d payload_bytes=%d source_write_ms=%.3f replica_guard_ms=%.3f "
+                        + "sample_ms=%s completed_total=%s cursor_gap_bytes=%s catchup_ms=%.3f "
+                        + "verified_keys=%d final_gap_bytes=0%n",
+                sizeKiB, limits.bandwidthLimitBytesPerSecond(), limits.spoolLimitBytes(),
+                frames * 1e9 / (written - start),
+                frames, bytes, (written - start) / 1e6, held / 1e6, elapsed, cumulative, gaps,
+                (confirmed - written) / 1e6, keys.length);
+    }
+
+    // Keep Redis's replica output buffer below its disconnect threshold even on a slow shared runner.
+    // The replica ACK controls only this safety margin. It is never counted as target progress.
+    private static long awaitReplicaRoom(List<StatefulRedisConnection<byte[], byte[]>> nodes, long until)
+            throws InterruptedException {
+        long held = 0;
+        for (var node : nodes) {
+            while (System.nanoTime() < until) {
+                String info = node.sync().info("replication");
+                long end = Long.parseLong(infoField(info, "master_repl_offset"));
+                if (end - replicaAck(info) < 128L * 1024 * 1024)
+                    break;
+                long start = System.nanoTime();
+                Thread.sleep(10);
+                held += System.nanoTime() - start;
+            }
+        }
+        return held;
+    }
+
+    private static long cursorGapBytes(StatefulRedisClusterConnection<byte[], byte[]> target,
+            List<byte[]> cursors, long[] ends) {
+        long gap = 0;
+        for (int i = 0; i < cursors.size(); i++) {
+            var checkpoint = TargetCheckpoint.decode(target.sync().get(cursors.get(i)));
+            gap += Math.max(0, ends[i] - checkpoint.appliedOffset());
+        }
+        return gap;
+    }
+
+    private static void awaitLargeCursors(ClusterSyncTaskRunner runner,
+            StatefulRedisClusterConnection<byte[], byte[]> target, List<byte[]> cursors, long[] ends)
+            throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(45);
+        while (cursorGapBytes(target, cursors, ends) != 0) {
+            assertTrue(System.nanoTime() < deadline && runner.lastFailure() == null,
+                    () -> "large probe failed to catch up in phase " + runner.phase());
+            Thread.sleep(2);
+        }
+    }
+
+    /** Continue the baseline with an empty local spool. Cut only the Worker's path to one anchor. */
+    @Test
+    @EnabledIfEnvironmentVariable(named = "SYNC_CLUSTER_OUTAGE_PROBE", matches = "true")
+    void spoolsThroughAnAnchorOutageAndResumes() throws Exception {
+        assertNotNull(System.getenv("SYNC_IT_CLUSTER_SOURCE_PORTS"));
+        assertNotNull(System.getenv("SYNC_IT_CLUSTER_TARGET_PORTS"));
+        assertTrue(java.util.Collections.disjoint(SOURCE_PORTS, TARGET_PORTS));
+        var direct = new RedisDataEndpointResolver(5000);
+        var profiles = clusterProfiles();
+        var sources = localMasters(direct, profiles.get(1), SOURCE_PORTS);
+        var destinations = localMasters(direct, profiles.get(2), TARGET_PORTS);
+        var first = sources.stream().min(Comparator.comparingInt(ClusterMaster::slotStart)).orElseThrow();
+        var last = sources.stream().max(Comparator.comparingInt(ClusterMaster::slotStart)).orElseThrow();
+        var anchorNode = destinations.stream().filter(node -> node.slotStart() == first.slotStart())
+                .findFirst().orElseThrow();
+        assertTrue(last.slotStart() > anchorNode.slotEnd(), "a healthy channel must have its own anchor");
+        String channel = channelId(first);
+        String counter = keyOn(first, "outage");
+        String healthy = keyOn(last, "outage-healthy");
+        var task = task(901, 1, 2, "epoch-cluster-spool-baseline");
+        var sourceClient = clusterClient(SOURCE_PORTS);
+        var targetClient = clusterClient(TARGET_PORTS);
+        try (var source = sourceClient.connect();
+                var target = targetClient.connect();
+                var proxy = new TargetRejectingProxy(anchorNode.endpoint().port())) {
+            var node = source.getConnection(first.endpoint().host(), first.endpoint().port());
+            var anchor = target.getConnection(anchorNode.endpoint().host(), anchorNode.endpoint().port());
+            var inherited = channelCursor(anchor, task.id(), channel, first.slotStart());
+            assertEquals(task.fullSyncEpoch(), inherited.epoch());
+            assertEquals(1, inherited.generation());
+            assertEquals("0", infoField(node.sync().info("replication"), "connected_slaves"));
+            var port = new AtomicInteger(proxy.port());
+            var resolutions = new AtomicInteger();
+            var routed = throughProxy(direct, () -> {
+                resolutions.incrementAndGet();
+                return port.get();
+            }, task.targetClusterId(), first.slotStart());
+            try (var runner = runner(task, true, profiles, keyRing(), mock(WorkerSyncExecutionPort.class),
+                    mock(SyncRunnerStateReporter.class), routed)) {
+                runner.prepare();
+                runner.leaseAcquired(runtime(task.id(), 2));
+                runner.leaseRenewed(Duration.ofMinutes(2));
+                runner.resume();
+                awaitPhase(runner, "CAUGHT_UP");
+                // Settle a non-idempotent write on this generation before the first failed WATCH.
+                assertTrue(source.sync().incr(counter) == 1);
+                long warm = masterOffset(node);
+                await(() -> channelCursor(anchor, task.id(), channel, first.slotStart()).appliedOffset() >= warm,
+                        runner);
+                assertTrue("1".equals(target.sync().get(counter)));
+                int before = resolutions.get();
+                long cut = System.nanoTime();
+                proxy.close();
+                var confirmed = channelCursor(anchor, task.id(), channel, first.slotStart());
+                long spoolBefore = runner.spoolBytes();
+                source.sync().incr(counter);
+                await(() -> resolutions.get() > before, runner);
+                // Keep the proxy down beyond the old session rebuild budget. A later burst must still
+                // be received, fsynced and ACKed even though this channel cannot advance its cursor.
+                Thread.sleep(5000);
+                int frames = 8;
+                int payloadBytes = 256 * 1024;
+                for (int i = 0; i < frames; i++) {
+                    source.sync().set(counter + "-" + i, Integer.toString(i).repeat(payloadBytes));
+                    source.sync().incr(counter);
+                }
+                long end = masterOffset(node);
+                source.sync().incr(healthy);
+                await(() -> "1".equals(target.sync().get(healthy)), runner);
+                await(() -> replicaAck(node.sync().info("replication")) >= end, runner);
+                long growth = runner.spoolBytes() - spoolBefore;
+                assertTrue(growth >= (long) frames * payloadBytes, "outage writes missing from spool");
+                assertEquals(confirmed, channelCursor(anchor, task.id(), channel, first.slotStart()));
+                assertTrue("1".equals(target.sync().get(counter)));
+                assertEquals(0L, target.sync().exists(counter + "-0"));
+
+                long restored = System.nanoTime();
+                port.set(anchorNode.endpoint().port());
+                await(() -> channelCursor(anchor, task.id(), channel, first.slotStart()).appliedOffset() >= end,
+                        runner);
+                long caughtUp = System.nanoTime();
+                for (int i = 0; i < frames; i++)
+                    assertTrue(Integer.toString(i).repeat(payloadBytes).equals(target.sync().get(counter + "-" + i)),
+                            "outage payload mismatch");
+                assertTrue(Integer.toString(frames + 2).equals(target.sync().get(counter)), "INCR lost or repeated");
+                System.out.printf(Locale.ROOT,
+                        "SYNC_OUTAGE outage_ms=%.3f catchup_ms=%.3f spool_growth_bytes=%d "
+                                + "ack_covered_bytes=%d cursor_drift=0 verified_incr=%d verified_values=%d healthy_channel=1%n",
+                        (restored - cut) / 1e6, (caughtUp - restored) / 1e6, growth, end - confirmed.appliedOffset(),
+                        frames + 2, frames);
+            }
+        } finally {
+            sourceClient.shutdown();
+            targetClient.shutdown();
+        }
+    }
+
+    private static long replicaAck(String info) {
+        assertEquals("1", infoField(info, "connected_slaves"));
+        var matcher = java.util.regex.Pattern.compile("(?:^|,)offset=(\\d+)")
+                .matcher(infoField(info, "slave0"));
+        assertTrue(matcher.find(), "replica ACK missing from INFO replication");
+        return Long.parseLong(matcher.group(1));
+    }
+
+    private static List<ClusterMaster> localMasters(RedisDataEndpointResolver resolver,
             WorkerRedisConnectionProfile profile, List<Integer> ports) throws IOException {
         try (profile) {
             var masters = resolver.resolveClusterMasters(profile);
             assertEquals(3, masters.size());
             assertEquals(Set.copyOf(endpoints(ports)),
                     Set.copyOf(masters.stream().map(master -> master.endpoint().address()).toList()));
-            for (int port : ports) {
-                RedisClient client = RedisClient.create("redis://127.0.0.1:" + port);
-                try (var connection = client.connect()) {
-                    assertEquals(0L, connection.sync().dbsize(), "baseline requires empty masters");
-                } finally {
-                    client.shutdown();
-                }
-            }
             return masters;
         }
+    }
+
+    private static List<ClusterMaster> emptyLocalMasters(RedisDataEndpointResolver resolver,
+            WorkerRedisConnectionProfile profile, List<Integer> ports) throws IOException {
+        var masters = localMasters(resolver, profile, ports);
+        for (int port : ports) {
+            RedisClient client = RedisClient.create("redis://127.0.0.1:" + port);
+            try (var connection = client.connect()) {
+                assertEquals(0L, connection.sync().dbsize(), "baseline requires empty masters");
+            } finally {
+                client.shutdown();
+            }
+        }
+        return masters;
     }
 
     @Test
@@ -1151,7 +1389,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
 
                 proxy.rejectNextWatches(2, "-CLUSTERDOWN The cluster is down\r\n");
                 ClusterSyncTaskRunner recovered = runner(task, true, profiles, keyRing(), sync, reporter,
-                        throughProxy(direct, proxy, task.targetClusterId(), anchorSlot));
+                        throughProxy(direct, proxy::port, task.targetClusterId(), anchorSlot));
                 try {
                     recovered.prepare();
                     recovered.leaseAcquired(runtime(task.id(), 2));
@@ -1206,7 +1444,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
             int anchorSlot = firstAnchorSlot(direct, profiles.get(1));
             RedisEndpoint anchorNode = masterOf(direct, profiles.get(2), anchorSlot);
             try (TargetRejectingProxy proxy = new TargetRejectingProxy(anchorNode.port())) {
-                RedisDataEndpointResolver throughProxy = throughProxy(direct, proxy, task.targetClusterId(),
+                RedisDataEndpointResolver throughProxy = throughProxy(direct, proxy::port, task.targetClusterId(),
                         anchorSlot);
                 ClusterSyncTaskRunner runner = runner(task, false, profiles, keyRing(), sync, reporter, direct);
                 try {
@@ -1898,7 +2136,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
     }
 
     /** The source master's replication offset: what the channel has to consume to be current. */
-    private static long masterOffset(StatefulRedisConnection<String, String> master) {
+    private static long masterOffset(StatefulRedisConnection<?, ?> master) {
         var matcher = java.util.regex.Pattern.compile("master_repl_offset:(\\d+)")
                 .matcher(master.sync().info("replication"));
         assertTrue(matcher.find(), "master_repl_offset missing from INFO replication");
@@ -1955,7 +2193,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
      * proxy; the source is resolved as before.
      */
     private static RedisDataEndpointResolver throughProxy(RedisDataEndpointResolver direct,
-            TargetRejectingProxy proxy, long targetClusterId, int slot) {
+            IntSupplier proxyPort, long targetClusterId, int slot) {
         return new RedisDataEndpointResolver(5000) {
             @Override
             public List<ClusterMaster> resolveClusterMasters(WorkerRedisConnectionProfile profile)
@@ -1966,7 +2204,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
                 List<ClusterMaster> rerouted = new ArrayList<>(masters.size());
                 for (ClusterMaster master : masters)
                     rerouted.add(master.slotStart() <= slot && slot <= master.slotEnd()
-                            ? new ClusterMaster(new RedisEndpoint(master.endpoint().host(), proxy.port()),
+                            ? new ClusterMaster(new RedisEndpoint(master.endpoint().host(), proxyPort.getAsInt()),
                                     master.nodeId(), master.slotStart(), master.slotEnd())
                             : master);
                 return rerouted;

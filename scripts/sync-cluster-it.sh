@@ -131,4 +131,10 @@ if [[ "${1:-}" == --spool-baseline ]]; then
   SYNC_BATCH_TEST_CLUSTER_MASTERS=127.0.0.1:7201,127.0.0.1:7202,127.0.0.1:7203 \
     mvn -B -ntp -f "${SYNC_TEST_WORKER_POM:-redis-ops-sync-worker/pom.xml}" -pl sync-service -am \
     -Dtest=ClusterBatchRecoveryRedisTest -Dsurefire.failIfNoSpecifiedTests=false test
+  if [[ "${SYNC_CLUSTER_OUTAGE_PROBE:-}" == true ]]; then
+    # Resume task 901 from the baseline's target cursors on these same disposable clusters.
+    REDIS_SYNC_CLUSTER_IT=true mvn -B -ntp -f "${SYNC_TEST_WORKER_POM:-redis-ops-sync-worker/pom.xml}" -pl sync-service -am \
+      -Dtest=ClusterSyncTaskRunnerIntegrationTest#spoolsThroughAnAnchorOutageAndResumes \
+      -Dsurefire.failIfNoSpecifiedTests=false test
+  fi
 fi

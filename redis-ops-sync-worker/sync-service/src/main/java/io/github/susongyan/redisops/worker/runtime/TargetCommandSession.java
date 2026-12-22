@@ -97,22 +97,27 @@ public final class TargetCommandSession implements AutoCloseable, SourceOffsetWa
         if (socketTimeout.isZero() || socketTimeout.isNegative())
             throw new IllegalArgumentException("socket timeout must be positive");
         socket = new Socket();
-        socket.setKeepAlive(true);
-        socket.setTcpNoDelay(true);
-        socket.connect(new InetSocketAddress(endpoint.host(), endpoint.port()),
-                Math.toIntExact(connectTimeout.toMillis()));
-        // A target that accepts the connection but never replies (huge RESTORE stuck on a slow
-        // master, half-open TCP) must surface as a read timeout instead of hanging the worker.
-        socket.setSoTimeout(Math.toIntExact(socketTimeout.toMillis()));
-        codec = new RespCodec(new BufferedInputStream(socket.getInputStream(), 64 * 1024),
-                new BufferedOutputStream(socket.getOutputStream(), 64 * 1024));
-        checkpointKey = keyspace.checkpoint();
-        fenceKey = keyspace.fence();
-        fullProgressPrefix = keyspace.fullProgressPrefix();
-        this.taskId = taskId;
-        authenticate(profile);
-        if (selectDatabase)
-            expectOk(command("SELECT", Integer.toString(database)), "SELECT");
+        try {
+            socket.setKeepAlive(true);
+            socket.setTcpNoDelay(true);
+            socket.connect(new InetSocketAddress(endpoint.host(), endpoint.port()),
+                    Math.toIntExact(connectTimeout.toMillis()));
+            // A target that accepts the connection but never replies (huge RESTORE stuck on a slow
+            // master, half-open TCP) must surface as a read timeout instead of hanging the worker.
+            socket.setSoTimeout(Math.toIntExact(socketTimeout.toMillis()));
+            codec = new RespCodec(new BufferedInputStream(socket.getInputStream(), 64 * 1024),
+                    new BufferedOutputStream(socket.getOutputStream(), 64 * 1024));
+            checkpointKey = keyspace.checkpoint();
+            fenceKey = keyspace.fence();
+            fullProgressPrefix = keyspace.fullProgressPrefix();
+            this.taskId = taskId;
+            authenticate(profile);
+            if (selectDatabase)
+                expectOk(command("SELECT", Integer.toString(database)), "SELECT");
+        } catch (IOException | RuntimeException error) {
+            close();
+            throw error;
+        }
     }
 
     public Optional<TargetCheckpoint> checkpoint() throws IOException {

@@ -123,7 +123,6 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     private KeyFilter filter;
     private long lastSummaryNanos;
     private long lastMetricNanos;
-    private long lastPruneNanos;
     private long lastMetricReceived;
     private long lastMetricApplied;
     private Instant lastMetricAt = Instant.now();
@@ -137,6 +136,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     private volatile boolean live;
     private volatile FullSyncProgressTracker fullProgress;
     private final TargetBatchApplier targetBatches;
+    private final SpoolTargetRecovery outage;
     /** Cursor write deferred by fully skipped batches (ADR-040 §3); apply thread only. */
     private final DeferredCursor deferredCursor = new DeferredCursor();
     /** Where the target cursor was last confirmed: the spool is pruned no further than this. */
@@ -206,6 +206,8 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         this.metricIntervalNanos = metricInterval.toNanos();
         this.limits = task;
         this.targetBatches = new TargetBatchApplier(this::reopenTargetSession, this::targetEvent);
+        this.outage = new SpoolTargetRecovery(leaseGuard, applyGate, activeApplies, paused,
+                () -> finishing || cancelled.get() || stoppedByFailure.get(), this::saveMetricThrottled);
         this.workers = Executors.newFixedThreadPool(2, runnable -> {
             Thread thread = new Thread(runnable, "redis-sync-" + task.id());
             thread.setDaemon(true);
@@ -357,7 +359,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             paused.set(true);
         }
         long deadline = System.nanoTime() + timeout.toNanos();
-        if (!awaitIdleApplies(timeout))
+        if (!awaitIdleApplies(timeout) || outage.unconfirmedWrite())
             return false;
         // The paused apply loop writes a cursor a skipped batch deferred before anything else;
         // after the drain the lease is revoked, so this is the last chance (ADR-040 §3).
@@ -426,7 +428,8 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         if (TORN_DOWN_PHASES.contains(phase))
             throw new IllegalStateException("sync runner ended " + phase + " before finishing: " + lastFailure);
         if (appliedOffset.get() < receivedOffset.get() || deferredCursor.dirty())
-            throw new IllegalStateException("target did not reach the final received offset");
+            throw new SyncBlockedException("BLOCKED_FINAL_OFFSET_UNCONFIRMED",
+                    "target did not reach the final received offset");
         phase = "FINISHED";
     }
 
@@ -831,7 +834,9 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                 // the wait leaves (more than that blocks the task, in the spool's append). What the wait
                 // seals comes back as soon as it is applied; the idle applier asks for it.
                 if (!inbox.insideTransaction())
-                    while (!cancelled.get() && spool.bytes() >= limits.spoolLimitBytes() * 9 / 10) {
+                    while (!cancelled.get() && !stoppedByFailure.get() && !finishing
+                            && spool.bytes() >= limits.spoolLimitBytes() * 9 / 10) {
+                        leaseGuard.assertValid();
                         spool.sealActiveSegment();
                         Thread.sleep(100);
                     }
@@ -920,7 +925,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                 flushDeferredCursorIfDue();
                 // The prune behind the last batch may have been throttled, and a reader waiting on the
                 // spool limit for the space of what it sealed has nothing else to wait for.
-                pruneSpoolThrottled();
+                spool.pruneCommandsThrough(persistedOffset);
             } else
                 applyBatchWhenAllowed(batch);
             if (finishing && (reader == null || reader.isDone()) && inbox.drained()) {
@@ -950,7 +955,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         targetEvent("INCREMENTAL_BUFFER_SWITCHED channel=" + CHANNEL + " at=" + split + " lagBytes="
                 + inbox.lagBytes() + " budgetBytes=" + memoryPool.budgetBytes());
         // The disk of what was applied so far goes now: the spool takes nothing more.
-        pruneSpoolThrottled();
+        spool.pruneCommandsThrough(persistedOffset);
     }
 
     /**
@@ -1159,7 +1164,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         }
         updateChannelThrottled("RUNNING");
         saveMetricThrottled();
-        pruneSpoolThrottled();
+        spool.pruneCommandsThrough(persistedOffset);
     }
 
     /**
@@ -1317,14 +1322,6 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         saveMetric();
     }
 
-    private void pruneSpoolThrottled() throws IOException {
-        long now = System.nanoTime();
-        if (now - lastPruneNanos < TimeUnit.SECONDS.toNanos(1))
-            return;
-        lastPruneNanos = now;
-        spool.pruneCommandsThrough(persistedOffset);
-    }
-
     private void saveMetric() {
         Instant now = Instant.now();
         long elapsedMillis = Math.max(1, Duration.between(lastMetricAt, now).toMillis());
@@ -1345,7 +1342,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         Long estimatedLag = targetBytesPerSecond > 0 ? outstanding / targetBytesPerSecond : null;
         Long eta = calculateCatchUpEta(outstanding, sourceBytesPerSecond, targetBytesPerSecond);
         sync.saveMetric(new WorkerSyncMetricSnapshot(originalTask.id(), CHANNEL,
-                provenZero ? 0L : null, estimatedLag, gap, 0,
+                provenZero ? 0L : null, estimatedLag, gap, outstanding,
                 sourceBytesPerSecond, targetBytesPerSecond, eta,
                 provenZero ? "OFFSET_WATERMARK" : "OFFSET_THROUGHPUT", provenZero ? "HIGH" : "MEDIUM",
                 now));
@@ -1432,7 +1429,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         SourceReplicationSession session = new SourceReplicationSession(sourceProfile, sourceEndpoint,
                 connectTimeout);
         session.configureFrameLimits(replicationLimits.maxFrameBytes(), replicationLimits.maxArguments());
-        session.acknowledgeUpTo(spool, appliedOffset::get);
+        session.acknowledgeUpTo(spool, appliedOffset::get, leaseGuard);
         return session;
     }
 
@@ -1465,8 +1462,24 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
 
     private TargetCheckpoint applyTarget(List<CommandPlan.PlannedCommand> commands, TargetCheckpoint checkpoint)
             throws IOException {
-        return targetBatches.apply(new TargetBatchApplier.SessionBatch(() -> target, commands), checkpoint,
-                targetFence, leaseGuard);
+        TargetCheckpoint previous = live && memoryPool == null ? outage.previous() : null;
+        TargetCheckpoint confirmed = targetBatches.apply(new TargetBatchApplier.SessionBatch(() -> target, commands),
+                checkpoint, targetFence, leaseGuard, previous, this::awaitTarget);
+        outage.confirmed(confirmed);
+        return confirmed;
+    }
+
+    private void awaitTarget(int attempt, boolean pendingWrite) {
+        if (attempt == 1) {
+            if (caughtUp && "CAUGHT_UP".equals(phase)) {
+                caughtUp = false;
+                phase = "INCR_SYNCING";
+                reporter.transition(originalTask.id(), SyncContractStatus.INCR_SYNCING, null, null, null,
+                        "incremental target disconnected");
+            }
+            log.warn("Sync task {} waiting for target connectivity", originalTask.id());
+        }
+        outage.await(attempt, pendingWrite);
     }
 
     /** ADR-040 §5: the failed session is closed and nothing is written until the fresh one has read the state. */
@@ -1593,7 +1606,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         } catch (ExecutionException error) {
             throw new IllegalStateException("sync pipeline failed", error.getCause());
         } catch (TimeoutException error) {
-            throw new IllegalStateException("timed out draining sync task", error);
+            throw new SyncBlockedException("BLOCKED_FINAL_OFFSET_UNCONFIRMED", "timed out draining sync task", error);
         }
     }
 

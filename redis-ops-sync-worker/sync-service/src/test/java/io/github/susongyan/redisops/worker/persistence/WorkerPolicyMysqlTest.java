@@ -209,6 +209,26 @@ class WorkerPolicyMysqlTest {
         assertEquals(1, jobs.claim("SYNC_START", "fourth", 30, "fourth", 60, true));
         assertEquals(1, jobs.findClaimed("fourth").taskId());
     }
+    @Test
+    void sourceBacklogIsDistinctFromLocalOffsetGap() throws Exception {
+        execute("""
+                CREATE TABLE sync_metric_snapshot(task_id BIGINT,channel_id VARCHAR(128),timestamp_lag_seconds BIGINT,
+                estimated_lag_seconds BIGINT,offset_gap_bytes BIGINT,backlog_bytes BIGINT,source_bytes_per_second BIGINT,
+                target_apply_bytes_per_second BIGINT,catch_up_eta_seconds BIGINT,calculation_method VARCHAR(64),
+                confidence VARCHAR(32),collected_at DATETIME(3))
+                """);
+        session.getMapper(WorkerSyncMapper.class).insertMetric(
+                new io.github.susongyan.redisops.worker.domain.WorkerSyncMetricSnapshot(
+                        1, "source", null, null, 23, 87, 0, 0, null, "OFFSET_THROUGHPUT", "MEDIUM",
+                        java.time.Instant.now()));
+        try (var query = session.getConnection().createStatement();
+                var rows = query.executeQuery("SELECT offset_gap_bytes,backlog_bytes FROM sync_metric_snapshot")) {
+            assertTrue(rows.next());
+            assertEquals(23, rows.getLong(1));
+            assertEquals(87, rows.getLong(2));
+        }
+    }
+
     private void insert(long id, String policy) throws Exception {
         try (var insert = session.getConnection().prepareStatement(
                 "INSERT INTO sync_task(id,command_policy_json,status) VALUES (?,?,'INCR_SYNCING')")) {

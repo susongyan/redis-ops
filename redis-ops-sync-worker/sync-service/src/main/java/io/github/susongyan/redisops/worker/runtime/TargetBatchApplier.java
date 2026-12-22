@@ -4,7 +4,11 @@ import io.github.susongyan.redisops.worker.protocol.CommandPlan;
 import io.github.susongyan.redisops.worker.protocol.RespProtocolException;
 import io.github.susongyan.redisops.worker.protocol.TargetErrorClass;
 
+import java.io.EOFException;
 import java.io.IOException;
+import java.net.SocketException;
+import java.net.SocketTimeoutException;
+import java.net.UnknownHostException;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.locks.LockSupport;
@@ -19,14 +23,17 @@ import org.slf4j.LoggerFactory;
  * business reply was read and only the cursor write is missing. A standalone target and a Cluster
  * router both expose their stages as a {@link Batch}.
  *
- * Budgets per batch: the target session is rebuilt at most {@value #MAX_REBUILDS} times, and the
+ * Budgets per batch: failed writes allow {@value #MAX_REBUILDS} rebuilds, and the
  * business commands are resent at most {@value #MAX_RESENDS} times, because every resend repeats
- * whatever landed the first time. Anything beyond that blocks the task and keeps its keys. Every
- * failed attempt is logged with its cause chain, and the block that ends the budget carries the
- * last failure as its cause (ADR-041 §2).
+ * whatever landed the first time. ADR-059 allows a durable receiver to keep waiting for
+ * connectivity without renewing either write budget.
  */
 final class TargetBatchApplier {
     private static final Logger log = LoggerFactory.getLogger(TargetBatchApplier.class);
+
+    interface OutageWait {
+        void await(int attempt, boolean pendingWrite);
+    }
 
     interface Reconnect {
         void reopen() throws IOException;
@@ -58,6 +65,10 @@ final class TargetBatchApplier {
         }
 
         TargetCommandSession.ControlState readControlState(LeaseGuard leaseGuard) throws IOException;
+
+        /** Open pending node connections before spending the single business resend. */
+        default void prepareRetry(LeaseGuard leaseGuard) throws IOException {
+        }
 
         /** {@code fence} is the fence the batch was validated against (ADR-040 §3 step 1). */
         void send(TargetFence fence, LeaseGuard leaseGuard) throws IOException;
@@ -108,12 +119,22 @@ final class TargetBatchApplier {
     private final Reconnect reconnect;
     private final Events events;
     private final Pause pause;
+    private final int maxResends;
 
     TargetBatchApplier(Reconnect reconnect, Events events) {
         this(reconnect, events, TargetBatchApplier::pause);
     }
 
     TargetBatchApplier(Reconnect reconnect, Events events, Pause pause) {
+        this(reconnect, events, pause, MAX_RESENDS);
+    }
+
+    TargetBatchApplier(Reconnect reconnect, Events events, int maxResends) {
+        this(reconnect, events, TargetBatchApplier::pause, maxResends);
+    }
+
+    private TargetBatchApplier(Reconnect reconnect, Events events, Pause pause, int maxResends) {
+        this.maxResends = maxResends;
         this.reconnect = reconnect;
         this.events = events;
         this.pause = pause;
@@ -121,20 +142,41 @@ final class TargetBatchApplier {
 
     TargetCheckpoint apply(Batch batch, TargetCheckpoint next, TargetFence fence, LeaseGuard leaseGuard)
             throws IOException {
+        return apply(batch, next, fence, leaseGuard, null, null);
+    }
+
+    TargetCheckpoint apply(Batch batch, TargetCheckpoint next, TargetFence fence, LeaseGuard leaseGuard,
+            TargetCheckpoint previous, OutageWait outage) throws IOException {
+        int attempts = 0;
+        boolean reopen = false;
+        boolean cursorAttempted = false;
+        boolean pendingWrite = false;
         boolean sent = batch.pendingCommands() == 0;
         boolean businessRead = batch.pendingCommands() == 0;
         int rebuilds = 0;
         int resends = 0;
         Throwable lastFailure = null;
         while (true) {
+            boolean writing = false;
             try {
-                CursorDecision decision = CursorDecision.of(batch.readControlState(leaseGuard), next,
-                        fence);
+                if (reopen) {
+                    leaseGuard.assertValid();
+                    reconnect.reopen();
+                    reopen = false;
+                }
+                var state = batch.readControlState(leaseGuard);
+                CursorDecision decision = CursorDecision.of(state, next, fence);
+                if (attempts > 0) {
+                    leaseGuard.assertValid();
+                    verifyRecovery(state, previous, cursorAttempted ? next : null);
+                }
                 if (decision.sendCommands() && !businessRead) {
                     if (sent) {
                         // Repeating a batch that may have landed: allowed once, never twice.
-                        if (resends >= MAX_RESENDS)
+                        if (resends >= maxResends)
                             throw blocked(lastFailure);
+                        if (attempts > 0)
+                            batch.prepareRetry(leaseGuard);
                         resends++;
                         events.event("TARGET_BATCH_RESENT commands=" + batch.pendingCommands()
                                 + batch.resendDetail() + " reason="
@@ -143,24 +185,48 @@ final class TargetBatchApplier {
                                         : "connection"));
                     }
                     // Counted as sent before it goes out: a lost reply says nothing about whether it landed.
+                    writing = true;
+                    pendingWrite = true;
                     sent = true;
                     batch.send(fence, leaseGuard);
                     businessRead = true;
                 }
-                if (decision.writeCursor())
+                if (decision.writeCursor()) {
+                    writing = true;
+                    pendingWrite = true;
+                    cursorAttempted = true;
                     batch.writeCursor(decision.outcome(), leaseGuard);
+                }
+                if (attempts > 0)
+                    log.info("Target batch confirmed after {} network retries", attempts);
                 return decision.outcome();
             } catch (TargetCommandRejectedException rejected) {
                 events.event(rejected.eventLine());
                 lastFailure = rejected;
                 log.warn("The target refused a command of an incremental batch ({}): {}", rejected.errorClass(),
                         FailureDetail.describe(rejected));
-                if (rejected.errorClass() == TargetErrorClass.PERMANENT || resends >= MAX_RESENDS)
+                if (rejected.errorClass() == TargetErrorClass.PERMANENT || resends >= maxResends)
                     throw blocked(rejected);
                 // The refused command did not execute; wait for the cause to clear, then resend.
                 pause.pause(TRANSIENT_PAUSE, leaseGuard);
                 businessRead = false;
             } catch (IOException | RespProtocolException error) {
+                if (previous != null && outage != null && transportFailure(error)) {
+                    // Only waiting for a connection or reading control state is unbounded. Keep this
+                    // very Batch, including its node confirmations, even across long outages.
+                    if (writing) {
+                        lastFailure = error;
+                        if (rebuilds++ >= MAX_REBUILDS)
+                            throw blocked(error);
+                    }
+                    if (attempts == 0)
+                        log.warn("Target disconnected during SPOOL replay, retaining the current batch: {}",
+                                FailureDetail.describe(error));
+                    leaseGuard.assertValid();
+                    outage.await(++attempts, pendingWrite);
+                    reopen = true;
+                    continue;
+                }
                 lastFailure = error;
                 if (rebuilds >= MAX_REBUILDS) {
                     log.error("The target session failed {} times while one incremental batch was in flight; "
@@ -177,19 +243,43 @@ final class TargetBatchApplier {
         }
     }
 
+    private static boolean transportFailure(Throwable failure) {
+        for (Throwable cause = failure; cause instanceof IOException; cause = cause.getCause()) {
+            if (cause instanceof SocketException || cause instanceof SocketTimeoutException
+                    || cause instanceof EOFException || cause instanceof UnknownHostException)
+                return true;
+        }
+        return false;
+    }
+
+    private static void verifyRecovery(TargetCommandSession.ControlState state, TargetCheckpoint previous,
+            TargetCheckpoint submitted) {
+        TargetCheckpoint cursor = state.cursor().orElse(null);
+        if (!samePosition(cursor, previous) && !samePosition(cursor, submitted))
+            throw new SyncBlockedException("BLOCKED_RESERVED_NAMESPACE",
+                    "target checkpoint no longer matches the confirmed or submitted position");
+    }
+
+    private static boolean samePosition(TargetCheckpoint a, TargetCheckpoint b) {
+        return a != null && b != null && a.appliedOffset() == b.appliedOffset()
+                && a.generation() == b.generation() && a.epoch().equals(b.epoch())
+                && a.sourceDatabase() == b.sourceDatabase()
+                && java.util.Objects.equals(a.replicationId(), b.replicationId());
+    }
+
     /**
      * Closes nothing itself: the session that failed is replaced by {@link Reconnect}, which
      * writes nothing before the fresh session has read the target state.
      */
     private void rebuild(LeaseGuard leaseGuard) throws IOException {
-        IOException last = null;
+        Throwable last = null;
         for (int attempt = 1; attempt <= MAX_REBUILDS; attempt++) {
             if (attempt > 1)
                 pause.pause(REBUILD_PAUSE, leaseGuard);
             try {
                 reconnect.reopen();
                 return;
-            } catch (IOException error) {
+            } catch (IOException | RespProtocolException error) {
                 last = error;
                 log.warn("The target session cannot be reopened after a lost incremental batch ({} of {}): {}",
                         attempt, MAX_REBUILDS, FailureDetail.describe(error), error);

@@ -1,5 +1,7 @@
 # Architecture Decision Records
 
+- [ADR-060 按实际目标节点并发和 Spool 高水位回收](ADR-060-sync-master-fanout.md)
+- [ADR-059 SPOOL 增量期间隔离目标断联](ADR-059-spool-target-outage.md)
 - [ADR-058 全量启动和重启的执行资格](ADR-058-fresh-start-ownership.md)
 - [ADR-057 Cluster 增量按目标 Master 并发写入 SET](ADR-057-cluster-parallel-set.md)
 - [ADR-056 Cluster 增量在同一批内重叠分块收发](ADR-056-cluster-incremental-pipeline.md)

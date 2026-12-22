@@ -7,6 +7,8 @@ import io.github.susongyan.redisops.worker.runtime.RedisDataEndpointResolver.Clu
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.BufferedInputStream;
 import java.io.EOFException;
@@ -17,6 +19,7 @@ import java.net.Socket;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
@@ -24,6 +27,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static java.nio.charset.StandardCharsets.US_ASCII;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 /** Full router batch on loopback. Only the first business reply per master and batch is delayed. */
@@ -37,18 +41,51 @@ class ClusterRouterBaselineTest {
     private final AtomicInteger pending = new AtomicInteger();
     private final AtomicInteger peak = new AtomicInteger();
 
-    @Test
+    @ParameterizedTest
+    @ValueSource(ints = {3, 6})
     @Timeout(20)
-    void delayedMasters() throws Exception {
+    void delayedMasters(int nodes) throws Exception {
+        long[] elapsed = exercise(nodes, null);
+        Arrays.sort(elapsed);
+        System.out.printf(Locale.ROOT,
+                "SYNC_ROUTER_BASELINE masters=%d frames=%d value_KiB=%d first_reply_delay_ms=%d peak_nodes=%d samples=%d median_ms=%.3f%n",
+                nodes, nodes * 2, VALUE_BYTES / 1024, DELAY_MS, peak.get(), SAMPLES, elapsed[SAMPLES / 2] / 1e6);
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(named = "SYNC_ALL_MASTERS_PROBE", matches = "true")
+    @Timeout(20)
+    void allSixMastersReceiveBeforeAnyCanReply() throws Exception {
+        var received = new CountDownLatch(6);
+        exercise(6, received);
+        assertEquals(0, received.getCount());
+        System.out.println("SYNC_ALL_MASTERS masters=6 frames=6 before_first_reply=6");
+    }
+
+    private long[] exercise(int nodes, CountDownLatch received) throws Exception {
+        var listeners = new ArrayList<ServerSocket>();
+        try {
+            for (int i = 0; i < nodes; i++)
+                listeners.add(listener());
+            return runBatch(listeners, received);
+        } finally {
+            for (var listener : listeners)
+                listener.close();
+        }
+    }
+
+    private long[] runBatch(List<ServerSocket> listeners, CountDownLatch received) throws Exception {
+        int nodes = listeners.size();
+        int batches = received == null ? WARMUP + SAMPLES : 1;
         long[] elapsed = new long[SAMPLES];
-        try (var pool = Executors.newFixedThreadPool(4);
-                var a = listener();
-                var b = listener();
-                var c = listener();
+        var anchor = listeners.getFirst();
+        try (var pool = Executors.newFixedThreadPool(nodes + 1);
                 var profile = new WorkerRedisConnectionProfile(2L, WorkerClusterMode.CLUSTER,
-                        List.of("127.0.0.1:" + a.getLocalPort()), null, null, "NONE", null)) {
-            var listeners = List.of(a, b, c);
-            var masters = List.of(master(a, 0, 5460), master(b, 5461, 10922), master(c, 10923, 16383));
+                        List.of("127.0.0.1:" + anchor.getLocalPort()), null, null, "NONE", null)) {
+            var masters = new ArrayList<ClusterMaster>();
+            for (int i = 0; i < nodes; i++)
+                masters.add(master(listeners.get(i), (i * 16384 + nodes / 2) / nodes,
+                        ((i + 1) * 16384 + nodes / 2) / nodes - 1));
             var resolver = new RedisDataEndpointResolver(2000) {
                 @Override
                 public List<ClusterMaster> resolveClusterMasters(WorkerRedisConnectionProfile profile) {
@@ -57,7 +94,7 @@ class ClusterRouterBaselineTest {
             };
             var servers = new ArrayList<Future<?>>();
             servers.add(pool.submit(() -> {
-                serveAnchor(a);
+                serveAnchor(anchor);
                 return null;
             }));
             var lease = new LeaseGuard(Duration.ZERO);
@@ -76,15 +113,16 @@ class ClusterRouterBaselineTest {
                     var listener = listeners.get(i);
                     int start = masters.get(i).slotStart();
                     servers.add(pool.submit(() -> {
-                        serveBusiness(listener, start);
+                        serveBusiness(listener, start, received);
                         return null;
                     }));
-                    for (int slot = start; slot < start + 2; slot++) {
+                    int frames = received == null ? 2 : 1;
+                    for (int slot = start; slot < start + frames; slot++) {
                         byte[] key = ("synthetic:{" + ClusterSlotKeyspace.tag(slot) + "}").getBytes(US_ASCII);
                         batch.add(new CommandPlan.PlannedCommand(slot, List.of("SET".getBytes(US_ASCII), key, value)));
                     }
                 }
-                for (int i = 0; i < WARMUP + SAMPLES; i++) {
+                for (int i = 0; i < batches; i++) {
                     if (i == WARMUP)
                         peak.set(0);
                     var next = checkpoint(i + 1);
@@ -94,15 +132,12 @@ class ClusterRouterBaselineTest {
                         elapsed[i - WARMUP] = System.nanoTime() - start;
                     assertEquals(next, applied);
                 }
-                assertEquals(checkpoint(WARMUP + SAMPLES), router.checkpoint().orElseThrow());
+                assertEquals(checkpoint(batches), router.checkpoint().orElseThrow());
             }
             for (var server : servers)
                 server.get(5, TimeUnit.SECONDS);
         }
-        Arrays.sort(elapsed);
-        System.out.printf(Locale.ROOT,
-                "SYNC_ROUTER_BASELINE masters=3 frames=6 value_KiB=%d first_reply_delay_ms=%d peak_nodes=%d samples=%d median_ms=%.3f%n",
-                VALUE_BYTES / 1024, DELAY_MS, peak.get(), SAMPLES, elapsed[SAMPLES / 2] / 1e6);
+        return elapsed;
     }
 
     private static TargetCheckpoint checkpoint(long offset) {
@@ -151,10 +186,17 @@ class ClusterRouterBaselineTest {
         }
     }
 
-    private void serveBusiness(ServerSocket listener, int firstSlot) throws Exception {
+    private void serveBusiness(ServerSocket listener, int firstSlot, CountDownLatch received) throws Exception {
         try (var peer = listener.accept(); var sender = Executors.newSingleThreadScheduledExecutor()) {
             var codec = codec(peer);
             var out = peer.getOutputStream();
+            if (received != null) {
+                readSet(codec, firstSlot);
+                received.countDown();
+                assertTrue(received.await(2, TimeUnit.SECONDS), "a master waited for another master's reply");
+                out.write(OK);
+                return;
+            }
             for (int i = 0; i < WARMUP + SAMPLES; i++) {
                 readSet(codec, firstSlot);
                 peak.accumulateAndGet(pending.incrementAndGet(), Math::max);

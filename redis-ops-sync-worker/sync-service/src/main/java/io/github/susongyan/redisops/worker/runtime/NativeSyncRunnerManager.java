@@ -259,15 +259,27 @@ public class NativeSyncRunnerManager {
         }
     }
 
-    public void finish(long taskId) {
-        ManagedRunner managed = required(taskId);
+    public void finish(long taskId, String runtimeId) {
+        ManagedRunner managed = prepared(taskId, runtimeId);
         try {
             managed.runner().finish();
-            remove(managed, "FINISHED", null, false);
         } catch (RuntimeException error) {
-            fail(managed, "FAILED", error);
+            // A lost lease can surface as a socket or drain failure when renewal closes the runner.
+            prepared(taskId, runtimeId);
+            String phase = terminalPhase(managed.runner());
+            if ("LEASE_LOST".equals(phase) || error instanceof LeaseGuard.LeaseLostException
+                    || error instanceof TargetCommandSession.FencingException) {
+                remove(managed, "LEASE_LOST", safe(error), true);
+                throw new SyncRuntimeLeasedException();
+            }
+            if ("BLOCKED".equals(phase) && !(error instanceof SyncBlockedException))
+                error = new SyncBlockedException("BLOCKED_FINAL_OFFSET_UNCONFIRMED",
+                        "runner blocked before the final offset was confirmed", error);
+            fail(managed, error instanceof SyncBlockedException ? "BLOCKED" : phase, error);
             throw error;
         }
+        prepared(taskId, runtimeId);
+        remove(managed, "FINISHED", null, false);
     }
 
     public void cancel(long taskId) {

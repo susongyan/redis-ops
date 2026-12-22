@@ -209,7 +209,7 @@ public interface WorkerSyncMapper {
             INSERT INTO sync_metric_snapshot(task_id,channel_id,timestamp_lag_seconds,estimated_lag_seconds,
               offset_gap_bytes,backlog_bytes,source_bytes_per_second,target_apply_bytes_per_second,
               catch_up_eta_seconds,calculation_method,confidence,collected_at)
-            VALUES(#{taskId},#{channelId},#{rpoSeconds},#{estimatedLagSeconds},#{replicationOffsetGap},#{spoolBytes},
+            VALUES(#{taskId},#{channelId},#{rpoSeconds},#{estimatedLagSeconds},#{replicationOffsetGap},#{backlogBytes},
               #{sourceBytesPerSecond},#{targetBytesPerSecond},#{catchUpEtaSeconds},#{rpoMethod},#{confidence},#{capturedAt})
             """)
     void insertMetric(io.github.susongyan.redisops.worker.domain.WorkerSyncMetricSnapshot metric);

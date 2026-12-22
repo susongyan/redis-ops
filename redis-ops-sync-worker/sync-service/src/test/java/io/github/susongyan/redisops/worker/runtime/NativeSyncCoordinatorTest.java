@@ -50,19 +50,18 @@ class NativeSyncCoordinatorTest {
     void finishDrainFailureFailsTheTaskClosed() {
         WorkerSyncStatePort service = mock(WorkerSyncStatePort.class);
         NativeSyncRunnerManager runners = mock(NativeSyncRunnerManager.class);
+        when(runners.managedRuntimeId(1)).thenReturn("runtime");
         when(service.get(1)).thenReturn(task(SyncContractStatus.STOPPING, 6),
                 task(SyncContractStatus.STOPPING, 6));
         when(service.canTransitionTo(1, SyncContractStatus.FAILED)).thenReturn(true);
         doThrow(new IllegalStateException("cannot finish Cluster channel master-1-6379"))
-                .when(runners).finish(1);
+                .when(runners).finish(1, "runtime");
         var coordinator = new NativeSyncCoordinator(service, mock(SyncPrecheckExecutor.class),
                 mock(TargetResetter.class), runners, mock(SyncReservedKeyJanitor.class), "test", 30);
 
         assertThrows(IllegalStateException.class, () -> coordinator.finish(1));
 
-        // The runner was already removed by runners.finish, so abort is the safety net; the task
-        // must leave STOPPING or no worker can ever drive it again (unclaimable retry job).
-        verify(runners).abort(eq(1L), any());
+        verify(runners, never()).abort(anyLong(), any());
         verify(service).engineTransition(eq(1L), eq(6L), eq(SyncContractStatus.FAILED), isNull(), isNull(),
                 contains("cannot finish Cluster channel"), contains("drain failed"), anyString());
     }
@@ -79,7 +78,7 @@ class NativeSyncCoordinatorTest {
                     mock(TargetResetter.class), runners, janitor, "test", 30);
             coordinator.finish(1);
         }
-        verify(runners, never()).finish(anyLong());
+        verify(runners, never()).finish(anyLong(), any());
         verify(service, never()).engineTransition(anyLong(), anyLong(), any(), any(), any(), any(),
                 anyString(), anyString());
         // Every already-ended task still gets its target keys removed: the previous attempt may
@@ -92,12 +91,13 @@ class NativeSyncCoordinatorTest {
         WorkerSyncStatePort service = mock(WorkerSyncStatePort.class);
         NativeSyncRunnerManager runners = mock(NativeSyncRunnerManager.class);
         SyncReservedKeyJanitor janitor = mock(SyncReservedKeyJanitor.class);
-        when(service.get(1)).thenReturn(task(SyncContractStatus.STOPPING, 3), task(SyncContractStatus.FINISHED, 4));
+        when(runners.managedRuntimeId(1)).thenReturn("runtime");
+        when(service.get(1)).thenReturn(task(SyncContractStatus.STOPPING, 3), task(SyncContractStatus.STOPPING, 4));
         var coordinator = new NativeSyncCoordinator(service, mock(SyncPrecheckExecutor.class),
                 mock(TargetResetter.class), runners, janitor, "test", 30);
         coordinator.finish(1);
         InOrder order = inOrder(runners, service, janitor);
-        order.verify(runners).finish(1);
+        order.verify(runners).finish(1, "runtime");
         order.verify(service).engineTransition(eq(1L), eq(4L), eq(SyncContractStatus.FINISHED), isNull(), isNull(),
                 isNull(), anyString(), anyString());
         order.verify(janitor).purgeIfTerminal(1);
@@ -142,29 +142,62 @@ class NativeSyncCoordinatorTest {
     }
 
     @Test
-    void aFailureOfATaskThatWasPausedMeanwhileIsKeptAsAnEventAlone() {
+    void delayedFinishDoesNotTouchAPausedBlockedOrResumedRunner() {
         WorkerSyncStatePort service = mock(WorkerSyncStatePort.class);
         NativeSyncRunnerManager runners = mock(NativeSyncRunnerManager.class);
         SyncReservedKeyJanitor janitor = mock(SyncReservedKeyJanitor.class);
-        // The platform paused the task while its last offset was draining; PAUSED cannot fail.
-        when(service.get(1)).thenReturn(task(SyncContractStatus.PAUSED, 6), task(SyncContractStatus.PAUSED, 6));
-        when(service.canTransitionTo(1, SyncContractStatus.FAILED)).thenReturn(false);
-        doThrow(new IllegalStateException("cannot finish Cluster channel master-1-6379",
-                new java.net.ConnectException("Connection refused"))).when(runners).finish(1);
+        when(runners.managedRuntimeId(1)).thenReturn("replacement");
         var coordinator = new NativeSyncCoordinator(service, mock(SyncPrecheckExecutor.class),
                 mock(TargetResetter.class), runners, janitor, "test", 30);
-
-        assertThrows(IllegalStateException.class, () -> coordinator.finish(1));
-
-        verify(runners).abort(eq(1L), any());
+        for (var status : List.of(SyncContractStatus.PAUSED, SyncContractStatus.BLOCKED,
+                SyncContractStatus.RESUMING, SyncContractStatus.INCR_SYNCING)) {
+            when(service.get(1)).thenReturn(task(status, 6));
+            coordinator.finish(1);
+        }
+        verify(runners, never()).finish(anyLong(), any());
+        verify(runners, never()).abort(anyLong(), any());
         verify(service, never()).engineTransition(anyLong(), anyLong(), any(), any(), any(), any(),
                 anyString(), anyString());
-        verify(service).appendEngineEvent(eq(1L), eq("final offset drain failed (PAUSED): "
-                + "IllegalStateException: cannot finish Cluster channel master-1-6379"
-                + " <- ConnectException: Connection refused"),
-                eq("sync:" + coordinator.instanceId()));
-        // A paused task keeps its keys; the purge is asked, and refuses on its own.
-        verify(janitor).purgeIfTerminal(1);
+        verifyNoInteractions(janitor);
+    }
+
+    @Test
+    void finishDefersForAnotherOwnerOrLeaseLossAndBlocksOrphanedStopping() {
+        WorkerSyncStatePort service = mock(WorkerSyncStatePort.class);
+        NativeSyncRunnerManager runners = mock(NativeSyncRunnerManager.class);
+        SyncReservedKeyJanitor janitor = mock(SyncReservedKeyJanitor.class);
+        when(service.get(1)).thenReturn(task(SyncContractStatus.STOPPING, 6));
+        when(service.runtime(1)).thenReturn(Optional.of(previousRuntime("INCR_SYNCING")), Optional.empty());
+        when(runners.managedRuntimeId(1)).thenReturn("runtime", null, null);
+        doThrow(new SyncRuntimeLeasedException()).when(runners).finish(1, "runtime");
+        var coordinator = new NativeSyncCoordinator(service, mock(SyncPrecheckExecutor.class),
+                mock(TargetResetter.class), runners, janitor, "test", 30);
+        assertThrows(SyncRuntimeLeasedException.class, () -> coordinator.finish(1));
+        assertThrows(SyncRuntimeLeasedException.class, () -> coordinator.finish(1));
+        verify(service, never()).engineTransition(anyLong(), anyLong(), any(), any(), any(), any(), any(), any());
+        coordinator.finish(1);
+        verify(service).engineTransition(eq(1L), eq(6L), eq(SyncContractStatus.BLOCKED), isNull(),
+                eq("BLOCKED_FINAL_OFFSET_UNCONFIRMED"), anyString(), anyString(), anyString());
+        verifyNoInteractions(janitor);
+    }
+
+    @Test
+    void finishKeepsBlockedCursorAndAcknowledgesAnAlreadyReportedFailure() {
+        WorkerSyncStatePort service = mock(WorkerSyncStatePort.class);
+        NativeSyncRunnerManager runners = mock(NativeSyncRunnerManager.class);
+        SyncReservedKeyJanitor janitor = mock(SyncReservedKeyJanitor.class);
+        var task = task(SyncContractStatus.STOPPING, 6);
+        when(service.get(1)).thenReturn(task, task, task, task(SyncContractStatus.BLOCKED, 7));
+        when(runners.managedRuntimeId(1)).thenReturn("runtime");
+        doThrow(new SyncBlockedException("BLOCKED_TARGET_UNREACHABLE", "offline"))
+                .when(runners).finish(1, "runtime");
+        var coordinator = new NativeSyncCoordinator(service, mock(SyncPrecheckExecutor.class),
+                mock(TargetResetter.class), runners, janitor, "test", 30);
+        coordinator.finish(1);
+        coordinator.finish(1);
+        verify(service).engineTransition(eq(1L), eq(6L), eq(SyncContractStatus.BLOCKED), isNull(),
+                eq("BLOCKED_TARGET_UNREACHABLE"), anyString(), anyString(), anyString());
+        verifyNoInteractions(janitor);
     }
 
     @Test

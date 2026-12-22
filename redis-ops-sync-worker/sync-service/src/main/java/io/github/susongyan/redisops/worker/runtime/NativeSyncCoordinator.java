@@ -362,6 +362,7 @@ public class NativeSyncCoordinator {
     }
     public void finish(long taskId) {
         slotWaitSince.remove(taskId);
+        String runtimeId = runners.managedRuntimeId(taskId);
         WorkerSyncTask task = service.get(taskId);
         // Late or duplicate delivery after an earlier attempt already closed the task: ack quietly
         // instead of throwing "no active runner" on every retry. The purge still runs: the attempt
@@ -371,18 +372,46 @@ public class NativeSyncCoordinator {
             janitor.purgeIfTerminal(taskId);
             return;
         }
+        // A retry after BLOCKED may now refer to an entirely different running attempt.
+        if (task.status() != SyncContractStatus.STOPPING)
+            return;
+        if (runtimeId == null) {
+            if (service.runtime(taskId).filter(runtime -> runtime.leaseOwner() != null
+                    && runtime.leaseUntil() != null && runtime.leaseUntil().isAfter(clock.instant())).isPresent())
+                throw new SyncRuntimeLeasedException();
+            // STOPPING is not picked up by the recovery scan. Never infer completion from a missing runner.
+            blockFinish(task, new SyncBlockedException("BLOCKED_FINAL_OFFSET_UNCONFIRMED",
+                    "no live runner could confirm the final source offset"));
+            return;
+        }
         try {
-            runners.finish(taskId);
-            transition(taskId, SyncContractStatus.FINISHED, "final source offset applied");
-            janitor.purgeIfTerminal(taskId);
+            runners.finish(taskId, runtimeId);
+        } catch (SyncRuntimeLeasedException deferred) {
+            throw deferred;
         } catch (RuntimeException error) {
-            // A channel that cannot drain must fail the task closed. runners.finish already removed
-            // the runner and released its lease, so without this the task would sit in STOPPING
-            // forever with an unclaimable retry job (test-env task 29).
-            runners.abort(taskId, error);
-            failIfPossible(taskId, error, "final offset drain failed");
+            // The manager removes only the captured runner. Never abort a successor by task id.
+            WorkerSyncTask current = service.get(taskId);
+            if (current.status() != SyncContractStatus.STOPPING || !sameTarget(task, current))
+                return;
+            if (error instanceof SyncBlockedException blocked) {
+                blockFinish(current, blocked);
+                return;
+            }
+            failIfPossible(current, error, "final offset drain failed");
             throw error;
         }
+        WorkerSyncTask current = service.get(taskId);
+        if (current.status() != SyncContractStatus.STOPPING || !sameTarget(task, current))
+            return;
+        service.engineTransition(taskId, current.version(), SyncContractStatus.FINISHED, current.lastRpoSeconds(),
+                null, null, "final source offset applied", "sync:" + instanceId);
+        janitor.purgeIfTerminal(taskId);
+    }
+
+    private void blockFinish(WorkerSyncTask task, SyncBlockedException error) {
+        service.engineTransition(task.id(), task.version(), SyncContractStatus.BLOCKED, null, error.reason(),
+                FailureDetail.lastError("STOPPING", error), FailureDetail.event("final offset drain blocked: ", error),
+                "sync:" + instanceId);
     }
     public void cancel(long taskId) {
         slotWaitSince.remove(taskId);

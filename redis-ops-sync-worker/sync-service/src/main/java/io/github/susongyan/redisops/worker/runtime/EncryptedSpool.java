@@ -142,8 +142,8 @@ public final class EncryptedSpool implements AutoCloseable {
     /** Bytes appended and bytes of those fdatasync-ed so far, over every segment of this process. */
     private long appendedBytes;
     private long syncedBytes;
-    /** The end offset of the last record of every segment this process closed, and what it added to {@link #bytes}. */
-    private final Map<Integer, SegmentTail> segmentTails = new HashMap<>();
+    /** Closed or validated segments, oldest first so pressure relief only visits the confirmed prefix. */
+    private final Map<Integer, SegmentTail> segmentTails = new TreeMap<>();
     /**
      * Where the record every {@value #POSITION_MARK_BYTES} of a segment this process appended starts in
      * the segment, and where it ends in the stream, by segment number: a replay standing far behind
@@ -154,8 +154,9 @@ public final class EncryptedSpool implements AutoCloseable {
     private final Map<Integer, List<PositionMark>> positionMarks = new HashMap<>();
     /** How often a replay began at a mark ahead of where its cursor stood; read by the tests. */
     long markJumps;
-    /** Full directory snapshots taken by live replay; read by the tests. */
+    /** Full directory snapshots taken by live replay and reclamation; read by the tests. */
     long replayDirectoryScans;
+    long pruneDirectoryScans;
     private long activeTailEnd = -1;
     private long activeRecordBytes;
     private long pruneNotBefore = Long.MIN_VALUE;
@@ -590,7 +591,7 @@ public final class EncryptedSpool implements AutoCloseable {
             commandOutput.close();
             commandOutput = null;
             commandFile = null;
-            segmentTails.put(activeSegment, new SegmentTail(activeTailEnd, activeRecordBytes));
+            segmentTails.put(activeSegment, new SegmentTail(activeSegmentPath, activeTailEnd, activeRecordBytes));
             activeSegment = -1;
             activeTailEnd = -1;
             activeRecordBytes = 0;
@@ -985,42 +986,53 @@ public final class EncryptedSpool implements AutoCloseable {
     /**
      * Deletes every closed segment whose last record is not behind the cursor. A segment this process
      * closed is known from memory and costs a comparison; one left by an earlier run is read once -
-     * its headers only - outside the append lock, so the reader goes on appending meanwhile. At most
-     * one pass a second: the space of a segment comes back with the next batch all the same.
+     * its headers only - outside the append lock, so the reader goes on appending meanwhile. Scan the
+     * directory at most once per second. Within one segment of the reader's 90% watermark, free known
+     * closed segments as soon as the target cursor covers them, even between scans.
      */
     public void pruneCommandsThrough(long appliedOffset) throws IOException {
-        record Doomed(Path path, SegmentTail tail) {
-        }
         long now = nanoTime.getAsLong();
-        List<Path> inherited = new ArrayList<>();
-        List<Doomed> doomed = new ArrayList<>();
+        List<Path> inherited = List.of();
+        List<SegmentTail> doomed;
         synchronized (this) {
-            if (now < pruneNotBefore)
+            boolean scan = now >= pruneNotBefore;
+            if (!scan && (segmentTails.isEmpty() || bytes < limitBytes - limitBytes / 10 - segmentBytes))
                 return;
-            pruneNotBefore = now + PRUNE_INTERVAL_NANOS;
-            for (Path path : existingSegments()) {
-                int number = segmentNumber(path);
-                if (number == activeSegment)
-                    continue;
-                SegmentTail tail = segmentTails.get(number);
-                if (tail == null)
-                    inherited.add(path);
-                else if (tail.endOffset() <= appliedOffset)
-                    doomed.add(new Doomed(path, tail));
+            doomed = new ArrayList<>();
+            if (scan) {
+                pruneNotBefore = now + PRUNE_INTERVAL_NANOS;
+                pruneDirectoryScans++;
+                inherited = new ArrayList<>();
+                for (Path path : existingSegments()) {
+                    int number = segmentNumber(path);
+                    if (number == activeSegment)
+                        continue;
+                    SegmentTail tail = segmentTails.get(number);
+                    if (tail == null)
+                        inherited.add(path);
+                    else if (tail.endOffset() <= appliedOffset)
+                        doomed.add(tail);
+                }
+            } else {
+                for (SegmentTail tail : segmentTails.values()) {
+                    if (tail.endOffset() > appliedOffset)
+                        break;
+                    doomed.add(tail);
+                }
             }
         }
         for (Path path : inherited) {
             long endOffset = lastRecordOffset(path);
-            SegmentTail tail = new SegmentTail(endOffset, Files.size(path));
+            SegmentTail tail = new SegmentTail(path, endOffset, Files.size(path));
             if (endOffset <= appliedOffset)
-                deleteSegment(path, tail);
+                deleteSegment(tail);
             else
                 synchronized (this) {
                     segmentTails.putIfAbsent(segmentNumber(path), tail);
                 }
         }
-        for (Doomed segment : doomed)
-            deleteSegment(segment.path(), segment.tail());
+        for (SegmentTail tail : doomed)
+            deleteSegment(tail);
     }
 
     /**
@@ -1044,12 +1056,13 @@ public final class EncryptedSpool implements AutoCloseable {
      * Takes a deleted segment off the books only as its file is really gone. What is taken off is what
      * went on when it was written or first read: the 4 bytes of a plain segment's magic never counted.
      */
-    private void deleteSegment(Path path, SegmentTail tail) throws IOException {
-        if (!Files.deleteIfExists(path))
+    private void deleteSegment(SegmentTail tail) throws IOException {
+        if (!Files.deleteIfExists(tail.path()))
             return;
+        int number = segmentNumber(tail.path());
         synchronized (this) {
-            segmentTails.remove(segmentNumber(path), tail);
-            positionMarks.remove(segmentNumber(path));
+            segmentTails.remove(number, tail);
+            positionMarks.remove(number);
             bytes -= tail.accountedBytes();
         }
     }
@@ -1268,7 +1281,7 @@ public final class EncryptedSpool implements AutoCloseable {
             // be cut, and a replay may trust every other as it reads it (ADR-048 §3).
             forceActiveLocked();
             commandOutput.close();
-            segmentTails.put(activeSegment, new SegmentTail(activeTailEnd, activeRecordBytes));
+            segmentTails.put(activeSegment, new SegmentTail(activeSegmentPath, activeTailEnd, activeRecordBytes));
         }
         activeSegment = segment++;
         activeTailEnd = -1;
@@ -1626,7 +1639,7 @@ public final class EncryptedSpool implements AutoCloseable {
     }
 
     /** The end offset of the last record of a closed segment, and what the segment added to {@link #bytes}. */
-    private record SegmentTail(long endOffset, long accountedBytes) {
+    private record SegmentTail(Path path, long endOffset, long accountedBytes) {
     }
 
     /** Where a record this process appended starts in its segment, and where it ends in the stream. */
