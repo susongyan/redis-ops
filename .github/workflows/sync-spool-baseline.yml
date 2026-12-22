@@ -36,28 +36,33 @@ jobs:
         shell: bash
         run: |
           probes=redis-ops-sync-worker/sync-service/src/test/java/io/github/susongyan/redisops/worker/runtime
-          cp "$probes"/{ClusterPipeline,ClusterRouter,SyncPrecheck}BaselineTest.java "original/$probes/"
+          cp "$probes"/{ActiveSpool,ClusterPipeline,ClusterRouter,SyncPrecheck}BaselineTest.java "original/$probes/"
           for version in original candidate; do
             root="$GITHUB_WORKSPACE"
             if [[ "$version" == original ]]; then root="$root/original"; fi
             (
               cd "$root/redis-ops-sync-worker"
-              mvn -B -ntp -pl sync-service -am -Dtest=SpoolBaselineTest,ClusterPipelineBaselineTest,ClusterRouterBaselineTest,SyncPrecheckBaselineTest \
+              mvn -B -ntp -pl sync-service -am -Dtest=SpoolBaselineTest,ActiveSpoolBaselineTest,ClusterPipelineBaselineTest,ClusterRouterBaselineTest,SyncPrecheckBaselineTest \
                 -Dsurefire.failIfNoSpecifiedTests=false test
             ) | tee "$RUNNER_TEMP/$version.log"
-            grep -E '^SYNC_(SPOOL|PIPELINE|ROUTER|PRECHECK)_BASELINE ' "$RUNNER_TEMP/$version.log" > "$RUNNER_TEMP/$version.txt"
+            grep -E '^SYNC_(SPOOL|ACTIVE_SPOOL|PIPELINE|ROUTER|PRECHECK)_BASELINE ' "$RUNNER_TEMP/$version.log" > "$RUNNER_TEMP/$version.txt"
             test "$(grep -c '^SYNC_SPOOL_BASELINE ' "$RUNNER_TEMP/$version.txt")" -eq 4
+            test "$(grep -c '^SYNC_ACTIVE_SPOOL_BASELINE ' "$RUNNER_TEMP/$version.txt")" -eq 2
             test "$(grep -c '^SYNC_PIPELINE_BASELINE ' "$RUNNER_TEMP/$version.txt")" -eq 3
             test "$(grep -c '^SYNC_ROUTER_BASELINE ' "$RUNNER_TEMP/$version.txt")" -eq 1
             test "$(grep -c '^SYNC_PRECHECK_BASELINE ' "$RUNNER_TEMP/$version.txt")" -eq 1
           done
       - name: Verify different slot layouts, dropped replies and checkpoint recovery
+        env:
+          SYNC_CLUSTER_RATE_PROBE: 'true'
         shell: bash
         run: |
           ./scripts/sync-cluster-it.sh --spool-baseline | tee "$RUNNER_TEMP/cluster.log"
           grep '^SYNC_CLUSTER_BASELINE ' "$RUNNER_TEMP/cluster.log" > "$RUNNER_TEMP/cluster.txt"
           test "$(wc -l < "$RUNNER_TEMP/cluster.txt")" -eq 1
           grep -Eq 'split_streams=[1-9]' "$RUNNER_TEMP/cluster.txt"
+          grep '^SYNC_RATE_BASELINE ' "$RUNNER_TEMP/cluster.log" >> "$RUNNER_TEMP/cluster.txt"
+          test "$(grep -c '^SYNC_RATE_BASELINE ' "$RUNNER_TEMP/cluster.txt")" -eq 2
           grep -Eo 'SYNC_FULL_STAGE taskId=901 channel=slot-[0-9]+ stage=[A-Z_]+ elapsedMs=[0-9]+' "$RUNNER_TEMP/cluster.log" >> "$RUNNER_TEMP/cluster.txt"
           grep -Eq 'Tests run: [1-9][0-9]*, Failures: 0, Errors: 0, Skipped: 0' redis-ops-sync-worker/sync-service/target/surefire-reports/*ClusterBatchRecoveryRedisTest.txt
       - name: Verify runtime ownership on a disposable MySQL instance
@@ -68,9 +73,9 @@ jobs:
           trap 'docker rm -f "$container" >/dev/null' EXIT
           timeout 120 bash -c 'until docker exec "$1" mysqladmin --protocol=tcp ping --silent; do sleep 2; done' _ "$container"
           export SYNC_POLICY_TEST_MYSQL='jdbc:mysql://127.0.0.1:13306/'
-          mvn -B -ntp -pl sync-service -am '-Dtest=WorkerPolicyMysqlTest#sameOwnerCannotRenewReleaseParkOrReportForItsSupersededClaim' \
+          mvn -B -ntp -pl sync-service -am -Dtest=WorkerPolicyMysqlTest \
             -Dsurefire.failIfNoSpecifiedTests=false test
-          grep -q 'Tests run: 1, Failures: 0, Errors: 0, Skipped: 0' sync-service/target/surefire-reports/*WorkerPolicyMysqlTest.txt
+          grep -Eq 'Tests run: [1-9][0-9]*, Failures: 0, Errors: 0, Skipped: 0' sync-service/target/surefire-reports/*WorkerPolicyMysqlTest.txt
       - name: Report aggregate measurements
         if: always()
         shell: bash

@@ -38,7 +38,11 @@ interface WorkerControlJobMapper {
             @Param("runtimeOwner") String runtimeOwner, @Param("leaseSeconds") long leaseSeconds,
             @Param("allowExpiredRuntime") boolean allowExpiredRuntime);
 
-    @Select("SELECT id,job_type AS type,biz_id AS taskId,lease_owner AS leaseOwner FROM async_job WHERE lease_owner=#{owner} AND status='RUNNING' ORDER BY updated_at DESC LIMIT 1")
+    @Select("""
+            SELECT id,job_type AS type,biz_id AS taskId,lease_owner AS leaseOwner,
+              JSON_UNQUOTE(JSON_EXTRACT(payload_json,'$.fullSyncEpoch')) AS fullSyncEpoch
+            FROM async_job WHERE lease_owner=#{owner} AND status='RUNNING' ORDER BY updated_at DESC LIMIT 1
+            """)
     WorkerControlJob findClaimed(@Param("owner") String owner);
 
     @Update("UPDATE async_job SET status='SUCCEEDED',lease_owner=NULL,lease_until=NULL WHERE id=#{id} AND lease_owner=#{owner} AND status='RUNNING'")

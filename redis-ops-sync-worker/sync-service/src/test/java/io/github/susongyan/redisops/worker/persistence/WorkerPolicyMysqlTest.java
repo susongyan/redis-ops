@@ -40,9 +40,10 @@ class WorkerPolicyMysqlTest {
                                     : name.endsWith("_json") ? "JSON" : "TEXT";
             columns.add(name + " " + type);
         }
-        execute("CREATE TABLE sync_task (" + String.join(",", columns) + ", PRIMARY KEY(id))");
+        execute("CREATE TABLE sync_task (" + String.join(",", columns)
+                + ", assigned_worker VARCHAR(128), PRIMARY KEY(id))");
         execute("""
-                CREATE TABLE async_job (id BIGINT PRIMARY KEY,job_type VARCHAR(64),biz_id BIGINT,status VARCHAR(32),
+                CREATE TABLE async_job (id BIGINT PRIMARY KEY,job_type VARCHAR(64),biz_id BIGINT,status VARCHAR(32),payload_json JSON,
                 lease_owner VARCHAR(160),lease_until DATETIME(3),attempts INT DEFAULT 0,
                 next_run_at DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3),updated_at DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3))
                 """);
@@ -95,6 +96,59 @@ class WorkerPolicyMysqlTest {
         assertEquals(1, jobs.claimRouted("SYNC_RESUME", "reclaimed-route", "worker", 30, true));
         assertEquals(100, jobs.findClaimed("reclaimed-route").taskId());
     }
+    @Test
+    void claimedJobCarriesItsOriginalEpochAfterTheTaskHasChanged() throws Exception {
+        insert(1, "{}");
+        execute("UPDATE async_job SET payload_json=JSON_OBJECT('fullSyncEpoch', 'original')");
+        execute("UPDATE sync_task SET full_sync_epoch='newer' WHERE id=1");
+        var jobs = session.getMapper(WorkerControlJobMapper.class);
+        assertEquals(1, jobs.claim("SYNC_START", "owner", 30, "me", 60, true));
+        assertEquals("original", jobs.findClaimed("owner").fullSyncEpoch());
+    }
+    @Test
+    void fullRestartBecomesRecoverableOnlyAfterTheVersionedTransitionSucceeds() throws Exception {
+        insert(1, "{}");
+        execute("UPDATE sync_task SET status='RESUMING',desired_action='RESTART_FULL',version=3");
+        execute("UPDATE async_job SET job_type='SYNC_RESTART_FULL'");
+        var tasks = session.getMapper(WorkerSyncMapper.class);
+        assertTrue(tasks.findExpiredRecoverableTasks(10).isEmpty());
+        assertEquals(0, tasks.transitionTask(1, 2, "FULL_SYNCING", null, null, null));
+        assertEquals("RESTART_FULL", tasks.findTask(1).desiredAction());
+        assertTrue(tasks.findExpiredRecoverableTasks(10).isEmpty());
+
+        assertEquals(1, tasks.claimRuntime(1, "restart", "worker", 30, "127.0.0.1"));
+        assertEquals(1, tasks.transitionTask(1, 3, "FULL_SYNCING", null, null, null));
+        assertNull(tasks.findTask(1).desiredAction());
+        assertTrue(tasks.findExpiredRecoverableTasks(10).isEmpty());
+        // The owner dies after publishing FULL_SYNCING, before acknowledging the control job.
+        execute("UPDATE sync_runtime SET lease_until=DATE_SUB(CURRENT_TIMESTAMP(3),INTERVAL 1 MINUTE)");
+        session.clearCache();
+        assertEquals(List.of(1L), tasks.findExpiredRecoverableTasks(10).stream().map(WorkerSyncTask::id).toList());
+        assertEquals(1, tasks.claimRuntime(1, "next", "replacement", 30, "127.0.0.1"));
+    }
+
+    @Test
+    void legacyRestartMarkersDoNotStrandAnExpiredTakeoverInResuming() throws Exception {
+        for (long id = 1; id <= 5; id++)
+            insert(id, "{}");
+        execute("UPDATE sync_task SET desired_action='RESTART_FULL',status=CASE id "
+                + "WHEN 1 THEN 'FULL_SYNCING' WHEN 2 THEN 'INCR_SYNCING' WHEN 3 THEN 'CAUGHT_UP' ELSE 'RESUMING' END");
+        execute("UPDATE sync_task SET desired_action='RESUME' WHERE id=4");
+        var tasks = session.getMapper(WorkerSyncMapper.class);
+        // Even without a pending job, task 5 still belongs to an explicit restart.
+        var eligible = List.of(1L, 2L, 3L, 4L);
+        assertEquals(eligible,
+                tasks.findExpiredRecoverableTasks(10).stream().map(WorkerSyncTask::id).sorted().toList());
+        for (long id = 1; id <= 3; id++) {
+            assertEquals(1, tasks.transitionTask(id, 0, "RESUMING", null, null, null));
+            assertNull(tasks.findTask(id).desiredAction());
+        }
+        assertEquals(1, tasks.transitionTask(4, 0, "FULL_SYNCING", null, null, null));
+        assertEquals("RESUME", tasks.findTask(4).desiredAction());
+        assertEquals(eligible,
+                tasks.findExpiredRecoverableTasks(10).stream().map(WorkerSyncTask::id).sorted().toList());
+    }
+
     @Test
     void sameOwnerCannotRenewReleaseParkOrReportForItsSupersededClaim() throws Exception {
         insert(1, "{}");

@@ -176,6 +176,15 @@ Worker 机器只要能访问共享 MySQL、源 Redis 和目标 Redis，即可与
 延迟更新不会覆盖新实例。该保护依赖 Worker 执行的 SQL，混合版本期间旧进程仍执行旧 SQL。
 不需要新增数据库列。
 
+先升级 Platform，再滚动升级 Worker。Platform 调速时保留正在执行的启动、暂停、恢复和重启
+意图。Worker 对收到的 `SYNC_START`、`SYNC_RESTART_FULL` 比对作业和任务的 `fullSyncEpoch`，
+过期或缺少轮次的作业不执行目标重置。升级前检查遗留的待执行作业，尤其是旧版调速后仍停在
+`RESUMING` 且意图已被覆盖的任务。普通恢复不能授权重新全量。
+
+全新启动领到运行租约后才清理本任务的旧元数据。在已确认的 FLUSH 模式下，各主节点执行
+前复核运行资格。失去资格时不再向后续节点发送，之前已发出的命令仍可能生效。需结合逐节点
+`TARGET_FLUSH` 事件核对实际结果。详见 [ADR-058](adr/ADR-058-fresh-start-ownership.md)。
+
 1. 先停止一个 Worker，确认其任务已停止写入或被安全接管。
 2. 在新目录解压新版本，不覆盖旧目录。
 3. 复制原配置并保持密钥环与 instance ID。

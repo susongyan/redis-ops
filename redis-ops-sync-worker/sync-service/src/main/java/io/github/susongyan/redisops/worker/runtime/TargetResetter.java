@@ -9,10 +9,9 @@ import org.springframework.stereotype.Component;
 import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.ArrayList;
 import java.util.LinkedHashSet;
-import java.util.List;
 import java.util.Set;
+import java.util.function.Consumer;
 
 /**
  * Resets a sync target before a fresh full sync in {@code FLUSH} mode. Always resolves live
@@ -41,19 +40,18 @@ public class TargetResetter {
         this.flushMaxTimeoutSeconds = flushMaxTimeoutSeconds;
     }
 
-    public List<ResetResult> flush(long clusterId, int database) {
+    public void flush(long clusterId, int database, Runnable checkLease, Consumer<ResetResult> recordResult) {
         WorkerClusterView cluster = clusters.get(clusterId);
-        List<ResetResult> results = new ArrayList<>();
         try (WorkerRedisConnectionProfile profile = profiles.get(clusterId)) {
             Set<RedisEndpoint> targets = resolveMasters(cluster, profile);
             if (targets.isEmpty())
                 throw new IllegalStateException("target cluster " + clusterId
                         + " resolved no live master nodes to flush");
             int targetDb = cluster.mode() == WorkerClusterMode.CLUSTER ? 0 : database;
+            // Record each completed endpoint even if the next one loses the lease.
             for (RedisEndpoint endpoint : targets)
-                results.add(flushEndpoint(profile, endpoint.host(), endpoint.port(), targetDb));
+                recordResult.accept(flushEndpoint(profile, endpoint.host(), endpoint.port(), targetDb, checkLease));
         }
-        return results;
     }
 
     private Set<RedisEndpoint> resolveMasters(WorkerClusterView cluster, WorkerRedisConnectionProfile profile) {
@@ -75,7 +73,8 @@ public class TargetResetter {
         }
     }
 
-    ResetResult flushEndpoint(WorkerRedisConnectionProfile profile, String host, int port, int database) {
+    ResetResult flushEndpoint(WorkerRedisConnectionProfile profile, String host, int port, int database,
+            Runnable checkLease) {
         String endpoint = host + ":" + port;
         RedisURI.Builder builder = RedisURI.builder().withHost(host).withPort(port).withDatabase(database)
                 .withTimeout(Duration.ofSeconds(10));
@@ -86,15 +85,23 @@ public class TargetResetter {
                 builder.withPassword(profile.password());
         }
         RedisClient client = RedisClient.create(builder.build());
+        boolean checkingAuthority = false;
         try (var connection = client.connect()) {
             // FLUSHDB is O(N) and blocks the server; the URI timeout that covers the handshake would
             // abort a large flush client-side while the server keeps flushing. Probe DBSIZE (O(1))
             // and widen just this command's timeout by the key count.
             Long keys = connection.sync().dbsize();
             connection.setTimeout(flushTimeoutFor(keys == null ? 0L : keys));
+            checkingAuthority = true;
+            checkLease.run();
+            checkingAuthority = false;
             connection.sync().flushdb();
             return new ResetResult(endpoint, database, true, null, Instant.now());
         } catch (RuntimeException error) {
+            // A rejected or unreadable control decision stops the whole walk. Only a Redis
+            // failure is an endpoint result that allows the remaining masters to be visited.
+            if (checkingAuthority)
+                throw error;
             return new ResetResult(endpoint, database, false, safe(error), Instant.now());
         } finally {
             client.shutdown();

@@ -81,14 +81,18 @@ public class NativeSyncRunnerManager {
                 renewIntervalMillis, TimeUnit.MILLISECONDS);
     }
 
-    public synchronized void prepare(WorkerSyncTask task, String owner, long leaseSeconds, boolean recovery) {
+    public synchronized String prepare(WorkerSyncTask task, String owner, long leaseSeconds, boolean recovery) {
         if (leaseSeconds < 1)
             throw new IllegalArgumentException("leaseSeconds must be positive");
         synchronized (slotLock) {
             ManagedRunner existing = active.get(task.id());
             if (existing != null) {
-                if (existing.owner().equals(owner))
-                    return;
+                if (existing.owner().equals(owner)) {
+                    if (recovery)
+                        return existing.runtimeId();
+                    // A concurrent preparation must never hand its reset authority to a duplicate start.
+                    throw new SyncRuntimeLeasedException();
+                }
                 throw new IllegalStateException("sync task is already managed by another runner");
             }
             if (occupiedSlotsLocked() >= maxConcurrentTasks)
@@ -129,6 +133,7 @@ public class NativeSyncRunnerManager {
                         TimeUnit.NANOSECONDS.toMillis(claimedAt - prepared),
                         TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - claimedAt));
             }
+            return runtimeId;
         } finally {
             if (!installed) {
                 try {
@@ -164,8 +169,31 @@ public class NativeSyncRunnerManager {
         }
     }
 
-    public void start(long taskId) {
-        ManagedRunner managed = required(taskId);
+    private ManagedRunner prepared(long taskId, String runtimeId) {
+        ManagedRunner managed = active.get(taskId);
+        if (managed == null || !managed.runtimeId().equals(runtimeId))
+            throw new SyncRuntimeLeasedException();
+        try {
+            managed.runner().assertLeaseValid();
+        } catch (LeaseGuard.LeaseLostException lost) {
+            remove(managed, "LEASE_LOST", safe(lost), true);
+            throw new SyncRuntimeLeasedException();
+        }
+        return managed;
+    }
+
+    void assertPreparedLease(long taskId, String runtimeId) {
+        prepared(taskId, runtimeId);
+    }
+
+    void abortPrepared(long taskId, String runtimeId, Throwable error) {
+        ManagedRunner managed = active.get(taskId);
+        if (managed != null && managed.runtimeId().equals(runtimeId))
+            remove(managed, "FAILED", safe(error), false);
+    }
+
+    public void start(long taskId, String runtimeId) {
+        ManagedRunner managed = prepared(taskId, runtimeId);
         try {
             managed.runner().start();
             renewOrLose(managed);
@@ -207,12 +235,18 @@ public class NativeSyncRunnerManager {
         resumePrepared(required(task.id()));
     }
 
-    public void prepareRecovery(WorkerSyncTask task, String owner, long leaseSeconds) {
-        prepare(task, owner, leaseSeconds, true);
+    public synchronized String prepareRecovery(WorkerSyncTask task, String owner, long leaseSeconds) {
+        if (active.containsKey(task.id()))
+            throw new SyncRuntimeLeasedException();
+        return prepare(task, owner, leaseSeconds, true);
     }
 
     public void resumePrepared(long taskId) {
         resumePrepared(required(taskId));
+    }
+
+    void resumePrepared(long taskId, String runtimeId) {
+        resumePrepared(prepared(taskId, runtimeId));
     }
 
     private void resumePrepared(ManagedRunner managed) {
@@ -261,6 +295,11 @@ public class NativeSyncRunnerManager {
 
     public boolean isManaged(long taskId) {
         return active.containsKey(taskId);
+    }
+
+    String managedRuntimeId(long taskId) {
+        ManagedRunner managed = active.get(taskId);
+        return managed == null ? null : managed.runtimeId();
     }
 
     /** True when this instance still manages the task with a runner that can continue in place. */
@@ -408,13 +447,16 @@ public class NativeSyncRunnerManager {
     private boolean renew(ManagedRunner managed) {
         try {
             managed.runner().assertLeaseValid();
+            // The database deadline starts inside the UPDATE, before its reply reaches us.
+            long requestedAt = System.nanoTime();
             boolean renewed = sync.renewRuntime(managed.taskId(), managed.runtimeId(), managed.owner(),
                     managed.leaseSeconds(), managed.runner().phase(), managed.runner().spoolBytes());
-            if (!renewed) {
+            Duration remaining = Duration.ofSeconds(managed.leaseSeconds()).minusNanos(System.nanoTime() - requestedAt);
+            if (!renewed || !remaining.isPositive()) {
                 managed.runner().revokeLease();
                 return false;
             }
-            managed.runner().leaseRenewed(Duration.ofSeconds(managed.leaseSeconds()));
+            managed.runner().leaseRenewed(remaining);
             return true;
         } catch (LeaseGuard.LeaseLostException error) {
             managed.runner().revokeLease();

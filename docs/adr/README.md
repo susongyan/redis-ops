@@ -1,5 +1,6 @@
 # Architecture Decision Records
 
+- [ADR-058 全量启动和重启的执行资格](ADR-058-fresh-start-ownership.md)
 - [ADR-057 Cluster 增量按目标 Master 并发写入 SET](ADR-057-cluster-parallel-set.md)
 - [ADR-056 Cluster 增量在同一批内重叠分块收发](ADR-056-cluster-incremental-pipeline.md)
 - [ADR-055 任务级可选的增量内存直通：追平之后增量命令只在内存里转接，不再落盘](ADR-055-task-level-memory-incremental-buffer.md)

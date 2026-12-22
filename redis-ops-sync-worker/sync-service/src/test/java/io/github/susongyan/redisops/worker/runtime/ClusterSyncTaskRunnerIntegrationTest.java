@@ -22,6 +22,7 @@ import io.lettuce.core.SetArgs;
 import io.lettuce.core.XAddArgs;
 import io.lettuce.core.XReadArgs;
 import io.lettuce.core.cluster.RedisClusterClient;
+import io.lettuce.core.cluster.api.StatefulRedisClusterConnection;
 import io.lettuce.core.api.StatefulRedisConnection;
 import io.lettuce.core.codec.ByteArrayCodec;
 import io.lettuce.core.codec.StringCodec;
@@ -41,6 +42,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
@@ -51,7 +53,9 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.LockSupport;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -140,7 +144,10 @@ class ClusterSyncTaskRunnerIntegrationTest {
             if (owners.size() > 1)
                 splitStreams++;
         }
+        boolean probe = Boolean.parseBoolean(System.getenv("SYNC_CLUSTER_RATE_PROBE"));
         var task = task(901, 1, 2, "epoch-cluster-spool-baseline");
+        if (probe)
+            task = burstLimits(task, 100_000_000L);
         RedisClusterClient sourceClient = clusterClient(SOURCE_PORTS);
         RedisClusterClient targetClient = clusterClient(TARGET_PORTS);
         try (var source = sourceClient.connect(ByteArrayCodec.INSTANCE);
@@ -150,6 +157,8 @@ class ClusterSyncTaskRunnerIntegrationTest {
             long start = System.nanoTime();
             runner.prepare();
             runner.leaseAcquired(runtime(task.id(), 1));
+            if (probe)
+                runner.leaseRenewed(Duration.ofMinutes(3));
             runner.prepareFreshTarget();
             runner.start();
             awaitPhase(runner, "CAUGHT_UP");
@@ -159,7 +168,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
                 for (int i = first; i < first + batchSize; i++)
                     replies.add(source.async().set(keys[i], values[i]));
                 for (var reply : replies)
-                    assertEquals("OK", reply.get(10, java.util.concurrent.TimeUnit.SECONDS));
+                    assertEquals("OK", reply.get(10, TimeUnit.SECONDS));
             }
             long written = System.nanoTime();
             long deadline = written + Duration.ofSeconds(20).toNanos();
@@ -177,10 +186,72 @@ class ClusterSyncTaskRunnerIntegrationTest {
                             + "tail_visible_ms=%.3f split_streams=%d%n",
                     count, bytes, (ready - start) / 1e6, (written - ready) / 1e6, (visible - written) / 1e6,
                     splitStreams);
+            if (probe) {
+                rateBurst(runner, task, source, target, masters, values);
+                rateBurst(runner, burstLimits(task, 1_000_000_000L), source, target, masters, values);
+            }
         } finally {
             sourceClient.shutdown();
             targetClient.shutdown();
         }
+    }
+
+    private static WorkerSyncTask burstLimits(WorkerSyncTask base, long bandwidth) {
+        return task(base.id(), base.sourceClusterId(), base.targetClusterId(), base.fullSyncEpoch(),
+                base.commandPolicyJson(), base.includePatternsJson(), base.incrementalApplyPipelineSize(),
+                base.rateLimitOps(), 512L * 1024 * 1024, bandwidth);
+    }
+
+    /** A short 540 ms offered burst, not a sustained throughput test. Reuse the warm-up's mixed-size samples. */
+    private static void rateBurst(ClusterSyncTaskRunner runner, WorkerSyncTask limits,
+            StatefulRedisClusterConnection<byte[], byte[]> source,
+            StatefulRedisClusterConnection<byte[], byte[]> target, List<ClusterMaster> masters,
+            byte[][] samples) throws Exception {
+        runner.updateLimits(limits);
+        int frames = 540;
+        byte[][] keys = new byte[frames][];
+        long bytes = 0;
+        for (int i = 0; i < frames; i++) {
+            // The suffix outside the hash tag gives each rate fresh keys with identical slot placement.
+            keys[i] = (keyOn(masters.get(i % masters.size()), "rate-" + i) + "-"
+                    + limits.bandwidthLimitBytesPerSecond())
+                    .getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+            bytes += samples[i % samples.length].length;
+        }
+        var pending = new ArrayDeque<RedisFuture<String>>();
+        long initial = target.sync().dbsize();
+        long start = System.nanoTime();
+        for (int i = 0; i < frames; i++) {
+            if (pending.size() == 9)
+                assertEquals("OK", pending.removeFirst().get(10, TimeUnit.SECONDS));
+            long due = start + TimeUnit.MILLISECONDS.toNanos(i);
+            long wait;
+            while ((wait = due - System.nanoTime()) > 0)
+                LockSupport.parkNanos(wait);
+            pending.addLast(source.async().set(keys[i], samples[i % samples.length]));
+        }
+        for (var reply : pending)
+            assertEquals("OK", reply.get(10, TimeUnit.SECONDS));
+        long written = System.nanoTime();
+        // Only this burst creates keys on the disposable target. Check every master, including a
+        // slower destination of a split stream, without fetching the values inside the timer.
+        long visibleAtWrite = target.sync().dbsize() - initial;
+        long visibleFrames = visibleAtWrite;
+        while (visibleFrames < frames) {
+            assertTrue(System.nanoTime() - written < TimeUnit.SECONDS.toNanos(45), "burst did not catch up");
+            Thread.sleep(2);
+            visibleFrames = target.sync().dbsize() - initial;
+        }
+        long visible = System.nanoTime();
+        assertEquals(frames, visibleFrames);
+        for (int i = 0; i < frames; i++)
+            assertTrue(Arrays.equals(samples[i % samples.length], target.sync().get(keys[i])),
+                    "burst content mismatch");
+        System.out.printf(Locale.ROOT,
+                "SYNC_RATE_BASELINE limit_Bps=%d offered_ops=1000 actual_ops=%.2f frames=%d payload_bytes=%d "
+                        + "source_write_ms=%.3f visible_at_write=%d tail_visible_ms=%.3f verified_frames=%d%n",
+                limits.bandwidthLimitBytesPerSecond(), frames * 1e9 / (written - start), frames, bytes,
+                (written - start) / 1e6, visibleAtWrite, (visible - written) / 1e6, frames);
     }
 
     private static List<ClusterMaster> emptyLocalMasters(RedisDataEndpointResolver resolver,
@@ -1987,12 +2058,20 @@ class ClusterSyncTaskRunnerIntegrationTest {
     private static WorkerSyncTask task(long id, long sourceClusterId, long targetClusterId, String epoch,
             String policy, String includes, int incrementalApplyPipelineSize, long rateLimitOps,
             long spoolLimitBytes) {
+        return task(id, sourceClusterId, targetClusterId, epoch, policy, includes, incrementalApplyPipelineSize,
+                rateLimitOps, spoolLimitBytes, 100_000_000L);
+    }
+
+    private static WorkerSyncTask task(long id, long sourceClusterId, long targetClusterId, String epoch,
+            String policy, String includes, int incrementalApplyPipelineSize, long rateLimitOps,
+            long spoolLimitBytes, long bandwidthLimitBytesPerSecond) {
         Instant now = Instant.now();
         return new WorkerSyncTask(id, "SYNC-CLUSTER-IT-" + id, null, sourceClusterId, targetClusterId,
                 "MIGRATION", "FULL_AND_INCREMENTAL", SyncContractStatus.STARTING, "NATIVE_JAVA", 0, 0,
                 includes, "[]", policy, "FLUSH",
                 rateLimitOps,
-                100_000_000, spoolLimitBytes, 4, 8, incrementalApplyPipelineSize, "SPOOL", "START", true,
+                bandwidthLimitBytesPerSecond, spoolLimitBytes, 4, 8, incrementalApplyPipelineSize, "SPOOL", "START",
+                true,
                 "cluster integration", null, epoch, null, null, 0, now, now, null);
     }
 

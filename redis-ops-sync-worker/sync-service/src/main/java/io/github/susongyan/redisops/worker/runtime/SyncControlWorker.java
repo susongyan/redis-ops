@@ -57,7 +57,8 @@ public class SyncControlWorker {
     private java.util.Optional<WorkerControlJob> claim(String type) {
         // findClaimed identifies the row by owner alone. An earlier job can still be RUNNING if
         // its acknowledgement failed, so only the runtime owner may be shared across polls.
-        String claimOwner = coordinator.instanceId() + ":control:" + UUID.randomUUID() + ":" + type;
+        // The independent token must fit async_job.lease_owner even for long instance names.
+        String claimOwner = "control:" + UUID.randomUUID() + ":" + type;
         boolean hasFreeSlot = !coordinator.isAtCapacity();
         return switch (type) {
             // Precheck does not occupy a sync concurrency slot.
@@ -89,10 +90,10 @@ public class SyncControlWorker {
         try {
             switch (job.type()) {
                 case "SYNC_PRECHECK" -> coordinator.precheck(job.taskId());
-                case "SYNC_START" -> coordinator.start(job.taskId());
+                case "SYNC_START" -> coordinator.start(job.taskId(), job.fullSyncEpoch());
                 case "SYNC_PAUSE" -> coordinator.pause(job.taskId());
                 case "SYNC_RESUME" -> coordinator.resume(job.taskId());
-                case "SYNC_RESTART_FULL" -> coordinator.restartFull(job.taskId());
+                case "SYNC_RESTART_FULL" -> coordinator.restartFull(job.taskId(), job.fullSyncEpoch());
                 case "SYNC_FINISH" -> coordinator.finish(job.taskId());
                 case "SYNC_CANCEL" -> coordinator.cancel(job.taskId());
                 case "SYNC_RATE_LIMIT" -> coordinator.limits(job.taskId());

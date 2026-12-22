@@ -15,7 +15,7 @@ class WorkerMyBatisControlJobRepositoryTest {
 
     @Test
     void claimsRoutedJobWithRuntimeOwnerAndLease() {
-        WorkerControlJob job = new WorkerControlJob(9, "SYNC_RESUME", 7, "worker-a");
+        WorkerControlJob job = new WorkerControlJob(9, "SYNC_RESUME", 7, "worker-a", null);
         when(mapper.claimRouted("SYNC_RESUME", "worker-a", "runtime-a", 30, true)).thenReturn(1);
         when(mapper.findClaimed("worker-a")).thenReturn(job);
 
@@ -37,7 +37,7 @@ class WorkerMyBatisControlJobRepositoryTest {
 
     @Test
     void claimsUnroutedJobPassingAllowUnassignedFlag() {
-        WorkerControlJob job = new WorkerControlJob(9, "SYNC_START", 7, "worker-a");
+        WorkerControlJob job = new WorkerControlJob(9, "SYNC_START", 7, "worker-a", "epoch");
         when(mapper.claim("SYNC_START", "worker-a", 30, "inst-a", 60, false)).thenReturn(1);
         when(mapper.findClaimed("worker-a")).thenReturn(job);
 

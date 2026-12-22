@@ -9,6 +9,8 @@ import io.github.susongyan.redisops.platform.domain.job.JobRepository;
 import io.github.susongyan.redisops.platform.domain.relation.*;
 import io.github.susongyan.redisops.platform.domain.sync.*;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.ArgumentCaptor;
 
 import java.time.Instant;
@@ -528,6 +530,30 @@ class SyncServiceTest {
         }
     }
 
+    @ParameterizedTest
+    @CsvSource({"CHECKING,PRECHECK", "STARTING,START", "RESUMING,RESUME", "RESUMING,RESTART_FULL",
+            "PAUSING,PAUSE", "STOPPING,FINISH"})
+    void changingLimitsKeepsThePendingAction(SyncTaskStatus status, SyncAction action) {
+        Fixture fixture = new Fixture();
+        var task = fixture.task(status).withStatus(status, action.name(), null, null, null);
+        when(fixture.sync.findTask(8)).thenReturn(Optional.of(task));
+        when(fixture.sync.updateTask(any(), eq(2L), eq("operator"), anyString())).thenReturn(true);
+
+        fixture.service.updateLimits(8, 2, 60_000, task.bandwidthLimitBytesPerSecond(), task.spoolLimitBytes(),
+                null, null, null, null, "operator", "request-1");
+
+        var changed = ArgumentCaptor.forClass(SyncTask.class);
+        verify(fixture.sync).updateTask(changed.capture(), eq(2L), eq("operator"), anyString());
+        assertEquals(status, changed.getValue().status());
+        assertEquals(action.name(), changed.getValue().desiredAction());
+        assertEquals(task.fullSyncEpoch(), changed.getValue().fullSyncEpoch());
+        assertEquals(60_000, changed.getValue().rateLimitOps());
+        if (status == SyncTaskStatus.CHECKING)
+            verifyNoInteractions(fixture.jobs);
+        else
+            verify(fixture.jobs).enqueue(eq("SYNC_RATE_LIMIT"), eq(8L), anyString(), eq("sync:8:RATE_LIMIT:request-1"));
+    }
+
     @Test
     void incrementalPipelineSizeChangesWhileTheTaskRunsAndReachesTheWorker() {
         Fixture fixture = new Fixture();
@@ -544,6 +570,7 @@ class SyncServiceTest {
         assertEquals(400, changed.getValue().incrementalApplyPipelineSize());
         assertEquals(4, changed.getValue().fullApplyConcurrency());
         assertEquals(100, changed.getValue().fullApplyPipelineSize());
+        assertEquals("RATE_LIMIT", changed.getValue().desiredAction());
         verify(fixture.jobs).enqueue(eq("SYNC_RATE_LIMIT"), eq(8L), contains("\"incrementalApplyPipelineSize\":400"),
                 eq("sync:8:RATE_LIMIT:request-1"));
     }

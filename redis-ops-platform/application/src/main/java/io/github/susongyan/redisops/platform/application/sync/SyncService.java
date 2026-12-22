@@ -495,13 +495,19 @@ public class SyncService {
                         + buffer + "; start the task as it is or cancel it");
             buffer = requestedBuffer;
         }
+        // The limit job is independent of an in-flight transition. In particular, the worker
+        // distinguishes RESUME from RESTART_FULL by desiredAction while both are RESUMING (ADR-050).
+        String desired = switch (old.status()) {
+            case CHECKING, STARTING, PAUSING, RESUMING, STOPPING -> old.desiredAction();
+            default -> SyncAction.RATE_LIMIT.name();
+        };
         var changed = new SyncTask(old.id(), old.taskNo(), old.relationId(), old.sourceClusterId(),
                 old.targetClusterId(),
                 old.purpose(), old.syncMode(), old.status(), old.toolType(), old.sourceDb(), old.targetDb(),
                 old.includePatternsJson(), old.excludePatternsJson(), old.commandPolicyJson(), old.resetMode(),
                 ops, bytes, spool,
                 concurrency, pipelineSize, incrementalPipelineSize, buffer,
-                SyncAction.RATE_LIMIT.name(),
+                desired,
                 old.writeFenced(), old.writeFenceNote(), old.blockedReason(), old.assignedWorker(),
                 old.fullSyncEpoch(), old.lastRpoSeconds(),
                 old.lastError(), old.version(), old.createdAt(), Instant.now(), old.finishedAt());

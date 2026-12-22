@@ -9,6 +9,8 @@ import io.lettuce.core.cluster.RedisClusterClient;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
@@ -51,7 +53,10 @@ class TargetResetterRedisTest {
             TargetResetter resetter = new TargetResetter(clusters, profiles, new RedisDataEndpointResolver(5000),
                     30, 60, 900);
 
-            List<TargetResetter.ResetResult> results = resetter.flush(99L, 0);
+            var lease = new LeaseGuard(Duration.ZERO);
+            lease.grant(Duration.ofMinutes(1));
+            List<TargetResetter.ResetResult> results = new ArrayList<>();
+            resetter.flush(99L, 0, lease::assertValid, results::add);
             assertEquals(ports.size(), results.size(), "every live master must be flushed: " + results);
             assertTrue(results.stream().allMatch(TargetResetter.ResetResult::success), results.toString());
 

@@ -7,6 +7,7 @@ import java.time.Duration;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
@@ -20,7 +21,7 @@ class SyncControlWorkerTest {
         WorkerControlJobPort jobs = mock(WorkerControlJobPort.class);
         NativeSyncCoordinator coordinator = mock(NativeSyncCoordinator.class);
         when(coordinator.instanceId()).thenReturn("worker-1");
-        WorkerControlJob job = new WorkerControlJob(7L, "SYNC_RESUME", 1L, "lease");
+        WorkerControlJob job = new WorkerControlJob(7L, "SYNC_RESUME", 1L, "lease", null);
         when(jobs.claimForRuntime(eq("SYNC_RESUME"), anyString(), anyString(), any(), eq(true)))
                 .thenReturn(Optional.of(job));
         doThrow(new IllegalStateException("resume failed", new java.net.ConnectException("Connection refused")))
@@ -36,10 +37,11 @@ class SyncControlWorkerTest {
     void usesANewControlLeaseWhenThePreviousAcknowledgementFailed() {
         WorkerControlJobPort jobs = mock(WorkerControlJobPort.class);
         NativeSyncCoordinator coordinator = mock(NativeSyncCoordinator.class);
-        when(coordinator.instanceId()).thenReturn("worker-1");
-        when(jobs.claimForRuntime(eq("SYNC_PAUSE"), anyString(), eq("worker-1"), any(), eq(false)))
-                .thenAnswer(call -> Optional.of(new WorkerControlJob(7L, "SYNC_PAUSE", 1L, call.getArgument(1))))
-                .thenAnswer(call -> Optional.of(new WorkerControlJob(8L, "SYNC_PAUSE", 2L, call.getArgument(1))));
+        String runtimeOwner = "w".repeat(128);
+        when(coordinator.instanceId()).thenReturn(runtimeOwner);
+        when(jobs.claimForRuntime(eq("SYNC_PAUSE"), anyString(), eq(runtimeOwner), any(), eq(false)))
+                .thenAnswer(call -> Optional.of(new WorkerControlJob(7L, "SYNC_PAUSE", 1L, call.getArgument(1), null)))
+                .thenAnswer(call -> Optional.of(new WorkerControlJob(8L, "SYNC_PAUSE", 2L, call.getArgument(1), null)));
         doThrow(new IllegalStateException("acknowledgement unavailable")).when(jobs).complete(eq(7L), anyString());
         when(jobs.retryOrFail(eq(7L), anyString(), anyString())).thenThrow(new IllegalStateException("offline"));
 
@@ -49,10 +51,11 @@ class SyncControlWorkerTest {
 
         // The previous RUNNING row must not be a candidate for the second claim's owner lookup.
         var owners = ArgumentCaptor.forClass(String.class);
-        verify(jobs, times(2)).claimForRuntime(eq("SYNC_PAUSE"), owners.capture(), eq("worker-1"), any(), eq(false));
+        verify(jobs, times(2)).claimForRuntime(eq("SYNC_PAUSE"), owners.capture(), eq(runtimeOwner), any(), eq(false));
         String first = owners.getAllValues().get(0);
         String second = owners.getAllValues().get(1);
         assertNotEquals(first, second);
+        assertTrue(first.length() <= 160 && second.length() <= 160);
         verify(jobs).retryOrFail(eq(7L), eq(first), anyString());
         verify(jobs).complete(8L, second);
     }
@@ -124,18 +127,18 @@ class SyncControlWorkerTest {
         WorkerControlJobPort jobs = mock(WorkerControlJobPort.class);
         NativeSyncCoordinator coordinator = mock(NativeSyncCoordinator.class);
         when(coordinator.instanceId()).thenReturn("worker-1");
-        WorkerControlJob startJob = new WorkerControlJob(7L, "SYNC_START", 1L, "lease-start");
-        WorkerControlJob resumeJob = new WorkerControlJob(8L, "SYNC_RESUME", 2L, "lease-resume");
-        WorkerControlJob restartJob = new WorkerControlJob(9L, "SYNC_RESTART_FULL", 3L, "lease-restart");
+        WorkerControlJob startJob = new WorkerControlJob(7L, "SYNC_START", 1L, "lease-start", "epoch");
+        WorkerControlJob resumeJob = new WorkerControlJob(8L, "SYNC_RESUME", 2L, "lease-resume", null);
+        WorkerControlJob restartJob = new WorkerControlJob(9L, "SYNC_RESTART_FULL", 3L, "lease-restart", "epoch");
         when(jobs.claim(eq("SYNC_START"), anyString(), any(), anyString(), anyLong(), anyBoolean()))
                 .thenReturn(Optional.of(startJob));
         when(jobs.claimForRuntime(eq("SYNC_RESUME"), anyString(), anyString(), any(), anyBoolean()))
                 .thenReturn(Optional.of(resumeJob));
         when(jobs.claimForRuntime(eq("SYNC_RESTART_FULL"), anyString(), anyString(), any(), anyBoolean()))
                 .thenReturn(Optional.of(restartJob));
-        doThrow(new SyncCapacityException()).when(coordinator).start(1L);
+        doThrow(new SyncCapacityException()).when(coordinator).start(1L, "epoch");
         doThrow(SyncCapacityException.immediateHandover("handed over")).when(coordinator).resume(2L);
-        doThrow(new SyncRuntimeLeasedException()).when(coordinator).restartFull(3L);
+        doThrow(new SyncRuntimeLeasedException()).when(coordinator).restartFull(3L, "epoch");
 
         new SyncControlWorker(jobs, coordinator, identity("worker-1"), 60, 5).poll();
 
@@ -155,13 +158,13 @@ class SyncControlWorkerTest {
         WorkerControlJobPort jobs = mock(WorkerControlJobPort.class);
         NativeSyncCoordinator coordinator = mock(NativeSyncCoordinator.class);
         when(coordinator.instanceId()).thenReturn("worker-1");
-        WorkerControlJob startJob = new WorkerControlJob(7L, "SYNC_START", 1L, "lease-start");
-        WorkerControlJob pauseJob = new WorkerControlJob(8L, "SYNC_PAUSE", 2L, "lease-pause");
+        WorkerControlJob startJob = new WorkerControlJob(7L, "SYNC_START", 1L, "lease-start", "epoch");
+        WorkerControlJob pauseJob = new WorkerControlJob(8L, "SYNC_PAUSE", 2L, "lease-pause", null);
         when(jobs.claim(eq("SYNC_START"), anyString(), any(), anyString(), anyLong(), anyBoolean()))
                 .thenReturn(Optional.of(startJob));
         when(jobs.claimForRuntime(eq("SYNC_PAUSE"), anyString(), anyString(), any(), anyBoolean()))
                 .thenReturn(Optional.of(pauseJob));
-        doThrow(new IllegalStateException("source unreachable")).when(coordinator).start(1L);
+        doThrow(new IllegalStateException("source unreachable")).when(coordinator).start(1L, "epoch");
         doThrow(new IllegalStateException("pause failed")).when(coordinator).pause(2L);
         when(jobs.retryOrFail(eq(7L), eq("lease-start"), anyString())).thenReturn(true);
         when(jobs.retryOrFail(eq(8L), eq("lease-pause"), anyString())).thenReturn(true);
@@ -179,7 +182,7 @@ class SyncControlWorkerTest {
         when(coordinator.instanceId()).thenReturn("worker-1");
         when(jobs.claim(eq("SYNC_PRECHECK"), anyString(), any(), anyString(), anyLong(), anyBoolean()))
                 .thenThrow(new RuntimeException("transient db error"));
-        WorkerControlJob cancelJob = new WorkerControlJob(11L, "SYNC_CANCEL", 4L, "lease-cancel");
+        WorkerControlJob cancelJob = new WorkerControlJob(11L, "SYNC_CANCEL", 4L, "lease-cancel", null);
         when(jobs.claimForRuntime(eq("SYNC_CANCEL"), anyString(), anyString(), any(), anyBoolean()))
                 .thenReturn(Optional.of(cancelJob));
 
@@ -194,13 +197,13 @@ class SyncControlWorkerTest {
         WorkerControlJobPort jobs = mock(WorkerControlJobPort.class);
         NativeSyncCoordinator coordinator = mock(NativeSyncCoordinator.class);
         when(coordinator.instanceId()).thenReturn("worker-1");
-        WorkerControlJob job = new WorkerControlJob(7L, "SYNC_RESTART_FULL", 1L, "lease");
+        WorkerControlJob job = new WorkerControlJob(7L, "SYNC_RESTART_FULL", 1L, "lease", "epoch");
         when(jobs.claimForRuntime(eq("SYNC_RESTART_FULL"), anyString(), anyString(), any(), eq(true)))
                 .thenReturn(Optional.of(job));
 
         new SyncControlWorker(jobs, coordinator, identity("worker-1"), 60).poll();
 
-        verify(coordinator).restartFull(1L);
+        verify(coordinator).restartFull(1L, "epoch");
         verify(jobs).complete(7L, "lease");
     }
 }

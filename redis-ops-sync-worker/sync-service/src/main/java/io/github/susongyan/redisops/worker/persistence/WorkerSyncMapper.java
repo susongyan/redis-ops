@@ -50,12 +50,10 @@ public interface WorkerSyncMapper {
     @Select("SELECT " + TASK_COLUMNS + " FROM sync_task capability_task WHERE id IN (SELECT task_id FROM sync_runtime "
             + "WHERE lease_owner IS NOT NULL AND lease_until<CURRENT_TIMESTAMP(3)) "
             + "AND status IN ('STARTING','FULL_SYNCING','INCR_SYNCING','CAUGHT_UP','RESUMING') "
-            // A pending full-restart must not be adopted here: recover() would resume the
-            // incremental channel, hit the same backlog shortfall, and flip the task back to
-            // BLOCKED before the routed SYNC_RESTART_FULL job can transition it. desired_action
-            // is NULL for many live tasks and must stay adoptable — bare <> would evaluate to
-            // NULL for those rows and silently drop them from the candidate set.
-            + "AND (desired_action IS NULL OR desired_action<>'RESTART_FULL') "
+            // RESUMING + RESTART_FULL belongs to the routed restart, even when its job is delayed.
+            // Older workers left that action on running tasks after the restart succeeded (ADR-058).
+            + "AND (desired_action IS NULL OR desired_action<>'RESTART_FULL' "
+            + "OR status IN ('FULL_SYNCING','INCR_SYNCING','CAUGHT_UP')) "
             // A STARTING task belongs to its START job, which begins a fresh full sync on the
             // assigned instance. Resuming it here instead has no checkpoint to continue from, so
             // the takeover ends BLOCKED_REQUIRES_FULL_RESYNC before the job even runs - the usual
@@ -133,8 +131,14 @@ public interface WorkerSyncMapper {
     int parkRuntime(@Param("taskId") long taskId, @Param("runtimeId") String runtimeId, @Param("owner") String owner,
             @Param("phase") String phase, @Param("error") String error);
 
+    // Check the previous status before assigning it. Consume the intent on restart, and remove a
+    // legacy marker on takeover so a second crash in RESUMING cannot strand the task again.
     @Update("""
-            UPDATE sync_task SET status=#{status},blocked_reason=#{blockedReason},
+            UPDATE sync_task SET desired_action=CASE WHEN desired_action='RESTART_FULL' AND
+              ((status='RESUMING' AND #{status}='FULL_SYNCING') OR
+               (status IN ('FULL_SYNCING','INCR_SYNCING','CAUGHT_UP') AND #{status}='RESUMING'))
+              THEN NULL ELSE desired_action END,
+              status=#{status},blocked_reason=#{blockedReason},
               last_rpo_seconds=COALESCE(#{rpoSeconds},last_rpo_seconds),last_error=#{error},
               finished_at=CASE WHEN #{status} IN ('FINISHED','CANCELLED') THEN CURRENT_TIMESTAMP(3) ELSE NULL END,
               version=version+1
