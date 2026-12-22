@@ -28,7 +28,8 @@ class NativeSyncRunnerManagerTest {
     void managesRunnerLifecycleAndRuntimeLease() {
         WorkerSyncStatePort sync = mock(WorkerSyncStatePort.class);
         stubRuntimeClaim(sync);
-        when(sync.renewRuntime(anyLong(), anyString(), anyLong(), anyString(), anyLong())).thenReturn(true);
+        when(sync.renewRuntime(anyLong(), anyString(), anyString(), anyLong(), anyString(), anyLong()))
+                .thenReturn(true);
         FakeRunner runner = new FakeRunner(null);
         NativeSyncRunnerManager manager = new NativeSyncRunnerManager(sync, (task, recovery) -> runner, 1);
         WorkerSyncTask task = task(1);
@@ -50,8 +51,9 @@ class NativeSyncRunnerManagerTest {
         assertTrue(runner.closed.get());
         assertEquals(0, manager.activeCount());
         verify(sync).claimRuntime(eq(1L), anyString(), eq("worker-1"), eq(30L));
-        verify(sync, atLeast(5)).renewRuntime(eq(1L), eq("worker-1"), eq(30L), anyString(), eq(12L));
-        verify(sync).releaseRuntime(1L, "worker-1", "FINISHED", null);
+        verify(sync, atLeast(5)).renewRuntime(eq(1L), eq(runner.runtimeId), eq("worker-1"), eq(30L), anyString(),
+                eq(12L));
+        verify(sync).releaseRuntime(1L, runner.runtimeId, "worker-1", "FINISHED", null);
     }
 
     @Test
@@ -80,7 +82,8 @@ class NativeSyncRunnerManagerTest {
     void stopsRunnerImmediatelyWhenLeaseRenewalFails() {
         WorkerSyncStatePort sync = mock(WorkerSyncStatePort.class);
         stubRuntimeClaim(sync);
-        when(sync.renewRuntime(anyLong(), anyString(), anyLong(), anyString(), anyLong())).thenReturn(false);
+        when(sync.renewRuntime(anyLong(), anyString(), anyString(), anyLong(), anyString(), anyLong()))
+                .thenReturn(false);
         FakeRunner runner = new FakeRunner(null);
         NativeSyncRunnerManager manager = new NativeSyncRunnerManager(sync, (task, recovery) -> runner, 1);
 
@@ -90,7 +93,56 @@ class NativeSyncRunnerManagerTest {
         assertEquals(1, runner.cancelled.get());
         assertTrue(runner.closed.get());
         assertEquals(0, manager.activeCount());
-        verify(sync, never()).releaseRuntime(anyLong(), anyString(), anyString(), any());
+        verify(sync, never()).releaseRuntime(anyLong(), anyString(), anyString(), anyString(), any());
+    }
+
+    @Test
+    void rejectsAReplacementRuntimeFromTheSameOwnerBeforeGrantingTheLease() {
+        WorkerSyncStatePort sync = mock(WorkerSyncStatePort.class);
+        when(sync.claimRuntime(eq(1L), anyString(), eq("worker"), eq(30L))).thenReturn(true);
+        Instant now = Instant.now();
+        when(sync.runtime(1L)).thenReturn(Optional.of(new WorkerSyncRuntime(1L, "replacement", "worker",
+                now.plusSeconds(30), 2, "CLAIMED", now, 0, null, null, 0, null, null, now, now)));
+        FakeRunner runner = new FakeRunner(null);
+        NativeSyncRunnerManager manager = new NativeSyncRunnerManager(sync, (task, recovery) -> runner, 1);
+
+        assertThrows(SyncRuntimeLeasedException.class, () -> manager.prepareRecovery(task(1), "worker", 30));
+
+        assertNull(runner.runtimeId);
+        assertTrue(runner.closed.get());
+        assertEquals(0, manager.occupiedSlots());
+        var attemptedId = org.mockito.ArgumentCaptor.forClass(String.class);
+        verify(sync).claimRuntime(eq(1L), attemptedId.capture(), eq("worker"), eq(30L));
+        assertNotEquals("replacement", attemptedId.getValue());
+        verify(sync).releaseRuntime(1L, attemptedId.getValue(), "worker", "FAILED", "runner initialization failed");
+    }
+
+    @Test
+    void lateLeaseLossOnlyReleasesTheOriginalClaimAfterSameWorkerReplacement() {
+        WorkerSyncStatePort sync = mock(WorkerSyncStatePort.class);
+        stubRuntimeClaim(sync);
+        FakeRunner old = new FakeRunner(null);
+        FakeRunner replacement = new FakeRunner(null);
+        NativeSyncRunnerManager manager = new NativeSyncRunnerManager(sync,
+                (task, recovery) -> recovery ? replacement : old, 1);
+        manager.prepare(task(1), "worker", 30, false);
+        // Simulate the old renewal returning after the control loop has already rebuilt this task.
+        when(sync.renewRuntime(eq(1L), eq(old.runtimeId), eq("worker"), eq(30L), anyString(), anyLong()))
+                .thenAnswer(call -> {
+                    manager.cancel(1);
+                    manager.prepareRecovery(task(1), "worker", 30);
+                    throw new LeaseGuard.LeaseLostException("revoked");
+                });
+
+        manager.renewLeases();
+
+        assertNotEquals(old.runtimeId, replacement.runtimeId);
+        assertTrue(manager.isManaged(1));
+        assertFalse(replacement.closed.get());
+        verify(sync).releaseRuntime(eq(1L), eq(old.runtimeId), eq("worker"), eq("LEASE_LOST"), anyString());
+        verify(sync, never()).releaseRuntime(eq(1L), eq(replacement.runtimeId), anyString(), anyString(), any());
+        manager.shutdown();
+        verify(sync).parkRuntime(1L, replacement.runtimeId, "worker", "SHUTDOWN", null);
     }
 
     @Test
@@ -104,9 +156,9 @@ class NativeSyncRunnerManagerTest {
                 (task, recovery) -> created.getAndIncrement() == 0 ? failing : healthy, 2);
         manager.prepare(task(1), "worker", 30, false);
         manager.prepare(task(2), "worker", 30, false);
-        when(sync.renewRuntime(eq(1L), anyString(), anyLong(), anyString(), anyLong()))
+        when(sync.renewRuntime(eq(1L), anyString(), anyString(), anyLong(), anyString(), anyLong()))
                 .thenThrow(new IllegalStateException("connection reset while renewing"));
-        when(sync.renewRuntime(eq(2L), anyString(), anyLong(), anyString(), anyLong())).thenReturn(true);
+        when(sync.renewRuntime(eq(2L), anyString(), anyString(), anyLong(), anyString(), anyLong())).thenReturn(true);
 
         manager.renewLeases();
         manager.renewLeases();
@@ -116,15 +168,16 @@ class NativeSyncRunnerManagerTest {
         assertEquals(2, manager.activeCount());
         assertEquals(0, failing.cancelled.get());
         assertFalse(failing.closed.get());
-        verify(sync, times(2)).renewRuntime(eq(2L), anyString(), anyLong(), anyString(), anyLong());
-        verify(sync, never()).releaseRuntime(anyLong(), anyString(), anyString(), any());
+        verify(sync, times(2)).renewRuntime(eq(2L), anyString(), anyString(), anyLong(), anyString(), anyLong());
+        verify(sync, never()).releaseRuntime(anyLong(), anyString(), anyString(), anyString(), any());
     }
 
     @Test
     void startFailsClosedWhenImmediateLeaseRenewalFails() {
         WorkerSyncStatePort sync = mock(WorkerSyncStatePort.class);
         stubRuntimeClaim(sync);
-        when(sync.renewRuntime(anyLong(), anyString(), anyLong(), anyString(), anyLong())).thenReturn(false);
+        when(sync.renewRuntime(anyLong(), anyString(), anyString(), anyLong(), anyString(), anyLong()))
+                .thenReturn(false);
         FakeRunner runner = new FakeRunner(null);
         NativeSyncRunnerManager manager = new NativeSyncRunnerManager(sync, (task, recovery) -> runner, 1);
         manager.prepare(task(1), "worker", 30, false);
@@ -155,7 +208,7 @@ class NativeSyncRunnerManagerTest {
         assertEquals(1, manager.activeCount());
         verify(sync, times(1)).claimRuntime(anyLong(), anyString(), anyString(), anyLong());
         // The claim never happened, so there is no runtime to release.
-        verify(sync, never()).releaseRuntime(anyLong(), anyString(), anyString(), any());
+        verify(sync, never()).releaseRuntime(anyLong(), anyString(), anyString(), anyString(), any());
         manager.cancel(2);
     }
 
@@ -170,7 +223,7 @@ class NativeSyncRunnerManagerTest {
         // Nothing was recorded about how the runner ended: the runtime row says FAILED.
         assertThrows(IllegalStateException.class, () -> manager.prepareRecovery(task(1), "worker", 30));
 
-        verify(sync).releaseRuntime(1L, "worker", "FAILED", "runner initialization failed");
+        verify(sync).releaseRuntime(1L, crashed.runtimeId, "worker", "FAILED", "runner initialization failed");
         assertTrue(crashed.closed.get());
     }
 
@@ -188,7 +241,7 @@ class NativeSyncRunnerManagerTest {
         // not contradict it with FAILED, which reads as a crash to whoever inspects the takeover.
         assertThrows(SyncBlockedException.class, () -> manager.prepareRecovery(task(1), "worker", 30));
 
-        verify(sync).releaseRuntime(1L, "worker", "BLOCKED", "runner initialization failed");
+        verify(sync).releaseRuntime(1L, blocked.runtimeId, "worker", "BLOCKED", "runner initialization failed");
         assertTrue(blocked.closed.get());
         assertEquals(0, manager.activeCount());
     }
@@ -205,7 +258,7 @@ class NativeSyncRunnerManagerTest {
         assertThrows(TargetCommandSession.FencingException.class,
                 () -> manager.prepareRecovery(task(1), "worker", 30));
 
-        verify(sync).releaseRuntime(1L, "worker", "LEASE_LOST", "runner initialization failed");
+        verify(sync).releaseRuntime(1L, lost.runtimeId, "worker", "LEASE_LOST", "runner initialization failed");
         assertTrue(lost.closed.get());
     }
 
@@ -223,8 +276,8 @@ class NativeSyncRunnerManagerTest {
         // Nothing was claimed, so the lease of its real holder is left untouched.
         assertTrue(runner.closed.get());
         assertEquals(0, manager.activeCount());
-        verify(sync, never()).releaseRuntime(anyLong(), anyString(), anyString(), any());
-        verify(sync, never()).parkRuntime(anyLong(), anyString(), anyString(), any());
+        verify(sync, never()).releaseRuntime(anyLong(), anyString(), anyString(), anyString(), any());
+        verify(sync, never()).parkRuntime(anyLong(), anyString(), anyString(), anyString(), any());
     }
 
     @Test
@@ -242,15 +295,16 @@ class NativeSyncRunnerManagerTest {
         assertEquals(0, manager.activeCount());
         // Parked, not released: the lease must survive shutdown so it can expire on its own
         // and let any worker's recovery scan re-adopt the task.
-        verify(sync).parkRuntime(1L, "worker-1", "SHUTDOWN", null);
-        verify(sync, never()).releaseRuntime(anyLong(), anyString(), anyString(), any());
+        verify(sync).parkRuntime(1L, runner.runtimeId, "worker-1", "SHUTDOWN", null);
+        verify(sync, never()).releaseRuntime(anyLong(), anyString(), anyString(), anyString(), any());
     }
 
     @Test
     void recreatesRunnerInRecoveryModeAfterProcessRestart() {
         WorkerSyncStatePort sync = mock(WorkerSyncStatePort.class);
         stubRuntimeClaim(sync);
-        when(sync.renewRuntime(anyLong(), anyString(), anyLong(), anyString(), anyLong())).thenReturn(true);
+        when(sync.renewRuntime(anyLong(), anyString(), anyString(), anyLong(), anyString(), anyLong()))
+                .thenReturn(true);
         AtomicBoolean recovery = new AtomicBoolean();
         FakeRunner runner = new FakeRunner(null);
         NativeSyncRunnerManager manager = new NativeSyncRunnerManager(sync, (task, recovering) -> {
@@ -270,7 +324,8 @@ class NativeSyncRunnerManagerTest {
     void resumeRebuildsTornDownRunnerThroughRecoveryPath() {
         WorkerSyncStatePort sync = mock(WorkerSyncStatePort.class);
         stubRuntimeClaim(sync);
-        when(sync.renewRuntime(anyLong(), anyString(), anyLong(), anyString(), anyLong())).thenReturn(true);
+        when(sync.renewRuntime(anyLong(), anyString(), anyString(), anyLong(), anyString(), anyLong()))
+                .thenReturn(true);
         FakeRunner poisoned = new FakeRunner(null);
         FakeRunner rebuilt = new FakeRunner(null);
         AtomicInteger created = new AtomicInteger();
@@ -294,7 +349,8 @@ class NativeSyncRunnerManagerTest {
         assertEquals(1, rebuilt.resumed.get());
         assertEquals(List.of(false, true), recoveryFlags);
         verify(sync, times(2)).claimRuntime(eq(1L), anyString(), eq("worker-1"), eq(30L));
-        verify(sync).releaseRuntime(1L, "worker-1", "BLOCKED", "rebuilding torn-down runner for resume");
+        verify(sync).releaseRuntime(1L, poisoned.runtimeId, "worker-1", "BLOCKED",
+                "rebuilding torn-down runner for resume");
         assertEquals(1, manager.activeCount());
         manager.cancel(1);
     }
@@ -303,7 +359,8 @@ class NativeSyncRunnerManagerTest {
     void discardTornDownReleasesOnlyRunnersThatCannotContinueInPlace() {
         WorkerSyncStatePort sync = mock(WorkerSyncStatePort.class);
         stubRuntimeClaim(sync);
-        when(sync.renewRuntime(anyLong(), anyString(), anyLong(), anyString(), anyLong())).thenReturn(true);
+        when(sync.renewRuntime(anyLong(), anyString(), anyString(), anyLong(), anyString(), anyLong()))
+                .thenReturn(true);
         FakeRunner runner = new FakeRunner(null);
         NativeSyncRunnerManager manager = new NativeSyncRunnerManager(sync, (task, recovery) -> runner, 1);
 
@@ -324,7 +381,7 @@ class NativeSyncRunnerManagerTest {
         // The stale entry is closed and its lease and slot go back to the pool...
         assertTrue(runner.closed.get());
         assertEquals(0, manager.activeCount());
-        verify(sync).releaseRuntime(1L, "worker-1", "FAILED", "superseded by a new start");
+        verify(sync).releaseRuntime(1L, runner.runtimeId, "worker-1", "FAILED", "superseded by a new start");
         // ...so the start that supersedes it can prepare a fresh runner on the same instance.
         manager.prepare(task(1), "worker-1", 30, false);
         assertEquals(1, manager.activeCount());
@@ -379,7 +436,7 @@ class NativeSyncRunnerManagerTest {
         doAnswer(invocation -> {
             trace.add("park");
             return null;
-        }).when(sync).parkRuntime(anyLong(), anyString(), anyString(), any());
+        }).when(sync).parkRuntime(anyLong(), anyString(), anyString(), anyString(), any());
         FakeRunner runner = new FakeRunner(trace);
         NativeSyncRunnerManager manager = new NativeSyncRunnerManager(sync, (task, recovery) -> runner, 1, 10_000);
         manager.prepare(task(1), "worker-1", 30, false);
@@ -394,7 +451,7 @@ class NativeSyncRunnerManagerTest {
         assertEquals(1, runner.cancelled.get());
         assertTrue(runner.closed.get());
         assertEquals(0, manager.activeCount());
-        verify(sync, never()).releaseRuntime(anyLong(), anyString(), anyString(), any());
+        verify(sync, never()).releaseRuntime(anyLong(), anyString(), anyString(), anyString(), any());
     }
 
     @Test
@@ -439,8 +496,8 @@ class NativeSyncRunnerManagerTest {
         assertEquals(1, runner.cancelled.get());
         assertTrue(runner.closed.get());
         assertEquals(0, manager.activeCount());
-        verify(sync).parkRuntime(1L, "worker-1", "SHUTDOWN", null);
-        verify(sync, never()).releaseRuntime(anyLong(), anyString(), anyString(), any());
+        verify(sync).parkRuntime(1L, runner.runtimeId, "worker-1", "SHUTDOWN", null);
+        verify(sync, never()).releaseRuntime(anyLong(), anyString(), anyString(), anyString(), any());
     }
 
     @Test
@@ -458,15 +515,16 @@ class NativeSyncRunnerManagerTest {
         assertEquals(1, runner.cancelled.get());
         assertTrue(runner.closed.get());
         assertEquals(0, manager.activeCount());
-        verify(sync).parkRuntime(1L, "worker-1", "SHUTDOWN", null);
-        verify(sync, never()).releaseRuntime(anyLong(), anyString(), anyString(), any());
+        verify(sync).parkRuntime(1L, runner.runtimeId, "worker-1", "SHUTDOWN", null);
+        verify(sync, never()).releaseRuntime(anyLong(), anyString(), anyString(), anyString(), any());
     }
 
     @Test
     void tornDownZombieReleasesSlotOnlyAfterChannelsCloseWhileKeepingLease() {
         WorkerSyncStatePort sync = mock(WorkerSyncStatePort.class);
         stubRuntimeClaim(sync);
-        when(sync.renewRuntime(anyLong(), anyString(), anyLong(), anyString(), anyLong())).thenReturn(true);
+        when(sync.renewRuntime(anyLong(), anyString(), anyString(), anyLong(), anyString(), anyLong()))
+                .thenReturn(true);
         FakeRunner first = new FakeRunner(null);
         FakeRunner second = new FakeRunner(null);
         AtomicInteger created = new AtomicInteger();
@@ -495,8 +553,8 @@ class NativeSyncRunnerManagerTest {
         assertTrue(manager.atCapacity());
 
         manager.renewLeases();
-        verify(sync).renewRuntime(eq(1L), eq("worker-1"), eq(30L), eq("BLOCKED"), eq(12L));
-        verify(sync).renewRuntime(eq(2L), eq("worker-1"), eq(30L), eq("PREPARED"), eq(12L));
+        verify(sync).renewRuntime(eq(1L), eq(first.runtimeId), eq("worker-1"), eq(30L), eq("BLOCKED"), eq(12L));
+        verify(sync).renewRuntime(eq(2L), eq(second.runtimeId), eq("worker-1"), eq(30L), eq("PREPARED"), eq(12L));
         manager.cancel(1);
         manager.cancel(2);
     }
@@ -505,7 +563,8 @@ class NativeSyncRunnerManagerTest {
     void prepareForResumeReusesPausedRunnerAtCapacityAndKeepsZombieLeaseWhenFull() {
         WorkerSyncStatePort sync = mock(WorkerSyncStatePort.class);
         stubRuntimeClaim(sync);
-        when(sync.renewRuntime(anyLong(), anyString(), anyLong(), anyString(), anyLong())).thenReturn(true);
+        when(sync.renewRuntime(anyLong(), anyString(), anyString(), anyLong(), anyString(), anyLong()))
+                .thenReturn(true);
         FakeRunner first = new FakeRunner(null);
         FakeRunner second = new FakeRunner(null);
         FakeRunner rebuilt = new FakeRunner(null);
@@ -534,14 +593,15 @@ class NativeSyncRunnerManagerTest {
         assertThrows(SyncCapacityException.class, () -> manager.prepareForResume(task(1), "worker-1", 30));
         assertTrue(manager.isManaged(1));
         assertFalse(first.closed.get());
-        verify(sync, never()).releaseRuntime(eq(1L), anyString(), anyString(), any());
+        verify(sync, never()).releaseRuntime(eq(1L), anyString(), anyString(), anyString(), any());
 
         // Once task 2 finishes and frees the slot, task 1 rebuilds cleanly in recovery mode.
         manager.cancel(2);
         manager.prepareForResume(task(1), "worker-1", 30);
         assertTrue(first.closed.get());
         assertEquals(1, rebuilt.prepared.get());
-        verify(sync).releaseRuntime(1L, "worker-1", "BLOCKED", "rebuilding torn-down runner for resume");
+        verify(sync).releaseRuntime(1L, first.runtimeId, "worker-1", "BLOCKED",
+                "rebuilding torn-down runner for resume");
         manager.cancel(1);
     }
 
@@ -604,6 +664,7 @@ class NativeSyncRunnerManagerTest {
         private String phase = "PREPARED";
         private volatile Boolean occupiesSlotOverride;
         private volatile Runnable onClose;
+        private String runtimeId;
         private String phaseAfterLease;
         private RuntimeException leaseError;
 
@@ -620,6 +681,7 @@ class NativeSyncRunnerManagerTest {
 
         @Override
         public void leaseAcquired(WorkerSyncRuntime runtime) {
+            runtimeId = runtime.runtimeId();
             if (phaseAfterLease != null)
                 phase = phaseAfterLease;
             if (leaseError != null)

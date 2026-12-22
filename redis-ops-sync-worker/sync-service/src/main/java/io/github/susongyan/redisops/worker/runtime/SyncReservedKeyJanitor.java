@@ -11,9 +11,13 @@ import org.springframework.stereotype.Component;
 
 import java.io.IOException;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.EnumSet;
-import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Set;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
 
 /**
  * Removes a sync task's own reserved keys (fence/checkpoint/cursor/full progress) from its target
@@ -66,7 +70,7 @@ public class SyncReservedKeyJanitor {
     public long purge(WorkerSyncTask task) {
         long removed;
         try (WorkerRedisConnectionProfile target = profiles.get(task.targetClusterId())) {
-            removed = deleteOwnReservedKeys(target, task, endpoints, connectTimeout, socketTimeout);
+            removed = deleteOwnReservedKeys(target, task, endpoints, connectTimeout, socketTimeout, false);
         } catch (IOException | RuntimeException error) {
             log.warn("sync task {} reserved keys were left on the target: cleanup failed", task.id(), error);
             return 0;
@@ -79,18 +83,21 @@ public class SyncReservedKeyJanitor {
         return removed;
     }
 
-    /**
-     * Deletes the task's reserved keys on every target master (cluster) or on the primary
-     * (standalone). Replicas are skipped: replication carries the deletes. Shared by the fresh
-     * start of a task, which supersedes its previous attempt, and by the terminal cleanup.
-     */
+    /** Called only on a fresh start. Terminal cleanup keeps its sequential connection and scan pattern. */
     static long deleteOwnReservedKeys(WorkerRedisConnectionProfile target, WorkerSyncTask task,
             RedisDataEndpointResolver endpoints, Duration connectTimeout, Duration socketTimeout) throws IOException {
+        return deleteOwnReservedKeys(target, task, endpoints, connectTimeout, socketTimeout, true);
+    }
+
+    private static long deleteOwnReservedKeys(WorkerRedisConnectionProfile target, WorkerSyncTask task,
+            RedisDataEndpointResolver endpoints, Duration connectTimeout, Duration socketTimeout, boolean freshStart)
+            throws IOException {
         long removed = 0;
         if (target.mode() == WorkerClusterMode.CLUSTER) {
-            Set<RedisEndpoint> masters = new LinkedHashSet<>();
-            for (RedisDataEndpointResolver.ClusterMaster master : endpoints.resolveClusterMasters(target))
-                masters.add(master.endpoint());
+            var masters = endpoints.resolveClusterMasters(target).stream()
+                    .map(RedisDataEndpointResolver.ClusterMaster::endpoint).distinct().toList();
+            if (freshStart && masters.size() > 1)
+                return clearSupersededKeys(target, task.id(), masters, connectTimeout, socketTimeout);
             for (RedisEndpoint master : masters)
                 try (TargetCommandSession session = TargetCommandSession.clusterSlot(target, master, task.id(),
                         connectTimeout, socketTimeout, "cleanup", 0)) {
@@ -101,6 +108,58 @@ public class SyncReservedKeyJanitor {
         try (TargetCommandSession session = new TargetCommandSession(target, endpoints.resolvePrimary(target),
                 task.targetDb(), task.id(), connectTimeout, socketTimeout)) {
             return session.deleteOwnReservedKeys();
+        }
+    }
+
+    private static long clearSupersededKeys(WorkerRedisConnectionProfile target, long taskId,
+            List<RedisEndpoint> masters, Duration connectTimeout, Duration socketTimeout) throws IOException {
+        // The scan socket lives only for the walk. Do not hold an idle socket per master on a large cluster.
+        List<Callable<List<byte[]>>> scans = new ArrayList<>();
+        for (RedisEndpoint master : masters)
+            scans.add(() -> {
+                try (var session = TargetCommandSession.clusterSlot(target, master, taskId, connectTimeout,
+                        socketTimeout, "cleanup", 0)) {
+                    return session.ownReservedKeys();
+                }
+            });
+        List<List<byte[]>> keys;
+        try {
+            keys = scanReservedKeys(scans);
+        } catch (IOException | RuntimeException error) {
+            throw error;
+        } catch (Exception error) {
+            throw new IOException("cannot scan Cluster reserved keys", error);
+        }
+
+        // Only after every scan succeeded, delete on the original endpoints in the original order.
+        long removed = 0;
+        for (int i = 0; i < masters.size(); i++) {
+            if (keys.get(i).isEmpty())
+                continue;
+            try (var session = TargetCommandSession.clusterSlot(target, masters.get(i), taskId, connectTimeout,
+                    socketTimeout, "cleanup", 0)) {
+                removed += session.deleteKeys(keys.get(i));
+            }
+        }
+        return removed;
+    }
+
+    /** Each master has its own socket. Only the read-only walks overlap. Results stay in master order. */
+    static List<List<byte[]>> scanReservedKeys(List<Callable<List<byte[]>>> scans) throws Exception {
+        if (scans.size() == 1)
+            return List.of(scans.get(0).call());
+        try (var pool = Executors.newFixedThreadPool(4)) {
+            List<List<byte[]>> keys = new ArrayList<>();
+            for (var scan : pool.invokeAll(scans))
+                keys.add(scan.get());
+            return keys;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw interrupted;
+        } catch (ExecutionException failed) {
+            if (failed.getCause() instanceof Exception cause)
+                throw cause;
+            throw failed;
         }
     }
 }

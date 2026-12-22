@@ -864,6 +864,40 @@ class EncryptedSpoolTest {
     }
 
     @Test
+    void cursorReadAheadIsPrivateAndResetAfterAnInterruptedReplay(@TempDir Path directory) throws Exception {
+        byte[] large = new byte[256 * 1024 + 7];
+        Arrays.fill(large, (byte) 'v');
+        for (SpoolEncryption mode : MODES) {
+            try (EncryptedSpool spool = spool(forMode(directory, mode), 99, mode)) {
+                spool.prepare();
+                spool.append(sized(1, 1));
+                spool.append(sized(2, 2));
+                spool.append(command("SET", "large", 3, 3, large));
+                spool.append(command("INCR", "counter", 4, 4));
+                var cursor = new EncryptedSpool.ReplayCursor();
+                var other = new EncryptedSpool.ReplayCursor();
+                List<ReplicationCommand> replayed = new ArrayList<>();
+                spool.replayCommands(cursor, 0, 4, 2, LIMIT_BYTES, command -> {
+                    replayed.add(command);
+                    // The second record is still buffered when another cursor reads the next segment.
+                    if (command.endOffset() == 1)
+                        assertEquals(List.of(3L), ends(drain(spool, other, 2, 3, 1, LIMIT_BYTES)));
+                });
+                assertEquals(List.of(1L, 2L), ends(replayed), mode.toString());
+                IOException failure = new IOException("consumer stopped");
+                assertSame(failure, assertThrows(IOException.class,
+                        () -> spool.replayCommands(cursor, 2, 4, 1, LIMIT_BYTES, command -> {
+                            throw failure;
+                        })));
+                // Retry the large record, then a short final segment with the same scratch buffer.
+                replayed.addAll(drain(spool, cursor, 2, 4, 1, LIMIT_BYTES));
+                assertEquals(List.of(1L, 2L, 3L, 4L), ends(replayed), mode.toString());
+                assertArrayEquals(large, replayed.get(2).arguments().get(2), mode.toString());
+            }
+        }
+    }
+
+    @Test
     void cursorReplayStopsAtTheThroughOffsetAndGoesOnFromThere(@TempDir Path directory) throws Exception {
         for (SpoolEncryption mode : MODES) {
             try (EncryptedSpool spool = spool(forMode(directory, mode), 92, mode)) {
@@ -899,6 +933,60 @@ class EncryptedSpoolTest {
                 spool.append(command("INCR", "counter", 41, 50));
                 replayed.addAll(drain(spool, cursor, 0, 50, 100, LIMIT_BYTES));
                 assertEquals(List.of(10L, 20L, 30L, 40L, 50L), ends(replayed), mode.toString());
+            }
+        }
+    }
+
+    @Test
+    void cursorFollowsActiveSegmentWithoutListingAgainUntilRotation(@TempDir Path directory) throws Exception {
+        for (SpoolEncryption mode : MODES) {
+            try (EncryptedSpool spool = spool(forMode(directory, mode), 110, mode)) {
+                spool.prepare();
+                var cursor = new EncryptedSpool.ReplayCursor();
+                List<ReplicationCommand> replayed = new ArrayList<>();
+                spool.append(sized(1, 1));
+                assertEquals(1, spool.replayCommands(cursor, 0, 1, 10, LIMIT_BYTES, replayed::add));
+                assertEquals(1, spool.replayDirectoryScans);
+                spool.append(sized(2, 2));
+                // The third record rotates the segment during replay. It belongs to the next snapshot.
+                assertEquals(1, spool.replayCommands(cursor, 1, 3, 10, LIMIT_BYTES, command -> {
+                    replayed.add(command);
+                    spool.append(sized(3, 3));
+                }));
+                assertEquals(1, spool.replayDirectoryScans);
+                assertEquals(1, spool.replayCommands(cursor, 2, 3, 10, LIMIT_BYTES, replayed::add));
+                assertEquals(2, spool.replayDirectoryScans);
+                spool.append(sized(4, 4));
+                assertEquals(1, spool.replayCommands(cursor, 3, 4, 10, LIMIT_BYTES, replayed::add));
+                assertEquals(2, spool.replayDirectoryScans);
+                assertEquals(List.of(1L, 2L, 3L, 4L), ends(replayed), mode.toString());
+            }
+        }
+    }
+
+    @Test
+    void activeReplayRejectsATruncatedOrMissingSegmentWithoutMoving(@TempDir Path directory) throws Exception {
+        for (SpoolEncryption mode : MODES) {
+            try (EncryptedSpool spool = spool(forMode(directory, mode), 111, mode)) {
+                spool.prepare();
+                var cursor = new EncryptedSpool.ReplayCursor();
+                spool.append(sized(1, 1));
+                assertEquals(1, spool.replayCommands(cursor, 0, 1, 1, LIMIT_BYTES, ignored -> {
+                }));
+                long position = cursor.position();
+                spool.append(sized(2, 2));
+                Path path = spool.directory().resolve(segmentName(mode, 0));
+                // Even a truncation exactly at the previous record boundary must not look like an idle tail.
+                try (var file = Files.newByteChannel(path, StandardOpenOption.WRITE)) {
+                    file.truncate(position);
+                }
+                org.junit.jupiter.api.function.Executable replay = () -> spool.replayCommands(cursor, 1, 2, 1,
+                        LIMIT_BYTES, command -> fail("lost record delivered"));
+                assertEquals("BLOCKED_REQUIRES_FULL_RESYNC", assertThrows(SyncBlockedException.class, replay).reason());
+                assertEquals(position, cursor.position());
+                Files.delete(path);
+                assertEquals("BLOCKED_REQUIRES_FULL_RESYNC", assertThrows(SyncBlockedException.class, replay).reason());
+                assertEquals(position, cursor.position());
             }
         }
     }

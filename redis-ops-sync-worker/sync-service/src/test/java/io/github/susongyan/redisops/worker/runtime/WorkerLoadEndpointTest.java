@@ -9,6 +9,15 @@ import org.junit.jupiter.api.io.TempDir;
 
 class WorkerLoadEndpointTest {
     @Test
+    void unavailableCpuSampleUsesTheExistingUnknownMarker() {
+        assertEquals(-1.0, WorkerLoadEndpoint.percent(Double.NaN));
+        assertEquals(-1.0, WorkerLoadEndpoint.percent(Double.POSITIVE_INFINITY));
+        assertEquals(-1.0, WorkerLoadEndpoint.percent(-1));
+        assertEquals(0.0, WorkerLoadEndpoint.percent(0));
+        assertEquals(12.5, WorkerLoadEndpoint.percent(0.125));
+    }
+
+    @Test
     void reportsMachineAndSpoolFilesystemSnapshot(@TempDir java.nio.file.Path tempDir) throws Exception {
         Files.createDirectories(tempDir.resolve("7/master-1-6379"));
         Files.write(tempDir.resolve("7/master-1-6379/commands-00000000.pseg"), new byte[128]);

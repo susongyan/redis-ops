@@ -99,19 +99,19 @@ public class NativeSyncRunnerManager {
         SyncTaskRunner runner = null;
         boolean installed = false;
         boolean claimed = false;
+        String runtimeId = java.util.UUID.randomUUID().toString();
         try {
             runner = runners.create(task, recovery);
             runner.prepare();
-            String runtimeId = java.util.UUID.randomUUID().toString();
             if (!sync.claimRuntime(task.id(), runtimeId, owner, leaseSeconds))
                 throw new SyncRuntimeLeasedException();
             claimed = true;
             var runtime = sync.runtime(task.id())
                     .orElseThrow(() -> new IllegalStateException("claimed sync runtime is missing"));
-            if (!owner.equals(runtime.leaseOwner()))
-                throw new IllegalStateException("claimed sync runtime owner changed");
+            if (!owner.equals(runtime.leaseOwner()) || !runtimeId.equals(runtime.runtimeId()))
+                throw new SyncRuntimeLeasedException();
             runner.leaseAcquired(runtime);
-            ManagedRunner managed = new ManagedRunner(task.id(), owner, leaseSeconds, runner);
+            ManagedRunner managed = new ManagedRunner(task.id(), runtimeId, owner, leaseSeconds, runner);
             synchronized (slotLock) {
                 if (active.putIfAbsent(task.id(), managed) != null)
                     throw new IllegalStateException("sync task was concurrently prepared");
@@ -122,7 +122,8 @@ public class NativeSyncRunnerManager {
             if (!installed) {
                 try {
                     if (claimed)
-                        sync.releaseRuntime(task.id(), owner, terminalPhase(runner), "runner initialization failed");
+                        sync.releaseRuntime(task.id(), runtimeId, owner, terminalPhase(runner),
+                                "runner initialization failed");
                 } finally {
                     closeQuietly(runner);
                     synchronized (slotLock) {
@@ -360,7 +361,7 @@ public class NativeSyncRunnerManager {
         }
         try {
             managed.runner().revokeLease();
-            sync.parkRuntime(managed.taskId(), managed.owner(), "SHUTDOWN", null);
+            sync.parkRuntime(managed.taskId(), managed.runtimeId(), managed.owner(), "SHUTDOWN", null);
         } finally {
             try {
                 closeQuietly(managed.runner());
@@ -377,8 +378,8 @@ public class NativeSyncRunnerManager {
     private boolean renew(ManagedRunner managed) {
         try {
             managed.runner().assertLeaseValid();
-            boolean renewed = sync.renewRuntime(managed.taskId(), managed.owner(), managed.leaseSeconds(),
-                    managed.runner().phase(), managed.runner().spoolBytes());
+            boolean renewed = sync.renewRuntime(managed.taskId(), managed.runtimeId(), managed.owner(),
+                    managed.leaseSeconds(), managed.runner().phase(), managed.runner().spoolBytes());
             if (!renewed) {
                 managed.runner().revokeLease();
                 return false;
@@ -387,7 +388,7 @@ public class NativeSyncRunnerManager {
             return true;
         } catch (LeaseGuard.LeaseLostException error) {
             managed.runner().revokeLease();
-            sync.releaseRuntime(managed.taskId(), managed.owner(), "LEASE_LOST", safe(error));
+            sync.releaseRuntime(managed.taskId(), managed.runtimeId(), managed.owner(), "LEASE_LOST", safe(error));
             return false;
         }
     }
@@ -439,7 +440,7 @@ public class NativeSyncRunnerManager {
         try {
             managed.runner().revokeLease();
             if (!leaseAlreadyLost)
-                sync.releaseRuntime(managed.taskId(), managed.owner(), phase, error);
+                sync.releaseRuntime(managed.taskId(), managed.runtimeId(), managed.owner(), phase, error);
         } finally {
             try {
                 closeQuietly(managed.runner());
@@ -468,6 +469,7 @@ public class NativeSyncRunnerManager {
         return FailureDetail.describe(error);
     }
 
-    private record ManagedRunner(long taskId, String owner, long leaseSeconds, SyncTaskRunner runner) {
+    private record ManagedRunner(long taskId, String runtimeId, String owner, long leaseSeconds,
+            SyncTaskRunner runner) {
     }
 }

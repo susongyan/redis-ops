@@ -5,6 +5,9 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.susongyan.redisops.sync.contract.SyncContractStatus;
@@ -22,6 +25,7 @@ import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.slf4j.LoggerFactory;
 
 /** DOWNGRADE_RISK of the precheck (ADR-042 §2), from the same history read as SOURCE_COMMAND_HISTORY. */
 class SyncPrecheckDowngradeRiskTest {
@@ -57,7 +61,7 @@ class SyncPrecheckDowngradeRiskTest {
                 true, new MemoryInboxConfig(0, MemoryInboxSettings.DEFAULT_SWITCH_BYTES,
                         MemoryInboxSettings.DEFAULT_PARK_MILLIS)) {
             @Override
-            SourceCommands readSourceCommands(WorkerSyncTask task, WorkerClusterMode mode) throws Exception {
+            SourceCommands readSourceCommands(WorkerSyncTask task, Masters masters) throws Exception {
                 if (failure != null)
                     throw failure;
                 return new SourceCommands(Map.copyOf(history), STATIC_REPLICATING_COMMANDS, false, null);
@@ -256,5 +260,37 @@ class SyncPrecheckDowngradeRiskTest {
                 checks.stream().filter(check -> "FAILED".equals(check.get("status")))
                         .map(check -> check.get("name")).toList());
         assertEquals(false, report.get("passed"));
+    }
+
+    @Test
+    void logsOnlyStageDurationsEvenWhenChecksFailOrWarn() throws Exception {
+        failure = new IllegalStateException("private probe details");
+        when(execution.savePrecheck(any())).thenAnswer(call -> call.getArgument(0));
+        Logger logger = (Logger) LoggerFactory.getLogger(SyncPrecheckExecutor.class);
+        var messages = new ListAppender<ILoggingEvent>();
+        messages.start();
+        logger.addAppender(messages);
+        try {
+            var report = fixture("7.0.10", "5.0.7").execute(task());
+            assertEquals("FAILED", report.status());
+            var payload = new ObjectMapper().readTree(report.reportJson());
+            assertEquals(2, payload.size());
+            assertFalse(payload.get("passed").asBoolean());
+            List<String> stages = new ArrayList<>();
+            for (var check : payload.get("checks")) {
+                stages.add(check.get("name").asText() + "=<ms>");
+                assertFalse(check.has("durationMs"));
+            }
+            assertTrue(stages.contains("RESERVED_NAMESPACE=<ms>"));
+            assertTrue(stages.contains("DOWNGRADE_RISK=<ms>"));
+            assertFalse(stages.contains("SOURCE_REPLICATION_BUFFER=<ms>"));
+            assertEquals(1, messages.list.size());
+            String line = messages.list.get(0).getFormattedMessage();
+            assertEquals("Sync task 1 precheck passed=false totalMs=<ms> checksMs={"
+                    + String.join(", ", stages) + "}", line.replaceAll("=[0-9]+", "=<ms>"));
+        } finally {
+            logger.detachAppender(messages);
+            messages.stop();
+        }
     }
 }

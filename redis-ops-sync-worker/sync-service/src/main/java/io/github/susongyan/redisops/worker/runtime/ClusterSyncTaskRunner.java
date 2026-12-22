@@ -628,6 +628,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
 
     private final class Channel implements AutoCloseable {
         private final SourceSpec spec;
+        private final String logChannel;
         private final KeyFilter filter;
         private final CommandPlanner planner;
         private final SourceExecutionBatcher transactionBatcher;
@@ -697,6 +698,8 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         private Channel(SourceSpec spec, KeyFilter filter, long spoolLimit, int restoreConcurrency,
                 int restoreQueueCapacity, long restoreQueueMaxBytes) {
             this.spec = spec;
+            // The persisted channel name embeds the endpoint. Use the anchor slot in timing logs and thread names.
+            this.logChannel = "slot-" + spec.slots().nextSetBit(0);
             this.filter = filter;
             this.restoreConcurrency = restoreConcurrency;
             this.restoreQueueCapacity = restoreQueueCapacity;
@@ -723,7 +726,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             // No memory phase event as yet: the first of each kind is written whenever it comes.
             Arrays.fill(memoryEventNanos, System.nanoTime() - MEMORY_EVENT_INTERVAL_NANOS);
             this.executor = Executors.newFixedThreadPool(2, runnable -> {
-                Thread thread = new Thread(runnable, "redis-cluster-sync-" + task.id() + "-" + spec.channel());
+                Thread thread = new Thread(runnable, "redis-cluster-sync-" + task.id() + "-" + logChannel);
                 thread.setDaemon(true);
                 return thread;
             });
@@ -784,13 +787,27 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             }
         }
 
-        /** The pipeline of a start: a FULLRESYNC from the source, then everything behind it. */
-        private void freshFull() throws Exception {
+        private ReplicationReply.FullResync requestFullSync(String refusal) throws IOException {
+            long started = System.nanoTime();
             source = openSource();
+            logFullStage("SOURCE_OPEN", started);
+            // start() includes authentication, REPLCONF, PSYNC and the wait for the RDB bulk header.
+            started = System.nanoTime();
             ReplicationReply reply = source.start(sourceProfile, null, -1);
             if (!(reply instanceof ReplicationReply.FullResync full))
-                throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC",
-                        "new Cluster channel did not receive FULLRESYNC");
+                throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC", refusal);
+            logFullStage("HANDSHAKE_TO_RDB_HEADER", started);
+            return full;
+        }
+
+        private void logFullStage(String stage, long startedNanos) {
+            log.info("SYNC_FULL_STAGE taskId={} channel={} stage={} elapsedMs={}", task.id(), logChannel,
+                    stage, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos));
+        }
+
+        /** The pipeline of a start: a FULLRESYNC from the source, then everything behind it. */
+        private void freshFull() throws Exception {
+            ReplicationReply.FullResync full = requestFullSync("new Cluster channel did not receive FULLRESYNC");
             replicationId = full.replicationId();
             received.set(full.offset());
             applied.set(full.offset());
@@ -804,9 +821,11 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
          */
         private void spoolAndApply(ReplicationReply.FullResync full) throws Exception {
             fullProgress.startReceiving(full.transfer().length());
+            long receiveStarted = System.nanoTime();
             fullRdbBytes = source.spoolRdb(full, spool, fullProgress::received);
             fullProgress.rdbReceived(fullRdbBytes);
             spool.saveFullMetadata(full.replicationId(), full.offset());
+            logFullStage("RDB_RECEIVE_AND_SPOOL", receiveStarted);
             source.acknowledge(full.offset());
             source.readTimeout(Duration.ofSeconds(1));
             reader = executor.submit(this::readLoop);
@@ -891,11 +910,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             inbox = newInbox();
             fullProgress = newTracker();
             sync.deleteFullProgress(task.id(), task.fullSyncEpoch(), spec.channel());
-            source = openSource();
-            ReplicationReply reply = source.start(sourceProfile, null, -1);
-            if (!(reply instanceof ReplicationReply.FullResync full))
-                throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC",
-                        "full resync on resume did not receive FULLRESYNC");
+            ReplicationReply.FullResync full = requestFullSync("full resync on resume did not receive FULLRESYNC");
             targetEvent("FULL_RESYNC_STARTED channel=" + spec.channel() + " reason=" + reason
                     + " continuationOffset=" + continuationOffset + " fromReplId=" + replicationId
                     + " toReplId=" + full.replicationId() + " sourceOffset=" + full.offset());
@@ -1037,6 +1052,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         }
 
         private void applyRdb(long baseOffset) throws IOException {
+            long applyStarted = System.nanoTime();
             if (routedTarget != null)
                 applyClusterRdb();
             else
@@ -1048,6 +1064,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                 singleTarget.apply(List.of(), checkpoint, channelFence, leaseGuard);
             applied.set(baseOffset);
             persisted = baseOffset;
+            logFullStage("RDB_APPLY_AND_CHECKPOINT", applyStarted);
             fullProgress.completed();
             spool.discardFullRdb();
             incremental = true;

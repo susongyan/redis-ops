@@ -23,6 +23,7 @@ import java.time.Instant;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -39,9 +40,14 @@ class SyncPrecheckClusterLabelTest {
 
     /** Two standalone assets of the given names; the topology read answers three nodes for either. */
     private SyncPrecheckExecutor fixture(String sourceName, String targetName) throws Exception {
-        when(clusters.get(1L)).thenReturn(new WorkerClusterView(1, sourceName, WorkerClusterMode.STANDALONE, "7.0.10",
+        return fixture(sourceName, targetName, WorkerClusterMode.STANDALONE);
+    }
+
+    private SyncPrecheckExecutor fixture(String sourceName, String targetName, WorkerClusterMode mode)
+            throws Exception {
+        when(clusters.get(1L)).thenReturn(new WorkerClusterView(1, sourceName, mode, "7.0.10",
                 "source", WorkerClusterStatus.ACTIVE));
-        when(clusters.get(2L)).thenReturn(new WorkerClusterView(2, targetName, WorkerClusterMode.STANDALONE, "5.0.7",
+        when(clusters.get(2L)).thenReturn(new WorkerClusterView(2, targetName, mode, "5.0.7",
                 "target", WorkerClusterStatus.ACTIVE));
         when(topology.discover(any())).thenReturn(List.of(new WorkerRedisNode("10.0.0.1", 6379, "master"),
                 new WorkerRedisNode("10.0.0.2", 6379, "master"), new WorkerRedisNode("10.0.0.3", 6379, "master")));
@@ -50,11 +56,30 @@ class SyncPrecheckClusterLabelTest {
         doReturn("7.0.10").when(endpoints).readServerVersion(any(), eq(source));
         doReturn("5.0.7").when(endpoints).readServerVersion(any(), eq(target));
         return new SyncPrecheckExecutor(clusters, id -> new WorkerRedisConnectionProfile(id,
-                WorkerClusterMode.STANDALONE, List.of("127.0.0.1:" + (1 + id)), null, null, "NONE", null), topology,
+                mode, List.of("127.0.0.1:" + (1 + id)), null, null, "NONE", null), topology,
                 null, execution, new ObjectMapper(), endpoints,
                 new SplitKeySettingsConfig(0, 0, 128, 4 * 1024 * 1024L, 0, 0, "FAIL", 0), data, 1024, 30000, true,
                 new MemoryInboxConfig(0, MemoryInboxSettings.DEFAULT_SWITCH_BYTES,
                         MemoryInboxSettings.DEFAULT_PARK_MILLIS));
+    }
+
+    @Test
+    void readsSourceTopologyOncePerRunAndRefreshesTheTargetForReservedKeyCleanup() throws Exception {
+        var executor = fixture("source", "target", WorkerClusterMode.CLUSTER);
+        when(execution.savePrecheck(any())).thenAnswer(call -> call.getArgument(0));
+        AtomicInteger sourceReads = new AtomicInteger(), targetReads = new AtomicInteger();
+        doAnswer(call -> {
+            boolean fromSource = ((WorkerRedisConnectionProfile) call.getArgument(0)).clusterId() == 1;
+            (fromSource ? sourceReads : targetReads).incrementAndGet();
+            return List.of(new RedisDataEndpointResolver.ClusterMaster(fromSource ? source : target, "node", 0, 16383));
+        }).when(endpoints).resolveClusterMasters(any());
+
+        for (int run = 1; run <= 2; run++) {
+            // Closed data ports fail checks as before and must not suppress the later probes.
+            assertEquals("FAILED", executor.execute(task()).status());
+            assertEquals(run, sourceReads.get());
+            assertEquals(2 * run, targetReads.get());
+        }
     }
 
     @Test

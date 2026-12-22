@@ -108,18 +108,19 @@ public class WorkerMyBatisSyncRepository implements WorkerSyncStatePort, WorkerS
     }
 
     @Override
-    public boolean renewRuntime(long taskId, String owner, long leaseSeconds, String phase, long spoolBytes) {
-        return mapper.renewRuntime(taskId, owner, leaseSeconds, phase, spoolBytes) == 1;
+    public boolean renewRuntime(long taskId, String runtimeId, String owner, long leaseSeconds, String phase,
+            long spoolBytes) {
+        return mapper.renewRuntime(taskId, runtimeId, owner, leaseSeconds, phase, spoolBytes) == 1;
     }
 
     @Override
-    public void releaseRuntime(long taskId, String owner, String phase, String error) {
-        mapper.releaseRuntime(taskId, owner, phase, error);
+    public void releaseRuntime(long taskId, String runtimeId, String owner, String phase, String error) {
+        mapper.releaseRuntime(taskId, runtimeId, owner, phase, error);
     }
 
     @Override
-    public void parkRuntime(long taskId, String owner, String phase, String error) {
-        mapper.parkRuntime(taskId, owner, phase, error);
+    public void parkRuntime(long taskId, String runtimeId, String owner, String phase, String error) {
+        mapper.parkRuntime(taskId, runtimeId, owner, phase, error);
     }
 
     @Override

@@ -14,6 +14,8 @@ import io.github.susongyan.redisops.worker.persistence.WorkerAssetReadPort;
 import io.github.susongyan.redisops.worker.persistence.WorkerSyncExecutionPort;
 import io.github.susongyan.redisops.worker.persistence.WorkerSyncStatePort;
 import io.github.susongyan.redisops.worker.persistence.WorkerTopologyPort;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
@@ -22,9 +24,12 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.util.*;
+import java.util.concurrent.Callable;
+import java.util.concurrent.TimeUnit;
 
 @Component
 public class SyncPrecheckExecutor {
+    private static final Logger log = LoggerFactory.getLogger(SyncPrecheckExecutor.class);
     private final WorkerAssetReadPort clusters;
     private final WorkerRedisConnectionProfilePort profiles;
     private final WorkerTopologyPort topology;
@@ -69,28 +74,38 @@ public class SyncPrecheckExecutor {
     }
 
     public WorkerSyncPrecheckReport execute(WorkerSyncTask task) {
-        List<Map<String, Object>> checks = new ArrayList<>();
+        PrecheckRun run = new PrecheckRun();
+        Masters masters = new Masters();
+        List<Map<String, Object>> checks = run.checks;
         boolean passed = true;
-        passed &= check(checks, "DISTINCT_CLUSTERS", () -> distinct(task));
-        passed &= check(checks, "SOURCE_ASSET", () -> active(task.sourceClusterId()));
-        passed &= check(checks, "TARGET_ASSET", () -> active(task.targetClusterId()));
-        VersionVerdict version = versionCheck(checks, task);
+        passed &= run.check("DISTINCT_CLUSTERS", () -> distinct(task));
+        passed &= run.check("SOURCE_ASSET", () -> active(task.sourceClusterId()));
+        passed &= run.check("TARGET_ASSET", () -> active(task.targetClusterId()));
+        VersionVerdict version = versionCheck(checks, task, masters);
+        run.completed("VERSION_COMPATIBILITY");
         passed &= !version.failed();
-        passed &= check(checks, "DATABASE_MAPPING", () -> validDatabases(task));
-        passed &= check(checks, "RUNNER_TOPOLOGY", () -> supportedTopology(task));
-        passed &= check(checks, "COMMAND_POLICY", () -> commandPolicySummary(task));
-        passed &= check(checks, "SOURCE_CONNECTION", () -> discover(task.sourceClusterId()));
-        passed &= check(checks, "TARGET_CONNECTION", () -> discover(task.targetClusterId()));
-        passed &= check(checks, "RESERVED_NAMESPACE", () -> reservedNamespace(task));
-        passed &= check(checks, "TARGET_RESET_MODE", () -> targetResetMode(task));
-        passed &= check(checks, "WORKER_SPOOL_STORAGE", this::spoolStorage);
-        SourceCommands source = sourceCommands(task);
+        passed &= run.check("DATABASE_MAPPING", () -> validDatabases(task));
+        passed &= run.check("RUNNER_TOPOLOGY", () -> supportedTopology(task, masters));
+        passed &= run.check("COMMAND_POLICY", () -> commandPolicySummary(task));
+        passed &= run.check("SOURCE_CONNECTION", () -> discover(task.sourceClusterId()));
+        passed &= run.check("TARGET_CONNECTION", () -> discover(task.targetClusterId()));
+        passed &= run.check("RESERVED_NAMESPACE", () -> reservedNamespace(task, masters));
+        passed &= run.check("TARGET_RESET_MODE", () -> targetResetMode(task, masters));
+        passed &= run.check("WORKER_SPOOL_STORAGE", this::spoolStorage);
+        SourceCommands source = sourceCommands(task, masters);
         commandHistoryRisk(checks, task, source);
+        run.completed("SOURCE_COMMAND_HISTORY");
         downgradeRisk(checks, version, source);
-        targetDataRisk(checks, task);
-        passed &= check(checks, "TARGET_BULK_LIMIT", () -> targetBulkLimit(task));
-        sourceReplicationBufferRisk(checks, task);
-        sourceKeySampleRisk(checks, task, version);
+        run.completed("DOWNGRADE_RISK");
+        targetDataRisk(checks, task, masters);
+        run.completed("TARGET_DATA_POLICY");
+        passed &= run.check("TARGET_BULK_LIMIT", () -> targetBulkLimit(task, masters));
+        sourceReplicationBufferRisk(checks, task, masters);
+        run.completed("SOURCE_REPLICATION_BUFFER");
+        sourceKeySampleRisk(checks, task, version, masters);
+        run.completed("SOURCE_KEY_SAMPLE");
+        log.info("Sync task {} precheck passed={} totalMs={} checksMs={}", task.id(), passed,
+                run.totalMillis(), run.durations);
         Instant checked = Instant.now();
         String report;
         try {
@@ -119,10 +134,10 @@ public class SyncPrecheckExecutor {
         return clusters.get(task.sourceClusterId()).label() + " -> " + clusters.get(task.targetClusterId()).label();
     }
     /** VERSION_COMPATIBILITY; the live version pair also feeds DOWNGRADE_RISK and SOURCE_KEY_SAMPLE. */
-    private VersionVerdict versionCheck(List<Map<String, Object>> checks, WorkerSyncTask task) {
+    private VersionVerdict versionCheck(List<Map<String, Object>> checks, WorkerSyncTask task, Masters masters) {
         VersionVerdict verdict;
         try {
-            verdict = compatibleVersions(task);
+            verdict = compatibleVersions(task, masters);
             checks.add(Map.of("name", "VERSION_COMPATIBILITY", "status", "PASSED", "message", verdict.message()));
             return verdict;
         } catch (Exception e) {
@@ -142,8 +157,12 @@ public class SyncPrecheckExecutor {
      * already emptied.
      */
     VersionVerdict compatibleVersions(WorkerSyncTask task) throws Exception {
-        List<String> sourceVersions = liveVersions(task.sourceClusterId(), "source");
-        List<String> targetVersions = liveVersions(task.targetClusterId(), "target");
+        return compatibleVersions(task, new Masters());
+    }
+
+    private VersionVerdict compatibleVersions(WorkerSyncTask task, Masters masters) throws Exception {
+        List<String> sourceVersions = liveVersions(task.sourceClusterId(), "source", masters);
+        List<String> targetVersions = liveVersions(task.targetClusterId(), "target", masters);
         var policy = commandPolicy(task);
         for (var entry : Map.of("source", sourceVersions, "target", targetVersions).entrySet()) {
             for (String value : entry.getValue()) {
@@ -177,7 +196,7 @@ public class SyncPrecheckExecutor {
             return verdict;
         // FUNCTION exists from 7.0: a source before it cannot carry a library.
         if (verdict.targetBelow(7, 0) && verdict.sourceAtLeast(7, 0))
-            requireNoFunctionLibrary(task, verdict);
+            requireNoFunctionLibrary(task, verdict, masters);
         return verdict.withMessage(verdict.message()
                 + "（降级迁移：全量按目标端版本重编码，增量阶段的风险见 DOWNGRADE_RISK）");
     }
@@ -226,16 +245,12 @@ public class SyncPrecheckExecutor {
         return versions.stream().min((left, right) -> compare(version(left), version(right))).orElseThrow();
     }
 
-    private void requireNoFunctionLibrary(WorkerSyncTask task, VersionVerdict verdict) throws Exception {
+    private void requireNoFunctionLibrary(WorkerSyncTask task, VersionVerdict verdict, Masters masters)
+            throws Exception {
         List<String> found = new ArrayList<>();
         try (WorkerRedisConnectionProfile profile = profiles.get(task.sourceClusterId())) {
-            if (profile.mode() == WorkerClusterMode.CLUSTER) {
-                for (RedisEndpoint master : sourceMasters(profile))
-                    found.addAll(readFunctionLibraries(profile, master, task.sourceDb(), task.id()));
-            } else {
-                found.addAll(readFunctionLibraries(profile, endpoints.resolvePrimary(profile), task.sourceDb(),
-                        task.id()));
-            }
+            for (RedisEndpoint master : masters.get(profile))
+                found.addAll(readFunctionLibraries(profile, master, task.sourceDb(), task.id()));
         }
         if (!found.isEmpty())
             throw new IllegalStateException("source carries a Redis Function library ("
@@ -257,25 +272,39 @@ public class SyncPrecheckExecutor {
     /** Package-private so tests can stand in for the round trip. */
     List<String> functionLibraries(WorkerRedisConnectionProfile profile, RedisEndpoint node, int database,
             long taskId) throws java.io.IOException {
-        if (profile.mode() == WorkerClusterMode.CLUSTER)
-            try (TargetCommandSession source = TargetCommandSession.clusterSlot(profile, node, taskId,
-                    java.time.Duration.ofSeconds(10), socketTimeout, "precheck-source", 0)) {
-                return source.functionLibraries();
-            }
-        try (TargetCommandSession source = new TargetCommandSession(profile, node, database, taskId,
-                java.time.Duration.ofSeconds(10), socketTimeout)) {
+        try (TargetCommandSession source = session(profile, node, taskId, database, "precheck-source")) {
             return source.functionLibraries();
         }
     }
 
-    private Set<RedisEndpoint> sourceMasters(WorkerRedisConnectionProfile profile) throws Exception {
-        Set<RedisEndpoint> masters = new LinkedHashSet<>();
-        for (RedisDataEndpointResolver.ClusterMaster master : endpoints.resolveClusterMasters(profile))
-            masters.add(master.endpoint());
-        return masters;
+    /** One precheck only. Cache successful routing reads, never credentials or live connections. */
+    final class Masters {
+        private record Route(long id, WorkerClusterMode mode, List<String> seeds, String sentinelMaster) {
+        }
+
+        private final Map<Route, List<RedisEndpoint>> resolved = new HashMap<>();
+
+        List<RedisEndpoint> get(WorkerRedisConnectionProfile profile) throws java.io.IOException {
+            Route route = new Route(profile.clusterId(), profile.mode(), profile.seedEndpoints(),
+                    profile.sentinelMasterName());
+            List<RedisEndpoint> nodes = resolved.get(route);
+            if (nodes == null) {
+                nodes = profile.mode() == WorkerClusterMode.CLUSTER
+                        ? endpoints.resolveClusterMasters(profile).stream()
+                                .map(RedisDataEndpointResolver.ClusterMaster::endpoint).distinct().toList()
+                        : List.of(endpoints.resolvePrimary(profile));
+                if (!nodes.isEmpty())
+                    resolved.put(route, nodes);
+            }
+            return nodes;
+        }
+
+        void invalidate(long clusterId) {
+            resolved.keySet().removeIf(route -> route.id() == clusterId);
+        }
     }
 
-    private List<String> liveVersions(long clusterId, String side) throws Exception {
+    private List<String> liveVersions(long clusterId, String side, Masters lookup) throws Exception {
         WorkerRedisConnectionProfile loaded;
         try {
             loaded = profiles.get(clusterId);
@@ -283,11 +312,7 @@ public class SyncPrecheckExecutor {
             throw new IllegalStateException(side + " version probe could not load credentials");
         }
         try (WorkerRedisConnectionProfile profile = loaded) {
-            Set<RedisEndpoint> masters = new LinkedHashSet<>();
-            if (profile.mode() == WorkerClusterMode.CLUSTER)
-                endpoints.resolveClusterMasters(profile).forEach(master -> masters.add(master.endpoint()));
-            else
-                masters.add(endpoints.resolvePrimary(profile));
+            List<RedisEndpoint> masters = lookup.get(profile);
             if (masters.isEmpty() || masters.size() > 256)
                 throw new IllegalStateException(side + " version probe requires 1..256 master nodes");
             List<String> versions = new ArrayList<>();
@@ -317,38 +342,39 @@ public class SyncPrecheckExecutor {
         validateDatabase(target.mode(), task.targetDb(), "targetDb");
         return task.sourceDb() + " -> " + task.targetDb();
     }
-    private String supportedTopology(WorkerSyncTask task) throws Exception {
+    private String supportedTopology(WorkerSyncTask task, Masters masters) throws Exception {
         WorkerClusterView source = clusters.get(task.sourceClusterId());
         WorkerClusterView target = clusters.get(task.targetClusterId());
-        int sourceMasters = clusterMasters(task.sourceClusterId(), source.mode());
-        int targetMasters = clusterMasters(task.targetClusterId(), target.mode());
+        int sourceMasters = clusterMasters(task.sourceClusterId(), source.mode(), masters);
+        int targetMasters = clusterMasters(task.targetClusterId(), target.mode(), masters);
         return source.mode() + " (" + sourceMasters + " channels) -> " + target.mode()
                 + " (" + targetMasters + " targets)";
     }
-    private int clusterMasters(long clusterId, WorkerClusterMode mode) throws Exception {
+    private int clusterMasters(long clusterId, WorkerClusterMode mode, Masters masters) throws Exception {
         if (mode != WorkerClusterMode.CLUSTER)
             return 1;
         try (WorkerRedisConnectionProfile profile = profiles.get(clusterId)) {
-            return new HashSet<>(endpoints.resolveClusterMasters(profile).stream()
-                    .map(RedisDataEndpointResolver.ClusterMaster::endpoint).toList()).size();
+            return masters.get(profile).size();
         }
     }
-    private String reservedNamespace(WorkerSyncTask task) throws Exception {
+    private TargetCommandSession session(WorkerRedisConnectionProfile profile, RedisEndpoint node,
+            long taskId, int database, String channel) throws java.io.IOException {
+        return profile.mode() == WorkerClusterMode.CLUSTER
+                ? TargetCommandSession.clusterSlot(profile, node, taskId, java.time.Duration.ofSeconds(10),
+                        socketTimeout, channel, 0)
+                : new TargetCommandSession(profile, node, database, taskId, java.time.Duration.ofSeconds(10),
+                        socketTimeout);
+    }
+
+    private String reservedNamespace(WorkerSyncTask task, Masters masters) throws Exception {
+        // Re-resolve before the existing cleanup of stale keys. Later reads use the refreshed topology.
+        masters.invalidate(task.targetClusterId());
         try (WorkerRedisConnectionProfile profile = profiles.get(task.targetClusterId())) {
             List<TargetCommandSession> sessions = new ArrayList<>();
             try {
-                if (profile.mode() == WorkerClusterMode.CLUSTER) {
-                    Set<RedisEndpoint> masters = new LinkedHashSet<>();
-                    for (RedisDataEndpointResolver.ClusterMaster master : endpoints.resolveClusterMasters(profile))
-                        masters.add(master.endpoint());
-                    for (RedisEndpoint master : masters)
-                        sessions.add(TargetCommandSession.clusterSlot(profile, master, task.id(),
-                                java.time.Duration.ofSeconds(10), socketTimeout, "precheck", 0));
-                } else {
-                    sessions.add(new TargetCommandSession(profile, endpoints.resolvePrimary(profile),
-                            task.targetDb(), task.id(), java.time.Duration.ofSeconds(10), socketTimeout));
-                }
-                return reconcileReservedKeys(task, sessions);
+                for (RedisEndpoint node : masters.get(profile))
+                    sessions.add(session(profile, node, task.id(), task.targetDb(), "precheck"));
+                return reconcileReservedKeys(sessions);
             } finally {
                 for (TargetCommandSession session : sessions)
                     session.close();
@@ -363,14 +389,16 @@ public class SyncPrecheckExecutor {
      * tasks that may still recover (any other status) keep blocking, as do keys whose owner cannot be
      * parsed. DELETE is limited to keys matching __redis_ops_sync_* with an attributed, dead owner.
      */
-    private String reconcileReservedKeys(WorkerSyncTask task, List<TargetCommandSession> sessions) throws Exception {
+    private String reconcileReservedKeys(List<TargetCommandSession> sessions) throws Exception {
         Map<Long, Optional<WorkerSyncTask>> alive = new HashMap<>();
         List<String> conflicts = new ArrayList<>();
         int inspected = 0;
         int cleaned = 0;
+        List<List<byte[]>> scanned = SyncReservedKeyJanitor.scanReservedKeys(sessions.stream()
+                .<Callable<List<byte[]>>>map(session -> session::foreignReservedKeys).toList());
         for (TargetCommandSession target : sessions) {
             Map<Long, List<byte[]>> byOwner = new LinkedHashMap<>();
-            for (byte[] key : target.foreignReservedKeys()) {
+            for (byte[] key : scanned.get(inspected)) {
                 OptionalLong owner = TargetCommandSession.ownerTaskId(key);
                 byOwner.computeIfAbsent(owner.isPresent() ? owner.getAsLong() : Long.MIN_VALUE,
                         id -> new ArrayList<>()).add(key);
@@ -416,28 +444,15 @@ public class SyncPrecheckExecutor {
         return "usableBytes=" + usable + ", segmentBytes=" + segmentBytes;
     }
 
-    private String targetResetMode(WorkerSyncTask task) throws Exception {
+    private String targetResetMode(WorkerSyncTask task, Masters masters) throws Exception {
         if (!task.flushTarget())
             return "resetMode=PRESERVE; target data is kept";
         try (WorkerRedisConnectionProfile profile = profiles.get(task.targetClusterId())) {
             int inspected = 0;
-            if (profile.mode() == WorkerClusterMode.CLUSTER) {
-                Set<RedisEndpoint> masters = new LinkedHashSet<>();
-                for (RedisDataEndpointResolver.ClusterMaster master : endpoints.resolveClusterMasters(profile))
-                    masters.add(master.endpoint());
-                for (RedisEndpoint master : masters) {
-                    try (TargetCommandSession target = TargetCommandSession.clusterSlot(profile, master, task.id(),
-                            java.time.Duration.ofSeconds(10), socketTimeout, "precheck", 0)) {
-                        requireFlushdbAvailable(target, master);
-                        inspected++;
-                    }
-                }
-            } else {
-                RedisEndpoint primary = endpoints.resolvePrimary(profile);
-                try (TargetCommandSession target = new TargetCommandSession(profile, primary, task.targetDb(),
-                        task.id(), java.time.Duration.ofSeconds(10), socketTimeout)) {
-                    requireFlushdbAvailable(target, primary);
-                    inspected = 1;
+            for (RedisEndpoint node : masters.get(profile)) {
+                try (TargetCommandSession target = session(profile, node, task.id(), task.targetDb(), "precheck")) {
+                    requireFlushdbAvailable(target, node);
+                    inspected++;
                 }
             }
             return "resetMode=FLUSH; FLUSHDB available on " + inspected + " target node(s)";
@@ -451,14 +466,14 @@ public class SyncPrecheckExecutor {
                     + endpoint.port() + " (renamed or disabled); use PRESERVE reset mode or enable the command");
     }
 
-    private void targetDataRisk(List<Map<String, Object>> checks, WorkerSyncTask task) {
+    private void targetDataRisk(List<Map<String, Object>> checks, WorkerSyncTask task, Masters masters) {
         if (task.flushTarget()) {
             checks.add(Map.of("name", "TARGET_DATA_POLICY", "status", "PASSED",
                     "message", "resetMode=FLUSH；任务启动时将清空目标整库（不区分同步范围）"));
             return;
         }
         try {
-            long keys = targetKeyCount(task);
+            long keys = targetKeyCount(task, masters);
             if (keys > 0)
                 checks.add(Map.of("name", "TARGET_DATA_POLICY", "status", "WARNING",
                         "message", "目标端已有 " + keys + " 个 key；PRESERVE 模式不会清理目标已有数据，"
@@ -472,26 +487,15 @@ public class SyncPrecheckExecutor {
         }
     }
 
-    private long targetKeyCount(WorkerSyncTask task) throws Exception {
+    private long targetKeyCount(WorkerSyncTask task, Masters masters) throws Exception {
         try (WorkerRedisConnectionProfile profile = profiles.get(task.targetClusterId())) {
-            if (profile.mode() == WorkerClusterMode.CLUSTER) {
-                long total = 0;
-                Set<RedisEndpoint> masters = new LinkedHashSet<>();
-                for (RedisDataEndpointResolver.ClusterMaster master : endpoints.resolveClusterMasters(profile))
-                    masters.add(master.endpoint());
-                for (RedisEndpoint master : masters) {
-                    try (TargetCommandSession target = TargetCommandSession.clusterSlot(profile, master, task.id(),
-                            java.time.Duration.ofSeconds(10), socketTimeout, "precheck", 0)) {
-                        total += target.dbsize();
-                    }
+            long total = 0;
+            for (RedisEndpoint node : masters.get(profile)) {
+                try (TargetCommandSession target = session(profile, node, task.id(), task.targetDb(), "precheck")) {
+                    total += target.dbsize();
                 }
-                return total;
             }
-            RedisEndpoint primary = endpoints.resolvePrimary(profile);
-            try (TargetCommandSession target = new TargetCommandSession(profile, primary, task.targetDb(),
-                    task.id(), java.time.Duration.ofSeconds(10), socketTimeout)) {
-                return target.dbsize();
-            }
+            return total;
         }
     }
 
@@ -501,6 +505,10 @@ public class SyncPrecheckExecutor {
      * can never be sent. Not gated by the sampling switch: a misconfiguration fails the precheck.
      */
     private String targetBulkLimit(WorkerSyncTask task) throws Exception {
+        return targetBulkLimit(task, new Masters());
+    }
+
+    private String targetBulkLimit(WorkerSyncTask task, Masters masters) throws Exception {
         if (!splitEnabled(task))
             return "splitting disabled (maxRestoreBytes=0 or policy allowSafeSplit=false); "
                     + "proto-max-bulk-len validation skipped, every key goes through single-key RESTORE";
@@ -509,20 +517,8 @@ public class SyncPrecheckExecutor {
         int nodes = 0;
         int defaulted = 0;
         try (WorkerRedisConnectionProfile profile = profiles.get(task.targetClusterId())) {
-            List<TargetCommandSession> sessions = new ArrayList<>();
-            try {
-                if (profile.mode() == WorkerClusterMode.CLUSTER) {
-                    Set<RedisEndpoint> masters = new LinkedHashSet<>();
-                    for (RedisDataEndpointResolver.ClusterMaster master : endpoints.resolveClusterMasters(profile))
-                        masters.add(master.endpoint());
-                    for (RedisEndpoint master : masters)
-                        sessions.add(TargetCommandSession.clusterSlot(profile, master, task.id(),
-                                java.time.Duration.ofSeconds(10), socketTimeout, "precheck", 0));
-                } else {
-                    sessions.add(new TargetCommandSession(profile, endpoints.resolvePrimary(profile),
-                            task.targetDb(), task.id(), java.time.Duration.ofSeconds(10), socketTimeout));
-                }
-                for (TargetCommandSession target : sessions) {
+            for (RedisEndpoint node : masters.get(profile)) {
+                try (TargetCommandSession target = session(profile, node, task.id(), task.targetDb(), "precheck")) {
                     nodes++;
                     try {
                         minLimit = Math.min(minLimit, target.protoMaxBulkLen());
@@ -532,9 +528,6 @@ public class SyncPrecheckExecutor {
                         minLimit = Math.min(minLimit, 536870912L);
                     }
                 }
-            } finally {
-                for (TargetCommandSession session : sessions)
-                    session.close();
             }
         }
         if (hardCap >= minLimit)
@@ -557,6 +550,10 @@ public class SyncPrecheckExecutor {
      * right as long as it keeps up. Nothing is added for a SPOOL task, whose backlog is on the disk.
      */
     void sourceReplicationBufferRisk(List<Map<String, Object>> checks, WorkerSyncTask task) {
+        sourceReplicationBufferRisk(checks, task, new Masters());
+    }
+
+    private void sourceReplicationBufferRisk(List<Map<String, Object>> checks, WorkerSyncTask task, Masters masters) {
         if (!WorkerSyncTask.BUFFER_MODE_MEMORY.equals(task.bufferMode()))
             return;
         long budget = memoryInbox.budgetBytes();
@@ -565,38 +562,15 @@ public class SyncPrecheckExecutor {
         int defaulted = 0;
         boolean unreadable = false;
         try (WorkerRedisConnectionProfile profile = profiles.get(task.sourceClusterId())) {
-            List<RedisEndpoint> sources = new ArrayList<>();
-            if (profile.mode() == WorkerClusterMode.CLUSTER) {
-                Set<RedisEndpoint> masters = new LinkedHashSet<>();
-                for (RedisDataEndpointResolver.ClusterMaster master : endpoints.resolveClusterMasters(profile))
-                    masters.add(master.endpoint());
-                sources.addAll(masters);
-            } else {
-                sources.add(endpoints.resolvePrimary(profile));
-            }
-            List<TargetCommandSession> sessions = new ArrayList<>();
-            try {
-                for (RedisEndpoint node : sources) {
-                    // The session is made inside the count: a node that cannot be reached is a node
-                    // whose backlog is not known, not the end of the count.
-                    nodes++;
-                    try {
-                        TargetCommandSession session = profile.mode() == WorkerClusterMode.CLUSTER
-                                ? TargetCommandSession.clusterSlot(profile, node, task.id(),
-                                        java.time.Duration.ofSeconds(10), socketTimeout, "precheck", 0)
-                                : new TargetCommandSession(profile, node, task.sourceDb(), task.id(),
-                                        java.time.Duration.ofSeconds(10), socketTimeout);
-                        sessions.add(session);
-                        minBacklog = Math.min(minBacklog, session.configBytes("repl-backlog-size"));
-                    } catch (Exception failure) {
-                        // The Redis default: 1 MB, which no MEMORY task's restart fits into.
-                        defaulted++;
-                        minBacklog = Math.min(minBacklog, 1048576L);
-                    }
+            for (RedisEndpoint node : masters.get(profile)) {
+                nodes++;
+                try (TargetCommandSession source = session(profile, node, task.id(), task.sourceDb(), "precheck")) {
+                    minBacklog = Math.min(minBacklog, source.configBytes("repl-backlog-size"));
+                } catch (Exception failure) {
+                    // An unreachable node counts with the Redis default, as does an unreadable CONFIG.
+                    defaulted++;
+                    minBacklog = Math.min(minBacklog, 1048576L);
                 }
-            } finally {
-                for (TargetCommandSession session : sessions)
-                    session.close();
             }
         } catch (Exception failure) {
             // SOURCE_CONNECTION reports it; here it only leaves the backlog unknown.
@@ -627,6 +601,11 @@ public class SyncPrecheckExecutor {
      */
     private void sourceKeySampleRisk(List<Map<String, Object>> checks, WorkerSyncTask task,
             VersionVerdict version) {
+        sourceKeySampleRisk(checks, task, version, new Masters());
+    }
+
+    private void sourceKeySampleRisk(List<Map<String, Object>> checks, WorkerSyncTask task,
+            VersionVerdict version, Masters masters) {
         try {
             if (!splitEnabled(task)) {
                 checks.add(Map.of("name", "SOURCE_KEY_SAMPLE", "status", "PASSED",
@@ -639,7 +618,7 @@ public class SyncPrecheckExecutor {
                                 + "运行期跳过+告警+清单兜底仍然生效"));
                 return;
             }
-            checks.add(sampleSourceKeys(task, version));
+            checks.add(sampleSourceKeys(task, version, masters));
         } catch (Exception error) {
             checks.add(Map.of("name", "SOURCE_KEY_SAMPLE", "status", "WARNING",
                     "message", "样本不可用，不影响预检查通过：" + safe(error.getMessage())));
@@ -653,7 +632,7 @@ public class SyncPrecheckExecutor {
      * keyspace in the millions only ever finds dense properties, so a bigger, exact sample bought
      * no detection, while on production data it ran the precheck to minutes on a control thread.
      */
-    private Map<String, Object> sampleSourceKeys(WorkerSyncTask task, VersionVerdict version)
+    private Map<String, Object> sampleSourceKeys(WorkerSyncTask task, VersionVerdict version, Masters masters)
             throws Exception {
         boolean streamFailsFull = streamUnsupported(version);
         KeyFilter filter = new KeyFilter(patterns(task.includePatternsJson()),
@@ -668,20 +647,9 @@ public class SyncPrecheckExecutor {
         Map<String, long[]> findings = new LinkedHashMap<>(); // "kind|type" -> {count, maxBytes}
         int nodes = 0;
         try (WorkerRedisConnectionProfile profile = profiles.get(task.sourceClusterId())) {
-            List<TargetCommandSession> sessions = new ArrayList<>();
-            try {
-                if (profile.mode() == WorkerClusterMode.CLUSTER) {
-                    Set<RedisEndpoint> masters = new LinkedHashSet<>();
-                    for (RedisDataEndpointResolver.ClusterMaster master : endpoints.resolveClusterMasters(profile))
-                        masters.add(master.endpoint());
-                    for (RedisEndpoint master : masters)
-                        sessions.add(TargetCommandSession.clusterSlot(profile, master, task.id(),
-                                java.time.Duration.ofSeconds(10), socketTimeout, "precheck-source", 0));
-                } else {
-                    sessions.add(new TargetCommandSession(profile, endpoints.resolvePrimary(profile),
-                            task.sourceDb(), task.id(), java.time.Duration.ofSeconds(10), socketTimeout));
-                }
-                for (TargetCommandSession source : sessions) {
+            for (RedisEndpoint node : masters.get(profile)) {
+                try (TargetCommandSession source = session(profile, node, task.id(), task.sourceDb(),
+                        "precheck-source")) {
                     nodes++;
                     long nodeScanned = 0;
                     String cursor = "0";
@@ -717,9 +685,6 @@ public class SyncPrecheckExecutor {
                     } while (!"0".equals(cursor) && nodeScanned < budget);
                     scannedKeys += nodeScanned;
                 }
-            } finally {
-                for (TargetCommandSession session : sessions)
-                    session.close();
             }
         }
         long warningCount = findings.values().stream().mapToLong(aggregate -> aggregate[0]).sum();
@@ -1011,39 +976,27 @@ public class SyncPrecheckExecutor {
     }
 
     SourceCommands sourceCommands(WorkerSyncTask task) {
+        return sourceCommands(task, new Masters());
+    }
+
+    private SourceCommands sourceCommands(WorkerSyncTask task, Masters masters) {
         try {
-            return readSourceCommands(task, clusters.get(task.sourceClusterId()).mode());
+            return readSourceCommands(task, masters);
         } catch (Exception error) {
             return new SourceCommands(Map.of(), Set.of(), false, error);
         }
     }
 
     /** Package-private so tests can stand in for the round trip. */
-    SourceCommands readSourceCommands(WorkerSyncTask task, WorkerClusterMode mode) throws Exception {
+    SourceCommands readSourceCommands(WorkerSyncTask task, Masters masters) throws Exception {
         Map<String, Long> aggregated = new LinkedHashMap<>();
         Set<String> replicating = new LinkedHashSet<>();
         boolean fallback = false;
         try (WorkerRedisConnectionProfile profile = profiles.get(task.sourceClusterId())) {
-            if (mode == WorkerClusterMode.CLUSTER) {
-                Set<RedisEndpoint> masters = new LinkedHashSet<>();
-                for (RedisDataEndpointResolver.ClusterMaster master : endpoints.resolveClusterMasters(profile))
-                    masters.add(master.endpoint());
-                for (RedisEndpoint master : masters) {
-                    try (TargetCommandSession source = TargetCommandSession.clusterSlot(profile, master, task.id(),
-                            java.time.Duration.ofSeconds(10), socketTimeout, "precheck-source", 0)) {
-                        source.commandStats().forEach((command, calls) -> aggregated.merge(command, calls, Long::sum));
-                        try {
-                            replicating.addAll(source.replicatingCommands());
-                        } catch (Exception unavailable) {
-                            fallback = true;
-                        }
-                    }
-                }
-            } else {
-                try (TargetCommandSession source = new TargetCommandSession(profile,
-                        endpoints.resolvePrimary(profile), task.sourceDb(), task.id(),
-                        java.time.Duration.ofSeconds(10), socketTimeout)) {
-                    aggregated.putAll(source.commandStats());
+            for (RedisEndpoint node : masters.get(profile)) {
+                try (TargetCommandSession source = session(profile, node, task.id(), task.sourceDb(),
+                        "precheck-source")) {
+                    source.commandStats().forEach((command, calls) -> aggregated.merge(command, calls, Long::sum));
                     try {
                         replicating.addAll(source.replicatingCommands());
                     } catch (Exception unavailable) {
@@ -1080,13 +1033,35 @@ public class SyncPrecheckExecutor {
         if (database < 0 || mode == WorkerClusterMode.CLUSTER && database != 0)
             throw new IllegalStateException(field + " is invalid for " + mode);
     }
-    private boolean check(List<Map<String, Object>> checks, String name, Checked action) {
-        try {
-            checks.add(Map.of("name", name, "status", "PASSED", "message", action.run()));
-            return true;
-        } catch (Exception e) {
-            checks.add(Map.of("name", name, "status", "FAILED", "message", safe(describe(e))));
-            return false;
+    /** Timings stay local to a single sequential run. Only fixed stage names reach the log. */
+    private static final class PrecheckRun {
+        private final List<Map<String, Object>> checks = new ArrayList<>();
+        private final Map<String, Long> durations = new LinkedHashMap<>();
+        private final long started = System.nanoTime();
+        private long previous = started;
+
+        private boolean check(String name, Checked action) {
+            try {
+                checks.add(Map.of("name", name, "status", "PASSED", "message", action.run()));
+                return true;
+            } catch (Exception e) {
+                checks.add(Map.of("name", name, "status", "FAILED", "message", safe(describe(e))));
+                return false;
+            } finally {
+                completed(name);
+            }
+        }
+
+        private void completed(String name) {
+            long now = System.nanoTime();
+            // Optional checks (downgrade, MEMORY backlog) leave no report entry when inapplicable.
+            if (!checks.isEmpty() && name.equals(checks.get(checks.size() - 1).get("name")))
+                durations.put(name, TimeUnit.NANOSECONDS.toMillis(now - previous));
+            previous = now;
+        }
+
+        private long totalMillis() {
+            return TimeUnit.NANOSECONDS.toMillis(previous - started);
         }
     }
 

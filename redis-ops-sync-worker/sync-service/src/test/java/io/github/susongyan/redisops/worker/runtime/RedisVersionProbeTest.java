@@ -21,12 +21,12 @@ class RedisVersionProbeTest {
                         assertEquals("AUTH", verb(codec.read()));
                         socket.getOutputStream().write("+OK\r\n".getBytes(StandardCharsets.US_ASCII));
                     }
-                    assertEquals("INFO", verb(codec.read()));
+                    // Withhold the first answer until both queries arrive. A second round trip times out.
+                    assertEquals(List.of("INFO", "server"), arguments(codec.read()));
+                    assertEquals(List.of("INFO", "replication"), arguments(codec.read()));
                     socket.getOutputStream().write(serverResponse.getBytes(StandardCharsets.US_ASCII));
-                    if (replicationResponse != null) {
-                        assertEquals("INFO", verb(codec.read()));
+                    if (replicationResponse != null)
                         socket.getOutputStream().write(replicationResponse.getBytes(StandardCharsets.US_ASCII));
-                    }
                     return null;
                 }
             });
@@ -48,6 +48,10 @@ class RedisVersionProbeTest {
     private static String verb(RespValue value) {
         return new String(((RespValue.Bulk) ((RespValue.Array) value).values().get(0)).value(),
                 StandardCharsets.US_ASCII);
+    }
+    private static List<String> arguments(RespValue value) {
+        return ((RespValue.Array) value).values().stream()
+                .map(arg -> new String(((RespValue.Bulk) arg).value(), StandardCharsets.US_ASCII)).toList();
     }
     private static String bulk(String value) {
         return "$" + value.length() + "\r\n" + value + "\r\n";

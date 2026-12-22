@@ -72,8 +72,10 @@ public class WorkerLoadEndpoint {
         }
     }
 
-    /** MXBean loads are a 0..1 ratio or -1 when not yet available; expose as percent or -1. */
-    private static double percent(double ratio) {
-        return ratio < 0 ? -1 : BigDecimal.valueOf(ratio * 100).setScale(1, RoundingMode.HALF_UP).doubleValue();
+    /** Some MXBean implementations also return NaN before the first usable CPU sample. */
+    static double percent(double ratio) {
+        if (!Double.isFinite(ratio) || ratio < 0)
+            return -1;
+        return BigDecimal.valueOf(ratio * 100).setScale(1, RoundingMode.HALF_UP).doubleValue();
     }
 }

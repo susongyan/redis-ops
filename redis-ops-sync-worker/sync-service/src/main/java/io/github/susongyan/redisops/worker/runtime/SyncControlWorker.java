@@ -26,7 +26,6 @@ public class SyncControlWorker {
     private final WorkerIdentity identity;
     private final long assignmentStaleSeconds;
     private final long capacityDeferSeconds;
-    private final String owner;
 
     @Autowired
     public SyncControlWorker(WorkerControlJobPort jobs, NativeSyncCoordinator coordinator, WorkerIdentity identity,
@@ -37,7 +36,6 @@ public class SyncControlWorker {
         this.identity = identity;
         this.assignmentStaleSeconds = assignmentStaleSeconds;
         this.capacityDeferSeconds = Math.max(1L, capacityDeferSeconds);
-        this.owner = coordinator.instanceId() + ":control:" + UUID.randomUUID();
     }
 
     SyncControlWorker(WorkerControlJobPort jobs, NativeSyncCoordinator coordinator, WorkerIdentity identity,
@@ -57,7 +55,9 @@ public class SyncControlWorker {
     }
 
     private java.util.Optional<WorkerControlJob> claim(String type) {
-        String claimOwner = owner + ":" + type;
+        // findClaimed identifies the row by owner alone. An earlier job can still be RUNNING if
+        // its acknowledgement failed, so only the runtime owner may be shared across polls.
+        String claimOwner = coordinator.instanceId() + ":control:" + UUID.randomUUID() + ":" + type;
         boolean hasFreeSlot = !coordinator.isAtCapacity();
         return switch (type) {
             // Precheck does not occupy a sync concurrency slot.

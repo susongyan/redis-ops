@@ -1,10 +1,12 @@
 package io.github.susongyan.redisops.worker.runtime;
 
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 
 import java.time.Duration;
 import java.util.Optional;
 
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
@@ -28,6 +30,31 @@ class SyncControlWorkerTest {
         verify(jobs).retryOrFail(7L, "lease",
                 "IllegalStateException: resume failed <- ConnectException: Connection refused");
         verify(jobs, never()).complete(anyLong(), anyString());
+    }
+
+    @Test
+    void usesANewControlLeaseWhenThePreviousAcknowledgementFailed() {
+        WorkerControlJobPort jobs = mock(WorkerControlJobPort.class);
+        NativeSyncCoordinator coordinator = mock(NativeSyncCoordinator.class);
+        when(coordinator.instanceId()).thenReturn("worker-1");
+        when(jobs.claimForRuntime(eq("SYNC_PAUSE"), anyString(), eq("worker-1"), any(), eq(false)))
+                .thenAnswer(call -> Optional.of(new WorkerControlJob(7L, "SYNC_PAUSE", 1L, call.getArgument(1))))
+                .thenAnswer(call -> Optional.of(new WorkerControlJob(8L, "SYNC_PAUSE", 2L, call.getArgument(1))));
+        doThrow(new IllegalStateException("acknowledgement unavailable")).when(jobs).complete(eq(7L), anyString());
+        when(jobs.retryOrFail(eq(7L), anyString(), anyString())).thenThrow(new IllegalStateException("offline"));
+
+        var worker = new SyncControlWorker(jobs, coordinator, identity("worker-1"), 60);
+        worker.poll();
+        worker.poll();
+
+        // The previous RUNNING row must not be a candidate for the second claim's owner lookup.
+        var owners = ArgumentCaptor.forClass(String.class);
+        verify(jobs, times(2)).claimForRuntime(eq("SYNC_PAUSE"), owners.capture(), eq("worker-1"), any(), eq(false));
+        String first = owners.getAllValues().get(0);
+        String second = owners.getAllValues().get(1);
+        assertNotEquals(first, second);
+        verify(jobs).retryOrFail(eq(7L), eq(first), anyString());
+        verify(jobs).complete(8L, second);
     }
 
     @Test

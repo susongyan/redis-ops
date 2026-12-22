@@ -18,16 +18,17 @@ public interface WorkerSyncStatePort {
 
     boolean claimRuntime(long taskId, String runtimeId, String owner, long leaseSeconds);
 
-    boolean renewRuntime(long taskId, String owner, long leaseSeconds, String phase, long spoolBytes);
+    /** The same worker may replace a runner. Only the original claim's runtimeId may mutate its lease. */
+    boolean renewRuntime(long taskId, String runtimeId, String owner, long leaseSeconds, String phase, long spoolBytes);
 
-    void releaseRuntime(long taskId, String owner, String phase, String error);
+    void releaseRuntime(long taskId, String runtimeId, String owner, String phase, String error);
 
     /**
      * Releases the runner without clearing the runtime lease: the lease expires on its own and
      * the task stays visible to {@link #findExpiredRecoverableTasks} for re-adoption (graceful
      * shutdown path).
      */
-    void parkRuntime(long taskId, String owner, String phase, String error);
+    void parkRuntime(long taskId, String runtimeId, String owner, String phase, String error);
 
     List<WorkerSyncTask> findExpiredRecoverableTasks(int limit);
 

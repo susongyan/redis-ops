@@ -4,6 +4,7 @@ import io.github.susongyan.redisops.sync.contract.SyncContractStatus;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncTask;
 import io.github.susongyan.redisops.worker.persistence.WorkerSyncStatePort;
 import io.github.susongyan.redisops.worker.protocol.RespCodec;
+import io.github.susongyan.redisops.worker.protocol.RespProtocolException;
 import io.github.susongyan.redisops.worker.protocol.RespValue;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
@@ -11,15 +12,23 @@ import org.junit.jupiter.api.Test;
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.IOException;
+import java.net.InetAddress;
+import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -78,6 +87,77 @@ class SyncReservedKeyJanitorTest {
 
         verify(profiles, times(3)).get(22);
         verify(service, never()).appendEngineEvent(anyLong(), any(), any());
+    }
+
+    @Test
+    void freshStartScansDistinctMastersTogetherThenDeletesOnlyTheirOwnKeysInOrder() throws Exception {
+        exerciseFreshStart(false);
+    }
+
+    @Test
+    void aFailedMasterScanStopsFreshStartBeforeAnyDelete() throws Exception {
+        exerciseFreshStart(true);
+    }
+
+    private static void exerciseFreshStart(boolean failSecondScan) throws Exception {
+        var loopback = InetAddress.getByName("127.0.0.1");
+        try (var pool = Executors.newSingleThreadExecutor();
+                var first = new ServerSocket(0, 4, loopback);
+                var second = new ServerSocket(0, 4, loopback)) {
+            first.setSoTimeout(5_000);
+            second.setSoTimeout(5_000);
+            var a = new RedisEndpoint("127.0.0.1", first.getLocalPort());
+            var b = new RedisEndpoint("127.0.0.1", second.getLocalPort());
+            var resolver = mock(RedisDataEndpointResolver.class);
+            when(resolver.resolveClusterMasters(any())).thenReturn(List.of(
+                    new RedisDataEndpointResolver.ClusterMaster(a, "a", 0, 4999),
+                    new RedisDataEndpointResolver.ClusterMaster(b, "b", 5000, 9999),
+                    new RedisDataEndpointResolver.ClusterMaster(a, "a", 10000, 16383)));
+            var timeout = Duration.ofSeconds(5);
+            var result = pool.submit(() -> SyncReservedKeyJanitor.deleteOwnReservedKeys(
+                    profile(WorkerClusterMode.CLUSTER, a.address()), task(SyncContractStatus.STARTING),
+                    resolver, timeout, timeout));
+            byte[] firstKey = ClusterSlotKeyspace.cursor(1L, "master-a", 0);
+            byte[] secondKey = ClusterSlotKeyspace.cursor(1L, "master-b", 5000);
+            // Require both SCAN commands before answering either one.
+            try (Socket left = first.accept(); Socket right = second.accept()) {
+                for (Socket peer : List.of(left, right)) {
+                    peer.setSoTimeout(5_000);
+                    var codec = new RespCodec(peer.getInputStream(), peer.getOutputStream());
+                    assertEquals("SCAN", string(codec.readCommandArguments(1024, 6).get(0)));
+                }
+                replyScan(left, firstKey);
+                if (failSecondScan)
+                    right.getOutputStream().write("-ERR scan failed\r\n".getBytes(StandardCharsets.US_ASCII));
+                else
+                    replyScan(right, secondKey);
+            }
+            if (failSecondScan) {
+                var failure = assertThrows(ExecutionException.class, () -> result.get(5, TimeUnit.SECONDS));
+                assertInstanceOf(RespProtocolException.class, failure.getCause());
+                return;
+            }
+            replyDelete(first, firstKey);
+            replyDelete(second, secondKey);
+            assertEquals(2L, result.get(5, TimeUnit.SECONDS));
+        }
+    }
+
+    private static void replyScan(Socket peer, byte[] ownKey) throws IOException {
+        peer.getOutputStream().write("*2\r\n$1\r\n0\r\n".getBytes(StandardCharsets.US_ASCII));
+        new RespCodec(peer.getInputStream(), peer.getOutputStream())
+                .writeCommand(ownKey, ClusterSlotKeyspace.cursor(2L, "other", 0));
+    }
+
+    private static void replyDelete(ServerSocket node, byte[] expected) throws IOException {
+        try (Socket peer = node.accept()) {
+            peer.setSoTimeout(5_000);
+            var command = new RespCodec(peer.getInputStream(), peer.getOutputStream()).readCommandArguments(1024, 2);
+            assertEquals("DEL", string(command.get(0)));
+            assertTrue(java.util.Arrays.equals(expected, command.get(1)));
+            peer.getOutputStream().write(":1\r\n".getBytes(StandardCharsets.US_ASCII));
+            assertEquals(-1, peer.getInputStream().read());
+        }
     }
 
     @Test

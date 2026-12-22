@@ -218,4 +218,22 @@ class LiveVersionPrecheckTest {
         when(endpoints.resolveClusterMasters(any())).thenReturn(List.of());
         assertThrows(IllegalStateException.class, () -> check(executor, null));
     }
+
+    @Test
+    void aFailedLookupIsRetriedAndChangedRoutingDoesNotReuseAnOldPrimary() throws Exception {
+        var masters = fixture(WorkerClusterMode.SENTINEL, false).new Masters();
+        doThrow(new java.io.IOException("unavailable")).doReturn(source, extra)
+                .when(endpoints).resolvePrimary(any());
+        try (var original = new WorkerRedisConnectionProfile(1, WorkerClusterMode.SENTINEL, List.of("seed:6379"),
+                "first", null, "NONE", null);
+                var changed = new WorkerRedisConnectionProfile(1, WorkerClusterMode.SENTINEL, List.of("seed:6379"),
+                        "second", null, "NONE", null)) {
+            verify(endpoints, never()).resolvePrimary(any());
+            assertThrows(java.io.IOException.class, () -> masters.get(original));
+            assertEquals(List.of(source), masters.get(original));
+            assertEquals(List.of(source), masters.get(original));
+            assertEquals(List.of(extra), masters.get(changed));
+            verify(endpoints, times(3)).resolvePrimary(any());
+        }
+    }
 }

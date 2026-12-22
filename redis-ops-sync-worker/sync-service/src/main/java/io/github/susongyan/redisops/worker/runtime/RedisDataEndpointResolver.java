@@ -54,6 +54,11 @@ public class RedisDataEndpointResolver {
                     new BufferedOutputStream(socket.getOutputStream(), 16 * 1024));
             if (profile.password() != null)
                 authenticate(codec, profile);
+            // Both facts must come from this socket. Send the two reads in one round trip.
+            byte[] info = "INFO".getBytes(StandardCharsets.US_ASCII);
+            codec.writeCommandBuffered(info, "server".getBytes(StandardCharsets.US_ASCII));
+            codec.writeCommandBuffered(info, "replication".getBytes(StandardCharsets.US_ASCII));
+            codec.flush();
             String version = infoField(codec, "server", "redis_version");
             if (!version.matches("[0-9]{1,3}\\.[0-9]{1,3}(?:\\.[0-9]{1,6})?(?:[-+][A-Za-z0-9._-]{1,32})?"))
                 throw new RespProtocolException("INFO server contains an invalid redis_version");
@@ -64,7 +69,6 @@ public class RedisDataEndpointResolver {
     }
 
     private static String infoField(RespCodec codec, String section, String field) throws IOException {
-        codec.writeCommand("INFO", section);
         RespValue response = codec.read();
         if (!(response instanceof RespValue.Bulk bulk) || bulk.value() == null)
             throw new RespProtocolException("INFO " + section + " failed; check Redis connection and INFO permission");

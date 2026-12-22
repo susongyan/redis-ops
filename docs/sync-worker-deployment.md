@@ -50,6 +50,17 @@ SYNC_SERVICE_PORT=8081
 SYNC_ENGINE_DATA_DIR='/data/redis-ops-sync'
 ```
 
+可选的部署位置配置示例：
+
+```bash
+SYNC_ENGINE_REGION_CODE='cn-east'
+SYNC_ENGINE_IDC_CODE='sh-idc-01'
+```
+
+**已实现**：Worker 启动时读取区域和机房编码，对应 `sync.engine.region-code` 和
+`sync.engine.idc-code`。两项均默认空字符串，自动去除首尾空格。建议成对填写与资产管理一致的编码。
+**规划中**：心跳上报、资产关联和机房亲和调度。当前配置仅保存在 Worker 进程内，不影响实例名和租约。
+
 关键约束：
 
 - `REDIS_OPS_CREDENTIAL_KEYS` 必须与 Platform 完全一致，密码在 Worker 本地解密，不通过任务
@@ -95,6 +106,35 @@ sudo systemctl start redis-ops-worker
 sudo systemctl status redis-ops-worker
 ```
 
+### 定位预检耗时（已实现）
+
+在 Worker 的 INFO 日志中按任务 ID 和 `precheck passed=` 搜索。每轮检查结束后，
+`totalMs` 给出所有检查的总耗时，`checksMs` 按执行顺序列出各项毫秒数。比如
+`RESERVED_NAMESPACE` 耗时较长时，优先排查目标端保留键扫描。
+`SOURCE_COMMAND_HISTORY` 包含供降级风险检查复用的命令统计采集时间。
+
+计时从执行第一项检查开始，到最后一项检查结束为止。若总耗时明显短于页面等待时间，
+请另外核对控制作业排队、报告保存，以及后续启动阶段的 PSYNC 握手和 RDB 等待。
+检查尚未结束时不会生成本轮汇总。
+
+预检仅在当前轮复用成功解析的主节点列表。检查目标保留键前会重新解析目标拓扑。
+Cluster 预检和新全量启动各自并行扫描最多四个主节点，按节点去重。每次扫描全部成功后
+才按原有归属规则串行清理，启动不复用预检的扫描结果。
+
+### 定位全量耗时（已实现）
+
+按任务 ID 查找 `SYNC_FULL_STAGE`，分别查看各个 `channel` 的 `elapsedMs`。
+每个阶段成功完成后记录一次。Cluster 使用源端锚点槽号标识通道，各通道耗时会重叠。
+
+| stage | 计时范围 |
+|---|---|
+| `SOURCE_OPEN` | 打开源端复制连接 |
+| `HANDSHAKE_TO_RDB_HEADER` | 复制握手到读取 RDB 头，含等待源端返回快照的时间 |
+| `RDB_RECEIVE_AND_SPOOL` | 接收快照并写入本地 Spool |
+| `RDB_APPLY_AND_CHECKPOINT` | 从本地快照应用数据到完成该阶段的检查点 |
+
+从本地快照恢复时可以只看到应用阶段。仅凭握手耗时无法判断 Redis 生成快照用了多久。
+
 ## 4. 分机部署与扩容
 
 Worker 机器只要能访问共享 MySQL、源 Redis 和目标 Redis，即可与 Platform 分机。它不需要
@@ -117,6 +157,11 @@ Worker 机器只要能访问共享 MySQL、源 Redis 和目标 Redis，即可与
 同时评估 CPU、网络、目标 Redis 写能力和 spool 磁盘容量。
 
 ## 5. 升级和回滚
+
+本版每次领取控制作业均使用独立标识。运行租约续租、释放及停机保留都匹配领取时的
+`runtime_id` 和持有者，运行观测更新匹配领取代次。复用同一 Worker 名称时，旧执行实例的
+延迟更新不会覆盖新实例。该保护依赖 Worker 执行的 SQL，混合版本期间旧进程仍执行旧 SQL。
+不需要新增数据库列。
 
 1. 先停止一个 Worker，确认其任务已停止写入或被安全接管。
 2. 在新目录解压新版本，不覆盖旧目录。

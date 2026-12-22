@@ -311,11 +311,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             throw new IllegalStateException("a recovery runner must be resumed");
         try {
             publishTargetFence("FULL_SYNCING");
-            source = openSource();
-            ReplicationReply reply = source.start(sourceProfile, null, -1);
-            if (!(reply instanceof ReplicationReply.FullResync full))
-                throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC",
-                        "new sync task did not receive FULLRESYNC");
+            ReplicationReply.FullResync full = requestFullSync("new sync task did not receive FULLRESYNC");
             replicationId = full.replicationId();
             receivedOffset.set(full.offset());
             appliedOffset.set(full.offset());
@@ -621,11 +617,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         // Wiped under its lock, exactly like a start that begins the epoch (ADR-047).
         openSpool(false);
         sync.deleteFullProgress(originalTask.id(), originalTask.fullSyncEpoch(), CHANNEL);
-        source = openSource();
-        ReplicationReply reply = source.start(sourceProfile, null, -1);
-        if (!(reply instanceof ReplicationReply.FullResync full))
-            throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC",
-                    "full resync on resume did not receive FULLRESYNC");
+        ReplicationReply.FullResync full = requestFullSync("full resync on resume did not receive FULLRESYNC");
         reportRecovery("FULL_SYNCING", "FULL_RESYNC_STARTED channel=" + CHANNEL + " reason=" + reason
                 + " continuationOffset=" + continuationOffset + " fromReplId=" + replicationId
                 + " toReplId=" + full.replicationId() + " sourceOffset=" + full.offset());
@@ -649,16 +641,36 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         fullProgress.rdbReceived(rdbBytes);
     }
 
+    private ReplicationReply.FullResync requestFullSync(String refusal) throws IOException {
+        long started = System.nanoTime();
+        source = openSource();
+        logFullStage("SOURCE_OPEN", started);
+        // start() includes authentication, REPLCONF, PSYNC and the wait for the RDB bulk header.
+        started = System.nanoTime();
+        ReplicationReply reply = source.start(sourceProfile, null, -1);
+        if (!(reply instanceof ReplicationReply.FullResync full))
+            throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC", refusal);
+        logFullStage("HANDSHAKE_TO_RDB_HEADER", started);
+        return full;
+    }
+
+    private void logFullStage(String stage, long startedNanos) {
+        log.info("SYNC_FULL_STAGE taskId={} channel={} stage={} elapsedMs={}", originalTask.id(), CHANNEL,
+                stage, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos));
+    }
+
     private void spoolRdb(SourceReplicationSession session, ReplicationReply.FullResync full) throws Exception {
         leaseGuard.assertValid();
         int restoreConcurrency = taskFullApplyConcurrency();
         fullProgress = new FullSyncProgressTracker(originalTask.id(), originalTask.fullSyncEpoch(), CHANNEL,
                 restoreConcurrency, sync);
         fullProgress.startReceiving(full.transfer().length());
+        long receiveStarted = System.nanoTime();
         long rdbBytes = session.spoolRdb(full, spool, fullProgress::received);
         fullProgress.rdbReceived(rdbBytes);
         leaseGuard.assertValid();
         spool.saveFullMetadata(full.replicationId(), full.offset());
+        logFullStage("RDB_RECEIVE_AND_SPOOL", receiveStarted);
         leaseGuard.assertValid();
         session.acknowledge(full.offset());
         session.readTimeout(Duration.ofSeconds(1));
@@ -669,6 +681,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     }
 
     private void applyRdb(long baseOffset) throws IOException {
+        long applyStarted = System.nanoTime();
         phase = "FULL_SYNCING";
         int restoreConcurrency = taskFullApplyConcurrency();
         if (fullProgress == null)
@@ -715,6 +728,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                         baseOffset, sourceDatabase, Instant.now()));
         appliedOffset.set(checkpoint.appliedOffset());
         persistedOffset = checkpoint.appliedOffset();
+        logFullStage("RDB_APPLY_AND_CHECKPOINT", applyStarted);
         fullProgress.completed();
         spool.discardFullRdb();
         updateChannel("INCR_SYNCING");

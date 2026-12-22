@@ -2,10 +2,39 @@ package io.github.susongyan.redisops.worker.runtime;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
+import org.springframework.boot.env.YamlPropertySourceLoader;
+import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.core.io.ClassPathResource;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 class WorkerIdentityTest {
+    @Test
+    void readsLocationFromDeploymentVariablesWithoutChangingInstanceName() throws java.io.IOException {
+        var defaults = new YamlPropertySourceLoader().load("worker", new ClassPathResource("application.yml"));
+        new ApplicationContextRunner()
+                .withInitializer(context -> defaults.forEach(context.getEnvironment().getPropertySources()::addLast))
+                .withUserConfiguration(WorkerIdentity.class)
+                .withPropertyValues("SYNC_ENGINE_INSTANCE_ID=worker-1", "SYNC_ENGINE_REGION_CODE=cn-east",
+                        "SYNC_ENGINE_IDC_CODE=sh-idc-01")
+                .run(context -> {
+                    WorkerIdentity identity = context.getBean(WorkerIdentity.class);
+                    assertEquals("worker-1", identity.instanceName());
+                    assertEquals("cn-east", identity.regionCode());
+                    assertEquals("sh-idc-01", identity.idcCode());
+                });
+    }
+
+    @Test
+    void locationIsOptionalAndTrimmed() {
+        WorkerIdentity defaults = new WorkerIdentity("worker-1", "", 8081, -1);
+        assertEquals("", defaults.regionCode());
+        assertEquals("", defaults.idcCode());
+        WorkerIdentity partial = new WorkerIdentity("worker-1", "", 8081, -1, "  cn-east  ", "  ");
+        assertEquals("cn-east", partial.regionCode());
+        assertEquals("", partial.idcCode());
+    }
+
     @Test
     void trimsConfiguredInstanceName() {
         assertEquals("worker-1", new WorkerIdentity("  worker-1  ", "", 8081, -1).instanceName());

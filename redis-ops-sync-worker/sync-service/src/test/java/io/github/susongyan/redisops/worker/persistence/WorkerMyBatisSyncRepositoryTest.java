@@ -35,6 +35,27 @@ class WorkerMyBatisSyncRepositoryTest {
                 "lease_until<CURRENT_TIMESTAMP(3)", "phase IN ('BLOCKED','FAILED','SHUTDOWN')");
     }
     @Test
+    void runtimeWritesRequireTheCurrentClaimEvenWhenTheOwnerIsUnchanged() {
+        var configuration = new org.apache.ibatis.session.Configuration();
+        configuration.addMapper(WorkerSyncMapper.class);
+        for (String method : java.util.List.of("renewRuntime", "releaseRuntime", "parkRuntime")) {
+            var bound = configuration.getMappedStatement(WorkerSyncMapper.class.getName() + "." + method)
+                    .getBoundSql(java.util.Map.of());
+            assertThat(bound.getSql()).contains("WHERE task_id=? AND runtime_id=? AND lease_owner=?");
+            assertThat(bound.getParameterMappings()).extracting("property")
+                    .endsWith("taskId", "runtimeId", "owner");
+            if (method.equals("renewRuntime"))
+                assertThat(bound.getSql()).contains("lease_until>=CURRENT_TIMESTAMP(3)");
+        }
+        var observation = configuration
+                .getMappedStatement(WorkerSyncMapper.class.getName() + ".updateRuntimeObservation")
+                .getBoundSql(java.util.Map.of());
+        assertThat(observation.getSql()).contains("WHERE task_id=? AND lease_owner=? AND fencing_generation=?");
+        assertThat(observation.getParameterMappings()).extracting("property")
+                .endsWith("taskId", "owner", "targetFenceGeneration");
+    }
+
+    @Test
     void recoveryQueryKeepsSqlTokenBoundariesAndUnambiguousTaskColumns() {
         org.apache.ibatis.session.Configuration configuration = new org.apache.ibatis.session.Configuration();
         configuration.addMapper(WorkerSyncMapper.class);
@@ -112,13 +133,16 @@ class WorkerMyBatisSyncRepositoryTest {
     @Test
     void claimsThenRenewsWithProvidedOwner() {
         when(mapper.claimRuntime(7, "runtime", "worker-a", 30, "10.0.0.12")).thenReturn(1);
-        when(mapper.renewRuntime(7, "worker-a", 30, "RUNNING", 9)).thenReturn(1);
+        when(mapper.renewRuntime(7, "runtime", "worker-a", 30, "RUNNING", 9)).thenReturn(1);
 
         assertThat(repository.claimRuntime(7, "runtime", "worker-a", 30)).isTrue();
-        assertThat(repository.renewRuntime(7, "worker-a", 30, "RUNNING", 9)).isTrue();
-        repository.releaseRuntime(7, "worker-a", "STOPPED", null);
+        assertThat(repository.renewRuntime(7, "runtime", "worker-a", 30, "RUNNING", 9)).isTrue();
+        assertThat(repository.renewRuntime(7, "previous", "worker-a", 30, "RUNNING", 9)).isFalse();
+        repository.parkRuntime(7, "runtime", "worker-a", "SHUTDOWN", null);
+        repository.releaseRuntime(7, "runtime", "worker-a", "STOPPED", null);
         verify(mapper).ensureRuntime(7, "runtime");
-        verify(mapper).releaseRuntime(7, "worker-a", "STOPPED", null);
+        verify(mapper).parkRuntime(7, "runtime", "worker-a", "SHUTDOWN", null);
+        verify(mapper).releaseRuntime(7, "runtime", "worker-a", "STOPPED", null);
     }
 
     @Test

@@ -108,6 +108,7 @@ public final class EncryptedSpool implements AutoCloseable {
     private FileOutputStream commandFile;
     private int segment;
     private int activeSegment = -1;
+    private Path activeSegmentPath;
     private long segmentSize;
     private long bytes;
     private FileChannel lockChannel;
@@ -153,6 +154,8 @@ public final class EncryptedSpool implements AutoCloseable {
     private final Map<Integer, List<PositionMark>> positionMarks = new HashMap<>();
     /** How often a replay began at a mark ahead of where its cursor stood; read by the tests. */
     long markJumps;
+    /** Full directory snapshots taken by live replay; read by the tests. */
+    long replayDirectoryScans;
     private long activeTailEnd = -1;
     private long activeRecordBytes;
     private long pruneNotBefore = Long.MIN_VALUE;
@@ -713,9 +716,17 @@ public final class EncryptedSpool implements AutoCloseable {
         private Path directory;
         private int segment = -1;
         private long position;
+        private byte[] readBuffer;
 
         /** A cursor that stands nowhere: the first replay puts it in place. */
         public ReplayCursor() {
+        }
+
+        /** Only the applier uses this cursor. Reuse its scratch array across scans, with fresh stream state. */
+        private InputStream open(Path path) throws IOException {
+            if (readBuffer == null)
+                readBuffer = new byte[READ_BUFFER_BYTES];
+            return new ReplayInputStream(Files.newInputStream(path), readBuffer);
         }
 
         /** The segment the cursor stands in, -1 when it stands nowhere. */
@@ -726,6 +737,14 @@ public final class EncryptedSpool implements AutoCloseable {
         /** The byte position in that segment, in front of the first record not read past. */
         long position() {
             return position;
+        }
+    }
+
+    /** A fresh stream resets the read-ahead bounds even after an early stop or a failed scan. */
+    private static final class ReplayInputStream extends BufferedInputStream {
+        ReplayInputStream(InputStream source, byte[] buffer) {
+            super(source, 1); // The smallest legal size; install the cursor's buffer before the first read.
+            buf = buffer;
         }
     }
 
@@ -754,12 +773,12 @@ public final class EncryptedSpool implements AutoCloseable {
             long maxBatchBytes, CommandConsumer consumer) throws IOException {
         if (maxCommands <= 0 || maxBatchBytes <= 0)
             return 0;
-        Standing standing = standing();
         if (!directory.equals(cursor.directory)) {
             cursor.directory = directory;
             cursor.segment = -1;
             cursor.position = 0;
         }
+        Standing standing = standing(cursor);
         int[] delivered = {0};
         long[] batchBytes = {0};
         Scan replay = new Scan() {
@@ -811,7 +830,7 @@ public final class EncryptedSpool implements AutoCloseable {
                 long stoppedAt = from;
                 if (from < size) {
                     try {
-                        stoppedAt = walk(path, from, size, limitBytes, replay);
+                        stoppedAt = walk(path, from, size, limitBytes, cursor, replay);
                     } catch (NoSuchFileException prunedMeanwhile) {
                         index = -1;
                         continue;
@@ -833,8 +852,22 @@ public final class EncryptedSpool implements AutoCloseable {
     }
 
     /** The segments with the size each was complete to, so that no replay ever reads into a record. */
-    private Standing standing() throws IOException {
+    private Standing standing(ReplayCursor cursor) throws IOException {
         synchronized (this) {
+            // The active segment is always last. A cursor already there needs only its complete
+            // append boundary. A rotation, seal or pruned cursor takes the regular discovery path.
+            if (activeSegment >= 0 && cursor.segment == activeSegment && commandOutput != null) {
+                try {
+                    if (Files.size(activeSegmentPath) != segmentSize || cursor.position > segmentSize)
+                        throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC",
+                                "active spool segment size changed outside the writer");
+                } catch (NoSuchFileException missing) {
+                    throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC",
+                            "active spool segment is missing", missing);
+                }
+                return new Standing(List.of(activeSegmentPath), new int[]{activeSegment}, new long[]{segmentSize});
+            }
+            replayDirectoryScans++;
             List<Path> paths = existingSegments();
             int count = paths.size();
             int[] numbers = new int[count];
@@ -881,7 +914,7 @@ public final class EncryptedSpool implements AutoCloseable {
             long end;
             try {
                 end = walk(path, markedPosition(standing.numbers()[index], recordHead(path), afterOffset), size,
-                        limitBytes, new Scan() {
+                        limitBytes, cursor, new Scan() {
                             @Override
                             public Action offsets(long recordOffset, int length, long startOffset, long endOffset) {
                                 if (endOffset > afterOffset) {
@@ -1242,6 +1275,7 @@ public final class EncryptedSpool implements AutoCloseable {
         activeRecordBytes = 0;
         boolean plain = encryption == SpoolEncryption.NONE;
         Path path = segmentPath(activeSegment);
+        activeSegmentPath = path;
         commandFile = new FileOutputStream(path.toFile(), true);
         commandOutput = new DataOutputStream(new BufferedOutputStream(commandFile, 64 * 1024));
         if (Files.size(path) == 0) {
@@ -1370,7 +1404,7 @@ public final class EncryptedSpool implements AutoCloseable {
     }
 
     private long walk(Path path, long size, long maxRecordBytes, Scan scan) throws IOException {
-        return walk(path, 0, size, maxRecordBytes, scan);
+        return walk(path, 0, size, maxRecordBytes, null, scan);
     }
 
     /**
@@ -1379,11 +1413,13 @@ public final class EncryptedSpool implements AutoCloseable {
      * record read, or the one the scan stopped at. {@code start} is a record boundary a cursor stands at;
      * what lies before it is skipped unread.
      */
-    private long walk(Path path, long start, long size, long maxRecordBytes, Scan scan) throws IOException {
+    private long walk(Path path, long start, long size, long maxRecordBytes, ReplayCursor cursor, Scan scan)
+            throws IOException {
         boolean plainSegment = isPlainSegment(path);
         long position = 0;
-        try (DataInputStream input = new DataInputStream(
-                new BufferedInputStream(Files.newInputStream(path), READ_BUFFER_BYTES))) {
+        try (DataInputStream input = new DataInputStream(cursor == null
+                ? new BufferedInputStream(Files.newInputStream(path), READ_BUFFER_BYTES)
+                : cursor.open(path))) {
             if (plainSegment) {
                 byte[] magic = input.readNBytes(RDB_MAGIC_PLAIN.length);
                 if (!Arrays.equals(magic, RDB_MAGIC_PLAIN))

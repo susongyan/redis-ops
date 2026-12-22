@@ -1,9 +1,8 @@
 name: Sync spool baseline
 
 on:
-  # Bootstrap the first run on the isolated branch. No trigger on main or pull requests.
   push:
-    branches: [codex/sync-spool-baseline]
+    branches: [codex/sync-throughput]
   workflow_dispatch:
 
 permissions:
@@ -11,7 +10,6 @@ permissions:
 
 jobs:
   baseline:
-    if: github.event_name == 'workflow_dispatch' || github.event.created
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -26,33 +24,64 @@ jobs:
       - name: Install the shared contract
         working-directory: redis-ops-sync-contract
         run: mvn -B -ntp install
-      - name: Measure append, force and replay on synthetic frames
-        working-directory: redis-ops-sync-worker
+      - name: Check out the original Worker on the same runner
+        uses: actions/checkout@v7
+        with:
+          ref: 34dc6cd68316774d8c10b87bd9e1344a6440c228
+          path: original
+          persist-credentials: false
+      - name: Compare spool and delayed replies against the original Worker
         env:
           SYNC_SPOOL_BASELINE: 'true'
         shell: bash
         run: |
-          mvn -B -ntp -pl sync-service -am -Dtest=SpoolBaselineTest -Dsurefire.failIfNoSpecifiedTests=false test \
-            | tee "$RUNNER_TEMP/spool.log"
-          grep '^SYNC_SPOOL_BASELINE ' "$RUNNER_TEMP/spool.log" > "$RUNNER_TEMP/spool.txt"
-          test "$(wc -l < "$RUNNER_TEMP/spool.txt")" -eq 4
+          probe=redis-ops-sync-worker/sync-service/src/test/java/io/github/susongyan/redisops/worker/runtime/ClusterPipelineBaselineTest.java
+          cp "$probe" "original/$probe"
+          for version in original candidate; do
+            root="$GITHUB_WORKSPACE"
+            if [[ "$version" == original ]]; then root="$root/original"; fi
+            (
+              cd "$root/redis-ops-sync-worker"
+              mvn -B -ntp -pl sync-service -am -Dtest=SpoolBaselineTest,ClusterPipelineBaselineTest \
+                -Dsurefire.failIfNoSpecifiedTests=false test
+            ) | tee "$RUNNER_TEMP/$version.log"
+            grep -E '^SYNC_(SPOOL|PIPELINE)_BASELINE ' "$RUNNER_TEMP/$version.log" > "$RUNNER_TEMP/$version.txt"
+            test "$(grep -c '^SYNC_SPOOL_BASELINE ' "$RUNNER_TEMP/$version.txt")" -eq 4
+            test "$(grep -c '^SYNC_PIPELINE_BASELINE ' "$RUNNER_TEMP/$version.txt")" -eq 3
+          done
       - name: Replicate a bounded burst on disposable Redis clusters
         shell: bash
         run: |
           ./scripts/sync-cluster-it.sh --spool-baseline | tee "$RUNNER_TEMP/cluster.log"
           grep '^SYNC_CLUSTER_BASELINE ' "$RUNNER_TEMP/cluster.log" > "$RUNNER_TEMP/cluster.txt"
           test "$(wc -l < "$RUNNER_TEMP/cluster.txt")" -eq 1
-      - name: Report only aggregate measurements
+          grep -Eo 'SYNC_FULL_STAGE taskId=901 channel=slot-[0-9]+ stage=[A-Z_]+ elapsedMs=[0-9]+' "$RUNNER_TEMP/cluster.log" >> "$RUNNER_TEMP/cluster.txt" || true
+      - name: Verify runtime ownership on a disposable MySQL instance
+        working-directory: redis-ops-sync-worker
+        shell: bash
+        run: |
+          container=$(docker run -d --rm -p 127.0.0.1:13306:3306 -e MYSQL_ALLOW_EMPTY_PASSWORD=yes mysql:8.4)
+          trap 'docker rm -f "$container" >/dev/null' EXIT
+          timeout 120 bash -c 'until docker exec "$1" mysqladmin --protocol=tcp ping --silent; do sleep 2; done' _ "$container"
+          export SYNC_POLICY_TEST_MYSQL='jdbc:mysql://127.0.0.1:13306/'
+          mvn -B -ntp -pl sync-service -am '-Dtest=WorkerPolicyMysqlTest#sameOwnerCannotRenewReleaseParkOrReportForItsSupersededClaim' \
+            -Dsurefire.failIfNoSpecifiedTests=false test
+          grep -q 'Tests run: 1, Failures: 0, Errors: 0, Skipped: 0' sync-service/target/surefire-reports/*WorkerPolicyMysqlTest.txt
+      - name: Report aggregate measurements
         if: always()
         shell: bash
         run: |
           {
-            echo "### Sync spool baseline · $GITHUB_SHA"
-            echo "Single hosted runner, synthetic data, warm page cache. Missing rows indicate an incomplete run."
-            echo
-            for result in "$RUNNER_TEMP/spool.txt" "$RUNNER_TEMP/cluster.txt"; do
-              if [[ -s "$result" ]]; then
-                sed 's/^/    /' "$result"
+            echo "### Sync baseline · 34dc6cd vs $GITHUB_SHA"
+            echo "One hosted runner. Spool reads use warm pages. Delayed replies simulate one node. Cluster uses disposable Redis."
+            for version in original candidate cluster; do
+              echo
+              echo "#### $version"
+              echo
+              if [[ -s "$RUNNER_TEMP/$version.txt" ]]; then
+                sed 's/^/    /' "$RUNNER_TEMP/$version.txt"
+              else
+                echo "Incomplete"
               fi
             done
           } >> "$GITHUB_STEP_SUMMARY"
@@ -61,7 +90,8 @@ jobs:
         with:
           name: sync-baseline
           path: |
-            ${{ runner.temp }}/spool.txt
+            ${{ runner.temp }}/original.txt
+            ${{ runner.temp }}/candidate.txt
             ${{ runner.temp }}/cluster.txt
           retention-days: 7
           if-no-files-found: warn

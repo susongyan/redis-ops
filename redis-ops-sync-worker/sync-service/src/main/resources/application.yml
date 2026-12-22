@@ -49,6 +49,9 @@ sync:
   engine:
     enabled: true
     instance-id: ${SYNC_ENGINE_INSTANCE_ID:${HOSTNAME:local-sync}}
+    # Optional local placement metadata, not yet reported to the registry or used for scheduling.
+    region-code: ${SYNC_ENGINE_REGION_CODE:}
+    idc-code: ${SYNC_ENGINE_IDC_CODE:}
     # Empty detects this process's IP address; containers can explicitly report their deployment node.
     worker-ip: ${SYNC_ENGINE_WORKER_IP:}
     # Registry heartbeat (platform reads liveness for task assignment) and how long another

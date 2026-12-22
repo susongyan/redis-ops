@@ -1,6 +1,7 @@
 package io.github.susongyan.redisops.worker.runtime;
 
 import io.github.susongyan.redisops.worker.persistence.WorkerMyBatisSyncRepository;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
@@ -19,14 +20,25 @@ public class WorkerIdentity {
     private final String instanceName;
     private final String workerIp;
     private final int workerPort;
+    private final String regionCode;
+    private final String idcCode;
 
+    public WorkerIdentity(String instanceId, String workerIp, int serverPort, int managementPort) {
+        this(instanceId, workerIp, serverPort, managementPort, "", "");
+    }
+
+    @Autowired
     public WorkerIdentity(@Value("${sync.engine.instance-id:${HOSTNAME:local-sync}}") String instanceId,
             @Value("${sync.engine.worker-ip:}") String workerIp,
             @Value("${server.port:8080}") int serverPort,
-            @Value("${management.server.port:-1}") int managementPort) {
+            @Value("${management.server.port:-1}") int managementPort,
+            @Value("${sync.engine.region-code:}") String regionCode,
+            @Value("${sync.engine.idc-code:}") String idcCode) {
         this.instanceName = instanceId == null || instanceId.isBlank() ? "local-sync" : instanceId.trim();
         this.workerIp = WorkerMyBatisSyncRepository.resolveIp(workerIp);
         this.workerPort = managementPort > 0 ? managementPort : serverPort;
+        this.regionCode = regionCode.trim();
+        this.idcCode = idcCode.trim();
     }
 
     public String instanceName() {
@@ -39,5 +51,13 @@ public class WorkerIdentity {
 
     public int workerPort() {
         return workerPort;
+    }
+
+    public String regionCode() {
+        return regionCode;
+    }
+
+    public String idcCode() {
+        return idcCode;
     }
 }

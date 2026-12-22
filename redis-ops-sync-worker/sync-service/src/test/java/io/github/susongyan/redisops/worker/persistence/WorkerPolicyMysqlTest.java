@@ -50,7 +50,8 @@ class WorkerPolicyMysqlTest {
                 CREATE TABLE sync_runtime (task_id BIGINT PRIMARY KEY,runtime_id VARCHAR(36),worker_ip VARCHAR(255),
                 worker_ip_runtime_id VARCHAR(128),takeover_count INT DEFAULT 0,recovery_action VARCHAR(64),
                 phase VARCHAR(32),lease_owner VARCHAR(160),lease_until DATETIME(3),fencing_generation BIGINT DEFAULT 0,
-                heartbeat_at DATETIME(3),started_at DATETIME(3))
+                heartbeat_at DATETIME(3),started_at DATETIME(3),spool_bytes BIGINT DEFAULT 0,last_error VARCHAR(1024),
+                target_fence_generation BIGINT,fence_published_at DATETIME(3))
                 """);
         execute("""
                 CREATE TABLE sync_worker_registry (instance_name VARCHAR(128) PRIMARY KEY,worker_ip VARCHAR(64),
@@ -94,6 +95,24 @@ class WorkerPolicyMysqlTest {
         assertEquals(1, jobs.claimRouted("SYNC_RESUME", "reclaimed-route", "worker", 30, true));
         assertEquals(100, jobs.findClaimed("reclaimed-route").taskId());
     }
+    @Test
+    void sameOwnerCannotRenewReleaseParkOrReportForItsSupersededClaim() throws Exception {
+        insert(1, "{}");
+        var tasks = session.getMapper(WorkerSyncMapper.class);
+        assertEquals(1, tasks.claimRuntime(1, "first", "worker", 30, "127.0.0.1"));
+        assertEquals(1, tasks.claimRuntime(1, "next", "worker", 30, "127.0.0.1"));
+
+        assertEquals(0, tasks.renewRuntime(1, "first", "worker", 30, "BLOCKED", 8));
+        assertEquals(0, tasks.parkRuntime(1, "first", "worker", "SHUTDOWN", null));
+        assertEquals(0, tasks.updateRuntimeObservation(1, "worker", "LEASE_LOST", 1L, null, null, "stale"));
+        assertEquals(0, tasks.releaseRuntime(1, "first", "worker", "FAILED", "stale"));
+
+        assertEquals(1, tasks.renewRuntime(1, "next", "worker", 30, "RUNNING", 9));
+        assertEquals(1, tasks.updateRuntimeObservation(1, "worker", "FENCE_PUBLISHED", 2L, null, null, null));
+        assertEquals(1, tasks.parkRuntime(1, "next", "worker", "SHUTDOWN", null));
+        assertEquals(1, tasks.releaseRuntime(1, "next", "worker", "FINISHED", null));
+    }
+
     @Test
     void missingNullAndEmptyVersionsKeepLegacyV1Admission() throws Exception {
         var jobs = session.getMapper(WorkerControlJobMapper.class);

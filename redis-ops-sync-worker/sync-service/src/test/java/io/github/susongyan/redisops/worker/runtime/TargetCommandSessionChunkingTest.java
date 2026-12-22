@@ -191,6 +191,64 @@ class TargetCommandSessionChunkingTest {
     }
 
     @Test
+    void largeClusterCommandsCanAllArriveBeforeTheFirstReplyAndStillReportErrorsInOrder() throws Exception {
+        byte[] payload = new byte[1024 * 1024];
+        var batch = List.of(setCommand("a", payload), setCommand("b", payload), setCommand("c", payload));
+        try (var server = new FakeRedisTarget(FENCE)) {
+            // Each command occupies a separate wire chunk. Waiting per chunk here would time out.
+            server.holdPipelineCount = 3;
+            server.resetPipelineErrors(Map.of(1, "WRONGTYPE second", 2, "ERR third"));
+            try (var session = clusterSession(server)) {
+                var error = assertThrows(TargetCommandRejectedException.class,
+                        () -> session.applyPipeline(batch, validLease()));
+                assertEquals(1, error.index());
+                assertEquals("WRONGTYPE", error.errorWord());
+                assertEquals(2, error.rejected());
+                server.holdPipelineCount = 0;
+                server.resetPipelineErrors(Map.of());
+                session.applyPipeline(List.of(setCommand("d", payload)), validLease());
+            }
+            server.awaitClosed();
+            assertNull(server.failure.get());
+            assertEquals(List.of("a", "b", "c", "d"), server.receivedKeys);
+        }
+    }
+
+    @Test
+    void lossOfLeaseBetweenClusterChunksClosesTheSocketAndUnblocksTheReader() throws Exception {
+        try (var server = new FakeRedisTarget(FENCE)) {
+            server.holdPipelineCount = 2;
+            var reads = new AtomicInteger();
+            var lease = new LeaseGuard(() -> reads.incrementAndGet() <= 2 ? 0L : Duration.ofSeconds(2).toNanos(),
+                    Duration.ZERO);
+            lease.grant(Duration.ofSeconds(1));
+            byte[] payload = new byte[600 * 1024];
+            try (var session = clusterSession(server)) {
+                assertThrows(LeaseGuard.LeaseLostException.class, () -> session.applyPipeline(
+                        List.of(setCommand("a", payload), setCommand("b", payload)), lease));
+                server.awaitClosed();
+                assertEquals(List.of("a"), server.receivedKeys);
+            }
+        }
+    }
+
+    @Test
+    void missingReplyInAnOverlappedWindowDiscardsTheConnection() throws Exception {
+        try (var server = new FakeRedisTarget(FENCE)) {
+            server.disconnectAt = 2;
+            byte[] payload = new byte[600 * 1024];
+            try (var session = clusterSession(server)) {
+                assertThrows(IOException.class, () -> session.applyPipeline(
+                        List.of(setCommand("a", payload), setCommand("b", payload)), validLease()));
+                assertThrows(IOException.class, () -> session.applyPipeline(setCommands(1, "v"), validLease()));
+            }
+            server.awaitClosed();
+            assertNull(server.failure.get());
+            assertEquals(List.of("a", "b"), server.receivedKeys);
+        }
+    }
+
+    @Test
     void midChunkLeaseExpiryClosesSocketWithoutSendingExec() throws Exception {
         try (var server = new FakeRedisTarget(FENCE)) {
             AtomicInteger clockReads = new AtomicInteger();
@@ -262,6 +320,7 @@ class TargetCommandSessionChunkingTest {
 
         volatile boolean holdUntilGet;
         volatile int holdPipelineCount;
+        volatile int disconnectAt;
         volatile List<Integer> multiReplyBarriers = List.of();
         volatile Map<Integer, String> queueErrors = Map.of();
         volatile Map<Integer, String> execErrors = Map.of();
@@ -391,6 +450,8 @@ class TargetCommandSessionChunkingTest {
                         int idx = pipelineIndex.getAndIncrement();
                         if (args.size() > 1)
                             receivedKeys.add(new String(args.get(1), StandardCharsets.UTF_8));
+                        if (idx + 1 == disconnectAt)
+                            return;
                         String err = execErrors.get(idx);
                         String reply = err == null ? "+OK\r\n" : "-" + err + "\r\n";
                         int holdTarget = holdPipelineCount;

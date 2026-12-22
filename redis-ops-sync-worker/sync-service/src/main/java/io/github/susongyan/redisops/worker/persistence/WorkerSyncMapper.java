@@ -106,17 +106,19 @@ public interface WorkerSyncMapper {
     @Update("""
             UPDATE sync_runtime SET lease_until=DATE_ADD(CURRENT_TIMESTAMP(3),INTERVAL #{leaseSeconds} SECOND),
               phase=#{phase},spool_bytes=#{spoolBytes},heartbeat_at=CURRENT_TIMESTAMP(3)
-            WHERE task_id=#{taskId} AND lease_owner=#{owner} AND lease_until>=CURRENT_TIMESTAMP(3)
+            WHERE task_id=#{taskId} AND runtime_id=#{runtimeId} AND lease_owner=#{owner}
+              AND lease_until>=CURRENT_TIMESTAMP(3)
             """)
-    int renewRuntime(@Param("taskId") long taskId, @Param("owner") String owner,
+    int renewRuntime(@Param("taskId") long taskId, @Param("runtimeId") String runtimeId, @Param("owner") String owner,
             @Param("leaseSeconds") long leaseSeconds, @Param("phase") String phase,
             @Param("spoolBytes") long spoolBytes);
 
     @Update("""
             UPDATE sync_runtime SET lease_owner=NULL,lease_until=NULL,phase=#{phase},last_error=#{error},
-              heartbeat_at=CURRENT_TIMESTAMP(3) WHERE task_id=#{taskId} AND lease_owner=#{owner}
+              heartbeat_at=CURRENT_TIMESTAMP(3)
+            WHERE task_id=#{taskId} AND runtime_id=#{runtimeId} AND lease_owner=#{owner}
             """)
-    int releaseRuntime(@Param("taskId") long taskId, @Param("owner") String owner,
+    int releaseRuntime(@Param("taskId") long taskId, @Param("runtimeId") String runtimeId, @Param("owner") String owner,
             @Param("phase") String phase, @Param("error") String error);
 
     /**
@@ -126,9 +128,9 @@ public interface WorkerSyncMapper {
      */
     @Update("""
             UPDATE sync_runtime SET phase=#{phase},last_error=#{error},heartbeat_at=CURRENT_TIMESTAMP(3)
-              WHERE task_id=#{taskId} AND lease_owner=#{owner}
+            WHERE task_id=#{taskId} AND runtime_id=#{runtimeId} AND lease_owner=#{owner}
             """)
-    int parkRuntime(@Param("taskId") long taskId, @Param("owner") String owner,
+    int parkRuntime(@Param("taskId") long taskId, @Param("runtimeId") String runtimeId, @Param("owner") String owner,
             @Param("phase") String phase, @Param("error") String error);
 
     @Update("""
@@ -165,7 +167,7 @@ public interface WorkerSyncMapper {
               target_fence_generation=COALESCE(#{targetFenceGeneration},target_fence_generation),
               fence_published_at=COALESCE(#{fencePublishedAt},fence_published_at),
               recovery_action=COALESCE(#{recoveryAction},recovery_action),last_error=#{error}
-            WHERE task_id=#{taskId} AND lease_owner=#{owner}
+            WHERE task_id=#{taskId} AND lease_owner=#{owner} AND fencing_generation=#{targetFenceGeneration}
             """)
     int updateRuntimeObservation(@Param("taskId") long taskId, @Param("owner") String owner,
             @Param("phase") String phase, @Param("targetFenceGeneration") Long targetFenceGeneration,
