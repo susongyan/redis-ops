@@ -11,6 +11,28 @@ import static org.mockito.Mockito.*;
 
 class ClusterTargetRouterTest {
     @Test
+    void initialSnapshotMustCoverAllSlotsAndReopenAlwaysReadsLiveTopology() throws Exception {
+        var resolver = mock(RedisDataEndpointResolver.class);
+        var endpoint = new RedisEndpoint("127.0.0.1", 6379);
+        var initial = List.of(new RedisDataEndpointResolver.ClusterMaster(endpoint, "master", 0, 16383));
+        var incomplete = List.of(new RedisDataEndpointResolver.ClusterMaster(endpoint, "master", 1, 16383));
+        var timeout = Duration.ofSeconds(1);
+        try (var profile = new WorkerRedisConnectionProfile(1L, WorkerClusterMode.CLUSTER,
+                List.of(endpoint.address()), null, null, "NONE", null)) {
+            assertThrows(IllegalStateException.class, () -> new ClusterTargetRouter(profile, resolver, 1,
+                    "channel", timeout, timeout, line -> {
+                    }, incomplete));
+            when(resolver.resolveClusterMasters(profile)).thenReturn(incomplete);
+            try (var router = new ClusterTargetRouter(profile, resolver, 1, "channel", timeout, timeout, line -> {
+            }, initial)) {
+                verifyNoInteractions(resolver);
+                assertThrows(IllegalStateException.class, router::reopen);
+                verify(resolver).resolveClusterMasters(profile);
+            }
+        }
+    }
+
+    @Test
     void shutdownCannotRebuildConnectionsForAnInFlightRetry() throws Exception {
         var resolver = mock(RedisDataEndpointResolver.class);
         var endpoint = new RedisEndpoint("127.0.0.1", 6379);

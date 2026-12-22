@@ -1,5 +1,7 @@
 # Architecture Decision Records
 
+- [ADR-062 已确认清空目标库时省去启动前本任务旧键扫描](ADR-062-sync-flush-preparation.md)
+- [ADR-061 Cluster 收发以逻辑批次为界](ADR-061-cluster-pipeline-window.md)
 - [ADR-060 按实际目标节点并发和 Spool 高水位回收](ADR-060-sync-master-fanout.md)
 - [ADR-059 SPOOL 增量期间隔离目标断联](ADR-059-spool-target-outage.md)
 - [ADR-058 全量启动和重启的执行资格](ADR-058-fresh-start-ownership.md)

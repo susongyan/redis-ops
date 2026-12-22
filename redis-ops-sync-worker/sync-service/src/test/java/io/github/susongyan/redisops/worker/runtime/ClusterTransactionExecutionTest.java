@@ -64,13 +64,11 @@ class ClusterTransactionExecutionTest {
     }
 
     @Test
-    void ordinaryBatchSubBatchesByExpandedCountAndBytesWhilePreservingSelectDatabase(@TempDir Path directory)
+    void ordinaryBatchUsesPipelineCountAcrossLargeValuesAndPreservesSelectDatabase(@TempDir Path directory)
             throws Exception {
-        ReplicationLimits byteTight = new ReplicationLimits(128 * 1024 * 1024, 1_048_576, 100_000,
-                128L * 1024 * 1024, 1024L);
-        try (var fixture = new Fixture(directory, byteTight, 100)) {
-            String medium = "m".repeat(450);
-            String huge = "h".repeat(2000);
+        try (var fixture = new Fixture(directory, ReplicationLimits.defaults(), 100)) {
+            String medium = "m".repeat(1024 * 1024);
+            String huge = "h".repeat(1280 * 1024);
             fixture.apply(
                     command(1, "SET", "{s}:a", medium),
                     command(2, "SET", "{s}:b", medium),
@@ -84,9 +82,7 @@ class ClusterTransactionExecutionTest {
             assertEquals(2, ((Integer) ReflectionTestUtils.getField(fixture.channel, "sourceDatabase")).intValue());
             fixture.apply(command(10, "SET", "{s}:still-db2", "ignored"));
 
-            // Now widen batch bytes and exercise expanded-count sub-batching with a 4-slot DEL (> maxCommands=3).
-            fixture.runner.configureReplicationLimits(new ReplicationLimits(128 * 1024 * 1024, 1_048_576, 100_000,
-                    128L * 1024 * 1024, 64L * 1024 * 1024));
+            // Exercise expanded-count sub-batching with a 4-slot DEL (> maxCommands=3).
             when(fixture.task.incrementalApplyPipelineSize()).thenReturn(3);
             List<String> distinctSlotKeys = distinctSlotKeys(4);
             fixture.apply(
@@ -99,20 +95,20 @@ class ClusterTransactionExecutionTest {
             @SuppressWarnings("unchecked")
             ArgumentCaptor<List<CommandPlan.PlannedCommand>> batches = ArgumentCaptor.forClass(List.class);
             var checkpoints = ArgumentCaptor.forClass(TargetCheckpoint.class);
-            verify(fixture.target, times(6)).apply(batches.capture(), checkpoints.capture(), any(), any());
+            verify(fixture.target, times(4)).apply(batches.capture(), checkpoints.capture(), any(), any());
 
-            assertEquals(List.of(2, 1, 1, 1, 4, 1),
+            assertEquals(List.of(4, 1, 4, 1),
                     batches.getAllValues().stream().map(List::size).toList());
-            assertEquals(List.of(5L, 6L, 7L, 12L, 13L, 14L),
+            assertEquals(List.of(9L, 12L, 13L, 14L),
                     checkpoints.getAllValues().stream().map(TargetCheckpoint::appliedOffset).toList());
-            assertTrue(checkpoints.getAllValues().stream().allMatch(c -> c.sourceDatabase() == 0));
+            assertEquals(List.of(2, 0, 0, 0),
+                    checkpoints.getAllValues().stream().map(TargetCheckpoint::sourceDatabase).toList());
         }
     }
 
     @Test
     void transactionLimitAssemblyExceptionMapsToBlockedReasonWithSafeDetail(@TempDir Path directory) throws Exception {
-        ReplicationLimits strictTxn = new ReplicationLimits(128 * 1024 * 1024, 1_048_576, 2, 1024L,
-                4L * 1024 * 1024);
+        ReplicationLimits strictTxn = new ReplicationLimits(128 * 1024 * 1024, 1_048_576, 2, 1024L);
         try (var fixture = new Fixture(directory, strictTxn, 100)) {
             var blocked = assertThrows(SyncBlockedException.class, () -> fixture.apply(
                     command(1, "MULTI"),

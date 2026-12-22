@@ -48,6 +48,18 @@ class TargetEncodingResolverTest {
     }
 
     @Test
+    void aFailedMasterProbeCannotBeHiddenByOtherSuccessfulVersions() throws Exception {
+        when(endpoints.resolveClusterMasters(target))
+                .thenReturn(List.of(master(primary, 0, 8000), master(replicaOfThePast, 8001, 16383)));
+        when(endpoints.readServerVersion(target, primary)).thenThrow(new IOException("connection refused"));
+        when(endpoints.readServerVersion(target, replicaOfThePast)).thenReturn("7.0.10");
+        IOException error = assertThrows(IOException.class, () -> resolver().targetFor(10));
+        assertEquals("cannot read the Redis version of target target:6379", error.getMessage());
+        verify(endpoints).readServerVersion(target, primary);
+        verify(endpoints).readServerVersion(target, replicaOfThePast);
+    }
+
+    @Test
     void anUnreadableVersionFailsNamingTheEndpointAndKeepingTheCause() throws Exception {
         when(endpoints.resolveClusterMasters(target)).thenReturn(List.of(master(primary, 0, 16383)));
         when(endpoints.readServerVersion(target, primary))

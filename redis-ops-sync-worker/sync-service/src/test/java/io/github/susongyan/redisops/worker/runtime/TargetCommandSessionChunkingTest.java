@@ -32,10 +32,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Pure loopback-socket unit tests for ADR-051 chunked wire I/O in {@link TargetCommandSession}:
- * verifies single-chunk 1-RTT fast paths, multi-chunk count/byte boundaries without TCP deadlock,
- * single-transaction {@code MULTI...EXEC} atomicity, exact global error indices across chunks, and
- * clean socket teardown on mid-chunk lease loss.
+ * Loopback tests for standalone MULTI chunks (ADR-051) and Cluster duplex pipelines (ADR-061).
+ * Verify ordered replies, refusal indices and socket teardown on lease loss.
  */
 class TargetCommandSessionChunkingTest {
     private static final TargetFence FENCE = new TargetFence("epoch-51", 1, "runtime-1", "worker-1",
@@ -49,16 +47,16 @@ class TargetCommandSessionChunkingTest {
             try (var session = standaloneSession(server)) {
                 LeaseGuard lease = validLease();
                 session.applyMulti(setCommands(100, "v"), FENCE, lease);
-                session.applyMulti(setCommands(TargetCommandSession.PIPELINE_IO_CHUNK_COMMANDS, "v"), FENCE, lease);
+                session.applyMulti(setCommands(TargetCommandSession.MULTI_IO_CHUNK_COMMANDS, "v"), FENCE, lease);
             }
             server.awaitClosed();
             assertNull(server.failure.get());
             assertEquals(2, server.multiCount.get());
             assertEquals(2, server.execCount.get());
-            assertEquals(List.of(100, TargetCommandSession.PIPELINE_IO_CHUNK_COMMANDS), server.commandsPerMulti);
+            assertEquals(List.of(100, TargetCommandSession.MULTI_IO_CHUNK_COMMANDS), server.commandsPerMulti);
         }
 
-        // Hold all pipeline replies until the 250th command arrives: proves 1 flush / 1 RTT for single-chunk pipeline.
+        // Even with all replies held back the entire group must reach the target.
         try (var server = new FakeRedisTarget(FENCE)) {
             server.holdPipelineCount = 250;
             try (var session = clusterSession(server)) {
@@ -153,7 +151,7 @@ class TargetCommandSessionChunkingTest {
     }
 
     @Test
-    void multiChunkApplyPipelineHandlesCountAndByteChunksAndNonFirstChunkErrors() throws Exception {
+    void clusterPipelineDrainsAllRepliesAndKeepsGlobalErrorIndices() throws Exception {
         try (var server = new FakeRedisTarget(FENCE)) {
             try (var session = clusterSession(server)) {
                 LeaseGuard lease = validLease();
@@ -166,7 +164,7 @@ class TargetCommandSessionChunkingTest {
                 bigBatch.add(setCommand("poversized:0", new byte[2 * 1024 * 1024]));
                 session.applyPipeline(bigBatch, lease);
 
-                // Reset pipeline counter and inject errors in chunks 2, 3, and 4.
+                // Include refusals on both sides of the former count boundaries.
                 server.resetPipelineErrors(Map.of(
                         1005, "WRONGTYPE chunk 2",
                         2500, "WRONGTYPE chunk 3",
@@ -191,11 +189,36 @@ class TargetCommandSessionChunkingTest {
     }
 
     @Test
+    void clusterWriterDoesNotWaitAtTheOldCountOrByteWindow() throws Exception {
+        var large = new ArrayList<CommandPlan.PlannedCommand>();
+        byte[] payload = new byte[1280 * 1024];
+        for (int i = 0; i < 6; i++)
+            large.add(setCommand("large-" + i, payload));
+        for (var commands : List.of(large, setCommands(2001, "v"))) {
+            try (var server = new FakeRedisTarget(FENCE)) {
+                // Withhold even the first reply until the entire logical group has arrived.
+                server.holdPipelineCount = commands.size();
+                int last = commands.size() - 1;
+                server.resetPipelineErrors(Map.of(last, "ERR final"));
+                try (var session = clusterSession(server)) {
+                    var rejection = assertThrows(TargetCommandRejectedException.class,
+                            () -> session.applyPipeline(commands, validLease()));
+                    assertEquals(last, rejection.index());
+                    assertEquals(1, rejection.rejected());
+                }
+                server.awaitClosed();
+                assertNull(server.failure.get());
+                assertEquals(commands.size(), server.receivedKeys.size());
+            }
+        }
+    }
+
+    @Test
     void largeClusterCommandsCanAllArriveBeforeTheFirstReplyAndStillReportErrorsInOrder() throws Exception {
         byte[] payload = new byte[1024 * 1024];
         var batch = List.of(setCommand("a", payload), setCommand("b", payload), setCommand("c", payload));
         try (var server = new FakeRedisTarget(FENCE)) {
-            // Each command occupies a separate wire chunk. Waiting per chunk here would time out.
+            // Every SET exceeds the old byte window. Waiting per command here would time out.
             server.holdPipelineCount = 3;
             server.resetPipelineErrors(Map.of(1, "WRONGTYPE second", 2, "ERR third"));
             try (var session = clusterSession(server)) {
@@ -215,7 +238,28 @@ class TargetCommandSessionChunkingTest {
     }
 
     @Test
-    void lossOfLeaseBetweenClusterChunksClosesTheSocketAndUnblocksTheReader() throws Exception {
+    void leaseLossBeforeTheNextCommandOrFinalFlushDiscardsBufferedCommands() throws Exception {
+        // Grant and the first write are valid. Expire either before the second write or before flush.
+        for (int validReads : List.of(2, 3)) {
+            try (var server = new FakeRedisTarget(FENCE)) {
+                var reads = new AtomicInteger();
+                var lease = new LeaseGuard(() -> reads.incrementAndGet() <= validReads
+                        ? 0L
+                        : Duration.ofSeconds(2).toNanos(), Duration.ZERO);
+                lease.grant(Duration.ofSeconds(1));
+                try (var session = clusterSession(server)) {
+                    assertThrows(LeaseGuard.LeaseLostException.class,
+                            () -> session.applyPipeline(setCommands(2, "small"), lease));
+                    server.awaitClosed();
+                    assertNull(server.failure.get());
+                    assertTrue(server.receivedKeys.isEmpty());
+                }
+            }
+        }
+    }
+
+    @Test
+    void lossOfLeaseBetweenLargeCommandsClosesTheSocketAndUnblocksTheReader() throws Exception {
         try (var server = new FakeRedisTarget(FENCE)) {
             server.holdPipelineCount = 2;
             var reads = new AtomicInteger();
@@ -227,13 +271,14 @@ class TargetCommandSessionChunkingTest {
                 assertThrows(LeaseGuard.LeaseLostException.class, () -> session.applyPipeline(
                         List.of(setCommand("a", payload), setCommand("b", payload)), lease));
                 server.awaitClosed();
-                assertEquals(List.of("a"), server.receivedKeys);
+                // The first payload may have reached Redis without its final buffered CRLF.
+                assertTrue(server.receivedKeys.isEmpty() || server.receivedKeys.equals(List.of("a")));
             }
         }
     }
 
     @Test
-    void missingReplyInAnOverlappedWindowDiscardsTheConnection() throws Exception {
+    void missingReplyInAClusterPipelineDiscardsTheConnection() throws Exception {
         try (var server = new FakeRedisTarget(FENCE)) {
             server.disconnectAt = 2;
             byte[] payload = new byte[600 * 1024];
@@ -266,7 +311,7 @@ class TargetCommandSessionChunkingTest {
             assertNull(server.failure.get());
             assertEquals(1, server.multiCount.get());
             assertEquals(0, server.execCount.get());
-            assertEquals(TargetCommandSession.PIPELINE_IO_CHUNK_COMMANDS, server.receivedKeys.size());
+            assertEquals(TargetCommandSession.MULTI_IO_CHUNK_COMMANDS, server.receivedKeys.size());
         }
     }
 

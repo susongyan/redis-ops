@@ -19,10 +19,9 @@ class ReplicationLimitsConfig {
             @Value("${sync.engine.replication-max-arguments:1048576}") int maxArguments,
             @Value("${sync.engine.transaction-max-commands:100000}") int transactionMaxCommands,
             @Value("${sync.engine.transaction-max-bytes:134217728}") long transactionMaxBytes,
-            @Value("${sync.engine.incremental-apply-batch-max-bytes:4194304}") long incrementalBatchMaxBytes,
             @Value("${sync.engine.segment-bytes:268435456}") long segmentBytes) {
         this.limits = new ReplicationLimits(maxFrameBytes, maxArguments, transactionMaxCommands,
-                transactionMaxBytes, incrementalBatchMaxBytes);
+                transactionMaxBytes);
         long derivedSpoolReadLimit = limits.spoolRecordReadLimitBytes();
         if (segmentBytes > 0 && derivedSpoolReadLimit > segmentBytes) {
             log.warn(
@@ -35,5 +34,13 @@ class ReplicationLimitsConfig {
 
     ReplicationLimits limits() {
         return limits;
+    }
+
+    /** Help operators spot a stale setting during a rolling upgrade. It never changes batch size. */
+    @Value("${sync.engine.incremental-apply-batch-max-bytes:${SYNC_ENGINE_INCREMENTAL_APPLY_BATCH_MAX_BYTES:}}")
+    void warnIfLegacyBatchLimitIsSet(String legacyLimit) {
+        if (!legacyLimit.isBlank())
+            log.warn("SYNC_ENGINE_INCREMENTAL_APPLY_BATCH_MAX_BYTES is retired and ignored. "
+                    + "Check the task's incremental Pipeline count for large values.");
     }
 }

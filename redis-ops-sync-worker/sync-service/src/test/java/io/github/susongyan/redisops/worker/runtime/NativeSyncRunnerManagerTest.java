@@ -137,6 +137,20 @@ class NativeSyncRunnerManagerTest {
     }
 
     @Test
+    void pendingFlushSkipsOnlyOwnKeyCleanupAndStillNeedsTheCoordinatorToStart() {
+        WorkerSyncStatePort sync = mock(WorkerSyncStatePort.class);
+        stubRuntimeClaim(sync);
+        FakeRunner first = new FakeRunner(null);
+        NativeSyncRunnerManager manager = new NativeSyncRunnerManager(sync, (task, recovery) -> first, 1);
+        String runtimeId = manager.prepare(task(1, "FLUSH"), "worker", 30, false);
+        assertEquals(runtimeId, first.runtimeId);
+        assertEquals(0, first.freshTargets.get());
+        assertEquals(0, first.started.get());
+        manager.assertPreparedLease(1L, runtimeId);
+        manager.cancel(1);
+    }
+
+    @Test
     void lossDuringFreshTargetPreparationDefersWithoutFailingTheTaskOrHoldingASlot() {
         WorkerSyncStatePort sync = mock(WorkerSyncStatePort.class);
         stubRuntimeClaim(sync);
@@ -550,9 +564,13 @@ class NativeSyncRunnerManagerTest {
     }
 
     private static WorkerSyncTask task(long id) {
+        return task(id, "PRESERVE");
+    }
+
+    private static WorkerSyncTask task(long id, String resetMode) {
         Instant now = Instant.now();
         return new WorkerSyncTask(id, "SYNC-" + id, null, 11, 22, "ADHOC", "FULL_AND_INCREMENTAL",
-                SyncContractStatus.STARTING, "NATIVE_JAVA", 0, 0, "[\"*\"]", "[]", "{}", "PRESERVE",
+                SyncContractStatus.STARTING, "NATIVE_JAVA", 0, 0, "[\"*\"]", "[]", "{}", resetMode,
                 50_000, 100 * 1024 * 1024L, 50L * 1024 * 1024 * 1024, 4, 100, 100, "SPOOL",
                 SyncControlAction.START.name(), true,
                 "test fence", null, "epoch-1", null, null, 0, now, now, null);

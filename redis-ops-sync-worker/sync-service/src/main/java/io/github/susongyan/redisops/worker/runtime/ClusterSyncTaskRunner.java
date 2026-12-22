@@ -96,7 +96,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
     private volatile RelativeExpiryRewriter absoluteExpiry = RelativeExpiryRewriter.DISABLED;
     /** Whether relative TTLs are rewritten as absolute ones (ADR-053); set before prepare(), on by default. */
     private volatile boolean absoluteExpiryEnabled = true;
-    /** Incremental frame, argument, transaction, and batch size ceilings (ADR-051); set before prepare(). */
+    /** Incremental frame, argument and transaction ceilings (ADR-051); set before prepare(). */
     private ReplicationLimits replicationLimits = ReplicationLimits.defaults();
     /** A resume starts a cursor-less channel's full sync over when the source cannot continue it (ADR-052). */
     private volatile boolean freshFullOnResume = true;
@@ -154,9 +154,12 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             KeyFilter filter = new KeyFilter(patterns(task.includePatternsJson()),
                     patterns(task.excludePatternsJson()));
             List<SourceSpec> sources = sourceSpecs();
+            // Share only the initial slot ranges. Every channel owns and refreshes its own connections.
+            var targetMasters = TargetEncodingResolver.resolveMasters(targetProfile, endpoints, "target");
             TargetEncodingResolver.TargetDialect dialect = TargetEncodingResolver.resolveTargetDialect(
                     sourceProfile, sources.stream().map(SourceSpec::endpoint).toList(),
-                    targetProfile, null,
+                    targetProfile,
+                    targetMasters.stream().map(RedisDataEndpointResolver.ClusterMaster::endpoint).toList(),
                     endpoints, task.id());
             dialectRewriter = dialect.rewriter();
             targetSupportsFunctions = dialect.targetSupportsFunctions();
@@ -176,7 +179,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                 Channel channel = new Channel(source, filter, perChannelLimit, taskConcurrency,
                         Math.max(perChannelQueue, taskConcurrency), perChannelQueueMaxBytes);
                 channels.add(channel);
-                channel.initialize();
+                channel.initialize(targetMasters);
             }
             phase = "PREPARED";
             logLimits(limits, false);
@@ -335,7 +338,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
     }
 
     /**
-     * Per-frame, transaction, and incremental batch size ceilings (ADR-051). To be called before
+     * Per-frame and transaction ceilings (ADR-051). To be called before
      * {@link #prepare()}; the defaults are {@link ReplicationLimits#defaults()}.
      */
     public void configureReplicationLimits(ReplicationLimits replicationLimits) {
@@ -739,16 +742,16 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             });
         }
 
-        private void initialize() throws IOException {
+        private void initialize(List<RedisDataEndpointResolver.ClusterMaster> targetMasters) throws IOException {
             spool.prepare();
             // What the process before left of the receive-time index, as far as the spool holds
             // durably (ADR-053): the commands it replays first keep their absolute TTLs.
             inbox.load();
             if (targetProfile.mode() == WorkerClusterMode.CLUSTER)
                 routedTarget = new ClusterTargetRouter(targetProfile, endpoints, task.id(), spec.channel(),
-                        connectTimeout, fullApplySocketTimeout, this::targetEvent);
+                        connectTimeout, fullApplySocketTimeout, this::targetEvent, targetMasters);
             else
-                singleTarget = new TargetCommandSession(targetProfile, endpoints.resolvePrimary(targetProfile),
+                singleTarget = new TargetCommandSession(targetProfile, targetMasters.getFirst().endpoint(),
                         task.targetDb(), task.id(), connectTimeout, fullApplySocketTimeout, spec.channel());
             watermark = new SourceOffsetWatermark(this::watermarkSession,
                     meters.counter("sync_source_watermark_failed_total", "channel", spec.channel()),
@@ -971,7 +974,6 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             // The switch may be turned while the task runs, and the watermark is made by initialize(),
             // after the constructor: both are read as they stand at every publish (ADR-053).
             IncrementalInbox inbox = new IncrementalInbox(spool, received, applied::get,
-                    replicationLimits.incrementalBatchMaxBytes(),
                     () -> absoluteExpiryEnabled, () -> {
                         SourceOffsetWatermark current = watermark;
                         return current == null ? SourceOffsetWatermark.NO_READING : current.clockOffsetMillis();
@@ -1456,26 +1458,14 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         private void replaySpool() throws IOException {
             // Every path here has the full data and its checkpoint on the target.
             live = true;
-            int batchSize = incrementalBatchSize();
-            long batchMaxBytes = replicationLimits.incrementalBatchMaxBytes();
-            var batch = new ArrayList<ReplicationCommand>(batchSize);
-            long[] batchBytes = {0};
-            spool.forEachCommandAfter(applied.get(),
-                    command -> {
-                        // The byte cap stays: a backlog's replay is bounded by it as a live batch is (ADR-054).
-                        if (!batch.isEmpty() && batchBytes[0] + command.encodedBytes() > batchMaxBytes) {
-                            applyBatch(batch);
-                            batch.clear();
-                            batchBytes[0] = 0;
-                        }
-                        batch.add(command);
-                        batchBytes[0] += command.encodedBytes();
-                        if (batch.size() == batchSize) {
-                            applyBatch(batch);
-                            batch.clear();
-                            batchBytes[0] = 0;
-                        }
-                    });
+            var batch = new ArrayList<ReplicationCommand>(incrementalBatchSize());
+            spool.forEachCommandAfter(applied.get(), command -> {
+                batch.add(command);
+                if (batch.size() >= incrementalBatchSize()) {
+                    applyBatch(batch);
+                    batch.clear();
+                }
+            });
             if (!batch.isEmpty())
                 applyBatch(batch);
         }
@@ -1519,10 +1509,8 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
 
         private void applyOrdinaryBatch(List<ReplicationCommand> commands) throws IOException {
             int maxCommands = incrementalBatchSize();
-            long maxBytes = replicationLimits.incrementalBatchMaxBytes();
             var observations = new SyncCommandObservations.Batch();
             List<CommandPlan.PlannedCommand> planned = new ArrayList<>();
-            long plannedWireBytes = 0;
             long pacedSourceBytes = 0;
             int db = sourceDatabase;
             ReplicationCommand last = null;
@@ -1547,29 +1535,22 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                 plan = withAbsoluteExpiry(plan, command.endOffset());
                 plan = TargetEncodingResolver.rewriteForTarget(dialectRewriter, plan);
                 List<CommandPlan.PlannedCommand> cmdPlanned = plan.commands();
-                long cmdPlannedBytes = 0;
-                for (CommandPlan.PlannedCommand item : cmdPlanned)
-                    cmdPlannedBytes += item.encodedBytes();
-                if (!cmdPlanned.isEmpty() && !planned.isEmpty()
-                        && (planned.size() + cmdPlanned.size() > maxCommands
-                                || plannedWireBytes + cmdPlannedBytes > maxBytes)) {
+                // Commands expanded from one source offset share a single cursor update.
+                if (!planned.isEmpty() && planned.size() + cmdPlanned.size() > maxCommands) {
                     paceAndCommit(planned, last.endOffset(), db, planned.size(), pacedSourceBytes, observations);
                     planned = new ArrayList<>();
-                    plannedWireBytes = 0;
                     pacedSourceBytes = 0;
                     observations = new SyncCommandObservations.Batch();
                     last = null;
                 }
                 planned.addAll(cmdPlanned);
-                plannedWireBytes += cmdPlannedBytes;
                 observations.ordinary(command, plan);
                 if (!cmdPlanned.isEmpty())
                     pacedSourceBytes += ApplyPacer.encodedBytes(command);
                 last = command;
-                if (!planned.isEmpty() && (planned.size() >= maxCommands || plannedWireBytes >= maxBytes)) {
+                if (planned.size() >= maxCommands) {
                     paceAndCommit(planned, last.endOffset(), db, planned.size(), pacedSourceBytes, observations);
                     planned = new ArrayList<>();
-                    plannedWireBytes = 0;
                     pacedSourceBytes = 0;
                     observations = new SyncCommandObservations.Batch();
                     last = null;

@@ -6,13 +6,16 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.ByteArrayInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.PushbackInputStream;
+import java.nio.channels.ClosedChannelException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.FileTime;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -327,6 +330,61 @@ class EncryptedSpoolTest {
             spool.append(sized(5, 5));
             assertEquals(4, spool.durableEndOffset());
         }
+    }
+
+    @Test
+    void sealingAvoidsDuplicateForcesButNeverSkipsDirtySegmentsOrTheCloseBarrier(@TempDir Path path)
+            throws Exception {
+        for (SpoolEncryption mode : MODES) {
+            var spool = spool(forMode(path, mode), 112, mode);
+            try (spool) {
+                spool.fsyncPolicy(Integer.MAX_VALUE, Long.MAX_VALUE);
+                spool.prepare();
+                spool.append(sized(1, 1));
+                spool.append(sized(2, 2));
+                spool.flushOnTimer();
+                spool.append(sized(3, 3)); // rotate already durable 1-2
+                assertEquals(0, spool.lockedSegmentForces);
+                assertEquals(2, spool.durableEndOffset());
+                spool.sealActiveSegment(); // dirty
+                assertEquals(1, spool.lockedSegmentForces);
+                assertEquals(3, spool.durableEndOffset());
+                spool.append(sized(4, 4));
+                spool.flushOnTimer();
+                spool.sealActiveSegment(); // clean
+                assertEquals(1, spool.lockedSegmentForces);
+                for (int i = 5; i <= 7; i++)
+                    spool.append(sized(i, i)); // rotate dirty 5-6
+                assertEquals(2, spool.lockedSegmentForces);
+                assertEquals(6, spool.durableEndOffset());
+                spool.flushOnTimer();
+            }
+            assertEquals(3, spool.lockedSegmentForces, "close still forces an already clean active segment");
+            assertEquals(7, spool.durableEndOffset());
+            assertTrue(Files.exists(spool.directory().resolve(".clean")));
+        }
+    }
+
+    @Test
+    void aClosedCurrentFileDoesNotSpinOrAdvanceTheDurableEnd(@TempDir Path path) throws Exception {
+        var spool = plain(path, 113);
+        try (spool) {
+            spool.fsyncPolicy(Integer.MAX_VALUE, Long.MAX_VALUE);
+            spool.prepare();
+            spool.append(sized(1, 1));
+            spool.flushOnTimer();
+            spool.append(sized(2, 2));
+            var file = EncryptedSpool.class.getDeclaredField("commandFile");
+            file.setAccessible(true);
+            ((FileOutputStream) file.get(spool)).getChannel().close();
+            assertTimeoutPreemptively(Duration.ofSeconds(2), () -> {
+                assertThrows(ClosedChannelException.class, spool::flushDurable);
+                spool.flushOnTimer();
+            });
+            assertEquals(1, spool.durableEndOffset());
+            assertThrows(ClosedChannelException.class, spool::sealActiveSegment);
+        }
+        assertFalse(Files.exists(spool.directory().resolve(".clean")));
     }
 
     @Test
@@ -1011,6 +1069,67 @@ class EncryptedSpoolTest {
                 assertEquals(1, spool.replayCommands(cursor, 3, 4, 10, LIMIT_BYTES, replayed::add));
                 assertEquals(2, spool.replayDirectoryScans);
                 assertEquals(List.of(1L, 2L, 3L, 4L), ends(replayed), mode.toString());
+            }
+        }
+    }
+
+    @Test
+    void sealedReplayAvoidsListingsUntilABatchCanCrossTheBoundary(@TempDir Path path) throws Exception {
+        for (SpoolEncryption mode : MODES) {
+            Path parent = forMode(path, mode);
+            try (var spool = spool(parent, 114, mode, 16384)) {
+                spool.prepare();
+                for (int i = 1; i <= 7; i++)
+                    spool.append(sized(i, i));
+                spool.sealActiveSegment();
+                spool.append(sized(8, 8));
+                long record = recordBytes(spool.directory(), segmentName(mode, 0)) / 7;
+                var cursor = new EncryptedSpool.ReplayCursor();
+                List<ReplicationCommand> replayed = new ArrayList<>();
+                for (int after = 0; after <= 6; after += 2) {
+                    assertEquals(2, spool.replayCommands(cursor, after, 8, 10, 2 * record, replayed::add));
+                    assertEquals(after == 6 ? 2 : 1, spool.replayDirectoryScans);
+                }
+                assertEquals(List.of(1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L), ends(replayed));
+                cursor = new EncryptedSpool.ReplayCursor();
+                replayed.clear();
+                spool.replayCommands(cursor, 0, 8, 1, record, replayed::add);
+                spool.replayCommands(cursor, 7, 8, 1, record, replayed::add);
+                assertEquals(List.of(1L, 8L), ends(replayed), "the target cursor jumped past the sealed segment");
+            }
+            try (var inherited = spool(parent, 114, mode, 16384)) {
+                inherited.prepare();
+                inherited.pruneCommandsThrough(0); // cache inherited tails for pruning only
+                var cursor = new EncryptedSpool.ReplayCursor();
+                for (int after = 0; after < 2; after++)
+                    assertEquals(1, inherited.replayCommands(cursor, after, 8, 1, 1, ignored -> {
+                    }));
+                assertEquals(2, inherited.replayDirectoryScans);
+            }
+        }
+    }
+
+    @Test
+    void sealedReplayChecksTheFileBoundaryBeforeUsingItsCachedSize(@TempDir Path path) throws Exception {
+        for (SpoolEncryption mode : MODES) {
+            try (var spool = spool(forMode(path, mode), 115, mode)) {
+                spool.prepare();
+                for (int i = 1; i <= 3; i++)
+                    spool.append(sized(i, i));
+                var cursor = new EncryptedSpool.ReplayCursor();
+                assertEquals(1, spool.replayCommands(cursor, 0, 3, 1, 1, ignored -> {
+                }));
+                long position = cursor.position();
+                Path sealed = spool.directory().resolve(segmentName(mode, 0));
+                try (var file = Files.newByteChannel(sealed, StandardOpenOption.WRITE)) {
+                    file.truncate(position);
+                }
+                org.junit.jupiter.api.function.Executable replay = () -> spool.replayCommands(cursor, 1, 3, 1, 1,
+                        command -> fail("skipped a missing record"));
+                assertEquals("BLOCKED_REQUIRES_FULL_RESYNC", assertThrows(SyncBlockedException.class, replay).reason());
+                Files.delete(sealed);
+                assertEquals("BLOCKED_REQUIRES_FULL_RESYNC", assertThrows(SyncBlockedException.class, replay).reason());
+                assertEquals(position, cursor.position());
             }
         }
     }

@@ -127,11 +127,12 @@ public class NativeSyncRunnerManager {
             // A target scan may outlast one lease. Let the renewal thread see this runner first.
             if (!recovery) {
                 long claimedAt = System.nanoTime();
-                prepareFreshTarget(managed);
-                log.info("SYNC_START taskId={} prepareMs={} claimMs={} reservedKeysMs={}", task.id(),
+                prepareFreshTarget(managed, task.flushTarget());
+                log.info("SYNC_START taskId={} prepareMs={} claimMs={} reservedKeysMs={} ownKeyCleanup={}", task.id(),
                         TimeUnit.NANOSECONDS.toMillis(prepared - starting),
                         TimeUnit.NANOSECONDS.toMillis(claimedAt - prepared),
-                        TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - claimedAt));
+                        TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - claimedAt),
+                        task.flushTarget() ? "SKIPPED_PENDING_FLUSH" : "SCANNED");
             }
             return runtimeId;
         } finally {
@@ -150,10 +151,14 @@ public class NativeSyncRunnerManager {
         }
     }
 
-    private void prepareFreshTarget(ManagedRunner managed) {
+    private void prepareFreshTarget(ManagedRunner managed, boolean pendingFlush) {
         SyncTaskRunner runner = managed.runner();
         try {
             runner.assertLeaseValid();
+            // The coordinator must recheck this intent and complete the reset before starting
+            // the runner. A separate SCAN and DEL of this task's own metadata adds no safety.
+            if (pendingFlush)
+                return;
             try {
                 runner.prepareFreshTarget();
             } finally {

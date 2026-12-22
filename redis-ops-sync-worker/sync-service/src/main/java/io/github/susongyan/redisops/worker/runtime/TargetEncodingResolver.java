@@ -10,9 +10,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
-import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Set;
 
 /**
  * Names the target a full sync's payloads are encoded for, from the Redis version of every target
@@ -109,29 +107,33 @@ final class TargetEncodingResolver implements RdbStreamParser.TargetLookup {
         }
     }
 
+    static List<RedisDataEndpointResolver.ClusterMaster> resolveMasters(WorkerRedisConnectionProfile profile,
+            RedisDataEndpointResolver endpoints, String side) throws IOException {
+        try {
+            return endpoints.resolveClusterMasters(profile);
+        } catch (IOException | RuntimeException error) {
+            throw new IOException("cannot resolve the " + side + " endpoints to read their Redis version", error);
+        }
+    }
+
     private static RdbTarget extremeRelease(WorkerRedisConnectionProfile profile, List<RedisEndpoint> explicitEndpoints,
             RedisDataEndpointResolver endpoints, String side, boolean newest, String rangeReason) throws IOException {
-        Set<RedisEndpoint> masters = new LinkedHashSet<>();
-        if (explicitEndpoints != null) {
-            masters.addAll(explicitEndpoints);
-        } else {
-            try {
-                for (RedisDataEndpointResolver.ClusterMaster master : endpoints.resolveClusterMasters(profile))
-                    masters.add(master.endpoint());
-            } catch (IOException | RuntimeException error) {
-                throw new IOException("cannot resolve the " + side + " endpoints to read their Redis version", error);
-            }
-        }
-        RdbTarget extreme = null;
-        for (RedisEndpoint endpoint : masters) {
-            RdbTarget release = versionOf(profile, endpoint, endpoints, side, rangeReason);
-            extreme = extreme == null
-                    ? release
-                    : newest ? RdbTarget.newest(extreme, release) : RdbTarget.oldest(extreme, release);
-        }
-        if (extreme == null)
+        var masters = (explicitEndpoints != null
+                ? explicitEndpoints.stream()
+                : resolveMasters(profile, endpoints, side).stream()
+                        .map(RedisDataEndpointResolver.ClusterMaster::endpoint))
+                .distinct().toList();
+        if (masters.isEmpty())
             throw new IOException("the " + side + " has no master to read a Redis version from");
-        return extreme;
+        try {
+            var releases = SyncReservedKeyJanitor.readMasters(masters,
+                    endpoint -> versionOf(profile, endpoint, endpoints, side, rangeReason));
+            return releases.stream().reduce(newest ? RdbTarget::newest : RdbTarget::oldest).orElseThrow();
+        } catch (IOException | RuntimeException error) {
+            throw error;
+        } catch (Exception error) {
+            throw new IOException("cannot read the Redis versions of " + side + " masters", error);
+        }
     }
 
     private static RdbTarget versionOf(WorkerRedisConnectionProfile profile, RedisEndpoint endpoint,

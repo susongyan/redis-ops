@@ -71,8 +71,7 @@ class StandaloneTransactionExecutionTest {
     }
     /**
      * ADR-040 §3: the task row's incremental batch size is the number of ordinary commands in one
-     * target transaction. A spool batch cut by its byte cap can be larger than the count, so the
-     * batcher cuts to the same size instead of its own default.
+     * target transaction. Command expansion still observes this count.
      */
     @Test
     void ordinaryCommandsAreCutToTheConfiguredIncrementalBatchSize() throws Exception {
@@ -95,17 +94,15 @@ class StandaloneTransactionExecutionTest {
     }
 
     @Test
-    void ordinaryBatchSubBatchesByExpandedCountAndBytesWhilePreservingSelectDatabase() throws Exception {
+    void ordinaryBatchUsesPipelineCountAcrossLargeValuesAndPreservesSelectDatabase() throws Exception {
         try (var fixture = new Fixture()) {
             var filter = new KeyFilter(List.of("biz:*"), List.of());
             var splitPolicy = new SyncCommandPolicy(true, true, Set.of(), "v3");
             ReflectionTestUtils.setField(fixture.runner, "planner", new CommandPlanner(filter, false, splitPolicy));
-            fixture.runner.configureReplicationLimits(new ReplicationLimits(128 * 1024 * 1024, 1_048_576, 100_000,
-                    128L * 1024 * 1024, 1024L));
             when(fixture.task.incrementalApplyPipelineSize()).thenReturn(100);
 
-            String medium = "m".repeat(450);
-            String huge = "h".repeat(2000);
+            String medium = "m".repeat(1024 * 1024);
+            String huge = "h".repeat(1280 * 1024);
             fixture.apply(
                     command(1, "SET", "biz:a", medium),
                     command(2, "SET", "biz:b", medium),
@@ -121,8 +118,6 @@ class StandaloneTransactionExecutionTest {
 
             // Switch back to DB 0 and exercise expanded-count sub-batching (1025-key DEL -> 3 SAFE_SPLIT chunks >
             // maxCommands=2).
-            fixture.runner.configureReplicationLimits(new ReplicationLimits(128 * 1024 * 1024, 1_048_576, 100_000,
-                    128L * 1024 * 1024, 64L * 1024 * 1024));
             when(fixture.task.incrementalApplyPipelineSize()).thenReturn(2);
             List<byte[]> delArgs = new ArrayList<>(1026);
             delArgs.add("DEL".getBytes(StandardCharsets.UTF_8));
@@ -137,14 +132,15 @@ class StandaloneTransactionExecutionTest {
             @SuppressWarnings("unchecked")
             ArgumentCaptor<List<CommandPlan.PlannedCommand>> batches = ArgumentCaptor.forClass(List.class);
             var checkpoints = ArgumentCaptor.forClass(TargetCheckpoint.class);
-            verify(fixture.target, times(6)).applyMulti(batches.capture(), any(), any());
-            verify(fixture.target, times(6)).writeCursor(checkpoints.capture(), any());
+            verify(fixture.target, times(4)).applyMulti(batches.capture(), any(), any());
+            verify(fixture.target, times(4)).writeCursor(checkpoints.capture(), any());
 
-            assertEquals(List.of(2, 1, 1, 1, 3, 1),
+            assertEquals(List.of(4, 1, 3, 1),
                     batches.getAllValues().stream().map(List::size).toList());
-            assertEquals(List.of(5L, 6L, 7L, 12L, 13L, 14L),
+            assertEquals(List.of(9L, 12L, 13L, 14L),
                     checkpoints.getAllValues().stream().map(TargetCheckpoint::appliedOffset).toList());
-            assertTrue(checkpoints.getAllValues().stream().allMatch(c -> c.sourceDatabase() == 0));
+            assertEquals(List.of(2, 0, 0, 0),
+                    checkpoints.getAllValues().stream().map(TargetCheckpoint::sourceDatabase).toList());
         }
     }
 

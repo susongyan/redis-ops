@@ -14,11 +14,9 @@ record SyncApplyLimits(int workerFullConcurrency, int workerFullBatch, int worke
         return selected(task.fullApplyPipelineSize(), workerFullBatch);
     }
 
-    /** Limit low-rate bursts to a fifth of a second's allowance, with room for at least one command. */
+    /** Pacing controls when a batch can start. Only the configured Pipeline controls its length. */
     int incrementalBatch(WorkerSyncTask task) {
-        int requested = selected(task.incrementalApplyPipelineSize(), workerIncrementalBatch);
-        long rate = task.rateLimitOps();
-        return rate > 0 ? (int) Math.max(1, Math.min(requested, rate / 5)) : requested;
+        return selected(task.incrementalApplyPipelineSize(), workerIncrementalBatch);
     }
 
     private static int selected(int task, int worker) {
@@ -37,7 +35,6 @@ record SyncApplyLimits(int workerFullConcurrency, int workerFullBatch, int worke
     String logLine(boolean update, WorkerSyncTask task, WorkerSyncTask concurrencyTask, WorkerClusterMode target,
             int channels, long spoolPerChannel, long readerLimit, boolean memory, ReplicationLimits replication,
             long fsyncIntervalMs, long fsyncBatchBytes) {
-        int requested = selected(task.incrementalApplyPipelineSize(), workerIncrementalBatch);
         int effective = incrementalBatch(task);
         boolean cluster = target == WorkerClusterMode.CLUSTER;
         long rate = task.rateLimitOps();
@@ -47,13 +44,15 @@ record SyncApplyLimits(int workerFullConcurrency, int workerFullBatch, int worke
                 + (memory ? "MEMORY" : "SPOOL")
                 + " rateLimitOps=" + rate + " rateSource=" + (rate > 0 ? "TASK" : "UNLIMITED")
                 + " bandwidthBytesPerSecond=" + bandwidth + " bandwidthSource=" + (bandwidth > 0 ? "TASK" : "UNLIMITED")
-                + " requestedBatchCommands=" + requested + " batchSource=" + source(task.incrementalApplyPipelineSize())
-                + " effectiveBatchCommands=" + effective + " batchClamp="
-                + (effective < requested ? "RATE_BURST" : "NONE")
-                + " batchBytes=" + replication.incrementalBatchMaxBytes()
-                + " ioChunkCommands=" + TargetCommandSession.PIPELINE_IO_CHUNK_COMMANDS
-                + " ioChunkBytes=" + TargetCommandSession.PIPELINE_IO_CHUNK_BYTES
-                + " overlapWindowBytes=" + (cluster ? ReplicationLimits.DEFAULT_INCREMENTAL_BATCH_BYTES : 0)
+                + " effectiveBatchCommands=" + effective + " batchSource=" + source(task.incrementalApplyPipelineSize())
+                + " maxFrameBytes=" + replication.maxFrameBytes()
+                + " transactionMaxCommands=" + replication.transactionMaxCommands()
+                + " transactionMaxBytes=" + replication.transactionMaxBytes()
+                + (cluster
+                        ? " ioChunking=NONE"
+                        : " ioChunking=MULTI ioChunkCommands=" + TargetCommandSession.MULTI_IO_CHUNK_COMMANDS
+                                + " ioChunkBytes=" + TargetCommandSession.MULTI_IO_CHUNK_BYTES)
+                + " pipelineWait=" + (cluster ? "NODE_BATCH" : "SINGLE_TARGET_MULTI")
                 + " setConcurrency=" + (cluster ? "BATCH_MASTERS" : "SINGLE_TARGET")
                 + " fullConcurrencyPerChannel=" + fullConcurrency(concurrencyTask)
                 + " fullConcurrencySource=" + source(concurrencyTask.fullApplyConcurrency())

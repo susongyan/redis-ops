@@ -116,10 +116,6 @@ sync:
     # replication stream). A task row's incremental_apply_pipeline_size, set by the platform when the
     # task is created or its limits are updated, overrides it; the task row is re-read on every batch.
     incremental-apply-pipeline-size: ${SYNC_ENGINE_INCREMENTAL_APPLY_PIPELINE_SIZE:1000}
-    # Byte cap for one ordinary incremental batch, across the live replay from the spool and the
-    # recovery replay alike (ADR-051, ADR-054; aligns with full-apply-transaction-max-bytes). A single
-    # oversized command passes alone without starving the channel.
-    incremental-apply-batch-max-bytes: ${SYNC_ENGINE_INCREMENTAL_APPLY_BATCH_MAX_BYTES:4194304}
     # Memory phase of a MEMORY task (sync_task.buffer_mode, ADR-055): once the applier has caught up
     # the incremental commands pass through memory alone and nothing is written to the disk. The
     # budget is per task, shared by its channels; 0 = a quarter of the maximum heap (1.5 GiB with

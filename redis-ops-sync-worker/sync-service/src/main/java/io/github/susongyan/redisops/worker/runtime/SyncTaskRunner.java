@@ -24,8 +24,8 @@ public interface SyncTaskRunner extends AutoCloseable {
     }
 
     /**
-     * Clear superseded task metadata on a fresh full sync only. The manager has already
-     * registered the leased runner for renewal, and the optional target reset follows this step.
+     * Clear superseded task metadata on a fresh PRESERVE sync, after registration for renewal.
+     * A confirmed FLUSH instead requires the coordinator's complete reset before start (ADR-062).
      */
     default void prepareFreshTarget() {
         // Optional for runners that do not write target data.

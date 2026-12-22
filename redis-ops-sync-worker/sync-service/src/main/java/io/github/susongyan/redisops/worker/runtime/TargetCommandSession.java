@@ -48,11 +48,9 @@ public final class TargetCommandSession implements AutoCloseable, SourceOffsetWa
      * for a large hash/set/zset and ran to minutes over a 5,000-key sample on production data.
      */
     static final int PROBE_MEMORY_SAMPLES = 5;
-    /**
-     * Wire chunk bounds for pipelined/MULTI writes so large batches/transactions never deadlock TCP buffers (ADR-051).
-     */
-    static final int PIPELINE_IO_CHUNK_COMMANDS = 1000;
-    static final long PIPELINE_IO_CHUNK_BYTES = 1024L * 1024;
+    /** Standalone MULTI drains QUEUED replies in chunks (ADR-051). Cluster pipelines read concurrently. */
+    static final int MULTI_IO_CHUNK_COMMANDS = 1000;
+    static final long MULTI_IO_CHUNK_BYTES = 1024L * 1024;
 
     public TargetCommandSession(WorkerRedisConnectionProfile profile, int database, long taskId,
             Duration connectTimeout, Duration socketTimeout)
@@ -942,7 +940,7 @@ public final class TargetCommandSession implements AutoCloseable, SourceOffsetWa
         RespValue fenceValue;
         boolean multiUncommitted = false;
         try {
-            if (commands.isEmpty() || chunkEnd(commands, 0) == commands.size()) {
+            if (commands.isEmpty() || multiChunkEnd(commands, 0) == commands.size()) {
                 multiUncommitted = true;
                 codec.writeCommandBuffered(bytes("MULTI"));
                 for (CommandPlan.PlannedCommand planned : commands)
@@ -971,7 +969,7 @@ public final class TargetCommandSession implements AutoCloseable, SourceOffsetWa
                 int offset = 0;
                 while (offset < commands.size()) {
                     leaseGuard.assertValid();
-                    int end = chunkEnd(commands, offset);
+                    int end = multiChunkEnd(commands, offset);
                     boolean first = offset == 0;
                     boolean last = end == commands.size();
                     if (first)
@@ -1034,85 +1032,76 @@ public final class TargetCommandSession implements AutoCloseable, SourceOffsetWa
     }
 
     /**
-     * One target node, one logical batch. Keep the 1 MiB lease checks of ADR-051, but drain replies
-     * concurrently across byte chunks within a default-sized window (ADR-056). A single chunk, a
-     * count-limited batch and an oversized single command need no helper thread.
+     * One target node, one logical batch (ADR-061). No second count or byte window on the wire.
+     * A single command cannot elicit a normal reply before the entire request has been sent.
      */
     void applyPipeline(List<CommandPlan.PlannedCommand> commands, LeaseGuard leaseGuard) throws IOException {
         rejectDestructive(commands);
-        PipelineReplies replies = new PipelineReplies();
-        int offset = 0;
+        TargetCommandRejectedException rejected = null;
         try {
-            while (offset < commands.size()) {
-                int first = chunkEnd(commands, offset);
-                int end = first == commands.size() || first - offset == PIPELINE_IO_CHUNK_COMMANDS
-                        ? first
-                        : chunkEnd(commands, offset, ReplicationLimits.DEFAULT_INCREMENTAL_BATCH_BYTES);
-                if (first == end) {
-                    writeChunk(commands, offset, first, leaseGuard);
-                    replies.read(commands, offset, end);
-                } else {
-                    overlapChunks(commands, offset, first, end, replies, leaseGuard);
-                }
-                offset = end;
+            if (commands.size() > 1) {
+                rejected = duplexPipeline(commands, leaseGuard);
+            } else if (!commands.isEmpty()) {
+                writePipeline(commands, leaseGuard);
+                rejected = readPipelineReplies(commands);
             }
             leaseGuard.assertValid();
         } catch (IOException | RuntimeException | Error failure) {
             close(); // An incomplete reply stream cannot be reused, even after a lost lease.
             throw failure;
         }
-        if (replies.first != null)
-            throw replies.first.withRejected(replies.count);
+        if (rejected != null)
+            throw rejected;
     }
 
-    private void writeChunk(List<CommandPlan.PlannedCommand> commands, int from, int end, LeaseGuard leaseGuard)
+    private void writePipeline(List<CommandPlan.PlannedCommand> commands, LeaseGuard leaseGuard)
             throws IOException {
-        leaseGuard.assertValid();
-        if (Thread.currentThread().isInterrupted())
-            throw new CancellationException("cluster pipeline interrupted");
-        for (int i = from; i < end; i++)
-            codec.writeCommandBuffered(commands.get(i));
+        for (var command : commands) {
+            checkWriter(leaseGuard);
+            codec.writeCommandBuffered(command);
+        }
+        // Large arguments may have gone straight to the socket. Never flush a buffered tail after lease loss.
+        checkWriter(leaseGuard);
         codec.flush();
     }
 
-    /** Only the reader touches reply state until the window has been joined. */
-    private final class PipelineReplies {
-        private TargetCommandRejectedException first;
-        private int count;
-
-        private void read(List<CommandPlan.PlannedCommand> commands, int from, int end) throws IOException {
-            for (int i = from; i < end; i++) {
-                if (codec.read() instanceof RespValue.Error reply) {
-                    count++;
-                    if (first == null)
-                        first = TargetCommandRejectedException.execTime(i, commands.get(i), reply);
-                }
-            }
-        }
+    private static void checkWriter(LeaseGuard leaseGuard) {
+        leaseGuard.assertValid();
+        if (Thread.currentThread().isInterrupted())
+            throw new CancellationException("cluster pipeline interrupted");
     }
 
-    private void overlapChunks(List<CommandPlan.PlannedCommand> commands, int from, int next, int end,
-            PipelineReplies replies, LeaseGuard leaseGuard) throws IOException {
+    /** Drain the entire group, including replies after the first Redis rejection, before reusing the socket. */
+    private TargetCommandRejectedException readPipelineReplies(List<CommandPlan.PlannedCommand> commands)
+            throws IOException {
+        TargetCommandRejectedException first = null;
+        int count = 0;
+        for (int i = 0; i < commands.size(); i++) {
+            if (codec.read() instanceof RespValue.Error reply) {
+                count++;
+                if (first == null)
+                    first = TargetCommandRejectedException.execTime(i, commands.get(i), reply);
+            }
+        }
+        return first == null ? null : first.withRejected(count);
+    }
+
+    private TargetCommandRejectedException duplexPipeline(List<CommandPlan.PlannedCommand> commands,
+            LeaseGuard leaseGuard) throws IOException {
         // A socket has independent input and output. On failure either side must unblock the other
-        // before the scope joins the reader, especially if the writer loses its lease mid-window.
+        // before the scope joins the reader, especially if the writer loses its lease mid-batch.
         try (var scope = Executors.newVirtualThreadPerTaskExecutor()) {
             var reader = scope.submit(() -> {
                 try {
-                    replies.read(commands, from, end);
-                    return null;
+                    return readPipelineReplies(commands);
                 } catch (Exception | Error failure) {
                     close();
                     throw failure;
                 }
             });
             try {
-                writeChunk(commands, from, next, leaseGuard);
-                while (next < end) {
-                    int stop = Math.min(end, chunkEnd(commands, next));
-                    writeChunk(commands, next, stop, leaseGuard);
-                    next = stop;
-                }
-                reader.get();
+                writePipeline(commands, leaseGuard);
+                return reader.get();
             } catch (InterruptedException interrupted) {
                 close();
                 Thread.currentThread().interrupt();
@@ -1130,16 +1119,12 @@ public final class TargetCommandSession implements AutoCloseable, SourceOffsetWa
         }
     }
 
-    private static int chunkEnd(List<CommandPlan.PlannedCommand> commands, int offset) {
-        return chunkEnd(commands, offset, PIPELINE_IO_CHUNK_BYTES);
-    }
-
-    private static int chunkEnd(List<CommandPlan.PlannedCommand> commands, int offset, long byteLimit) {
+    private static int multiChunkEnd(List<CommandPlan.PlannedCommand> commands, int offset) {
         int end = offset;
         long chunkBytes = 0;
-        while (end < commands.size() && end - offset < PIPELINE_IO_CHUNK_COMMANDS) {
+        while (end < commands.size() && end - offset < MULTI_IO_CHUNK_COMMANDS) {
             long cmdBytes = commands.get(end).encodedBytes();
-            if (end > offset && chunkBytes + cmdBytes > byteLimit)
+            if (end > offset && chunkBytes + cmdBytes > MULTI_IO_CHUNK_BYTES)
                 break;
             chunkBytes += cmdBytes;
             end++;

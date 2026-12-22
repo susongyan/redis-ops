@@ -99,7 +99,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     /** When the spool makes an appended record durable (ADR-048 §2); the factory sets it before prepare(). */
     private long fsyncIntervalMillis = EncryptedSpool.DEFAULT_FSYNC_INTERVAL_MILLIS;
     private long fsyncBatchBytes = EncryptedSpool.DEFAULT_FSYNC_BATCH_BYTES;
-    /** Incremental frame, argument, transaction, and batch size ceilings (ADR-051); set before prepare(). */
+    /** Incremental frame, argument and transaction ceilings (ADR-051); set before prepare(). */
     private ReplicationLimits replicationLimits = ReplicationLimits.defaults();
     /** Whether a resume starts the full sync over for a task the source can no longer continue (ADR-052). */
     private volatile boolean freshFullOnResume = true;
@@ -453,7 +453,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     }
 
     /**
-     * Per-frame, transaction, and incremental batch size ceilings (ADR-051). To be called before
+     * Per-frame and transaction ceilings (ADR-051). To be called before
      * {@link #prepare()}; the defaults are {@link ReplicationLimits#defaults()}.
      */
     public void configureReplicationLimits(ReplicationLimits replicationLimits) {
@@ -891,26 +891,14 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         // Every path here has the full data and its checkpoint on the target.
         live = true;
         leaseGuard.assertValid();
-        int batchSize = incrementalBatchSize();
-        long batchMaxBytes = replicationLimits.incrementalBatchMaxBytes();
-        var batch = new java.util.ArrayList<ReplicationCommand>(batchSize);
-        long[] batchBytes = {0};
-        spool.forEachCommandAfter(appliedOffset.get(),
-                command -> {
-                    // The byte cap stays: a backlog's replay is bounded by it as a live batch is (ADR-054).
-                    if (!batch.isEmpty() && batchBytes[0] + command.encodedBytes() > batchMaxBytes) {
-                        applyBatchWhenAllowed(batch);
-                        batch.clear();
-                        batchBytes[0] = 0;
-                    }
-                    batch.add(command);
-                    batchBytes[0] += command.encodedBytes();
-                    if (batch.size() == batchSize) {
-                        applyBatchWhenAllowed(batch);
-                        batch.clear();
-                        batchBytes[0] = 0;
-                    }
-                });
+        var batch = new java.util.ArrayList<ReplicationCommand>(incrementalBatchSize());
+        spool.forEachCommandAfter(appliedOffset.get(), command -> {
+            batch.add(command);
+            if (batch.size() >= incrementalBatchSize()) {
+                applyBatchWhenAllowed(batch);
+                batch.clear();
+            }
+        });
         if (!batch.isEmpty())
             applyBatchWhenAllowed(batch);
     }
@@ -1032,10 +1020,8 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
 
     private void applyOrdinaryBatch(List<ReplicationCommand> commands, boolean gated) throws IOException {
         int maxCommands = incrementalBatchSize();
-        long maxBytes = replicationLimits.incrementalBatchMaxBytes();
         var observations = new SyncCommandObservations.Batch();
         var planned = new java.util.ArrayList<CommandPlan.PlannedCommand>();
-        long plannedBytes = 0;
         long operations = 0;
         long sourceBytes = 0;
         int db = sourceDatabase;
@@ -1061,30 +1047,23 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             plan = withAbsoluteExpiry(plan, command.endOffset());
             plan = TargetEncodingResolver.rewriteForTarget(dialectRewriter, plan);
             List<CommandPlan.PlannedCommand> cmdPlanned = plan.commands();
-            long cmdPlannedBytes = 0;
-            for (CommandPlan.PlannedCommand item : cmdPlanned)
-                cmdPlannedBytes += item.encodedBytes();
-            if (!cmdPlanned.isEmpty() && !planned.isEmpty()
-                    && (planned.size() + cmdPlanned.size() > maxCommands
-                            || plannedBytes + cmdPlannedBytes > maxBytes)) {
+            // Commands expanded from one source offset share a single cursor update.
+            if (!planned.isEmpty() && planned.size() + cmdPlanned.size() > maxCommands) {
                 paceAndCommit(planned, last.endOffset(), db, operations, sourceBytes, observations, gated);
                 planned = new java.util.ArrayList<>();
-                plannedBytes = 0;
                 observations = new SyncCommandObservations.Batch();
                 operations = 0;
                 sourceBytes = 0;
                 last = null;
             }
             planned.addAll(cmdPlanned);
-            plannedBytes += cmdPlannedBytes;
             observations.ordinary(command, plan);
             operations++;
             sourceBytes += ApplyPacer.encodedBytes(command);
             last = command;
-            if (!planned.isEmpty() && (planned.size() >= maxCommands || plannedBytes >= maxBytes)) {
+            if (planned.size() >= maxCommands) {
                 paceAndCommit(planned, last.endOffset(), db, operations, sourceBytes, observations, gated);
                 planned = new java.util.ArrayList<>();
-                plannedBytes = 0;
                 observations = new SyncCommandObservations.Batch();
                 operations = 0;
                 sourceBytes = 0;
@@ -1776,7 +1755,6 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         // The switch may be turned while the task runs, and the watermark is made after the spool is
         // opened: both are read as they stand at every publish (ADR-053).
         IncrementalInbox inbox = new IncrementalInbox(spool, receivedOffset, appliedOffset::get,
-                replicationLimits.incrementalBatchMaxBytes(),
                 () -> absoluteExpiryEnabled, () -> {
                     SourceOffsetWatermark current = watermark;
                     return current == null ? SourceOffsetWatermark.NO_READING : current.clockOffsetMillis();

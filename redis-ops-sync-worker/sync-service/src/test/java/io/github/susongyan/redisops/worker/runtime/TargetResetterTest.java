@@ -17,6 +17,15 @@ import static org.mockito.Mockito.*;
 class TargetResetterTest {
 
     @Test
+    void flushIsConfirmedOnlyByOkAndDoesNotLogAnUnexpectedReply() {
+        assertTrue(TargetResetter.ResetResult.fromReply("target", 0, "OK").success());
+        assertFalse(TargetResetter.ResetResult.fromReply("target", 0, null).success());
+        var rejected = TargetResetter.ResetResult.fromReply("target", 0, "unexpected contents");
+        assertFalse(rejected.success());
+        assertEquals("FLUSHDB did not return OK", rejected.error());
+    }
+
+    @Test
     void flushTimeoutScalesWithKeyCountAndStaysBounded() {
         TargetResetter resetter = new TargetResetter(mock(WorkerAssetReadPort.class),
                 mock(WorkerRedisConnectionProfilePort.class), mock(RedisDataEndpointResolver.class), 30, 60, 900);

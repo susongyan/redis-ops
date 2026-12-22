@@ -32,7 +32,6 @@ import static org.junit.jupiter.api.Assertions.*;
  */
 class IncrementalInboxTest {
     private static final long MIB = 1024L * 1024;
-    private static final long LIMIT_BYTES = 16L * 1024 * 1024;
     /** A segment of this size holds exactly two of the inbox test's sized records, plaintext or sealed. */
     private static final long TWO_RECORD_SEGMENT_BYTES = 1024;
     /** No waiting at all: a {@code next} that finds nothing returns at once. */
@@ -177,17 +176,14 @@ class IncrementalInboxTest {
     }
 
     @Test
-    void handsACommandLargerThanAReplayBatchAlone(@TempDir Path directory) throws Exception {
+    void handsALargeCommandAndItsSuccessorTogether(@TempDir Path directory) throws Exception {
         try (Rig rig = new Rig(directory, SpoolEncryption.NONE)) {
             byte[] large = new byte[4 * (int) MIB];
             rig.publish("SET", List.of(ascii("SET"), ascii("large"), large), 0, 1);
             rig.publish(2);
-            // Larger than a replay batch (64 KiB in this rig): alone in one, and never starving what
-            // lies behind it.
-            List<ReplicationCommand> alone = rig.inbox.next(16, NO_WAIT);
-            assertEquals(List.of(1L), ends(alone));
-            assertEquals(4 * MIB, alone.get(0).arguments().get(2).length);
-            assertEquals(List.of(2L), ends(rig.inbox.next(16, NO_WAIT)));
+            List<ReplicationCommand> batch = rig.inbox.next(16, NO_WAIT);
+            assertEquals(List.of(1L, 2L), ends(batch));
+            assertEquals(4 * MIB, batch.get(0).arguments().get(2).length);
             rig.applied.set(2);
             assertTrue(rig.inbox.drained());
         }
@@ -301,40 +297,22 @@ class IncrementalInboxTest {
 
     @Test
     void refusesAReplayBatchThatCouldNotHandOutACommand(@TempDir Path directory) throws Exception {
-        try (EncryptedSpool spool = new EncryptedSpool(directory, 7, null, new byte[32], SpoolEncryption.NONE,
-                1024, LIMIT_BYTES)) {
-            spool.prepare();
-            AtomicLong offset = new AtomicLong();
-            assertThrows(IllegalArgumentException.class, () -> new IncrementalInbox(spool, offset, offset::get, 0));
-            IncrementalInbox inbox = new IncrementalInbox(spool, offset, offset::get, 1);
-            assertThrows(IllegalArgumentException.class, () -> inbox.next(0, NO_WAIT));
+        try (Rig rig = new Rig(directory, SpoolEncryption.NONE)) {
+            assertThrows(IllegalArgumentException.class, () -> rig.inbox.next(0, NO_WAIT));
         }
     }
 
     @Test
-    void batchesByReplayBatchBytesAndHandsAnOversizedCommandAlone(@TempDir Path directory) throws Exception {
-        try (EncryptedSpool spool = new EncryptedSpool(directory, 88, null, new byte[32], SpoolEncryption.NONE,
-                1024 * 1024, LIMIT_BYTES)) {
-            spool.prepare();
-            AtomicLong received = new AtomicLong();
-            AtomicLong applied = new AtomicLong();
-            long batchMaxBytes = 1000;
-            IncrementalInbox inbox = new IncrementalInbox(spool, received, applied::get, batchMaxBytes);
-            // Two ~410-byte commands fit under 1000 bytes; the third pushes over -> cut at 2.
-            byte[] medium = "x".repeat(380).getBytes(StandardCharsets.US_ASCII);
-            byte[] oversized = "y".repeat(2500).getBytes(StandardCharsets.US_ASCII);
-            inbox.publish(new ReplicationCommand("SET", List.of(ascii("SET"), ascii("k1"), medium), 0, 1));
-            inbox.publish(new ReplicationCommand("SET", List.of(ascii("SET"), ascii("k2"), medium), 1, 2));
-            inbox.publish(new ReplicationCommand("SET", List.of(ascii("SET"), ascii("k3"), medium), 2, 3));
-            inbox.publish(new ReplicationCommand("SET", List.of(ascii("SET"), ascii("big"), oversized), 3, 4));
-            inbox.publish(new ReplicationCommand("SET", List.of(ascii("SET"), ascii("k5"), ascii("v")), 4, 5));
-
-            assertEquals(List.of(1L, 2L), ends(inbox.next(16, NO_WAIT)), "first two fit under 1000B");
-            assertEquals(List.of(3L), ends(inbox.next(16, NO_WAIT)),
-                    "third alone: the oversized fourth would not fit behind it");
-            assertEquals(List.of(4L), ends(inbox.next(16, NO_WAIT)), "oversized command handed alone, never starving");
-            assertEquals(List.of(5L), ends(inbox.next(16, NO_WAIT)), "subsequent command flows normally");
-            assertTrue(inbox.next(16, NO_WAIT).isEmpty());
+    void replaysLargeCommandsAcrossSegmentsByPipelineCount(@TempDir Path directory) throws Exception {
+        for (SpoolEncryption mode : MODES) {
+            try (Rig rig = new Rig(forMode(directory, mode), mode, 2 * MIB)) {
+                // Four 1.25 MiB values occupy four different segments and one pipeline.
+                rig.publishLargeSets(1, 4);
+                rig.publish(5);
+                assertEquals(List.of(1L, 2L, 3L, 4L), ends(rig.inbox.next(4, NO_WAIT)), mode.name());
+                assertEquals(List.of(5L), ends(rig.inbox.next(4, NO_WAIT)), mode.name());
+                assertTrue(rig.inbox.drained());
+            }
         }
     }
 
@@ -966,22 +944,18 @@ class IncrementalInboxTest {
     @Test
     void theQueuedCommandsFollowTheSpoolsBatchRules(@TempDir Path directory) throws Exception {
         try (Rig rig = new Rig(directory, SpoolEncryption.NONE)) {
-            rig.enableMemory(4L * MIB, 1024);
+            MemoryInboxPool pool = rig.enableMemory(8L * MIB, 1024);
             rig.publish(1);
             assertEquals(1, rig.inbox.switchToMemory());
             assertEquals(List.of(1L), ends(rig.inbox.next(16, NO_WAIT)), "the spool's, ahead of the queue");
-            // Larger than the rig's 64 KiB read: alone, as from the spool.
-            rig.publish("SET", List.of(ascii("SET"), ascii("k2"), new byte[70 * 1024]), 1, 2);
-            rig.publish(3);
-            rig.publish(4);
-            assertEquals(List.of(2L), ends(rig.inbox.next(16, NO_WAIT)));
-            assertEquals(List.of(3L, 4L), ends(rig.inbox.next(16, NO_WAIT)));
-            // By count.
-            for (int end = 5; end <= 7; end++)
-                rig.publish(end);
-            assertEquals(List.of(5L, 6L), ends(rig.inbox.next(2, NO_WAIT)));
-            assertEquals(List.of(7L), ends(rig.inbox.next(2, NO_WAIT)));
-            assertTrue(rig.inbox.next(2, NO_WAIT).isEmpty(), "the tail is no hole");
+            rig.publishLargeSets(2, 5);
+            rig.publish(6);
+            assertTrue(pool.usedBytes() > 5 * MIB);
+            assertEquals(List.of(2L, 3L, 4L, 5L), ends(rig.inbox.next(4, NO_WAIT)));
+            assertTrue(pool.usedBytes() > 0, "the queued tail still counts against the pool");
+            assertEquals(List.of(6L), ends(rig.inbox.next(4, NO_WAIT)));
+            assertEquals(0, pool.usedBytes());
+            assertTrue(rig.inbox.next(4, NO_WAIT).isEmpty(), "the tail is no hole");
         }
     }
 
@@ -1192,7 +1166,7 @@ class IncrementalInboxTest {
         }
 
         IncrementalInbox newInbox() {
-            return new IncrementalInbox(spool, new AtomicLong(), applied::get, 1024L * MIB, on::get, reading::get,
+            return new IncrementalInbox(spool, new AtomicLong(), applied::get, on::get, reading::get,
                     count -> journalFailures.add(count), nanos::get, epoch::get);
         }
 
@@ -1360,8 +1334,7 @@ class IncrementalInboxTest {
         Rig(Path directory, SpoolEncryption mode, long segmentBytes) throws IOException {
             spool = new EncryptedSpool(directory, 7, null, new byte[32], mode, segmentBytes, 64L * MIB);
             spool.prepare();
-            // A replay batch of 64 KiB: a command larger than that is handed alone.
-            inbox = new IncrementalInbox(spool, received, this::appliedOffset, 64L * 1024);
+            inbox = new IncrementalInbox(spool, received, this::appliedOffset);
         }
 
         /**
@@ -1394,6 +1367,12 @@ class IncrementalInboxTest {
         /** As {@link #publish(long)}, with a value sized to take half of a 1024-byte segment. */
         void publishSized(long endOffset) throws IOException {
             publish("SET", List.of(ascii("SET"), ascii("k"), ascii("x".repeat(380))), endOffset - 1, endOffset);
+        }
+
+        void publishLargeSets(int first, int last) throws IOException {
+            byte[] value = new byte[1280 * 1024];
+            for (int end = first; end <= last; end++)
+                publish("SET", List.of(ascii("SET"), ascii("k" + end), value), end - 1, end);
         }
 
         /**

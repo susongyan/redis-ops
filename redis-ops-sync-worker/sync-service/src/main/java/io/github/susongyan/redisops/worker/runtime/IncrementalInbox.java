@@ -64,8 +64,6 @@ import java.util.function.LongSupplier;
  * point and not applied yet is dated by it at the next start.
  */
 final class IncrementalInbox {
-    /** Segment bytes handed out by one read of the spool, as in the replay after a full sync. */
-    static final long REPLAY_BATCH_BYTES = 1024 * 1024;
     /**
      * Receive-time samples kept (ADR-053): 32,768 of them, half a MiB per channel. A full ring is
      * decimated, the newer of every pair kept, so it always holds the newest stretch of the stream.
@@ -90,7 +88,6 @@ final class IncrementalInbox {
     private final EncryptedSpool spool;
     private final AtomicLong received;
     private final LongSupplier applied;
-    private final long replayBatchBytes;
     private final LongSupplier nanoTime;
     private final LongSupplier epochMillis;
     private final BooleanSupplier clocked;
@@ -164,16 +161,9 @@ final class IncrementalInbox {
 
     /** With the receive-time index off: a command's time is never known, and relative TTLs stay relative. */
     IncrementalInbox(EncryptedSpool spool, AtomicLong received, LongSupplier applied) {
-        this(spool, received, applied, REPLAY_BATCH_BYTES, () -> false, () -> SourceOffsetWatermark.NO_READING,
+        this(spool, received, applied, () -> false, () -> SourceOffsetWatermark.NO_READING,
                 count -> {
-                }, System::nanoTime, System::currentTimeMillis);
-    }
-
-    /** With the receive-time index off; {@code replayBatchBytes} bounds one read of the spool. */
-    IncrementalInbox(EncryptedSpool spool, AtomicLong received, LongSupplier applied, long replayBatchBytes) {
-        this(spool, received, applied, replayBatchBytes, () -> false, () -> SourceOffsetWatermark.NO_READING,
-                count -> {
-                }, System::nanoTime, System::currentTimeMillis);
+                });
     }
 
     /**
@@ -182,21 +172,18 @@ final class IncrementalInbox {
      * {@link SourceOffsetWatermark#NO_READING} until the reader has read it; {@code journalFailed}
      * counts a sidecar that could not be written or trusted.
      */
-    IncrementalInbox(EncryptedSpool spool, AtomicLong received, LongSupplier applied, long replayBatchBytes,
+    IncrementalInbox(EncryptedSpool spool, AtomicLong received, LongSupplier applied,
             BooleanSupplier clocked, LongSupplier sourceMinusLocal, LongConsumer journalFailed) {
-        this(spool, received, applied, replayBatchBytes, clocked, sourceMinusLocal, journalFailed,
+        this(spool, received, applied, clocked, sourceMinusLocal, journalFailed,
                 System::nanoTime, System::currentTimeMillis);
     }
 
-    IncrementalInbox(EncryptedSpool spool, AtomicLong received, LongSupplier applied, long replayBatchBytes,
+    IncrementalInbox(EncryptedSpool spool, AtomicLong received, LongSupplier applied,
             BooleanSupplier clocked, LongSupplier sourceMinusLocal, LongConsumer journalFailed,
             LongSupplier nanoTime, LongSupplier epochMillis) {
-        if (replayBatchBytes < 1)
-            throw new IllegalArgumentException("invalid incremental inbox limits");
         this.spool = spool;
         this.received = received;
         this.applied = applied;
-        this.replayBatchBytes = replayBatchBytes;
         this.nanoTime = nanoTime;
         this.epochMillis = epochMillis;
         this.clocked = clocked;
@@ -698,7 +685,7 @@ final class IncrementalInbox {
                                 "the sync spool is missing the commands between offsets " + after + " and "
                                         + through);
                     }
-                    List<ReplicationCommand> batch = takeMemoryLocked(after, through, maxCommands);
+                    List<ReplicationCommand> batch = takeMemoryLocked(through, maxCommands);
                     if (!batch.isEmpty())
                         return batch;
                     // Every command behind the switch point was queued under the lock before it counted as
@@ -721,23 +708,17 @@ final class IncrementalInbox {
     }
 
     /**
-     * The queued commands with {@code after < endOffset <= through}, by the spool's batch rules: at most
-     * {@code maxCommands}, {@link #replayBatchBytes} of them, a larger command alone. Each is released
-     * from the pool as it is handed out: what the applier holds from here on is bounded by its own
-     * limits, the budget bounds what waits for it. Under the lock, so the queue is never read while the
-     * reader appends to it.
+     * Like spool replay, hand out up to {@code maxCommands} in order through the published offset.
+     * The pool counts only queued bytes, so release each command as it leaves the queue.
      */
-    private List<ReplicationCommand> takeMemoryLocked(long after, long through, int maxCommands) {
+    private List<ReplicationCommand> takeMemoryLocked(long through, int maxCommands) {
         List<ReplicationCommand> batch = new ArrayList<>();
-        long batchBytes = 0;
         while (!memory.isEmpty() && batch.size() < maxCommands) {
             ReplicationCommand head = memory.peekFirst();
-            long recordBytes = Integer.BYTES + head.encodedBytes();
-            if (head.endOffset() > through || batchBytes > 0 && batchBytes + recordBytes > replayBatchBytes)
+            if (head.endOffset() > through)
                 break;
             memory.pollFirst();
             pool.release(MemoryInboxPool.retainedBytes(head));
-            batchBytes += recordBytes;
             batch.add(head);
         }
         if (!batch.isEmpty())
@@ -747,7 +728,7 @@ final class IncrementalInbox {
 
     private List<ReplicationCommand> replay(long after, long through, int maxCommands) throws IOException {
         List<ReplicationCommand> batch = new ArrayList<>(Math.min(maxCommands, 1024));
-        spool.replayCommands(cursor, after, through, maxCommands, replayBatchBytes, batch::add);
+        spool.replayCommands(cursor, after, through, maxCommands, batch::add);
         return batch;
     }
 

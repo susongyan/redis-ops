@@ -30,13 +30,15 @@ class ClusterPipelineBaselineTest {
     @Test
     void delayedReplies() throws Exception {
         for (int kib : new int[]{100, 512, 1024})
-            measure(kib);
+            measure(kib, 4);
+        measure(1024, 8);
+        measure(1280, 8);
     }
 
-    private static void measure(int kib) throws Exception {
+    private static void measure(int kib, int batchMiB) throws Exception {
         byte[] payload = new byte[kib * 1024];
         var batch = new ArrayList<CommandPlan.PlannedCommand>();
-        for (int i = 0; i < (4 * 1024 * 1024) / (payload.length + 64); i++)
+        for (int i = 0; i < (batchMiB * 1024 * 1024) / (payload.length + 64); i++)
             batch.add(new CommandPlan.PlannedCommand(0, List.of("SET".getBytes(StandardCharsets.US_ASCII),
                     ("synthetic-" + i).getBytes(StandardCharsets.US_ASCII), payload)));
         var lease = new LeaseGuard(Duration.ZERO);
@@ -76,7 +78,7 @@ class ClusterPipelineBaselineTest {
         }
         Arrays.sort(elapsed);
         System.out.printf(Locale.ROOT,
-                "SYNC_PIPELINE_BASELINE value_KiB=%d frames=%d reply_delay_ms=%d samples=%d median_ms=%.3f%n",
-                kib, batch.size(), DELAY_MS, SAMPLES, elapsed[SAMPLES / 2] / 1e6);
+                "SYNC_PIPELINE_BASELINE value_KiB=%d frames=%d batch_MiB=%d reply_delay_ms=%d samples=%d median_ms=%.3f%n",
+                kib, batch.size(), batchMiB, DELAY_MS, SAMPLES, elapsed[SAMPLES / 2] / 1e6);
     }
 }

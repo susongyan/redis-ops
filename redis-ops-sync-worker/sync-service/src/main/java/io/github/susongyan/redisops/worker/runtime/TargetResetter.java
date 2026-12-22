@@ -95,8 +95,7 @@ public class TargetResetter {
             checkingAuthority = true;
             checkLease.run();
             checkingAuthority = false;
-            connection.sync().flushdb();
-            return new ResetResult(endpoint, database, true, null, Instant.now());
+            return ResetResult.fromReply(endpoint, database, connection.sync().flushdb());
         } catch (RuntimeException error) {
             // A rejected or unreadable control decision stops the whole walk. Only a Redis
             // failure is an endpoint result that allows the remaining masters to be visited.
@@ -117,5 +116,10 @@ public class TargetResetter {
         return FailureDetail.cut(FailureDetail.describe(error), 512);
     }
     public record ResetResult(String endpoint, int database, boolean success, String error, Instant completedAt) {
+        static ResetResult fromReply(String endpoint, int database, String reply) {
+            boolean confirmed = "OK".equals(reply);
+            return new ResetResult(endpoint, database, confirmed,
+                    confirmed ? null : "FLUSHDB did not return OK", Instant.now());
+        }
     }
 }

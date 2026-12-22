@@ -7,13 +7,15 @@
 | 现象 | 查找内容 | 能确认什么 |
 |---|---|---|
 | 预检久 | `precheck passed=`、`totalMs`、`checksMs` | 最慢检查。看不到完成记录时先核对控制作业领取、延后与 Worker 在线情况 |
-| 启动久 | `SYNC_START`、`SYNC_TARGET_RESET` | 资源准备、领取、旧保留键处理及已确认的目标重置耗时 |
+| 启动久 | `SYNC_START`、`SYNC_TARGET_RESET` | 资源准备、领取、旧保留键处理及已确认的目标重置耗时。`ownKeyCleanup=SKIPPED_PENDING_FLUSH` 只表示跳过同任务旧键扫描，重置结果另见逐节点 `TARGET_FLUSH` |
 | Cluster 进入全量久 | `SYNC_FULL_STAGE` | 按通道分别看 SOURCE_OPEN、HANDSHAKE_TO_RDB_HEADER、RDB_RECEIVE_AND_SPOOL、RDB_APPLY_AND_CHECKPOINT。通道并行，比较最慢通道 |
 | 调速没效果 | `SYNC_LIMITS` 的 PREPARE 和 UPDATE | 任务值、Worker 回退值及实际生效批量。只在准备完成和更新时输出 |
 | 同步积压 | 每通道 `offset_gap_bytes`、`backlog_bytes` 和源接收、目标应用字节率 | 前者是本地已接收与已应用之差。后者还考虑相同复制历史下观测到的源端位点。源端读取落后时，两者可能相差很大 |
 | 磁盘快满 | `sync_runtime.spool_bytes` 与 `spoolBytesPerChannel` | 前者是整个运行实例使用量，后者是单通道容量。热点通道可能先进入背压 |
 
 预检与启动的保留键读扫描按实际主节点并发。预检的版本、命令能力和数量等独立读探测也按主节点并发。
+Cluster 启动准备阶段只取一次目标槽表，用于版本探测和各通道的初始路由。各通道独立持有连接，
+重连仍刷新拓扑。写前清理及目标重置使用各自的实时检查。
 扫描全部成功后才按顺序处理允许清理的保留键。分段计时在对应阶段结束后输出。
 预检读超时由 `SYNC_ENGINE_PRECHECK_SOCKET_TIMEOUT_MS` 设置，默认 30000 ms。
 目标运行时读超时由 `SYNC_ENGINE_FULL_APPLY_SOCKET_TIMEOUT_MS` 设置，默认 300000 ms，也用于增量。
@@ -24,15 +26,25 @@
 | 字段 | 来源与作用 |
 |---|---|
 | `rateLimitOps`、`bandwidthBytesPerSecond` | 任务级共享额度。页面带宽以 MiB/s 录入，Worker 按源复制命令的编码字节计费。UNLIMITED 表示该维度未限速 |
-| `requestedBatchCommands`、`batchSource` | 任务正值优先，否则使用 `SYNC_ENGINE_INCREMENTAL_APPLY_PIPELINE_SIZE`，默认 1000 条 |
-| `effectiveBatchCommands`、`batchClamp` | 普通增量批的生效条数。正 OPS 限速时取请求值与每秒额度五分之一向下取整的较小值，至少一条。触发时显示 RATE_BURST，用于约束低速突发 |
-| `batchBytes` | `SYNC_ENGINE_INCREMENTAL_APPLY_BATCH_MAX_BYTES`，默认 4 MiB。单条超大命令单独成批，事务另有独立预算 |
-| `ioChunkCommands`、`ioChunkBytes`、`overlapWindowBytes` | 当前实现分块为 1000 条或 1 MiB。单条超出分块仍完整发送。Cluster 增量同一逻辑批内的多块收发窗口为 4 MiB。此值独立于逻辑批量，单机目标不使用此重叠窗口 |
+| `effectiveBatchCommands`、`batchSource` | 每个源通道的增量 Pipeline 条数。优先采用任务正值，否则回退到 `SYNC_ENGINE_INCREMENTAL_APPLY_PIPELINE_SIZE`，默认 1000 条。有多少取多少，不等凑满。OPS 和带宽只决定发送节奏 |
+| `maxFrameBytes`、`transactionMaxCommands`、`transactionMaxBytes` | 复制协议单帧校验与源事务装配的独立边界。普通增量批次不按字节切分 |
+| `ioChunking`、`pipelineWait` | Cluster 增量显示 `NONE` 和 `NODE_BATCH`。节点组内连续写、多命令同时读回复，仅组末显式刷新，每条命令前复核租约。单机目标显示 `MULTI` 和 `SINGLE_TARGET_MULTI`，仅该路径输出 `ioChunkCommands` 和 `ioChunkBytes`，按 1000 条或 1 MiB 收取入队回复 |
 | `setConcurrency` | BATCH_MASTERS 表示纯 SET 按本批命中的所有目标 Master 并发，每个节点保持顺序。混合和广播命令保留顺序。下一逻辑批仍等本批确认。源与目标槽边界可以不同 |
 | `fullConcurrencyPerChannel`、`fullBatchCommands` | 全量恢复建池时采用任务正值，否则从 `SYNC_ENGINE_FULL_APPLY_CONCURRENCY` 和 `SYNC_ENGINE_FULL_APPLY_PIPELINE_SIZE` 读取。已建池不会因调速重建 |
 | `segmentBytes`、`spoolBytesPerChannel`、`spoolHighWaterBytes` | Cluster 每通道额度取任务容量均分与一段大小的较大值。默认段大小由 `SYNC_ENGINE_SEGMENT_BYTES` 指定，为 256 MiB。事务外达到 90% 时停读等待。硬限在建链时确定，修改容量需核对新运行实例的 PREPARE |
 | `fsyncIntervalMs`、`fsyncBatchBytes` | `SYNC_ENGINE_FSYNC_INTERVAL_MS`、`SYNC_ENGINE_FSYNC_BATCH_BYTES` 默认 200 ms 和 64 MiB。关段也刷盘。间隔为零时每条刷盘 |
 | `connectTimeoutMs`、`targetSocketTimeoutMs` | 运行时连接和目标读超时，单位毫秒。连通但无回复可能一直等到读超时 |
+
+## 已改动的增量批量规则
+
+[ADR-061](adr/ADR-061-cluster-pipeline-window.md) 移除 Worker 的
+`SYNC_ENGINE_INCREMENTAL_APPLY_BATCH_MAX_BYTES` 及 `sync.engine.incremental-apply-batch-max-bytes`。
+升级时请从旧部署配置移除这两项。原有按 OPS 除以五缩小 Pipeline 的逻辑也已移除。
+SPOOL 和 MEMORY 在有积压时均可取满任务配置的条数。源事务与同一源命令展开的多个操作保持原确认边界。
+
+例如三个源通道各取满 1000 条、每条 1 MiB 时，单批在途净荷合计约 2.93 GiB。
+任务级带宽限制控制长期平均速率，单批仍可能突发。大值或低速任务可通过任务详情直接调整增量 Pipeline。
+磁盘 Spool 容量和 MEMORY 模式的待取队列容量不控制普通批次大小。
 
 ## 诊断边界
 

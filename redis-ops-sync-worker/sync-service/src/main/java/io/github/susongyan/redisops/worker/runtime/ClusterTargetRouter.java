@@ -42,6 +42,13 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
     ClusterTargetRouter(WorkerRedisConnectionProfile profile, RedisDataEndpointResolver endpoints, long taskId,
             String channel, Duration connectTimeout, Duration socketTimeout, TargetBatchApplier.Events events)
             throws IOException {
+        this(profile, endpoints, taskId, channel, connectTimeout, socketTimeout, events,
+                endpoints.resolveClusterMasters(profile));
+    }
+
+    ClusterTargetRouter(WorkerRedisConnectionProfile profile, RedisDataEndpointResolver endpoints, long taskId,
+            String channel, Duration connectTimeout, Duration socketTimeout, TargetBatchApplier.Events events,
+            List<RedisDataEndpointResolver.ClusterMaster> masters) {
         this.profile = profile;
         this.endpoints = endpoints;
         this.taskId = taskId;
@@ -49,12 +56,15 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
         this.connectTimeout = connectTimeout;
         this.socketTimeout = socketTimeout;
         this.events = events;
-        refreshTopology();
+        installTopology(masters);
     }
 
     synchronized void refreshTopology() throws IOException {
         requireOpen();
-        List<RedisDataEndpointResolver.ClusterMaster> masters = endpoints.resolveClusterMasters(profile);
+        installTopology(endpoints.resolveClusterMasters(profile));
+    }
+
+    private void installTopology(List<RedisDataEndpointResolver.ClusterMaster> masters) {
         MasterConnection[] refreshed = new MasterConnection[16384];
         for (RedisDataEndpointResolver.ClusterMaster master : masters) {
             MasterConnection connection = connections.computeIfAbsent(master.endpoint(),

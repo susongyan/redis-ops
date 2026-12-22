@@ -157,12 +157,14 @@ public final class EncryptedSpool implements AutoCloseable {
     /** Full directory snapshots taken by live replay and reclamation; read by the tests. */
     long replayDirectoryScans;
     long pruneDirectoryScans;
+    /** Segment forces done under the append lock, read by the tests. */
+    long lockedSegmentForces;
     private long activeTailEnd = -1;
     private long activeRecordBytes;
     private long pruneNotBefore = Long.MIN_VALUE;
     /** The clock of the prune throttle; replaced by the tests. */
     LongSupplier nanoTime = System::nanoTime;
-    private volatile long flushFailureLoggedNanos = Long.MIN_VALUE;
+    private volatile long flushFailureLoggedNanos = System.nanoTime() - TimeUnit.SECONDS.toNanos(10);
 
     public EncryptedSpool(Path dataDirectory, long taskId, byte[] key, long segmentBytes, long limitBytes) {
         this(dataDirectory, taskId, null, key, SpoolEncryption.AES_GCM, segmentBytes, limitBytes);
@@ -580,18 +582,16 @@ public final class EncryptedSpool implements AutoCloseable {
      * spool limit: space comes back only as closed segments are deleted behind the applier
      * ({@link #pruneCommandsThrough}), and the active segment closed only when the next record did not
      * fit it - so under a limit below {@code segmentBytes / 0.9} that one segment could hold the spool
-     * over the line for good. One fdatasync per wait. Nothing to do when nothing was appended since
+     * over the line for good. At most one fdatasync per wait. Nothing to do when nothing was appended since
      * the last seal or rotation, and after {@link #close()}.
      */
     public void sealActiveSegment() throws IOException {
         synchronized (this) {
             if (closed || commandOutput == null || activeRecordBytes == 0)
                 return;
-            forceActiveLocked();
-            commandOutput.close();
+            sealLocked();
             commandOutput = null;
             commandFile = null;
-            segmentTails.put(activeSegment, new SegmentTail(activeSegmentPath, activeTailEnd, activeRecordBytes));
             activeSegment = -1;
             activeTailEnd = -1;
             activeRecordBytes = 0;
@@ -717,6 +717,7 @@ public final class EncryptedSpool implements AutoCloseable {
         private Path directory;
         private int segment = -1;
         private long position;
+        private long lastDelivered = Long.MIN_VALUE;
         private byte[] readBuffer;
 
         /** A cursor that stands nowhere: the first replay puts it in place. */
@@ -753,6 +754,12 @@ public final class EncryptedSpool implements AutoCloseable {
     private record Standing(List<Path> paths, int[] numbers, long[] sizes) {
     }
 
+    /** Ordinary incremental reads end at the configured command count or the published offset (ADR-061). */
+    public int replayCommands(ReplayCursor cursor, long afterOffset, long throughOffset, int maxCommands,
+            CommandConsumer consumer) throws IOException {
+        return replayCommands(cursor, afterOffset, throughOffset, maxCommands, Long.MAX_VALUE, consumer);
+    }
+
     /**
      * Replays from where {@code cursor} stands, for an applier that follows a live stream. Delivers, in
      * order, the records with {@code afterOffset < endOffset <= throughOffset}, at most {@code maxCommands}
@@ -778,8 +785,9 @@ public final class EncryptedSpool implements AutoCloseable {
             cursor.directory = directory;
             cursor.segment = -1;
             cursor.position = 0;
+            cursor.lastDelivered = Long.MIN_VALUE;
         }
-        Standing standing = standing(cursor);
+        Standing standing = standing(cursor, afterOffset, throughOffset, maxBatchBytes);
         int[] delivered = {0};
         long[] batchBytes = {0};
         Scan replay = new Scan() {
@@ -804,6 +812,7 @@ public final class EncryptedSpool implements AutoCloseable {
             @Override
             public void command(ReplicationCommand command) throws IOException {
                 consumer.accept(command);
+                cursor.lastDelivered = command.endOffset();
                 delivered[0]++;
             }
         };
@@ -853,21 +862,19 @@ public final class EncryptedSpool implements AutoCloseable {
     }
 
     /** The segments with the size each was complete to, so that no replay ever reads into a record. */
-    private Standing standing(ReplayCursor cursor) throws IOException {
+    private Standing standing(ReplayCursor cursor, long afterOffset, long throughOffset, long maxBatchBytes)
+            throws IOException {
         synchronized (this) {
-            // The active segment is always last. A cursor already there needs only its complete
-            // append boundary. A rotation, seal or pruned cursor takes the regular discovery path.
-            if (activeSegment >= 0 && cursor.segment == activeSegment && commandOutput != null) {
-                try {
-                    if (Files.size(activeSegmentPath) != segmentSize || cursor.position > segmentSize)
-                        throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC",
-                                "active spool segment size changed outside the writer");
-                } catch (NoSuchFileException missing) {
-                    throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC",
-                            "active spool segment is missing", missing);
-                }
-                return new Standing(List.of(activeSegmentPath), new int[]{activeSegment}, new long[]{segmentSize});
-            }
+            // The active segment is always last. A cursor already there needs only its complete append boundary.
+            if (activeSegment >= 0 && cursor.segment == activeSegment && commandOutput != null)
+                return singleSegment(cursor, activeSegmentPath, segmentSize);
+            // A consecutive read ending inside a segment sealed here cannot cross its end.
+            // At a boundary, after a seek, or on an inherited file discover all following segments as usual.
+            SegmentTail tail = segmentTails.get(cursor.segment);
+            if (tail != null && tail.endOffset() > afterOffset && cursor.lastDelivered == afterOffset
+                    && tail.sealedSize() >= 0 && (throughOffset <= tail.endOffset()
+                            || tail.sealedSize() - cursor.position >= maxBatchBytes))
+                return singleSegment(cursor, tail.path(), tail.sealedSize());
             replayDirectoryScans++;
             List<Path> paths = existingSegments();
             int count = paths.size();
@@ -884,6 +891,17 @@ public final class EncryptedSpool implements AutoCloseable {
             }
             return new Standing(paths, numbers, sizes);
         }
+    }
+
+    private static Standing singleSegment(ReplayCursor cursor, Path path, long size) throws IOException {
+        try {
+            if (Files.size(path) != size || cursor.position > size)
+                throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC",
+                        "spool segment size changed outside the writer");
+        } catch (NoSuchFileException missing) {
+            throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC", "spool segment is missing", missing);
+        }
+        return new Standing(List.of(path), new int[]{cursor.segment}, new long[]{size});
     }
 
     private static int indexOf(Standing standing, int segment) {
@@ -1023,7 +1041,7 @@ public final class EncryptedSpool implements AutoCloseable {
         }
         for (Path path : inherited) {
             long endOffset = lastRecordOffset(path);
-            SegmentTail tail = new SegmentTail(path, endOffset, Files.size(path));
+            SegmentTail tail = new SegmentTail(path, endOffset, Files.size(path), -1);
             if (endOffset <= appliedOffset)
                 deleteSegment(tail);
             else
@@ -1273,14 +1291,20 @@ public final class EncryptedSpool implements AutoCloseable {
         return command;
     }
 
-    private void rotate() throws IOException {
-        if (commandOutput != null) {
-            // A segment is left behind only whole and on disk: only the last one on disk can then ever
-            // be cut, and a replay may trust every other as it reads it (ADR-048 §3).
+    /** Every append flushed its output. Only a completed force can leave the segment clean. */
+    private void sealLocked() throws IOException {
+        if (appendedBytes != syncedBytes)
             forceActiveLocked();
-            commandOutput.close();
-            segmentTails.put(activeSegment, new SegmentTail(activeSegmentPath, activeTailEnd, activeRecordBytes));
-        }
+        else if (!commandFile.getChannel().isOpen())
+            throw new ClosedChannelException();
+        commandOutput.close();
+        segmentTails.put(activeSegment,
+                new SegmentTail(activeSegmentPath, activeTailEnd, activeRecordBytes, segmentSize));
+    }
+
+    private void rotate() throws IOException {
+        if (commandOutput != null)
+            sealLocked();
         activeSegment = segment++;
         activeTailEnd = -1;
         activeRecordBytes = 0;
@@ -1311,6 +1335,7 @@ public final class EncryptedSpool implements AutoCloseable {
     private void forceActiveLocked() throws IOException {
         commandOutput.flush();
         commandFile.getChannel().force(false);
+        lockedSegmentForces++;
         syncedBytes = appendedBytes;
         durableEndOffset = appendedEndOffset;
     }
@@ -1322,7 +1347,7 @@ public final class EncryptedSpool implements AutoCloseable {
      * never stops cannot keep the shared timer on a single spool. Never called with the append lock
      * held: the disk's latency is not the applier's or the reader's.
      */
-    private void flushDurable() throws IOException {
+    void flushDurable() throws IOException {
         while (true) {
             FileChannel channel;
             long targetBytes;
@@ -1336,7 +1361,13 @@ public final class EncryptedSpool implements AutoCloseable {
             }
             try {
                 channel.force(false);
-            } catch (ClosedChannelException rotated) {
+            } catch (ClosedChannelException closed) {
+                synchronized (this) {
+                    // Rotation replaces the channel. Retrying a closed current file would spin forever
+                    // and starve every other spool sharing this timer.
+                    if (commandFile != null && commandFile.getChannel() == channel)
+                        throw closed;
+                }
                 continue;
             }
             synchronized (this) {
@@ -1358,8 +1389,6 @@ public final class EncryptedSpool implements AutoCloseable {
     void flushOnTimer() {
         try {
             flushDurable();
-        } catch (ClosedChannelException closed) {
-            // A close or a rotation under the force: the next tick, or the close, flushes what is left.
         } catch (IOException error) {
             long now = System.nanoTime();
             if (now - flushFailureLoggedNanos >= TimeUnit.SECONDS.toNanos(10)) {
@@ -1636,8 +1665,8 @@ public final class EncryptedSpool implements AutoCloseable {
         }
     }
 
-    /** The end offset of the last record of a closed segment, and what the segment added to {@link #bytes}. */
-    private record SegmentTail(Path path, long endOffset, long accountedBytes) {
+    /** Only a segment sealed here has a known exact file size, including the plain segment magic. */
+    private record SegmentTail(Path path, long endOffset, long accountedBytes, long sealedSize) {
     }
 
     /** Where a record this process appended starts in its segment, and where it ends in the stream. */
