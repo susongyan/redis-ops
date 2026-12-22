@@ -60,6 +60,7 @@ sync:
     heartbeat-interval-ms: ${SYNC_ENGINE_HEARTBEAT_INTERVAL_MS:15000}
     assignment-stale-seconds: ${SYNC_ENGINE_ASSIGNMENT_STALE_SECONDS:60}
     poll-interval-ms: ${SYNC_ENGINE_POLL_INTERVAL_MS:500}
+    control-lease-seconds: ${SYNC_ENGINE_CONTROL_LEASE_SECONDS:30}
     lease-seconds: ${SYNC_ENGINE_LEASE_SECONDS:30}
     lease-renew-interval-ms: ${SYNC_ENGINE_LEASE_RENEW_INTERVAL_MS:5000}
     lease-safety-margin-ms: ${SYNC_ENGINE_LEASE_SAFETY_MARGIN_MS:2000}

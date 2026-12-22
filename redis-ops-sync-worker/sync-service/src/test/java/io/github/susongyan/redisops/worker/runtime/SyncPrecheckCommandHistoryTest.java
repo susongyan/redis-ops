@@ -9,7 +9,6 @@ import io.github.susongyan.redisops.worker.domain.WorkerClusterStatus;
 import io.github.susongyan.redisops.worker.domain.WorkerClusterView;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncTask;
 import io.github.susongyan.redisops.worker.persistence.WorkerAssetReadPort;
-import io.github.susongyan.redisops.worker.persistence.WorkerSyncExecutionPort;
 import io.github.susongyan.redisops.worker.persistence.WorkerTopologyPort;
 import io.github.susongyan.redisops.worker.protocol.RespValue;
 import java.nio.charset.StandardCharsets;
@@ -41,7 +40,7 @@ class SyncPrecheckCommandHistoryTest {
                 new WorkerClusterView(2, "target", targetMode, "7.0.10", "target", WorkerClusterStatus.ACTIVE));
         return new SyncPrecheckExecutor(clusters, id -> new WorkerRedisConnectionProfile(id,
                 WorkerClusterMode.STANDALONE, List.of("127.0.0.1:1"), null, null, "NONE", null),
-                mock(WorkerTopologyPort.class), null, mock(WorkerSyncExecutionPort.class), new ObjectMapper(),
+                mock(WorkerTopologyPort.class), null, new ObjectMapper(),
                 mock(RedisDataEndpointResolver.class),
                 new SplitKeySettingsConfig(0, 0, 128, 4 * 1024 * 1024L, 0, 0, "FAIL", 5000), data, 1024, 30000,
                 true, new MemoryInboxConfig(0, MemoryInboxSettings.DEFAULT_SWITCH_BYTES,

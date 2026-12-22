@@ -3,6 +3,7 @@ package io.github.susongyan.redisops.worker.persistence;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncRuntime;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncTask;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncPrecheckReport;
+import io.github.susongyan.redisops.worker.runtime.WorkerControlJob;
 import org.apache.ibatis.annotations.Delete;
 import org.apache.ibatis.annotations.Insert;
 import org.apache.ibatis.annotations.Mapper;
@@ -177,6 +178,32 @@ public interface WorkerSyncMapper {
             @Param("phase") String phase, @Param("targetFenceGeneration") Long targetFenceGeneration,
             @Param("fencePublishedAt") java.time.Instant fencePublishedAt,
             @Param("recoveryAction") String recoveryAction, @Param("error") String error);
+
+    String LIVE_PRECHECK = """
+            id=#{id} AND job_type='SYNC_PRECHECK' AND biz_id=#{taskId}
+              AND lease_owner=CAST(#{leaseOwner} AS BINARY) AND status='RUNNING'
+              AND lease_until>CURRENT_TIMESTAMP(3)
+            """;
+    String LATEST_PRECHECK = """
+            NOT EXISTS (SELECT 1 FROM async_job newer WHERE newer.id>#{id}
+              AND newer.biz_id=#{taskId} AND newer.job_type='SYNC_PRECHECK')
+            """;
+
+    @Select("SELECT EXISTS (SELECT 1 FROM async_job WHERE " + LIVE_PRECHECK + " AND " + LATEST_PRECHECK
+            + " AND EXISTS (SELECT 1 FROM sync_task WHERE id=#{taskId} AND status='CHECKING'))")
+    boolean precheckCurrent(WorkerControlJob job);
+
+    @Select("SELECT id FROM async_job WHERE " + LIVE_PRECHECK + " FOR UPDATE")
+    Long lockPrecheckJob(WorkerControlJob job);
+
+    @Select("SELECT version FROM sync_task WHERE id=#{taskId} AND status='CHECKING' FOR UPDATE")
+    Long lockCheckingVersion(@Param("taskId") long taskId);
+
+    @Select("SELECT " + LATEST_PRECHECK)
+    boolean latestPrecheckJob(WorkerControlJob job);
+
+    @Update("UPDATE async_job SET status='SUCCEEDED',lease_owner=NULL,lease_until=NULL WHERE " + LIVE_PRECHECK)
+    int completePrecheck(WorkerControlJob job);
 
     @Insert("""
             INSERT INTO sync_precheck_report(task_id,status,report_json,checked_at,valid_until)

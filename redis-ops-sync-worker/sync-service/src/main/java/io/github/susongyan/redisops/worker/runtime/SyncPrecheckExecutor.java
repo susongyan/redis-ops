@@ -11,7 +11,6 @@ import io.github.susongyan.redisops.worker.protocol.DowngradeRefusals;
 import io.github.susongyan.redisops.worker.protocol.KeyFilter;
 import io.github.susongyan.redisops.worker.protocol.RdbTarget;
 import io.github.susongyan.redisops.worker.persistence.WorkerAssetReadPort;
-import io.github.susongyan.redisops.worker.persistence.WorkerSyncExecutionPort;
 import io.github.susongyan.redisops.worker.persistence.WorkerSyncStatePort;
 import io.github.susongyan.redisops.worker.persistence.WorkerTopologyPort;
 import org.slf4j.Logger;
@@ -24,8 +23,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.util.*;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 
 import static io.github.susongyan.redisops.worker.runtime.SyncReservedKeyJanitor.readMasters;
 
@@ -36,7 +37,6 @@ public class SyncPrecheckExecutor {
     private final WorkerRedisConnectionProfilePort profiles;
     private final WorkerTopologyPort topology;
     private final WorkerSyncStatePort state;
-    private final WorkerSyncExecutionPort execution;
     private final ObjectMapper json;
     private final RedisDataEndpointResolver endpoints;
     private final SplitKeySettingsConfig split;
@@ -53,7 +53,7 @@ public class SyncPrecheckExecutor {
     private final MemoryInboxSettings memoryInbox;
 
     public SyncPrecheckExecutor(WorkerAssetReadPort clusters, WorkerRedisConnectionProfilePort profiles,
-            WorkerTopologyPort topology, WorkerSyncStatePort state, WorkerSyncExecutionPort execution,
+            WorkerTopologyPort topology, WorkerSyncStatePort state,
             ObjectMapper json, RedisDataEndpointResolver endpoints, SplitKeySettingsConfig split,
             @Value("${sync.engine.data-dir:./data/sync}") Path dataDirectory,
             @Value("${sync.engine.segment-bytes:268435456}") long segmentBytes,
@@ -64,7 +64,6 @@ public class SyncPrecheckExecutor {
         this.profiles = profiles;
         this.topology = topology;
         this.state = state;
-        this.execution = execution;
         this.json = json;
         this.endpoints = endpoints;
         this.split = split;
@@ -75,7 +74,17 @@ public class SyncPrecheckExecutor {
         this.memoryInbox = Objects.requireNonNull(memoryInboxConfig, "memory inbox config is required").settings();
     }
 
-    public WorkerSyncPrecheckReport execute(WorkerSyncTask task) {
+    /** A probe without a control job can inspect the target but cannot clean it. */
+    WorkerSyncPrecheckReport execute(WorkerSyncTask task) {
+        return inspect(task, () -> true, false);
+    }
+
+    public WorkerSyncPrecheckReport execute(WorkerSyncTask task, BooleanSupplier current) {
+        return inspect(task, current, true);
+    }
+
+    private WorkerSyncPrecheckReport inspect(WorkerSyncTask task, BooleanSupplier current, boolean cleanup) {
+        requireCurrent(current);
         PrecheckRun run = new PrecheckRun();
         Masters masters = new Masters();
         List<Map<String, Object>> checks = run.checks;
@@ -91,7 +100,9 @@ public class SyncPrecheckExecutor {
         passed &= run.check("COMMAND_POLICY", () -> commandPolicySummary(task));
         passed &= run.check("SOURCE_CONNECTION", () -> discover(task.sourceClusterId()));
         passed &= run.check("TARGET_CONNECTION", () -> discover(task.targetClusterId()));
-        passed &= run.check("RESERVED_NAMESPACE", () -> reservedNamespace(task, masters));
+        // Keep the report and timings in their established order. Run the only mutating check last.
+        int namespacePosition = checks.size();
+        run.durations.put("RESERVED_NAMESPACE", 0L);
         passed &= run.check("TARGET_RESET_MODE", () -> targetResetMode(task, masters));
         passed &= run.check("WORKER_SPOOL_STORAGE", this::spoolStorage);
         SourceCommands source = sourceCommands(task, masters);
@@ -106,6 +117,10 @@ public class SyncPrecheckExecutor {
         run.completed("SOURCE_REPLICATION_BUFFER");
         sourceKeySampleRisk(checks, task, version, masters);
         run.completed("SOURCE_KEY_SAMPLE");
+        requireCurrent(current);
+        boolean mayDelete = cleanup && passed;
+        passed &= run.check("RESERVED_NAMESPACE", () -> reservedNamespace(task, masters, mayDelete, current));
+        checks.add(namespacePosition, checks.removeLast());
         log.info("Sync task {} precheck passed={} totalMs={} checksMs={}", task.id(), passed,
                 run.totalMillis(), run.durations);
         Instant checked = Instant.now();
@@ -115,8 +130,13 @@ public class SyncPrecheckExecutor {
         } catch (Exception e) {
             throw new IllegalStateException("cannot serialize precheck report", e);
         }
-        return execution.savePrecheck(new WorkerSyncPrecheckReport(task.id(), passed ? "PASSED" : "FAILED", report,
-                checked, checked.plusSeconds(600)));
+        return new WorkerSyncPrecheckReport(task.id(), passed ? "PASSED" : "FAILED", report,
+                checked, checked.plusSeconds(600));
+    }
+
+    private static void requireCurrent(BooleanSupplier current) {
+        if (Thread.currentThread().isInterrupted() || !current.getAsBoolean())
+            throw new CancellationException("precheck control job is no longer current");
     }
     private String active(long id) {
         WorkerClusterView cluster = clusters.get(id);
@@ -372,8 +392,9 @@ public class SyncPrecheckExecutor {
     private record ReservedScan(TargetCommandSession session, List<byte[]> keys) {
     }
 
-    private String reservedNamespace(WorkerSyncTask task, Masters masters) throws Exception {
-        // Re-resolve before the existing cleanup of stale keys. Later reads use the refreshed topology.
+    private String reservedNamespace(WorkerSyncTask task, Masters masters, boolean mayDelete, BooleanSupplier current)
+            throws Exception {
+        // Re-resolve immediately before scanning the targets that may need cleanup.
         masters.invalidate(task.targetClusterId());
         try (WorkerRedisConnectionProfile profile = profiles.get(task.targetClusterId())) {
             // Keep each successful connection for the ordered cleanup, even if another scan fails.
@@ -384,7 +405,8 @@ public class SyncPrecheckExecutor {
                     sessions.add(target);
                     return new ReservedScan(target, target.foreignReservedKeys());
                 });
-                return reconcileReservedKeys(scans);
+                requireCurrent(current);
+                return reconcileReservedKeys(scans, mayDelete, current);
             } finally {
                 for (TargetCommandSession session : sessions)
                     session.close();
@@ -399,11 +421,14 @@ public class SyncPrecheckExecutor {
      * tasks that may still recover (any other status) keep blocking, as do keys whose owner cannot be
      * parsed. DELETE is limited to keys matching __redis_ops_sync_* with an attributed, dead owner.
      */
-    private String reconcileReservedKeys(List<ReservedScan> scans) throws Exception {
+    private String reconcileReservedKeys(List<ReservedScan> scans, boolean mayDelete, BooleanSupplier current)
+            throws Exception {
+        record Cleanup(TargetCommandSession session, long owner, List<byte[]> keys) {
+        }
+        List<Cleanup> stale = new ArrayList<>();
         Map<Long, Optional<WorkerSyncTask>> alive = new HashMap<>();
         List<String> conflicts = new ArrayList<>();
         int inspected = 0;
-        int cleaned = 0;
         for (ReservedScan scan : scans) {
             Map<Long, List<byte[]>> byOwner = new LinkedHashMap<>();
             for (byte[] key : scan.keys()) {
@@ -422,7 +447,7 @@ public class SyncPrecheckExecutor {
                     conflicts.add("task " + owner + " (" + liveOwner.get().taskNo() + ")");
                     continue;
                 }
-                cleaned += scan.session().deleteKeys(entry.getValue());
+                stale.add(new Cleanup(scan.session(), owner, entry.getValue()));
             }
             inspected++;
         }
@@ -431,6 +456,18 @@ public class SyncPrecheckExecutor {
                     "target contains reserved keys owned by active task(s): " + String.join(", ",
                             conflicts.stream().distinct().toList())
                             + "; cancel or finish that task first");
+        if (!stale.isEmpty() && !mayDelete)
+            return "stale reserved keys found; cleanup skipped";
+        long cleaned = 0;
+        for (var group : stale) {
+            cleaned += group.session().deletePrecheckKeys(group.keys(), () -> {
+                // A failed task can have been restarted since its keys were classified.
+                if (liveOwner(group.owner()).isPresent())
+                    throw new SyncBlockedException("BLOCKED_RESERVED_NAMESPACE",
+                            "reserved key owner task " + group.owner() + " is active again");
+                requireCurrent(current);
+            });
+        }
         return cleaned == 0
                 ? "no conflicting __redis_ops_sync_* keys on " + inspected + " target node(s)"
                 : "cleaned " + cleaned + " stale __redis_ops_sync_* key(s) left by finished task(s) on "
@@ -1063,6 +1100,8 @@ public class SyncPrecheckExecutor {
             try {
                 checks.add(Map.of("name", name, "status", "PASSED", "message", action.run()));
                 return true;
+            } catch (CancellationException cancelled) {
+                throw cancelled;
             } catch (Exception e) {
                 checks.add(Map.of("name", name, "status", "FAILED", "message", safe(describe(e))));
                 return false;

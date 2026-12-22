@@ -3,6 +3,10 @@ package io.github.susongyan.redisops.worker.persistence;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncTask;
 import java.sql.*;
 import java.util.*;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import org.apache.ibatis.exceptions.PersistenceException;
 import org.apache.ibatis.mapping.Environment;
 import org.apache.ibatis.session.*;
 import org.apache.ibatis.datasource.unpooled.UnpooledDataSource;
@@ -12,6 +16,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 /** Opt-in disposable local MySQL. Creates and drops only a fresh randomly named fixture database. */
 class WorkerPolicyMysqlTest {
+    private SqlSessionFactory sessions;
     private SqlSession session;
     private String database;
 
@@ -24,7 +29,8 @@ class WorkerPolicyMysqlTest {
         configuration.setMapUnderscoreToCamelCase(true);
         configuration.addMapper(WorkerControlJobMapper.class);
         configuration.addMapper(WorkerSyncMapper.class);
-        session = new SqlSessionFactoryBuilder().build(configuration).openSession(true);
+        sessions = new SqlSessionFactoryBuilder().build(configuration);
+        session = sessions.openSession(true);
         database = "sync_policy_test_" + UUID.randomUUID().toString().replace("-", "");
         execute("CREATE DATABASE " + database);
         execute("USE " + database);
@@ -45,6 +51,7 @@ class WorkerPolicyMysqlTest {
         execute("""
                 CREATE TABLE async_job (id BIGINT PRIMARY KEY,job_type VARCHAR(64),biz_id BIGINT,status VARCHAR(32),payload_json JSON,
                 lease_owner VARCHAR(160),lease_until DATETIME(3),attempts INT DEFAULT 0,
+                max_attempts INT DEFAULT 3,last_error TEXT,
                 next_run_at DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3),updated_at DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3))
                 """);
         execute("""
@@ -96,6 +103,206 @@ class WorkerPolicyMysqlTest {
         assertEquals(1, jobs.claimRouted("SYNC_RESUME", "reclaimed-route", "worker", 30, true));
         assertEquals(100, jobs.findClaimed("reclaimed-route").taskId());
     }
+    @Test
+    void onlyTheCurrentUnexpiredControlTokenCanRenewAndRuntimeIsUntouched() throws Exception {
+        insert(1, "{}");
+        execute("UPDATE async_job SET job_type='SYNC_PRECHECK'");
+        var jobs = session.getMapper(WorkerControlJobMapper.class);
+        assertEquals(1, jobs.claim("SYNC_PRECHECK", "claim-a", 30, "me", 60, true));
+        assertEquals(0, jobs.renew(1, "CLAIM-A", 90));
+        assertEquals(0, jobs.renew(2, "claim-a", 90));
+        assertEquals(1L, jobs.lockClaim(1, "claim-a"));
+        assertEquals(1, jobs.renew(1, "claim-a", 90));
+        try (var statement = session.getConnection().createStatement();
+                var row = statement.executeQuery("""
+                        SELECT j.attempts, j.lease_until>DATE_ADD(CURRENT_TIMESTAMP(3),INTERVAL 60 SECOND),
+                          r.lease_until<CURRENT_TIMESTAMP(3)
+                        FROM async_job j JOIN sync_runtime r ON r.task_id=j.biz_id WHERE j.id=1
+                        """)) {
+            assertTrue(row.next());
+            assertEquals(1, row.getInt(1));
+            assertTrue(row.getBoolean(2));
+            assertTrue(row.getBoolean(3));
+        }
+        assertEquals(0, jobs.claim("SYNC_PRECHECK", "claim-b", 30, "other", 60, true));
+        execute("UPDATE async_job SET lease_until=DATE_SUB(CURRENT_TIMESTAMP(3),INTERVAL 1 SECOND)");
+        assertNull(jobs.findClaimed("claim-a"));
+        assertNull(jobs.lockClaim(1, "claim-a"));
+        assertEquals(0, jobs.complete(1, "claim-a"));
+        assertEquals(0, jobs.defer(1, "claim-a", 10, "stale"));
+        assertEquals(0, jobs.retryOrFail(1, "claim-a", "stale"));
+        assertEquals(0, jobs.renew(1, "claim-a", 90));
+        assertEquals(1, jobs.claim("SYNC_PRECHECK", "claim-b", 30, "other", 60, true));
+        assertEquals(0, jobs.renew(1, "claim-a", 90));
+        execute("UPDATE async_job SET status='RETRY'");
+        assertEquals(0, jobs.renew(1, "claim-b", 90));
+    }
+
+    @Test
+    void competingRoutedClaimCannotOverwriteTheWinnerAfterWaitingForItsRow() throws Exception {
+        insert(1, "{}");
+        execute("UPDATE async_job SET job_type='SYNC_RESUME'");
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor(); var first = sessions.openSession(false)) {
+            first.getConnection().setCatalog(database);
+            var winner = first.getMapper(WorkerControlJobMapper.class);
+            assertEquals(1, winner.claimRouted("SYNC_RESUME", "first", "worker-a", 30, true));
+            var competing = executor.submit(() -> {
+                try (var other = sessions.openSession(true)) {
+                    var connection = other.getConnection();
+                    connection.setCatalog(database);
+                    // The candidate query sees PENDING while the first update is uncommitted.
+                    connection.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+                    return other.getMapper(WorkerControlJobMapper.class)
+                            .claimRouted("SYNC_RESUME", "second", "worker-b", 30, true);
+                }
+            });
+            awaitJobLock(competing);
+            first.commit();
+            assertEquals(0, competing.get(5, TimeUnit.SECONDS));
+        }
+        var jobs = session.getMapper(WorkerControlJobMapper.class);
+        assertEquals(1L, jobs.findClaimed("first").id());
+        assertNull(jobs.findClaimed("second"));
+        execute("UPDATE async_job SET lease_until=DATE_SUB(CURRENT_TIMESTAMP(3),INTERVAL 1 SECOND)");
+        assertEquals(1, jobs.claimRouted("SYNC_RESUME", "second", "worker-b", 30, true));
+        assertEquals(0, jobs.renew(1, "first", 30));
+    }
+
+    @Test
+    void completionRechecksExpiryAfterWaitingForTheJobLock() throws Exception {
+        insert(1, "{}");
+        var jobs = session.getMapper(WorkerControlJobMapper.class);
+        assertEquals(1, jobs.claim("SYNC_START", "claim-a", 30, "me", 60, true));
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor(); var holder = sessions.openSession(false)) {
+            holder.getConnection().setCatalog(database);
+            assertEquals(1L, holder.getMapper(WorkerControlJobMapper.class).lockClaim(1, "claim-a"));
+            var completion = executor.submit(() -> {
+                try (var other = sessions.openSession(false)) {
+                    other.getConnection().setCatalog(database);
+                    var repository = new WorkerMyBatisControlJobRepository(
+                            other.getMapper(WorkerControlJobMapper.class));
+                    assertThrows(IllegalStateException.class, () -> repository.complete(1, "claim-a"));
+                    other.commit(true);
+                }
+                return null;
+            });
+            awaitJobLock(completion);
+            // The expiry is later than the waiting statement's frozen CURRENT_TIMESTAMP, but
+            // no longer in the future when it gets the lock and starts a second statement.
+            Thread.sleep(5); // Cross the DATETIME(3) precision boundary after observing the lock wait.
+            try (var statement = holder.getConnection().createStatement()) {
+                statement.executeUpdate("UPDATE async_job SET lease_until=CURRENT_TIMESTAMP(3) WHERE id=1");
+            }
+            holder.commit(true);
+            completion.get(5, TimeUnit.SECONDS);
+        }
+        assertEquals("RUNNING", jobs.status(1));
+        assertNull(jobs.findClaimed("claim-a"));
+        assertEquals(1, jobs.claim("SYNC_START", "claim-b", 30, "other", 60, true));
+    }
+
+    private void awaitJobLock(Future<?> competing) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (!waitingForJobLock()) {
+            assertFalse(competing.isDone(), "the competing statement did not wait for the held job row");
+            assertTrue(System.nanoTime() < deadline, "the competing statement never reached the held job row");
+            Thread.sleep(10);
+        }
+    }
+
+    private boolean waitingForJobLock() throws SQLException {
+        try (var statement = session.getConnection().createStatement();
+                var rows = statement.executeQuery("""
+                        SELECT 1 FROM performance_schema.data_locks
+                        WHERE OBJECT_SCHEMA=DATABASE() AND OBJECT_NAME='async_job' AND LOCK_STATUS='WAITING'
+                        LIMIT 1
+                        """)) {
+            return rows.next();
+        }
+    }
+
+    @Test
+    void onlyTheLiveClaimOfTheLatestPrecheckCanPublish() throws Exception {
+        execute("""
+                CREATE TABLE sync_precheck_report (id BIGINT AUTO_INCREMENT PRIMARY KEY,task_id BIGINT,
+                  status VARCHAR(32),report_json JSON,checked_at DATETIME(3),valid_until DATETIME(3))
+                """);
+        execute("""
+                CREATE TABLE sync_task_event (task_id BIGINT,from_status VARCHAR(32),to_status VARCHAR(32),
+                  operator_id VARCHAR(160) NOT NULL,message TEXT)
+                """);
+        insert(1, "{}");
+        execute("UPDATE sync_task SET status='CHECKING',desired_action='PRECHECK',version=4");
+        execute("UPDATE async_job SET job_type='SYNC_PRECHECK'");
+        var jobs = session.getMapper(WorkerControlJobMapper.class);
+        var now = java.time.Instant.now();
+        var report = new io.github.susongyan.redisops.worker.domain.WorkerSyncPrecheckReport(
+                1, "PASSED", "{}", now, now.plusSeconds(600));
+        try (var tx = sessions.openSession(false)) {
+            tx.getConnection().setCatalog(database);
+            var state = new WorkerMyBatisSyncRepository(tx.getMapper(WorkerSyncMapper.class), "10.0.0.12");
+            assertEquals(1, jobs.claim("SYNC_PRECHECK", "claim-a", 60, "me", 60, true));
+            var first = jobs.findClaimed("claim-a");
+            assertTrue(state.precheckCurrent(first));
+            var wrongCase = new io.github.susongyan.redisops.worker.runtime.WorkerControlJob(
+                    first.id(), first.type(), first.taskId(), "CLAIM-A", null);
+            assertFalse(state.precheckCurrent(wrongCase));
+            state.finishPrecheck(wrongCase, report, "worker");
+            tx.commit(true);
+
+            execute("UPDATE async_job SET lease_until=DATE_SUB(CURRENT_TIMESTAMP(3),INTERVAL 1 SECOND)");
+            assertFalse(state.precheckCurrent(first));
+            state.finishPrecheck(first, report, "worker");
+            tx.commit(true);
+            assertEquals(1, jobs.claim("SYNC_PRECHECK", "claim-b", 60, "me", 60, true));
+            var reclaimed = jobs.findClaimed("claim-b");
+            execute("INSERT INTO async_job(id,biz_id,job_type,status) VALUES (2,1,'SYNC_PRECHECK','PENDING')");
+            assertFalse(state.precheckCurrent(reclaimed));
+            state.finishPrecheck(reclaimed, report, "worker");
+            tx.commit();
+            assertEquals("SUCCEEDED", jobs.status(1));
+            assertNull(session.getMapper(WorkerSyncMapper.class).latestPrecheckExpired(1));
+
+            assertEquals(1, jobs.claim("SYNC_PRECHECK", "claim-c", 60, "me", 60, true));
+            var current = jobs.findClaimed("claim-c");
+            assertTrue(state.precheckCurrent(current));
+            tx.commit(true);
+            execute("UPDATE sync_task SET version=version+1");
+            // Fail the last insert. The claim, task transition and report must all roll back.
+            var failed = assertThrows(PersistenceException.class, () -> state.finishPrecheck(current, report, null));
+            assertTrue(failed.getMessage().contains("insertEvent"));
+            tx.rollback(true);
+            try (var statement = session.getConnection().createStatement();
+                    var row = statement.executeQuery("""
+                            SELECT j.status,t.status,t.version,(SELECT COUNT(*) FROM sync_precheck_report)
+                            FROM async_job j JOIN sync_task t ON t.id=j.biz_id WHERE j.id=2
+                            """)) {
+                assertTrue(row.next());
+                assertEquals("RUNNING", row.getString(1));
+                assertEquals("CHECKING", row.getString(2));
+                assertEquals(5, row.getLong(3));
+                assertEquals(0, row.getInt(4));
+            }
+            state.finishPrecheck(current, report, "worker");
+            tx.commit();
+            assertEquals("SUCCEEDED", jobs.status(2));
+        }
+        try (var statement = session.getConnection().createStatement();
+                var row = statement.executeQuery("""
+                        SELECT t.status,t.version,r.status,e.from_status,e.to_status
+                        FROM sync_task t JOIN sync_precheck_report r ON r.task_id=t.id
+                        JOIN sync_task_event e ON e.task_id=t.id
+                        """)) {
+            assertTrue(row.next());
+            assertEquals("READY", row.getString(1));
+            assertEquals(6, row.getLong(2));
+            assertEquals("PASSED", row.getString(3));
+            assertEquals("CHECKING", row.getString(4));
+            assertEquals("READY", row.getString(5));
+            assertFalse(row.next());
+        }
+    }
+
     @Test
     void claimedJobCarriesItsOriginalEpochAfterTheTaskHasChanged() throws Exception {
         insert(1, "{}");

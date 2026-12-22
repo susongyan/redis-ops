@@ -2,11 +2,13 @@ package io.github.susongyan.redisops.worker.persistence;
 
 import io.github.susongyan.redisops.sync.contract.SyncContractStatus;
 import io.github.susongyan.redisops.worker.domain.*;
+import io.github.susongyan.redisops.worker.runtime.WorkerControlJob;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 
@@ -169,15 +171,36 @@ public class WorkerMyBatisSyncRepository implements WorkerSyncStatePort, WorkerS
     }
 
     @Override
-    public boolean isPrecheckExpired(long taskId) {
-        return Integer.valueOf(1).equals(mapper.latestPrecheckExpired(taskId));
+    public boolean precheckCurrent(WorkerControlJob job) {
+        return "SYNC_PRECHECK".equals(job.type()) && mapper.precheckCurrent(job);
     }
 
     @Override
-    public WorkerSyncPrecheckReport savePrecheck(WorkerSyncPrecheckReport report) {
-        WorkerSyncMapper.PrecheckRow row = WorkerSyncMapper.PrecheckRow.from(report);
-        mapper.insertPrecheck(row);
-        return new WorkerSyncPrecheckReport(row.taskId, row.status, row.reportJson, row.checkedAt, row.validUntil);
+    @Transactional
+    public void finishPrecheck(WorkerControlJob job, WorkerSyncPrecheckReport report, String operator) {
+        if (!"SYNC_PRECHECK".equals(job.type()) || mapper.lockPrecheckJob(job) == null)
+            return;
+        // Limits edits can advance the version during a scan. Read the latest request only after
+        // locking the task, which the platform updates before enqueuing a new precheck.
+        Long version = mapper.lockCheckingVersion(job.taskId());
+        boolean current = version != null && mapper.latestPrecheckJob(job);
+        if (current && (report == null || report.taskId() != job.taskId()))
+            throw new IllegalStateException("missing or mismatched precheck report for task " + job.taskId());
+        // Recheck expiry after any lock wait. Completion rolls back with the report and transition.
+        if (mapper.completePrecheck(job) != 1 || !current)
+            return;
+        boolean passed = report.validAt(Instant.now());
+        String status = passed ? SyncContractStatus.READY.name() : SyncContractStatus.FAILED.name();
+        if (mapper.transitionTask(job.taskId(), version, status, null, null, passed ? null : "precheck failed") != 1)
+            throw new IllegalStateException("sync task version conflict: " + job.taskId());
+        mapper.insertPrecheck(WorkerSyncMapper.PrecheckRow.from(report));
+        mapper.insertEvent(job.taskId(), SyncContractStatus.CHECKING.name(), status, operator,
+                "precheck " + report.status());
+    }
+
+    @Override
+    public boolean isPrecheckExpired(long taskId) {
+        return Integer.valueOf(1).equals(mapper.latestPrecheckExpired(taskId));
     }
 
     @Override

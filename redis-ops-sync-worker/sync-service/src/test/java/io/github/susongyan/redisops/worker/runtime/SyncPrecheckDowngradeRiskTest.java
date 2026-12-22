@@ -15,7 +15,6 @@ import io.github.susongyan.redisops.worker.domain.WorkerClusterStatus;
 import io.github.susongyan.redisops.worker.domain.WorkerClusterView;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncTask;
 import io.github.susongyan.redisops.worker.persistence.WorkerAssetReadPort;
-import io.github.susongyan.redisops.worker.persistence.WorkerSyncExecutionPort;
 import io.github.susongyan.redisops.worker.persistence.WorkerTopologyPort;
 import java.nio.file.Path;
 import java.time.Instant;
@@ -34,7 +33,6 @@ class SyncPrecheckDowngradeRiskTest {
 
     private final WorkerAssetReadPort clusters = mock(WorkerAssetReadPort.class);
     private final WorkerTopologyPort topology = mock(WorkerTopologyPort.class);
-    private final WorkerSyncExecutionPort execution = mock(WorkerSyncExecutionPort.class);
     private final RedisDataEndpointResolver endpoints = mock(RedisDataEndpointResolver.class);
     /** Closed local ports: every check that opens a session fails at once instead of hanging. */
     private final RedisEndpoint source = new RedisEndpoint("127.0.0.1", 1), target = new RedisEndpoint("127.0.0.1", 2);
@@ -56,7 +54,7 @@ class SyncPrecheckDowngradeRiskTest {
         doReturn(targetVersion).when(endpoints).readServerVersion(any(), eq(target));
         return new SyncPrecheckExecutor(clusters, id -> new WorkerRedisConnectionProfile(id,
                 WorkerClusterMode.STANDALONE, List.of("127.0.0.1:" + (1 + id)), null, null, "NONE", null), topology,
-                null, execution, new ObjectMapper(), endpoints,
+                null, new ObjectMapper(), endpoints,
                 new SplitKeySettingsConfig(0, 0, 128, 4 * 1024 * 1024L, 0, 0, "FAIL", 5000), data, 1024, 30000,
                 true, new MemoryInboxConfig(0, MemoryInboxSettings.DEFAULT_SWITCH_BYTES,
                         MemoryInboxSettings.DEFAULT_PARK_MILLIS)) {
@@ -237,7 +235,6 @@ class SyncPrecheckDowngradeRiskTest {
     @SuppressWarnings("unchecked")
     void theReportCarriesTheEntryRightAfterTheCommandHistory() throws Exception {
         history.put("INCRBYFLOAT", 5L);
-        when(execution.savePrecheck(any())).thenAnswer(call -> call.getArgument(0));
         var json = new ObjectMapper();
         var report = json.readValue(fixture("7.0.10", "5.0.7").execute(task()).reportJson(),
                 new TypeReference<Map<String, Object>>() {
@@ -265,7 +262,6 @@ class SyncPrecheckDowngradeRiskTest {
     @Test
     void logsOnlyStageDurationsEvenWhenChecksFailOrWarn() throws Exception {
         failure = new IllegalStateException("private probe details");
-        when(execution.savePrecheck(any())).thenAnswer(call -> call.getArgument(0));
         Logger logger = (Logger) LoggerFactory.getLogger(SyncPrecheckExecutor.class);
         var messages = new ListAppender<ILoggingEvent>();
         messages.start();

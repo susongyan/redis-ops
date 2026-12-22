@@ -146,7 +146,7 @@ class SyncPrecheckReplicationBufferTest {
 
     private SyncPrecheckExecutor executor(WorkerRedisConnectionProfilePort profiles, MemoryInboxConfig memoryInbox,
             RedisDataEndpointResolver resolver) {
-        return new SyncPrecheckExecutor(clusters, profiles, null, null, null, new ObjectMapper(), resolver,
+        return new SyncPrecheckExecutor(clusters, profiles, null, null, new ObjectMapper(), resolver,
                 new SplitKeySettingsConfig(0, 0, 128, 4 * 1024 * 1024L, 0, 0, "FAIL", 5000), data, 1024,
                 30000, false, memoryInbox);
     }

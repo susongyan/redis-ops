@@ -2,6 +2,7 @@ package io.github.susongyan.redisops.worker.runtime;
 
 import io.github.susongyan.redisops.sync.contract.SyncContractStatus;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncRuntime;
+import io.github.susongyan.redisops.worker.domain.WorkerSyncPrecheckReport;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncTask;
 import io.github.susongyan.redisops.worker.persistence.WorkerSyncStatePort;
 import org.junit.jupiter.api.Test;
@@ -22,6 +23,26 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 class NativeSyncCoordinatorTest {
+    @Test
+    void precheckOnlyPublishesThroughItsClaimAndSkipsSupersededScans() {
+        var service = mock(WorkerSyncStatePort.class);
+        var scans = mock(SyncPrecheckExecutor.class);
+        var coordinator = new NativeSyncCoordinator(service, scans, mock(TargetResetter.class),
+                mock(NativeSyncRunnerManager.class), mock(SyncReservedKeyJanitor.class), "test", 30);
+        var stale = new WorkerControlJob(1L, "SYNC_PRECHECK", 1L, "old", null);
+        coordinator.precheck(stale);
+        verify(service).finishPrecheck(eq(stale), isNull(), startsWith("sync:"));
+        verifyNoInteractions(scans);
+        var current = new WorkerControlJob(2L, "SYNC_PRECHECK", 1L, "new", null);
+        var task = task(SyncContractStatus.CHECKING, 0);
+        var report = new WorkerSyncPrecheckReport(1L, "PASSED", "{}", Instant.now(), Instant.now().plusSeconds(60));
+        when(service.precheckCurrent(current)).thenReturn(true);
+        when(service.get(1L)).thenReturn(task);
+        when(scans.execute(eq(task), any())).thenReturn(report);
+        coordinator.precheck(current);
+        verify(service).finishPrecheck(eq(current), same(report), startsWith("sync:"));
+    }
+
     @Test
     void resumeFailureAbortsAndFailsClosed() {
         WorkerSyncStatePort service = mock(WorkerSyncStatePort.class);

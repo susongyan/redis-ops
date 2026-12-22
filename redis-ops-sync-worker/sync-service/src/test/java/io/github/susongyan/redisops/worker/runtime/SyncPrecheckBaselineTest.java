@@ -5,7 +5,6 @@ import io.github.susongyan.redisops.sync.contract.SyncContractStatus;
 import io.github.susongyan.redisops.worker.domain.WorkerClusterStatus;
 import io.github.susongyan.redisops.worker.domain.WorkerClusterView;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncTask;
-import io.github.susongyan.redisops.worker.persistence.WorkerSyncExecutionPort;
 import io.github.susongyan.redisops.worker.protocol.RespCodec;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
@@ -28,7 +27,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static java.nio.charset.StandardCharsets.US_ASCII;
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.mockito.Mockito.*;
 
 /** Real precheck over two synthetic six-master clusters. Only SLOTS and SCAN replies are delayed. */
 @EnabledIfEnvironmentVariable(named = "SYNC_SPOOL_BASELINE", matches = "true")
@@ -54,14 +52,12 @@ class SyncPrecheckBaselineTest {
                 var m = listen()) {
             String source = serve(pool, a, b, c, d, e, f);
             String target = serve(pool, g, h, j, k, l, m);
-            var execution = mock(WorkerSyncExecutionPort.class);
-            when(execution.savePrecheck(any())).thenAnswer(call -> call.getArgument(0));
             var precheck = new SyncPrecheckExecutor(
                     id -> new WorkerClusterView(id, "test", WorkerClusterMode.CLUSTER, "7.0.10", "",
                             WorkerClusterStatus.ACTIVE),
                     id -> new WorkerRedisConnectionProfile(id, WorkerClusterMode.CLUSTER,
                             List.of(id == 1 ? source : target), null, null, "NONE", null),
-                    cluster -> List.of(), null, execution, new ObjectMapper(), new RedisDataEndpointResolver(2000),
+                    cluster -> List.of(), null, new ObjectMapper(), new RedisDataEndpointResolver(2000),
                     new SplitKeySettingsConfig(0, 0, 128, 4194304, 0, 0, "FAIL", 0), data, 1024, 2000, false,
                     new MemoryInboxConfig(0, MemoryInboxSettings.DEFAULT_SWITCH_BYTES,
                             MemoryInboxSettings.DEFAULT_PARK_MILLIS));

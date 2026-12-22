@@ -9,7 +9,37 @@ permissions:
   contents: read
 
 jobs:
+  control:
+    name: Worker control and recovery
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: Install the shared contract
+        working-directory: redis-ops-sync-contract
+        run: mvn -B -ntp install
+      - name: Verify runtime ownership on a disposable MySQL instance
+        working-directory: redis-ops-sync-worker
+        shell: bash
+        run: |
+          container=$(docker run -d --rm -p 127.0.0.1:13306:3306 -e MYSQL_ALLOW_EMPTY_PASSWORD=yes mysql:8.4)
+          trap 'docker rm -f "$container" >/dev/null' EXIT
+          timeout 120 bash -c 'until docker exec "$1" mysqladmin --protocol=tcp ping --silent; do sleep 2; done' _ "$container"
+          export SYNC_POLICY_TEST_MYSQL='jdbc:mysql://127.0.0.1:13306/'
+          mvn -B -ntp -pl sync-service -am -Dtest=WorkerPolicyMysqlTest,WorkerMyBatisControlJobRepositoryTest,WorkerMyBatisSyncRepositoryTest,SyncControlWorkerTest,NativeSyncCoordinatorTest,SyncPrecheckExecutorTest,ClusterTargetRouterTest,TargetCommandSessionChunkingTest \
+            -Dsurefire.failIfNoSpecifiedTests=false test
+          grep -Eq 'Tests run: [1-9][0-9]*, Failures: 0, Errors: 0, Skipped: 0' sync-service/target/surefire-reports/*WorkerPolicyMysqlTest.txt
+
   baseline:
+    name: Performance comparison on disposable clusters
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[sync-bench]')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -36,7 +66,8 @@ jobs:
         shell: bash
         run: |
           probes=redis-ops-sync-worker/sync-service/src/test/java/io/github/susongyan/redisops/worker/runtime
-          cp "$probes"/{ActiveSpool,ClusterPipeline,ClusterRouter,SyncPrecheck,ReplicationAllocation}BaselineTest.java "original/$probes/"
+          # Each version has the same precheck fixture with its own constructor signature.
+          cp "$probes"/{ActiveSpool,ClusterPipeline,ClusterRouter,ReplicationAllocation}BaselineTest.java "original/$probes/"
           for version in original candidate; do
             root="$GITHUB_WORKSPACE"
             if [[ "$version" == original ]]; then root="$root/original"; fi
@@ -117,17 +148,6 @@ jobs:
               grep -E "^SYNC_LARGE_BASELINE size_KiB=$size .*segment_MiB=$segment fixed=true tmpfs=$memory .*verified_keys=72 final_gap_bytes=0$" "$RUNNER_TEMP/$storage.log" >> "$RUNNER_TEMP/storage.txt"
             done
           done
-      - name: Verify runtime ownership on a disposable MySQL instance
-        working-directory: redis-ops-sync-worker
-        shell: bash
-        run: |
-          container=$(docker run -d --rm -p 127.0.0.1:13306:3306 -e MYSQL_ALLOW_EMPTY_PASSWORD=yes mysql:8.4)
-          trap 'docker rm -f "$container" >/dev/null' EXIT
-          timeout 120 bash -c 'until docker exec "$1" mysqladmin --protocol=tcp ping --silent; do sleep 2; done' _ "$container"
-          export SYNC_POLICY_TEST_MYSQL='jdbc:mysql://127.0.0.1:13306/'
-          mvn -B -ntp -pl sync-service -am -Dtest=WorkerPolicyMysqlTest \
-            -Dsurefire.failIfNoSpecifiedTests=false test
-          grep -Eq 'Tests run: [1-9][0-9]*, Failures: 0, Errors: 0, Skipped: 0' sync-service/target/surefire-reports/*WorkerPolicyMysqlTest.txt
       - name: Report aggregate measurements
         if: always()
         shell: bash

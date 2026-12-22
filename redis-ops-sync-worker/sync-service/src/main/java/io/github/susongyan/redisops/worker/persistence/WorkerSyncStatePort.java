@@ -1,8 +1,10 @@
 package io.github.susongyan.redisops.worker.persistence;
 
 import io.github.susongyan.redisops.sync.contract.SyncContractStatus;
+import io.github.susongyan.redisops.worker.domain.WorkerSyncPrecheckReport;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncRuntime;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncTask;
+import io.github.susongyan.redisops.worker.runtime.WorkerControlJob;
 
 import java.util.Optional;
 import java.util.List;
@@ -43,6 +45,12 @@ public interface WorkerSyncStatePort {
     List<Long> findSpoolPurgeTaskIds(java.util.Collection<Long> taskIds, long graceSeconds);
 
     void zeroRuntimeSpoolBytes(long taskId);
+
+    /** Is this still the live claim of the task's latest precheck request? */
+    boolean precheckCurrent(WorkerControlJob job);
+
+    /** Publish and complete atomically. A skipped, superseded request may have no report. */
+    void finishPrecheck(WorkerControlJob job, WorkerSyncPrecheckReport report, String operator);
 
     /**
      * True when the task's latest precheck report is not {@code PASSED} or its {@code valid_until}

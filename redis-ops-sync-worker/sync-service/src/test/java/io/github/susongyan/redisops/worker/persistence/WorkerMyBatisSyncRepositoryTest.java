@@ -2,7 +2,9 @@ package io.github.susongyan.redisops.worker.persistence;
 
 import io.github.susongyan.redisops.sync.contract.SyncContractStatus;
 import io.github.susongyan.redisops.worker.domain.WorkerRuntimeObservation;
+import io.github.susongyan.redisops.worker.domain.WorkerSyncPrecheckReport;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncTask;
+import io.github.susongyan.redisops.worker.runtime.WorkerControlJob;
 import org.junit.jupiter.api.Test;
 import org.mockito.InOrder;
 import org.springframework.transaction.annotation.Transactional;
@@ -88,6 +90,7 @@ class WorkerMyBatisSyncRepositoryTest {
 
     private final WorkerSyncMapper mapper = mock(WorkerSyncMapper.class);
     private final WorkerMyBatisSyncRepository repository = new WorkerMyBatisSyncRepository(mapper, "10.0.0.12");
+    private final WorkerControlJob precheck = new WorkerControlJob(41, "SYNC_PRECHECK", 7, "claim-A", null);
 
     @Test
     void rejectsIllegalTransitionWithoutWriting() {
@@ -143,6 +146,137 @@ class WorkerMyBatisSyncRepositoryTest {
         verify(mapper).ensureRuntime(7, "runtime");
         verify(mapper).parkRuntime(7, "runtime", "worker-a", "SHUTDOWN", null);
         verify(mapper).releaseRuntime(7, "runtime", "worker-a", "STOPPED", null);
+    }
+
+    @Test
+    void precheckSqlFencesTheExactClaimAndDetectsLaterRequests() {
+        var configuration = new org.apache.ibatis.session.Configuration();
+        configuration.addMapper(WorkerSyncMapper.class);
+        var namespace = WorkerSyncMapper.class.getName() + ".";
+        for (String method : java.util.List.of("precheckCurrent", "lockPrecheckJob", "completePrecheck")) {
+            var sql = configuration.getMappedStatement(namespace + method).getBoundSql(precheck).getSql();
+            assertThat(sql).contains("id=? AND job_type='SYNC_PRECHECK' AND biz_id=?",
+                    "lease_owner=CAST(? AS BINARY)", "status='RUNNING'", "lease_until>CURRENT_TIMESTAMP(3)");
+            if (method.equals("lockPrecheckJob"))
+                assertThat(sql).contains("FOR UPDATE");
+            if (method.equals("precheckCurrent"))
+                assertThat(sql).contains("status='CHECKING'", "NOT EXISTS", "newer.id>?");
+        }
+        assertThat(configuration.getMappedStatement(namespace + "lockCheckingVersion").getBoundSql(precheck).getSql())
+                .contains("SELECT version FROM sync_task WHERE id=? AND status='CHECKING' FOR UPDATE");
+        assertThat(configuration.getMappedStatement(namespace + "latestPrecheckJob").getBoundSql(precheck).getSql())
+                .contains("NOT EXISTS", "newer.id>?", "newer.biz_id=?", "newer.job_type='SYNC_PRECHECK'");
+    }
+
+    @Test
+    void publishesPrecheckUsingTheCurrentVersionInOneTransaction() throws NoSuchMethodException {
+        when(mapper.precheckCurrent(precheck)).thenReturn(true);
+        assertThat(repository.precheckCurrent(precheck)).isTrue();
+        when(mapper.lockPrecheckJob(precheck)).thenReturn(41L);
+        when(mapper.lockCheckingVersion(7)).thenReturn(9L);
+        when(mapper.latestPrecheckJob(precheck)).thenReturn(true);
+        when(mapper.completePrecheck(precheck)).thenReturn(1);
+        when(mapper.transitionTask(7, 9, "READY", null, null, null)).thenReturn(1);
+
+        repository.finishPrecheck(precheck, report("PASSED"), "worker");
+
+        InOrder order = inOrder(mapper);
+        order.verify(mapper).lockPrecheckJob(precheck);
+        order.verify(mapper).lockCheckingVersion(7);
+        order.verify(mapper).latestPrecheckJob(precheck);
+        order.verify(mapper).completePrecheck(precheck);
+        order.verify(mapper).transitionTask(7, 9, "READY", null, null, null);
+        order.verify(mapper).insertPrecheck(argThat(row -> row.taskId == 7 && "PASSED".equals(row.status)));
+        order.verify(mapper).insertEvent(7, "CHECKING", "READY", "worker", "precheck PASSED");
+        assertThat(WorkerMyBatisSyncRepository.class
+                .getMethod("finishPrecheck", WorkerControlJob.class, WorkerSyncPrecheckReport.class, String.class)
+                .isAnnotationPresent(Transactional.class)).isTrue();
+    }
+
+    @Test
+    void publishesFailedPrecheckWithItsReport() {
+        when(mapper.lockPrecheckJob(precheck)).thenReturn(41L);
+        when(mapper.lockCheckingVersion(7)).thenReturn(9L);
+        when(mapper.latestPrecheckJob(precheck)).thenReturn(true);
+        when(mapper.completePrecheck(precheck)).thenReturn(1);
+        when(mapper.transitionTask(7, 9, "FAILED", null, null, "precheck failed")).thenReturn(1);
+
+        repository.finishPrecheck(precheck, report("FAILED"), "worker");
+
+        verify(mapper).insertPrecheck(argThat(row -> "FAILED".equals(row.status)));
+        verify(mapper).insertEvent(7, "CHECKING", "FAILED", "worker", "precheck FAILED");
+    }
+
+    @Test
+    void skipsLostClaimsIncludingExpiryWhileWaitingForTheTaskLock() {
+        var start = new WorkerControlJob(41, "SYNC_START", 7, "claim-A", null);
+        assertThat(repository.precheckCurrent(start)).isFalse();
+        repository.finishPrecheck(start, null, "worker");
+        verifyNoInteractions(mapper);
+
+        when(mapper.lockPrecheckJob(precheck)).thenReturn(null, 41L);
+        when(mapper.lockCheckingVersion(7)).thenReturn(9L);
+        when(mapper.latestPrecheckJob(precheck)).thenReturn(true);
+        when(mapper.completePrecheck(precheck)).thenReturn(0);
+        repository.finishPrecheck(precheck, report("PASSED"), "worker");
+        repository.finishPrecheck(precheck, report("PASSED"), "worker");
+
+        verify(mapper, times(2)).lockPrecheckJob(precheck);
+        verify(mapper).lockCheckingVersion(7);
+        verify(mapper).latestPrecheckJob(precheck);
+        verify(mapper).completePrecheck(precheck);
+        verifyNoMoreInteractions(mapper);
+    }
+
+    @Test
+    void cancelledOrSupersededPrechecksOnlyCompleteTheirOwnJob() {
+        when(mapper.lockPrecheckJob(precheck)).thenReturn(41L);
+        when(mapper.lockCheckingVersion(7)).thenReturn(null, 11L);
+        when(mapper.latestPrecheckJob(precheck)).thenReturn(false);
+        when(mapper.completePrecheck(precheck)).thenReturn(1);
+
+        repository.finishPrecheck(precheck, null, "worker");
+        repository.finishPrecheck(precheck, report("PASSED"), "worker");
+
+        verify(mapper, times(2)).lockPrecheckJob(precheck);
+        verify(mapper, times(2)).lockCheckingVersion(7);
+        verify(mapper).latestPrecheckJob(precheck);
+        verify(mapper, times(2)).completePrecheck(precheck);
+        verifyNoMoreInteractions(mapper);
+    }
+
+    @Test
+    void rejectsMissingOrMismatchedReportForCurrentRequestAndPropagatesLookupFailures() {
+        when(mapper.lockPrecheckJob(precheck)).thenReturn(41L);
+        when(mapper.lockCheckingVersion(7)).thenReturn(9L);
+        var unavailable = new IllegalStateException("lookup failed");
+        when(mapper.latestPrecheckJob(precheck)).thenReturn(true, true).thenThrow(unavailable);
+        var wrong = new WorkerSyncPrecheckReport(8, "PASSED", "{}", Instant.now(), Instant.now().plusSeconds(600));
+        assertThatThrownBy(() -> repository.finishPrecheck(precheck, null, "worker"))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> repository.finishPrecheck(precheck, wrong, "worker"))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> repository.finishPrecheck(precheck, report("PASSED"), "worker"))
+                .isSameAs(unavailable);
+        verify(mapper, never()).completePrecheck(any());
+    }
+
+    @Test
+    void precheckVersionConflictAbortsPublication() {
+        when(mapper.lockPrecheckJob(precheck)).thenReturn(41L);
+        when(mapper.lockCheckingVersion(7)).thenReturn(9L);
+        when(mapper.latestPrecheckJob(precheck)).thenReturn(true);
+        when(mapper.completePrecheck(precheck)).thenReturn(1);
+        when(mapper.transitionTask(7, 9, "READY", null, null, null)).thenReturn(0);
+        assertThatThrownBy(() -> repository.finishPrecheck(precheck, report("PASSED"), "worker"))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("version conflict");
+        verify(mapper, never()).insertPrecheck(any());
+        verify(mapper, never()).insertEvent(anyLong(), any(), any(), any(), any());
+    }
+
+    private static WorkerSyncPrecheckReport report(String status) {
+        Instant now = Instant.now();
+        return new WorkerSyncPrecheckReport(7, status, "{}", now, now.plusSeconds(600));
     }
 
     @Test

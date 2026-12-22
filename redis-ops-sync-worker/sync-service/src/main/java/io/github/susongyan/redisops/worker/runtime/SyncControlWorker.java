@@ -1,5 +1,6 @@
 package io.github.susongyan.redisops.worker.runtime;
 
+import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -26,11 +27,17 @@ public class SyncControlWorker {
     private final WorkerIdentity identity;
     private final long assignmentStaleSeconds;
     private final long capacityDeferSeconds;
+    private final Duration controlLease;
+    private volatile Thread precheck;
 
     @Autowired
     public SyncControlWorker(WorkerControlJobPort jobs, NativeSyncCoordinator coordinator, WorkerIdentity identity,
             @Value("${sync.engine.assignment-stale-seconds:60}") long assignmentStaleSeconds,
-            @Value("${sync.engine.capacity-defer-seconds:5}") long capacityDeferSeconds) {
+            @Value("${sync.engine.capacity-defer-seconds:5}") long capacityDeferSeconds,
+            @Value("${sync.engine.control-lease-seconds:30}") long controlLeaseSeconds) {
+        if (controlLeaseSeconds <= 0)
+            throw new IllegalArgumentException("control-lease-seconds must be positive");
+        this.controlLease = Duration.ofSeconds(controlLeaseSeconds);
         this.jobs = jobs;
         this.coordinator = coordinator;
         this.identity = identity;
@@ -43,15 +50,45 @@ public class SyncControlWorker {
         this(jobs, coordinator, identity, assignmentStaleSeconds, 5);
     }
 
+    SyncControlWorker(WorkerControlJobPort jobs, NativeSyncCoordinator coordinator, WorkerIdentity identity,
+            long assignmentStaleSeconds, long capacityDeferSeconds) {
+        this(jobs, coordinator, identity, assignmentStaleSeconds, capacityDeferSeconds, 30);
+    }
+
+    @PreDestroy
+    void stopPrecheck() {
+        Thread running = precheck;
+        if (running != null)
+            running.interrupt();
+    }
+
     @Scheduled(fixedDelayString = "${sync.engine.poll-interval-ms:500}")
     public void poll() {
         for (String type : TYPES) {
             try {
-                claim(type).ifPresent(this::execute);
+                // Fixed-delay polls never overlap. Leave subsequent scans in MySQL until this one
+                // finishes so other workers can claim them, and keep polling pause/cancel meanwhile.
+                if ("SYNC_PRECHECK".equals(type) && precheck != null && precheck.isAlive())
+                    continue;
+                claim(type).ifPresent(this::dispatch);
             } catch (RuntimeException error) {
                 log.warn("sync control poll for {} failed; continuing remaining action types: {}", type, safe(error));
             }
         }
+    }
+
+    private void dispatch(WorkerControlJob job) {
+        if (!"SYNC_PRECHECK".equals(job.type())) {
+            execute(job);
+            return;
+        }
+        precheck = Thread.ofVirtual().name("sync-precheck-" + job.id()).start(() -> {
+            try {
+                execute(job);
+            } catch (RuntimeException error) {
+                log.warn("Could not settle precheck job {} for task {}: {}", job.id(), job.taskId(), safe(error));
+            }
+        });
     }
 
     private java.util.Optional<WorkerControlJob> claim(String type) {
@@ -63,33 +100,37 @@ public class SyncControlWorker {
         return switch (type) {
             // Precheck does not occupy a sync concurrency slot.
             case "SYNC_PRECHECK" ->
-                jobs.claim(type, claimOwner, Duration.ofSeconds(30), identity.instanceName(),
+                jobs.claim(type, claimOwner, controlLease, identity.instanceName(),
                         assignmentStaleSeconds, true);
             // When at capacity, only claim START jobs explicitly assigned to this worker (to record
             // WAITING_FOR_SLOT or fail expired prechecks) without stealing unassigned or
             // dead-assignee starts from free workers (ADR-050).
             case "SYNC_START" ->
-                jobs.claim(type, claimOwner, Duration.ofSeconds(30), identity.instanceName(),
+                jobs.claim(type, claimOwner, controlLease, identity.instanceName(),
                         assignmentStaleSeconds, hasFreeSlot);
             // When at capacity, only claim RESUME/RESTART_FULL for tasks this worker still leases
             // (PAUSED resumes in place; local zombies wait up to slot-handover-seconds then drop
             // their lease). Once released, a full worker will not re-claim the unowned job.
             case "SYNC_RESUME", "SYNC_RESTART_FULL" ->
-                jobs.claimForRuntime(type, claimOwner, coordinator.instanceId(), Duration.ofSeconds(30), hasFreeSlot);
+                jobs.claimForRuntime(type, claimOwner, coordinator.instanceId(), controlLease, hasFreeSlot);
             // Stop/cancel/rate-limit never consume a new slot and must stay claimable after the
             // runtime lease was released or expired (ADR-050).
             case "SYNC_CANCEL", "SYNC_FINISH", "SYNC_RATE_LIMIT" ->
-                jobs.claimForRuntime(type, claimOwner, coordinator.instanceId(), Duration.ofSeconds(30), true);
+                jobs.claimForRuntime(type, claimOwner, coordinator.instanceId(), controlLease, true);
             default ->
-                jobs.claimForRuntime(type, claimOwner, coordinator.instanceId(), Duration.ofSeconds(30), false);
+                jobs.claimForRuntime(type, claimOwner, coordinator.instanceId(), controlLease, false);
         };
     }
 
     private void execute(WorkerControlJob job) {
         String lease = job.leaseOwner();
+        Thread renewal = Thread.ofVirtual().name("sync-control-lease-" + job.id()).start(() -> renew(job));
         try {
             switch (job.type()) {
-                case "SYNC_PRECHECK" -> coordinator.precheck(job.taskId());
+                case "SYNC_PRECHECK" -> {
+                    coordinator.precheck(job);
+                    return; // finishPrecheck closes the job in the report transaction.
+                }
                 case "SYNC_START" -> coordinator.start(job.taskId(), job.fullSyncEpoch());
                 case "SYNC_PAUSE" -> coordinator.pause(job.taskId());
                 case "SYNC_RESUME" -> coordinator.resume(job.taskId());
@@ -126,6 +167,25 @@ public class SyncControlWorker {
             boolean exhausted = jobs.retryOrFail(job.id(), lease, detail);
             if (exhausted && BRING_UP_TYPES.contains(job.type()))
                 coordinator.recordControlJobExhausted(job.taskId(), job.type(), detail);
+        } finally {
+            renewal.interrupt();
+        }
+    }
+
+    private void renew(WorkerControlJob job) {
+        Duration interval = controlLease.dividedBy(3);
+        while (!Thread.currentThread().isInterrupted()) {
+            try {
+                Thread.sleep(interval);
+                if (!jobs.renew(job.id(), job.leaseOwner(), controlLease))
+                    return;
+            } catch (InterruptedException stopped) {
+                return;
+            } catch (RuntimeException error) {
+                // The next attempt must still match a live token. Publication and runtime
+                // operations each check their own authority even when the database is down.
+                log.warn("Could not renew sync control job {} for task {}: {}", job.id(), job.taskId(), safe(error));
+            }
         }
     }
     /** The failure's cause chain, outer message first, for the job row (ADR-041 §2). */

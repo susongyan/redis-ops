@@ -1,12 +1,21 @@
 package io.github.susongyan.redisops.worker.runtime;
 
+import io.github.susongyan.redisops.worker.protocol.RespCodec;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.ServerSocket;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
-import static org.junit.jupiter.api.Assertions.assertThrows;
+import static java.nio.charset.StandardCharsets.US_ASCII;
+import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class ClusterTargetRouterTest {
@@ -28,6 +37,39 @@ class ClusterTargetRouterTest {
                 verifyNoInteractions(resolver);
                 assertThrows(IllegalStateException.class, router::reopen);
                 verify(resolver).resolveClusterMasters(profile);
+            }
+        }
+    }
+
+    @Test
+    void losingLeaseCanCloseAnchorWhileFenceReplyIsStalled() throws Exception {
+        var lease = new LeaseGuard(Duration.ZERO);
+        lease.grant(Duration.ofMinutes(1));
+        var fence = new TargetFence("epoch", 1L, "runtime", "worker", Instant.EPOCH);
+        try (var listener = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
+                var executor = Executors.newFixedThreadPool(2)) {
+            listener.setSoTimeout(5000);
+            var endpoint = new RedisEndpoint("127.0.0.1", listener.getLocalPort());
+            var masters = List.of(new RedisDataEndpointResolver.ClusterMaster(endpoint, "master", 0, 16383));
+            try (var profile = new WorkerRedisConnectionProfile(1L, WorkerClusterMode.CLUSTER,
+                    List.of(endpoint.address()), null, null, "NONE", null);
+                    var router = new ClusterTargetRouter(profile, mock(RedisDataEndpointResolver.class), 1,
+                            "channel", Duration.ofSeconds(5), Duration.ofSeconds(30), line -> {
+                            }, masters)) {
+                var publishing = executor.submit(
+                        () -> router.publishFences(ClusterTargetRouter.allSlots(), fence, lease));
+                try (var peer = listener.accept()) {
+                    peer.setSoTimeout(5000);
+                    var codec = new RespCodec(peer.getInputStream(), peer.getOutputStream());
+                    for (String verb : List.of("WATCH", "GET", "GET"))
+                        assertEquals(verb, new String(codec.readCommandArguments(4096, 3).getFirst(), US_ASCII));
+                    // Keep the peer open without replying until the router itself closes the socket.
+                    lease.revoke();
+                    executor.submit(router::close).get(5, TimeUnit.SECONDS);
+                    var failure = assertThrows(ExecutionException.class, () -> publishing.get(5, TimeUnit.SECONDS));
+                    assertInstanceOf(IOException.class, failure.getCause());
+                    assertEquals(-1, peer.getInputStream().read());
+                }
             }
         }
     }

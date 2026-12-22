@@ -22,6 +22,8 @@ interface WorkerControlJobMapper {
             @Param("instanceName") String instanceName, @Param("staleSeconds") long staleSeconds,
             @Param("allowUnassigned") boolean allowUnassigned);
 
+    // A second claimant can have selected the same candidate before the first commits.
+    // Recheck eligibility on the row actually updated, keeping routing in the candidate query.
     @Update("""
             UPDATE async_job SET status='RUNNING',lease_owner=#{owner},
               lease_until=DATE_ADD(CURRENT_TIMESTAMP(3),INTERVAL #{leaseSeconds} SECOND),attempts=attempts+1
@@ -33,7 +35,12 @@ interface WorkerControlJobMapper {
                   (r.task_id IS NULL OR r.lease_owner IS NULL OR r.lease_until<CURRENT_TIMESTAMP(3))))
               AND
             """
-            + WorkerPolicySql.SUPPORTED + " ORDER BY j.id LIMIT 1) candidate)")
+            + WorkerPolicySql.SUPPORTED
+            + """
+                      ORDER BY j.id LIMIT 1) candidate)
+                      AND job_type=#{type} AND status IN ('PENDING','RETRY','RUNNING') AND next_run_at<=CURRENT_TIMESTAMP(3)
+                      AND (lease_until IS NULL OR lease_until<CURRENT_TIMESTAMP(3))
+                    """)
     int claimRouted(@Param("type") String type, @Param("owner") String owner,
             @Param("runtimeOwner") String runtimeOwner, @Param("leaseSeconds") long leaseSeconds,
             @Param("allowExpiredRuntime") boolean allowExpiredRuntime);
@@ -41,27 +48,39 @@ interface WorkerControlJobMapper {
     @Select("""
             SELECT id,job_type AS type,biz_id AS taskId,lease_owner AS leaseOwner,
               JSON_UNQUOTE(JSON_EXTRACT(payload_json,'$.fullSyncEpoch')) AS fullSyncEpoch
-            FROM async_job WHERE lease_owner=#{owner} AND status='RUNNING' ORDER BY updated_at DESC LIMIT 1
+            FROM async_job WHERE lease_owner=CAST(#{owner} AS BINARY) AND status='RUNNING'
+              AND lease_until>CURRENT_TIMESTAMP(3) ORDER BY updated_at DESC LIMIT 1
             """)
     WorkerControlJob findClaimed(@Param("owner") String owner);
 
-    @Update("UPDATE async_job SET status='SUCCEEDED',lease_owner=NULL,lease_until=NULL WHERE id=#{id} AND lease_owner=#{owner} AND status='RUNNING'")
+    String LIVE_CLAIM = """
+            WHERE id=#{id} AND lease_owner=CAST(#{owner} AS BINARY) AND status='RUNNING'
+              AND lease_until>CURRENT_TIMESTAMP(3)
+            """;
+    @Select("SELECT id FROM async_job " + LIVE_CLAIM + " FOR UPDATE")
+    Long lockClaim(@Param("id") long id, @Param("owner") String owner);
+
+    @Update("""
+            UPDATE async_job SET lease_until=DATE_ADD(CURRENT_TIMESTAMP(3),INTERVAL #{leaseSeconds} SECOND)
+            """ + LIVE_CLAIM)
+    int renew(@Param("id") long id, @Param("owner") String owner, @Param("leaseSeconds") long leaseSeconds);
+
+    @Update("UPDATE async_job SET status='SUCCEEDED',lease_owner=NULL,lease_until=NULL " + LIVE_CLAIM)
     int complete(@Param("id") long id, @Param("owner") String owner);
 
     @Update("""
             UPDATE async_job SET status='PENDING',lease_owner=NULL,lease_until=NULL,
               attempts=GREATEST(attempts-1,0),last_error=#{error},
               next_run_at=DATE_ADD(CURRENT_TIMESTAMP(3),INTERVAL #{delaySeconds} SECOND)
-            WHERE id=#{id} AND lease_owner=#{owner} AND status='RUNNING'
-            """)
+            """ + LIVE_CLAIM)
     int defer(@Param("id") long id, @Param("owner") String owner, @Param("delaySeconds") long delaySeconds,
             @Param("error") String error);
 
     @Update("""
             UPDATE async_job SET status=IF(attempts>=max_attempts,'FAILED','RETRY'),last_error=#{error},
               next_run_at=DATE_ADD(CURRENT_TIMESTAMP(3),INTERVAL LEAST(60,POW(2,attempts)) SECOND),
-              lease_owner=NULL,lease_until=NULL WHERE id=#{id} AND lease_owner=#{owner} AND status='RUNNING'
-            """)
+              lease_owner=NULL,lease_until=NULL
+            """ + LIVE_CLAIM)
     int retryOrFail(@Param("id") long id, @Param("owner") String owner, @Param("error") String error);
 
     @Select("SELECT status FROM async_job WHERE id=#{id}")

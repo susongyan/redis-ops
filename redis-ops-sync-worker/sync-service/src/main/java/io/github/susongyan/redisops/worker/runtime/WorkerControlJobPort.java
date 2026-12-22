@@ -24,6 +24,9 @@ public interface WorkerControlJobPort {
     Optional<WorkerControlJob> claimForRuntime(String type, String leaseOwner, String runtimeOwner,
             Duration leaseDuration, boolean allowExpiredRuntime);
 
+    /** Renews only this live control-job claim. It grants no authority over the task runtime. */
+    boolean renew(long jobId, String leaseOwner, Duration leaseDuration);
+
     void complete(long jobId, String leaseOwner);
 
     /**

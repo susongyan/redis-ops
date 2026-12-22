@@ -89,7 +89,7 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
         anchorSlot = ownedSlots.nextSetBit(0);
         if (anchorSlot < 0)
             throw new IllegalArgumentException("Cluster channel owns no slots");
-        return connection(anchorSlot).publishFence(fence, leaseGuard, anchorSlot);
+        return anchorSession().publishFence(fence, leaseGuard);
     }
 
     /**
@@ -189,8 +189,7 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
     }
 
     Optional<TargetCheckpoint> checkpoint() throws IOException {
-        requireAnchor();
-        return connection(anchorSlot).checkpoint(anchorSlot);
+        return anchorSession().checkpoint();
     }
 
     void loadFunction(byte[] payload, LeaseGuard leaseGuard) throws IOException {
@@ -270,6 +269,13 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
             throw new IllegalStateException("Cluster target fence has not been published");
     }
 
+    // The channel's apply thread alone uses the anchor. Lock only session acquisition so
+    // close() can interrupt a stalled reply immediately on cancellation or lease loss.
+    private TargetCommandSession anchorSession() throws IOException {
+        requireAnchor();
+        return connection(anchorSlot).anchor(anchorSlot);
+    }
+
     /**
      * The commands of one batch as {@link TargetBatchApplier.Batch} sees them. Commands stay
      * pending until their node's whole pipeline has been read back, so a resend after a lost
@@ -324,8 +330,7 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
 
         @Override
         public TargetCommandSession.ControlState readControlState(LeaseGuard leaseGuard) throws IOException {
-            requireAnchor();
-            return connection(anchorSlot).readControlState(leaseGuard, anchorSlot);
+            return anchorSession().readControlState(leaseGuard);
         }
 
         private Map<MasterConnection, List<Indexed>> pendingByNode() {
@@ -453,8 +458,7 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
 
         @Override
         public void writeCursor(TargetCheckpoint next, LeaseGuard leaseGuard) throws IOException {
-            requireAnchor();
-            connection(anchorSlot).writeCursor(next, leaseGuard, anchorSlot);
+            anchorSession().writeCursor(next, leaseGuard);
         }
     }
 
@@ -479,25 +483,6 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
 
         String address() {
             return endpoint.host() + ":" + endpoint.port();
-        }
-
-        /** Anchor operations name their slot: the fence and cursor keys are those of the anchor slot. */
-        synchronized TargetCommandSession.FencePublication publishFence(TargetFence fence, LeaseGuard leaseGuard,
-                int slot) throws IOException {
-            return anchor(slot).publishFence(fence, leaseGuard);
-        }
-
-        synchronized TargetCommandSession.ControlState readControlState(LeaseGuard leaseGuard, int slot)
-                throws IOException {
-            return anchor(slot).readControlState(leaseGuard);
-        }
-
-        synchronized Optional<TargetCheckpoint> checkpoint(int slot) throws IOException {
-            return anchor(slot).checkpoint();
-        }
-
-        synchronized void writeCursor(TargetCheckpoint next, LeaseGuard leaseGuard, int slot) throws IOException {
-            anchor(slot).writeCursor(next, leaseGuard);
         }
 
         /**
@@ -564,7 +549,7 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
             return node;
         }
 
-        private TargetCommandSession anchor(int slot) throws IOException {
+        private synchronized TargetCommandSession anchor(int slot) throws IOException {
             requireOpen();
             if (anchor == null || anchorSlot != slot) {
                 closeQuietly(anchor);

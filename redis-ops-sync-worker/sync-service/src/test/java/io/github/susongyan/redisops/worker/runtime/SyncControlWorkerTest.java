@@ -5,6 +5,9 @@ import org.mockito.ArgumentCaptor;
 
 import java.time.Duration;
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -14,6 +17,45 @@ import static org.mockito.Mockito.*;
 class SyncControlWorkerTest {
     private static WorkerIdentity identity(String name) {
         return new WorkerIdentity(name, "", 8081, -1);
+    }
+
+    @Test
+    void slowPrecheckRenewsWithoutBlockingCancelOrClaimingAnotherScan() throws Exception {
+        var jobs = mock(WorkerControlJobPort.class);
+        var coordinator = mock(NativeSyncCoordinator.class);
+        when(coordinator.instanceId()).thenReturn("worker-1");
+        Duration lease = Duration.ofSeconds(1);
+        var check = new WorkerControlJob(12L, "SYNC_PRECHECK", 4L, "scan-token", null);
+        var cancel = new WorkerControlJob(13L, "SYNC_CANCEL", 7L, "cancel-token", null);
+        when(jobs.claim(eq(check.type()), anyString(), eq(lease), anyString(), anyLong(), anyBoolean()))
+                .thenReturn(Optional.of(check));
+        when(jobs.claimForRuntime(eq(cancel.type()), anyString(), anyString(), eq(lease), anyBoolean()))
+                .thenReturn(Optional.empty(), Optional.of(cancel));
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var scan = new AtomicReference<Thread>();
+        doAnswer(call -> {
+            scan.set(Thread.currentThread());
+            entered.countDown();
+            assertTrue(release.await(10, TimeUnit.SECONDS));
+            return null;
+        }).when(coordinator).precheck(check);
+        when(jobs.renew(check.id(), check.leaseOwner(), lease)).thenReturn(true);
+        var worker = new SyncControlWorker(jobs, coordinator, identity("worker-1"), 60, 5, 1);
+        try {
+            worker.poll();
+            assertTrue(entered.await(3, TimeUnit.SECONDS));
+            worker.poll();
+            verify(coordinator).cancel(7L);
+            verify(jobs).complete(13L, "cancel-token");
+            verify(jobs).claim(eq(check.type()), anyString(), eq(lease), anyString(), anyLong(), anyBoolean());
+            verify(jobs, timeout(3000).atLeastOnce()).renew(12L, "scan-token", lease);
+        } finally {
+            release.countDown();
+            if (scan.get() != null)
+                assertTrue(scan.get().join(Duration.ofSeconds(3)));
+        }
+        verify(jobs, never()).complete(eq(12L), anyString());
     }
 
     @Test

@@ -460,10 +460,20 @@ public final class TargetCommandSession implements AutoCloseable, SourceOffsetWa
     }
 
     long deleteKeys(List<byte[]> keys, LeaseGuard freshLease) throws IOException {
+        return deleteKeys(keys, freshLease, null);
+    }
+
+    long deletePrecheckKeys(List<byte[]> keys, Runnable beforeBatch) throws IOException {
+        return deleteKeys(keys, null, beforeBatch);
+    }
+
+    private long deleteKeys(List<byte[]> keys, LeaseGuard freshLease, Runnable beforeBatch) throws IOException {
         long deleted = 0;
         // Pipelined in chunks, one DEL per key: a cluster target rejects a multi-key DEL whose
         // keys hash to different slots (CROSSSLOT), and reserved keys rarely share a hash tag.
         for (int start = 0; start < keys.size(); start += DELETE_PIPELINE) {
+            if (beforeBatch != null)
+                beforeBatch.run();
             List<byte[]> chunk = keys.subList(start, Math.min(keys.size(), start + DELETE_PIPELINE));
             // A buffered write can itself flush on a full buffer. Check before enqueueing each DEL.
             for (byte[] key : chunk) {

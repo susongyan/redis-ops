@@ -106,7 +106,7 @@ class SyncPrecheckSampleWireTest {
                 sampleKeys);
         return new SyncPrecheckExecutor(assets, id -> new WorkerRedisConnectionProfile(id,
                 WorkerClusterMode.STANDALONE, List.of("127.0.0.1:" + source.port()), null, null, "NONE", null),
-                null, null, null, new ObjectMapper(), endpoints, split, data, 1024, 30000, false,
+                null, null, new ObjectMapper(), endpoints, split, data, 1024, 30000, false,
                 new MemoryInboxConfig(0, MemoryInboxSettings.DEFAULT_SWITCH_BYTES,
                         MemoryInboxSettings.DEFAULT_PARK_MILLIS));
     }

@@ -41,7 +41,7 @@ class StandaloneSyncTaskRunnerFactoryTest {
                 org.mockito.ArgumentMatchers.eq(source))).thenReturn("5.0.14");
         org.mockito.Mockito.when(endpoints.readServerVersion(org.mockito.ArgumentMatchers.any(),
                 org.mockito.ArgumentMatchers.eq(target))).thenReturn("5.0.14");
-        var precheck = new SyncPrecheckExecutor(assets, profiles, null, null, null,
+        var precheck = new SyncPrecheckExecutor(assets, profiles, null, null,
                 new com.fasterxml.jackson.databind.ObjectMapper(), endpoints,
                 new SplitKeySettingsConfig(0, 0, 128, 4 * 1024 * 1024L, 0, 0, "FAIL", 5000),
                 Path.of("data"), 1024, 30000, false,

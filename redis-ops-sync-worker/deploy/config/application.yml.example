@@ -36,6 +36,7 @@ sync:
     data-dir: /var/lib/redis-ops-worker/spool
     max-concurrent-tasks: 2
     poll-interval-ms: 500
+    control-lease-seconds: 30 # MySQL control job claim, renewed every third of its duration.
     lease-seconds: 30
     lease-renew-interval-ms: 5000
     lease-safety-margin-ms: 2000

@@ -69,14 +69,20 @@ public class NativeSyncCoordinator {
         return runners.atCapacity();
     }
 
-    public void precheck(long taskId) {
-        WorkerSyncTask task = service.get(taskId);
-        WorkerSyncPrecheckReport report = prechecks.execute(task);
-        service.engineTransition(taskId, task.version(),
-                report.validAt(java.time.Instant.now()) ? SyncContractStatus.READY : SyncContractStatus.FAILED, null,
-                null,
-                report.validAt(java.time.Instant.now()) ? null : "precheck failed",
-                "precheck " + report.status(), "sync:" + instanceId);
+    public void precheck(WorkerControlJob job) {
+        WorkerSyncPrecheckReport report = null;
+        if (service.precheckCurrent(job)) {
+            WorkerSyncTask task = service.get(job.taskId());
+            if (task.status() == SyncContractStatus.CHECKING) {
+                try {
+                    report = prechecks.execute(task, () -> service.precheckCurrent(job));
+                } catch (java.util.concurrent.CancellationException stale) {
+                    // finishPrecheck rechecks the token and only retires requests we still own.
+                    log.info("Precheck {} for task {} stopped before publication", job.id(), job.taskId());
+                }
+            }
+        }
+        service.finishPrecheck(job, report, "sync:" + instanceId);
     }
     public void start(long taskId, String commandEpoch) {
         WorkerSyncTask task = service.get(taskId);

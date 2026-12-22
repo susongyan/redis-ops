@@ -40,6 +40,24 @@ class TargetCommandSessionChunkingTest {
             Instant.ofEpochMilli(1_700_000_000_000L));
 
     @Test
+    void expiredPrecheckCannotStartAnotherDeleteBatch() throws Exception {
+        try (var server = new FakeRedisTarget(FENCE)) {
+            var checks = new AtomicInteger();
+            try (var session = clusterSession(server)) {
+                var keys = Collections.nCopies(1001, "reserved".getBytes(StandardCharsets.US_ASCII));
+                assertThrows(java.util.concurrent.CancellationException.class, () -> session.deletePrecheckKeys(keys,
+                        () -> {
+                            if (checks.incrementAndGet() == 2)
+                                throw new java.util.concurrent.CancellationException();
+                        }));
+            }
+            server.awaitClosed();
+            assertNull(server.failure.get());
+            assertEquals(1000, server.receivedKeys.size());
+        }
+    }
+
+    @Test
     void singleChunkApplyMultiAndPipelineIssueSingleFlush() throws Exception {
         // Hold all MULTI..WATCH replies until GET arrives: any premature client read would deadlock until timeout.
         try (var server = new FakeRedisTarget(FENCE)) {
@@ -415,6 +433,10 @@ class TargetCommandSessionChunkingTest {
                     String verb = new String(args.get(0), StandardCharsets.US_ASCII).toUpperCase(Locale.ROOT);
                     if ("SELECT".equals(verb)) {
                         writeSimple(rawOut, "+OK\r\n");
+                        rawOut.flush();
+                    } else if ("DEL".equals(verb) && !inMulti) {
+                        receivedKeys.add(new String(args.get(1), StandardCharsets.UTF_8));
+                        writeSimple(rawOut, ":1\r\n");
                         rawOut.flush();
                     } else if ("MULTI".equals(verb)) {
                         multiCount.incrementAndGet();

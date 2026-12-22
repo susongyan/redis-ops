@@ -16,7 +16,6 @@ import io.github.susongyan.redisops.worker.domain.WorkerClusterView;
 import io.github.susongyan.redisops.worker.domain.WorkerRedisNode;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncTask;
 import io.github.susongyan.redisops.worker.persistence.WorkerAssetReadPort;
-import io.github.susongyan.redisops.worker.persistence.WorkerSyncExecutionPort;
 import io.github.susongyan.redisops.worker.persistence.WorkerTopologyPort;
 import java.nio.file.Path;
 import java.time.Instant;
@@ -33,7 +32,6 @@ class SyncPrecheckClusterLabelTest {
     Path data;
     private final WorkerAssetReadPort clusters = mock(WorkerAssetReadPort.class);
     private final WorkerTopologyPort topology = mock(WorkerTopologyPort.class);
-    private final WorkerSyncExecutionPort execution = mock(WorkerSyncExecutionPort.class);
     private final RedisDataEndpointResolver endpoints = mock(RedisDataEndpointResolver.class);
     /** Closed local ports: the checks that open a session fail at once instead of hanging. */
     private final RedisEndpoint source = new RedisEndpoint("127.0.0.1", 1), target = new RedisEndpoint("127.0.0.1", 2);
@@ -57,7 +55,7 @@ class SyncPrecheckClusterLabelTest {
         doReturn("5.0.7").when(endpoints).readServerVersion(any(), eq(target));
         return new SyncPrecheckExecutor(clusters, id -> new WorkerRedisConnectionProfile(id,
                 mode, List.of("127.0.0.1:" + (1 + id)), null, null, "NONE", null), topology,
-                null, execution, new ObjectMapper(), endpoints,
+                null, new ObjectMapper(), endpoints,
                 new SplitKeySettingsConfig(0, 0, 128, 4 * 1024 * 1024L, 0, 0, "FAIL", 0), data, 1024, 30000, true,
                 new MemoryInboxConfig(0, MemoryInboxSettings.DEFAULT_SWITCH_BYTES,
                         MemoryInboxSettings.DEFAULT_PARK_MILLIS));
@@ -66,7 +64,6 @@ class SyncPrecheckClusterLabelTest {
     @Test
     void readsSourceTopologyOncePerRunAndRefreshesTheTargetForReservedKeyCleanup() throws Exception {
         var executor = fixture("source", "target", WorkerClusterMode.CLUSTER);
-        when(execution.savePrecheck(any())).thenAnswer(call -> call.getArgument(0));
         AtomicInteger sourceReads = new AtomicInteger(), targetReads = new AtomicInteger();
         doAnswer(call -> {
             boolean fromSource = ((WorkerRedisConnectionProfile) call.getArgument(0)).clusterId() == 1;
@@ -85,7 +82,6 @@ class SyncPrecheckClusterLabelTest {
     @Test
     @SuppressWarnings("unchecked")
     void theClusterChecksSayTheAssetNamesWithTheirIds() throws Exception {
-        when(execution.savePrecheck(any())).thenAnswer(call -> call.getArgument(0));
         var report = new ObjectMapper().readValue(fixture("源集群", "目标集群").execute(task()).reportJson(),
                 new TypeReference<Map<String, Object>>() {
                 });
@@ -101,7 +97,6 @@ class SyncPrecheckClusterLabelTest {
 
     @Test
     void aNamelessAssetFallsBackToTheWordCluster() throws Exception {
-        when(execution.savePrecheck(any())).thenAnswer(call -> call.getArgument(0));
         var report = new ObjectMapper().readValue(fixture(null, "  ").execute(task()).reportJson(),
                 new TypeReference<Map<String, Object>>() {
                 });

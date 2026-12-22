@@ -21,6 +21,11 @@ Cluster 启动准备阶段只取一次目标槽表，用于版本探测和各通
 目标运行时读超时由 `SYNC_ENGINE_FULL_APPLY_SOCKET_TIMEOUT_MS` 设置，默认 300000 ms，也用于增量。
 单次超时与整轮耗时不同，不能凭时间接近就认定某次等待触发了超时。
 
+控制作业租期由 `SYNC_ENGINE_CONTROL_LEASE_SECONDS` 设置，默认 30 秒，每隔租期的三分之一续租。
+每个 Worker 单独执行当前预检，扫描期间继续轮询其他控制操作。下一项预检仍留在 MySQL 等待领取。
+预检报告、任务状态、事件和作业完成在同一事务提交，过期或被替代的结果不能生效。
+运行租约 `SYNC_ENGINE_LEASE_SECONDS` 与控制作业租约各自生效，详见 [ADR-063](adr/ADR-063-sync-control-precheck-lease.md)。
+
 ## 如何读 SYNC_LIMITS
 
 | 字段 | 来源与作用 |
@@ -57,3 +62,14 @@ SPOOL 和 MEMORY 在有积压时均可取满任务配置的条数。源事务与
   这是累计分配量，不能当成峰值堆占用。双集群压测同时看实际输入、每秒游标差和停写追平时间。
   测试写入端为了避免源 Redis 主动断开副本连接，会在任一副本 ACK 落后达到 128 MiB 时等待，
   并用 `replica_guard_ms` 单列等待毫秒。该保护只属于测试。
+
+## 独立分支的云端验证
+
+推送到 `codex/sync-throughput` 会执行 Worker 控制与恢复回归，MySQL 为运行器上的临时实例。
+需要性能对照时，在本次推送的最后一条提交消息中加入 `[sync-bench]`，另开独立的性能任务。
+工作流也保留了 `workflow_dispatch` 入口。性能任务只使用合成数据和临时 Redis 集群。
+
+对照基准固定在 `1ce0eac`，两版在同一台运行器上先后执行，源和目标使用不同的槽边界。
+看 `actual_ops` 确认发生器实际写入速度，看 `confirmed_ops` 确认从开始写到目标游标追平的平均速度。
+`frames_per_exec` 是源命令数与各目标节点 EXEC 次数的比值，只在隔离的 SET 测试中近似反映单次游标提交批量。
+`jvm_heap_sample_max_MiB` 包含压测客户端和测试代码，是采样值。内存盘仅用于区分刷盘成本。
