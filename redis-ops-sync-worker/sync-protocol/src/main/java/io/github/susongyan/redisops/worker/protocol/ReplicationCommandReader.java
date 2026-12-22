@@ -1,7 +1,6 @@
 package io.github.susongyan.redisops.worker.protocol;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -77,8 +76,7 @@ public final class ReplicationCommandReader {
         }
         long bytes = input.count() - before;
         offset += bytes;
-        String name = new String(arguments.get(0), StandardCharsets.US_ASCII);
-        return new ReplicationCommand(name, arguments, start, offset);
+        return ReplicationCommand.decoded(arguments, start, offset);
     }
 
     public long offset() {

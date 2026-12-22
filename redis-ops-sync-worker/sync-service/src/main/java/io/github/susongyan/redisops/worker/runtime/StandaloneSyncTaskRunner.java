@@ -55,14 +55,10 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     private final RedisDataEndpointResolver endpoints;
     private final ObjectMapper json;
     private final Path dataDirectory;
-    private final long segmentBytes;
+    private final SyncApplyLimits applyLimits;
     private final Duration connectTimeout;
     private final Duration fullApplySocketTimeout;
-    private final int fullApplyConcurrency;
     private final int fullApplyQueueCapacity;
-    private final int fullApplyPipelineSize;
-    private final int incrementalApplyPipelineSize;
-    private final long fullApplyTransactionMaxBytes;
     private final long fullApplyQueueMaxBytes;
     private final SplitKeySettings splitSettings;
     private final io.micrometer.core.instrument.MeterRegistry meters;
@@ -184,14 +180,12 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         this.endpoints = endpoints;
         this.json = json;
         this.dataDirectory = dataDirectory;
-        this.segmentBytes = segmentBytes;
+        this.applyLimits = new SyncApplyLimits(fullApplyConcurrency, fullApplyPipelineSize,
+                incrementalApplyPipelineSize, fullApplyTransactionMaxBytes, segmentBytes,
+                connectTimeout.toMillis(), fullApplySocketTimeout.toMillis());
         this.connectTimeout = connectTimeout;
         this.fullApplySocketTimeout = fullApplySocketTimeout;
-        this.fullApplyConcurrency = fullApplyConcurrency;
         this.fullApplyQueueCapacity = fullApplyQueueCapacity;
-        this.fullApplyPipelineSize = fullApplyPipelineSize;
-        this.incrementalApplyPipelineSize = incrementalApplyPipelineSize;
-        this.fullApplyTransactionMaxBytes = fullApplyTransactionMaxBytes;
         this.fullApplyQueueMaxBytes = fullApplyQueueMaxBytes;
         this.leaseGuard = new LeaseGuard(leaseSafetyMargin);
         this.splitSettings = splitSettings;
@@ -259,6 +253,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             if (recovery)
                 loadCheckpoint();
             phase = "PREPARED";
+            logLimits(limits, false);
         } catch (IOException error) {
             throw new UncheckedIOException("cannot prepare standalone sync runner", error);
         } catch (RuntimeException error) {
@@ -447,6 +442,14 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     public void updateLimits(WorkerSyncTask task) {
         limits = task;
         applyPacer.limitsUpdated(task.rateLimitOps(), task.bandwidthLimitBytesPerSecond());
+        logLimits(task, true);
+    }
+
+    private void logLimits(WorkerSyncTask current, boolean update) {
+        if (targetProfile != null)
+            log.info(applyLimits.logLine(update, current, current, targetProfile.mode(), 1,
+                    originalTask.spoolLimitBytes(), current.spoolLimitBytes(), memoryPool != null, replicationLimits,
+                    fsyncIntervalMillis, fsyncBatchBytes));
     }
 
     /**
@@ -653,7 +656,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     private void restartFullProgress() throws IOException {
         sync.deleteFullProgress(originalTask.id(), originalTask.fullSyncEpoch(), CHANNEL);
         fullProgress = new FullSyncProgressTracker(originalTask.id(), originalTask.fullSyncEpoch(), CHANNEL,
-                taskFullApplyConcurrency(), sync);
+                applyLimits.fullConcurrency(limits), sync);
         long rdbBytes = spool.rdbBytes();
         fullProgress.startReceiving(rdbBytes);
         fullProgress.rdbReceived(rdbBytes);
@@ -679,7 +682,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
 
     private void spoolRdb(SourceReplicationSession session, ReplicationReply.FullResync full) throws Exception {
         leaseGuard.assertValid();
-        int restoreConcurrency = taskFullApplyConcurrency();
+        int restoreConcurrency = applyLimits.fullConcurrency(limits);
         fullProgress = new FullSyncProgressTracker(originalTask.id(), originalTask.fullSyncEpoch(), CHANNEL,
                 restoreConcurrency, sync);
         fullProgress.startReceiving(full.transfer().length());
@@ -701,7 +704,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     private void applyRdb(long baseOffset) throws IOException {
         long applyStarted = System.nanoTime();
         phase = "FULL_SYNCING";
-        int restoreConcurrency = taskFullApplyConcurrency();
+        int restoreConcurrency = applyLimits.fullConcurrency(limits);
         if (fullProgress == null)
             fullProgress = new FullSyncProgressTracker(originalTask.id(), originalTask.fullSyncEpoch(), CHANNEL,
                     restoreConcurrency, sync);
@@ -709,8 +712,8 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         try (var input = spool.openRdb()) {
             try (var restores = new FullRestorePool(targetProfile, endpoints, originalTask.targetDb(),
                     originalTask.id(), connectTimeout, fullApplySocketTimeout, restoreConcurrency,
-                    restoreQueueCapacity, fullApplyQueueMaxBytes, taskFullApplyPipelineSize(),
-                    fullApplyTransactionMaxBytes, targetFence, leaseGuard,
+                    restoreQueueCapacity, fullApplyQueueMaxBytes, applyLimits.fullBatch(limits),
+                    applyLimits.fullBatchBytes(), targetFence, leaseGuard,
                     this::waitForApplyPermission, this::targetApplyFinished, fullProgress::applied)) {
                 // Split events never fire with a null writer: a null options keeps the parser legacy.
                 SplitOptions options = splitEnabled() ? splitSettings.toParserOptions() : null;
@@ -835,7 +838,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                 // seals comes back as soon as it is applied; the idle applier asks for it.
                 if (!inbox.insideTransaction())
                     while (!cancelled.get() && !stoppedByFailure.get() && !finishing
-                            && spool.bytes() >= limits.spoolLimitBytes() * 9 / 10) {
+                            && spool.bytes() >= SyncApplyLimits.highWaterBytes(limits.spoolLimitBytes())) {
                         leaseGuard.assertValid();
                         spool.sealActiveSegment();
                         Thread.sleep(100);
@@ -1381,28 +1384,13 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         }
     }
 
-    private int taskFullApplyConcurrency() {
-        int configured = limits.fullApplyConcurrency();
-        return configured > 0 ? configured : fullApplyConcurrency;
-    }
-
-    private int taskFullApplyPipelineSize() {
-        int configured = limits.fullApplyPipelineSize();
-        return configured > 0 ? configured : fullApplyPipelineSize;
-    }
-
     /**
      * Commands per incremental target batch (ADR-040 §3), live and replay alike. Read on every batch, so a
      * changed task row applies without a restart; a larger batch is one longer MULTI on the target and a
      * larger replay window after an uncertain result.
      */
     private int incrementalBatchSize() {
-        int configured = limits.incrementalApplyPipelineSize();
-        int size = configured > 0 ? configured : incrementalApplyPipelineSize;
-        long rate = limits.rateLimitOps();
-        // A low rate must not park a whole batch for long: 1,000 commands at 1,000 ops/s would hold a pause
-        // or a stop for a second. One batch is at most a fifth of a second's allowance.
-        return rate > 0 ? (int) Math.max(1, Math.min(size, rate / 5)) : size;
+        return applyLimits.incrementalBatch(limits);
     }
 
     /** The watermark's own connection to the source; it only reads {@code INFO replication} (ADR-043 §2). */
@@ -1777,7 +1765,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     private EncryptedSpool newSpool(Path directory, boolean continuing) {
         EncryptedSpool spool = new EncryptedSpool(directory, originalTask.id(), null,
                 originalTask.fullSyncEpoch(), continuing, spoolKeys.taskKey(originalTask.id()),
-                spoolKeys.encryption(), segmentBytes, originalTask.spoolLimitBytes());
+                spoolKeys.encryption(), applyLimits.segmentBytes(), originalTask.spoolLimitBytes());
         spool.limitCommandReads(replicationLimits.spoolRecordReadLimitBytes(), replicationLimits.maxArguments());
         spool.fsyncPolicy(fsyncIntervalMillis, fsyncBatchBytes);
         return spool;

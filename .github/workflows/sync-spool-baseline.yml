@@ -36,17 +36,17 @@ jobs:
         shell: bash
         run: |
           probes=redis-ops-sync-worker/sync-service/src/test/java/io/github/susongyan/redisops/worker/runtime
-          cp "$probes"/{ActiveSpool,ClusterPipeline,ClusterRouter,SyncPrecheck}BaselineTest.java "original/$probes/"
+          cp "$probes"/{ActiveSpool,ClusterPipeline,ClusterRouter,SyncPrecheck,ReplicationAllocation}BaselineTest.java "original/$probes/"
           for version in original candidate; do
             root="$GITHUB_WORKSPACE"
             if [[ "$version" == original ]]; then root="$root/original"; fi
             (
               cd "$root/redis-ops-sync-worker"
               if [[ "$version" == candidate ]]; then export SYNC_ALL_MASTERS_PROBE=true; fi
-              mvn -B -ntp -pl sync-service -am -Dtest=SpoolBaselineTest,ActiveSpoolBaselineTest,ClusterPipelineBaselineTest,ClusterRouterBaselineTest,SyncPrecheckBaselineTest \
+              mvn -B -ntp -pl sync-service -am -Dtest=SpoolBaselineTest,ActiveSpoolBaselineTest,ClusterPipelineBaselineTest,ClusterRouterBaselineTest,SyncPrecheckBaselineTest,ReplicationAllocationBaselineTest \
                 -Dsurefire.failIfNoSpecifiedTests=false test
             ) | tee "$RUNNER_TEMP/$version.log"
-            grep -E '^SYNC_(SPOOL|ACTIVE_SPOOL|PIPELINE|ROUTER|PRECHECK)_BASELINE ' "$RUNNER_TEMP/$version.log" > "$RUNNER_TEMP/$version.txt"
+            grep -E '^SYNC_(SPOOL|ACTIVE_SPOOL|PIPELINE|ROUTER|PRECHECK|ALLOCATION)_BASELINE ' "$RUNNER_TEMP/$version.log" > "$RUNNER_TEMP/$version.txt"
             test "$(grep -c '^SYNC_SPOOL_BASELINE ' "$RUNNER_TEMP/$version.txt")" -eq 4
             test "$(grep -c '^SYNC_ACTIVE_SPOOL_BASELINE ' "$RUNNER_TEMP/$version.txt")" -eq 2
             test "$(grep -c '^SYNC_PIPELINE_BASELINE ' "$RUNNER_TEMP/$version.txt")" -eq 3
@@ -54,6 +54,7 @@ jobs:
             if [[ "$version" == candidate ]]; then
               grep '^SYNC_ALL_MASTERS masters=6 frames=6 before_first_reply=6$' "$RUNNER_TEMP/$version.log" >> "$RUNNER_TEMP/$version.txt"
             fi
+            test "$(grep -c '^SYNC_ALLOCATION_BASELINE .*verified_frames=24$' "$RUNNER_TEMP/$version.txt")" -eq 3
             test "$(grep -c '^SYNC_PRECHECK_BASELINE ' "$RUNNER_TEMP/$version.txt")" -eq 1
           done
       - name: Compare rate limits on different slot layouts and verify outage recovery

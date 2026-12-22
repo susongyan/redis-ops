@@ -45,6 +45,12 @@ public final class RespCodec {
         return readCommandArgumentsWithMarker(marker, maxBytes, maxArguments, -1L);
     }
 
+    /** Decode a spool record without exposing or copying its freshly allocated argument arrays. */
+    public ReplicationCommand readReplicationCommand(int maxBytes, int maxArguments, long start, long end)
+            throws IOException {
+        return ReplicationCommand.decoded(readCommandArguments(maxBytes, maxArguments), start, end);
+    }
+
     /** Replication-only bounded flat RESP2 command decoding; check lengths before allocation. */
     RespValue readCommandWithMarker(int marker, int maxBytes, int maxArguments) throws IOException {
         List<byte[]> raw = readCommandArgumentsWithMarker(marker, maxBytes, maxArguments, -1L);
@@ -82,7 +88,12 @@ public final class RespCodec {
             if (length > frame.remaining - 2)
                 throw new RespProtocolException(formatFrameLimit(commandName, i, count, length,
                         Math.max(frame.remaining - 2, 0), maxBytes - frame.remaining, maxBytes, streamOffset));
-            byte[] value = readExactly(length);
+            // The frame budget has already admitted the full argument. Read into its final buffer:
+            // InputStream.readNBytes(length) would allocate chunks and join them into a second array.
+            byte[] value = new byte[length];
+            int read = input.readNBytes(value, 0, length);
+            if (read != length)
+                throw new EOFException("expected " + length + " bytes, received " + read);
             frame.remaining -= length;
             if (frame.read(commandName, i, count) != '\r' || frame.read(commandName, i, count) != '\n')
                 throw new RespProtocolException("INVALID_REPLICATION_ARGUMENT" + offsetSuffix(streamOffset));

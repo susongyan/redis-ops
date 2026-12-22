@@ -58,17 +58,13 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
     private final RedisDataEndpointResolver endpoints;
     private final ObjectMapper json;
     private final Path dataDirectory;
-    private final long segmentBytes;
+    private final SyncApplyLimits applyLimits;
     /** When a channel's spool makes an appended record durable (ADR-048 §2); the factory sets it before prepare(). */
     private long fsyncIntervalMillis = EncryptedSpool.DEFAULT_FSYNC_INTERVAL_MILLIS;
     private long fsyncBatchBytes = EncryptedSpool.DEFAULT_FSYNC_BATCH_BYTES;
     private final Duration connectTimeout;
     private final Duration fullApplySocketTimeout;
-    private final int fullConcurrency;
     private final int fullQueueCapacity;
-    private final int fullPipelineSize;
-    private final int incrementalPipelineSize;
-    private final long fullTransactionBytes;
     private final long fullQueueMaxBytes;
     private final Duration metricInterval;
     private final LeaseGuard leaseGuard;
@@ -130,14 +126,11 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         this.endpoints = endpoints;
         this.json = json;
         this.dataDirectory = dataDirectory;
-        this.segmentBytes = segmentBytes;
+        this.applyLimits = new SyncApplyLimits(fullConcurrency, fullPipelineSize, incrementalPipelineSize,
+                fullTransactionBytes, segmentBytes, connectTimeout.toMillis(), fullApplySocketTimeout.toMillis());
         this.connectTimeout = connectTimeout;
         this.fullApplySocketTimeout = fullApplySocketTimeout;
-        this.fullConcurrency = fullConcurrency;
         this.fullQueueCapacity = fullQueueCapacity;
-        this.fullPipelineSize = fullPipelineSize;
-        this.incrementalPipelineSize = incrementalPipelineSize;
-        this.fullTransactionBytes = fullTransactionBytes;
         this.fullQueueMaxBytes = fullQueueMaxBytes;
         this.metricInterval = metricInterval;
         this.splitSettings = splitSettings;
@@ -169,8 +162,9 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             targetSupportsFunctions = dialect.targetSupportsFunctions();
             absoluteExpiry = new RelativeExpiryRewriter(absoluteExpiryEnabled,
                     dialect.targetSupportsSetAbsoluteTtl());
-            long perChannelLimit = Math.max(segmentBytes, task.spoolLimitBytes() / Math.max(1, sources.size()));
-            int taskConcurrency = task.fullApplyConcurrency() > 0 ? task.fullApplyConcurrency() : fullConcurrency;
+            long perChannelLimit = Math.max(applyLimits.segmentBytes(),
+                    task.spoolLimitBytes() / Math.max(1, sources.size()));
+            int taskConcurrency = applyLimits.fullConcurrency(task);
             // Lanes are borrowed dynamically: each channel may run the full task budget. Skewed channels
             // are not starved by a static division, and channels that finish restore release their lanes
             // for the remaining ones. Concurrent apply writes are serialized per target master connection,
@@ -185,6 +179,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                 channel.initialize();
             }
             phase = "PREPARED";
+            logLimits(limits, false);
         } catch (IOException error) {
             close();
             throw new UncheckedIOException("cannot prepare Cluster sync runner", error);
@@ -327,6 +322,16 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
     public void updateLimits(WorkerSyncTask task) {
         limits = task;
         applyPacer.limitsUpdated(task.rateLimitOps(), task.bandwidthLimitBytesPerSecond());
+        logLimits(task, true);
+    }
+
+    private void logLimits(WorkerSyncTask current, boolean update) {
+        if (!channels.isEmpty()) {
+            long perChannel = channels.getFirst().spoolLimit;
+            log.info(applyLimits.logLine(update, current, task, targetProfile.mode(), channels.size(),
+                    perChannel, perChannel, memoryPool != null, replicationLimits,
+                    fsyncIntervalMillis, fsyncBatchBytes));
+        }
     }
 
     /**
@@ -390,12 +395,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
      * node and a larger replay window after an uncertain result.
      */
     private int incrementalBatchSize() {
-        int configured = limits.incrementalApplyPipelineSize();
-        int size = configured > 0 ? configured : incrementalPipelineSize;
-        long rate = limits.rateLimitOps();
-        // A low rate must not park a whole batch for long: 1,000 commands at 1,000 ops/s would hold a pause
-        // or a stop for a second. One batch is at most a fifth of a second's allowance.
-        return rate > 0 ? (int) Math.max(1, Math.min(size, rate / 5)) : size;
+        return applyLimits.incrementalBatch(limits);
     }
 
     @Override
@@ -958,7 +958,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         private EncryptedSpool newSpool(boolean continuing) {
             EncryptedSpool spool = new EncryptedSpool(dataDirectory, task.id(), spec.channel(),
                     task.fullSyncEpoch(), continuing, spoolKeys.taskKey(task.id()), spoolKeys.encryption(),
-                    segmentBytes, spoolLimit);
+                    applyLimits.segmentBytes(), spoolLimit);
             spool.fsyncPolicy(fsyncIntervalMillis, fsyncBatchBytes);
             spool.limitCommandReads(replicationLimits.spoolRecordReadLimitBytes(),
                     replicationLimits.maxArguments());
@@ -1084,8 +1084,8 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             try (var restores = new ClusterFullRestorePool(routedTarget, leaseGuard,
                     restoreConcurrency,
                     restoreQueueCapacity, restoreQueueMaxBytes,
-                    limits.fullApplyPipelineSize() > 0 ? limits.fullApplyPipelineSize() : fullPipelineSize,
-                    fullTransactionBytes, ClusterSyncTaskRunner.this::beforeApply,
+                    applyLimits.fullBatch(limits), applyLimits.fullBatchBytes(),
+                    ClusterSyncTaskRunner.this::beforeApply,
                     ClusterSyncTaskRunner.this::afterApply, fullProgress::applied)) {
                 try (var input = spool.openRdb()) {
                     // Split events never fire with a null writer: a null options keeps the parser legacy.
@@ -1108,8 +1108,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             try (var restores = new FullRestorePool(targetProfile, endpoints, task.targetDb(), task.id(),
                     spec.channel(), connectTimeout, fullApplySocketTimeout, restoreConcurrency,
                     restoreQueueCapacity, restoreQueueMaxBytes,
-                    limits.fullApplyPipelineSize() > 0 ? limits.fullApplyPipelineSize() : fullPipelineSize,
-                    fullTransactionBytes, channelFence, leaseGuard,
+                    applyLimits.fullBatch(limits), applyLimits.fullBatchBytes(), channelFence, leaseGuard,
                     ClusterSyncTaskRunner.this::beforeApply, ClusterSyncTaskRunner.this::afterApply,
                     fullProgress::applied)) {
                 try (var input = spool.openRdb()) {
@@ -1229,7 +1228,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                     // its spool is held to: of the task's, the spool's would have blocked first.
                     if (!inbox.insideTransaction())
                         while (!cancelled.get() && !stopped.get() && !finishing
-                                && spool.bytes() >= spoolLimit * 9 / 10) {
+                                && spool.bytes() >= SyncApplyLimits.highWaterBytes(spoolLimit)) {
                             leaseGuard.assertValid();
                             spool.sealActiveSegment();
                             Thread.sleep(100);

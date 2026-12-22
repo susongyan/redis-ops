@@ -30,7 +30,7 @@ import static java.nio.charset.StandardCharsets.US_ASCII;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.Mockito.*;
 
-/** Real precheck over two synthetic three-master clusters. Only SLOTS and SCAN replies are delayed. */
+/** Real precheck over two synthetic six-master clusters. Only SLOTS and SCAN replies are delayed. */
 @EnabledIfEnvironmentVariable(named = "SYNC_SPOOL_BASELINE", matches = "true")
 class SyncPrecheckBaselineTest {
     private static final int DELAY_MS = 6, PAGES = 6, SAMPLES = 5;
@@ -39,15 +39,21 @@ class SyncPrecheckBaselineTest {
 
     @Test
     void clusterPrecheck(@TempDir Path data) throws Exception {
-        try (var pool = Executors.newFixedThreadPool(6);
+        try (var pool = Executors.newVirtualThreadPerTaskExecutor();
                 var a = listen();
                 var b = listen();
                 var c = listen();
                 var d = listen();
                 var e = listen();
-                var f = listen()) {
-            String source = serve(pool, a, b, c);
-            String target = serve(pool, d, e, f);
+                var f = listen();
+                var g = listen();
+                var h = listen();
+                var j = listen();
+                var k = listen();
+                var l = listen();
+                var m = listen()) {
+            String source = serve(pool, a, b, c, d, e, f);
+            String target = serve(pool, g, h, j, k, l, m);
             var execution = mock(WorkerSyncExecutionPort.class);
             when(execution.savePrecheck(any())).thenAnswer(call -> call.getArgument(0));
             var precheck = new SyncPrecheckExecutor(
@@ -73,11 +79,11 @@ class SyncPrecheckBaselineTest {
                 if (i >= 0)
                     times[i] = System.nanoTime() - start;
                 assertEquals("PASSED", report.status());
-                assertEquals(3 * PAGES, scans.get());
+                assertEquals(6 * PAGES, scans.get());
             }
             Arrays.sort(times);
             System.out.printf(Locale.ROOT,
-                    "SYNC_PRECHECK_BASELINE masters_per_side=3 reply_delay_ms=%d slots_requests=%d scan_requests=%d "
+                    "SYNC_PRECHECK_BASELINE masters_per_side=6 reply_delay_ms=%d slots_requests=%d scan_requests=%d "
                             + "peak_scans=%d samples=%d median_ms=%.3f%n",
                     DELAY_MS, slots.get(), scans.get(), peak.get(), SAMPLES, times[SAMPLES / 2] / 1e6);
         }
@@ -88,9 +94,10 @@ class SyncPrecheckBaselineTest {
     }
 
     private String serve(ExecutorService pool, ServerSocket... nodes) {
-        StringBuilder topology = new StringBuilder("*3\r\n");
+        StringBuilder topology = new StringBuilder("*" + nodes.length + "\r\n");
         for (int i = 0; i < nodes.length; i++)
-            topology.append("*3\r\n:").append(i * 16384 / 3).append("\r\n:").append((i + 1) * 16384 / 3 - 1)
+            topology.append("*3\r\n:").append(i * 16384 / nodes.length).append("\r\n:")
+                    .append((i + 1) * 16384 / nodes.length - 1)
                     .append("\r\n*2\r\n$9\r\n127.0.0.1\r\n:").append(nodes[i].getLocalPort()).append("\r\n");
         for (var node : nodes)
             pool.execute(() -> serveNode(node, topology.toString()));

@@ -2,6 +2,7 @@ package io.github.susongyan.redisops.worker.protocol;
 
 import java.io.*;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -117,6 +118,61 @@ class BoundedReplicationReaderTest {
                 ReplicationCommandReader.HARD_MAX_FRAME_BYTES + 1, 100));
         assertThrows(IllegalArgumentException.class, () -> new ReplicationCommandReader(emptyCodec, input, 0,
                 1024, ReplicationCommandReader.HARD_MAX_ARGUMENTS + 1));
+    }
+
+    @Test
+    void largeShortReadsPreserveTheWireAndTruncationNeverAdvancesOffsets() throws Exception {
+        int bytes = 1280 * 1024;
+        var wire = new ByteArrayOutputStream();
+        new RespCodec(InputStream.nullInputStream(), wire).writeCommand("SET".getBytes(StandardCharsets.US_ASCII),
+                new byte[]{42}, new byte[bytes]);
+        byte[] frame = wire.toByteArray();
+        for (int length : new int[]{frame.length, frame.length - 3}) {
+            var input = new CountingInputStream(new ByteArrayInputStream(frame, 0, length) {
+                @Override
+                public synchronized int read(byte[] target, int offset, int size) {
+                    return super.read(target, offset, Math.min(733, size));
+                }
+            });
+            var reader = new ReplicationCommandReader(new RespCodec(input, OutputStream.nullOutputStream()),
+                    input, 11, frame.length, 3);
+            if (length < frame.length) {
+                assertThrows(EOFException.class, reader::read);
+                assertEquals(11L, reader.offset());
+            } else {
+                var command = reader.read();
+                assertEquals(11L + length, command.endOffset());
+                assertEquals(bytes, command.rawArguments().get(2).length);
+                var output = new ByteArrayOutputStream();
+                command.writeResp(output);
+                assertTrue(java.util.Arrays.equals(frame, output.toByteArray()));
+            }
+        }
+    }
+
+    @Test
+    void unchangedPlansMayShareOwnedFramesButPublicArgumentsStayIsolated() throws Exception {
+        byte[] value = {1, 2, 3};
+        var args = List.of("SET".getBytes(StandardCharsets.US_ASCII), new byte[]{42}, value);
+        var source = new ReplicationCommand("SET", args, 1, 30);
+        var direct = new CommandPlan.PlannedCommand(0, args);
+        var planner = new CommandPlanner(new KeyFilter(List.of("*"), List.of()), true);
+        var planned = planner.plan(source).commands().getFirst();
+        long crc = source.respCrc32();
+        assertSame(source.rawArguments().get(2), planned.rawArguments().get(2));
+        value[0] = 4;
+        direct.arguments().get(2)[0] = 5;
+        source.arguments().get(2)[0] = 6;
+        planned.arguments().get(2)[0] = 7;
+        assertEquals(crc, source.respCrc32());
+        assertEquals(1, direct.arguments().get(2)[0]);
+        assertEquals(1, planned.arguments().get(2)[0]);
+        var wire = new ByteArrayOutputStream();
+        planned.writeResp(wire);
+        var decoded = new RespCodec(new ByteArrayInputStream(wire.toByteArray()), OutputStream.nullOutputStream())
+                .readReplicationCommand(wire.size(), 3, 1, wire.size());
+        decoded.arguments().get(2)[0] = 8;
+        assertEquals(crc, decoded.respCrc32());
     }
 
     private ReplicationCommandReader reader(String frame, int bytes) {

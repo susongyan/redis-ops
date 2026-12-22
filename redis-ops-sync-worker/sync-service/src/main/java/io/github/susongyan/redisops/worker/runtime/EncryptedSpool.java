@@ -1246,12 +1246,11 @@ public final class EncryptedSpool implements AutoCloseable {
         if (crc.getValue() != expectedCrc)
             throw new RespProtocolException("sync spool record CRC mismatch");
         ByteArrayInputStream wire = new ByteArrayInputStream(plain, PLAIN_HEADER_BYTES, length);
-        List<byte[]> arguments = new RespCodec(wire, OutputStream.nullOutputStream())
-                .readCommandArguments(length, commandMaxArguments);
+        ReplicationCommand command = new RespCodec(wire, OutputStream.nullOutputStream())
+                .readReplicationCommand(length, commandMaxArguments, start, end);
         if (wire.available() != 0)
             throw new RespProtocolException("spooled command has trailing bytes: " + wire.available());
-        String name = new String(arguments.get(0), StandardCharsets.US_ASCII);
-        return new ReplicationCommand(name, arguments, start, end);
+        return command;
     }
 
     /** The payload of a plain record straight off the segment: [crc32][respLen][RESP]. */
@@ -1264,15 +1263,14 @@ public final class EncryptedSpool implements AutoCloseable {
         CRC32 crc = new CRC32();
         LimitedInputStream limited = new LimitedInputStream(input, length);
         CheckedInputStream checked = new CheckedInputStream(limited, crc);
-        List<byte[]> arguments = new RespCodec(checked, OutputStream.nullOutputStream())
-                .readCommandArguments(length, commandMaxArguments);
+        ReplicationCommand command = new RespCodec(checked, OutputStream.nullOutputStream())
+                .readReplicationCommand(length, commandMaxArguments, startOffset, endOffset);
         if (limited.remaining() != 0)
             throw new RespProtocolException("spooled command has trailing bytes: " + limited.remaining());
         if (crc.getValue() != expectedCrc)
             throw new RespProtocolException("sync spool record CRC mismatch");
         skipFully(input, payload - 12 - length);
-        String name = new String(arguments.get(0), StandardCharsets.US_ASCII);
-        return new ReplicationCommand(name, arguments, startOffset, endOffset);
+        return command;
     }
 
     private void rotate() throws IOException {

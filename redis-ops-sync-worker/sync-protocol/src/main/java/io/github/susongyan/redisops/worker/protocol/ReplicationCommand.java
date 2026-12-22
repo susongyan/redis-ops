@@ -2,7 +2,10 @@ package io.github.susongyan.redisops.worker.protocol;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.AbstractList;
 import java.util.List;
+import java.util.RandomAccess;
 import java.util.zip.CRC32;
 
 public record ReplicationCommand(String name, List<byte[]> arguments, long startOffset, long endOffset) {
@@ -10,8 +13,38 @@ public record ReplicationCommand(String name, List<byte[]> arguments, long start
 
     public ReplicationCommand {
         name = name.toUpperCase(java.util.Locale.ROOT);
-        arguments = arguments.stream().map(byte[]::clone).toList();
+        arguments = own(arguments);
     }
+
+    /** Only the codec and replication reader may hand off freshly decoded arrays. */
+    static ReplicationCommand decoded(List<byte[]> arguments, long start, long end) {
+        return new ReplicationCommand(new String(arguments.getFirst(), StandardCharsets.US_ASCII),
+                new OwnedArguments(arguments), start, end);
+    }
+
+    /** Planners may share an unchanged frame. Caller-supplied and rewritten argument lists must be copied. */
+    static List<byte[]> own(List<byte[]> arguments) {
+        if (arguments instanceof OwnedArguments)
+            return arguments;
+        return new OwnedArguments(arguments.stream().map(byte[]::clone).toList());
+    }
+
+    private static final class OwnedArguments extends AbstractList<byte[]> implements RandomAccess {
+        private final List<byte[]> values;
+
+        private OwnedArguments(List<byte[]> values) {
+            this.values = values;
+        }
+        @Override
+        public byte[] get(int index) {
+            return values.get(index);
+        }
+        @Override
+        public int size() {
+            return values.size();
+        }
+    }
+
     @Override
     public List<byte[]> arguments() {
         return arguments.stream().map(byte[]::clone).toList();

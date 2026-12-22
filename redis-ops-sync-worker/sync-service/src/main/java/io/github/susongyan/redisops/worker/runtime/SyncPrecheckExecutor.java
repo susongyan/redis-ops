@@ -24,8 +24,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.util.*;
-import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeUnit;
+
+import static io.github.susongyan.redisops.worker.runtime.SyncReservedKeyJanitor.readMasters;
 
 @Component
 public class SyncPrecheckExecutor {
@@ -174,8 +176,10 @@ public class SyncPrecheckExecutor {
             }
         }
         boolean downgrade = false;
-        for (String source : sourceVersions) {
-            for (String target : targetVersions) {
+        // Each master was checked above. Compare each distinct release pair once in discovery order.
+        var targets = new LinkedHashSet<>(targetVersions);
+        for (String source : new LinkedHashSet<>(sourceVersions)) {
+            for (String target : targets) {
                 int comparison = compare(version(source), version(target));
                 if (task.relationId() != null && comparison != 0)
                     throw new IllegalStateException("disaster recovery requires matching Redis major.minor versions: "
@@ -249,8 +253,9 @@ public class SyncPrecheckExecutor {
             throws Exception {
         List<String> found = new ArrayList<>();
         try (WorkerRedisConnectionProfile profile = profiles.get(task.sourceClusterId())) {
-            for (RedisEndpoint master : masters.get(profile))
-                found.addAll(readFunctionLibraries(profile, master, task.sourceDb(), task.id()));
+            readMasters(masters.get(profile),
+                    master -> readFunctionLibraries(profile, master, task.sourceDb(), task.id()))
+                    .forEach(found::addAll);
         }
         if (!found.isEmpty())
             throw new IllegalStateException("source carries a Redis Function library ("
@@ -313,12 +318,11 @@ public class SyncPrecheckExecutor {
         }
         try (WorkerRedisConnectionProfile profile = loaded) {
             List<RedisEndpoint> masters = lookup.get(profile);
-            if (masters.isEmpty() || masters.size() > 256)
-                throw new IllegalStateException(side + " version probe requires 1..256 master nodes");
-            List<String> versions = new ArrayList<>();
-            for (RedisEndpoint master : masters) {
+            if (masters.isEmpty())
+                throw new IllegalStateException(side + " version probe requires at least one master node");
+            return readMasters(masters, master -> {
                 try {
-                    versions.add(endpoints.readServerVersion(profile, master));
+                    return endpoints.readServerVersion(profile, master);
                 } catch (Exception error) {
                     // Do not include raw Redis responses or credential-related exception details.
                     String reason = error instanceof io.github.susongyan.redisops.worker.protocol.RespProtocolException
@@ -327,8 +331,7 @@ public class SyncPrecheckExecutor {
                     throw new IllegalStateException(side + " node " + master.host() + ":" + master.port()
                             + " version probe failed: " + reason);
                 }
-            }
-            return List.copyOf(versions);
+            });
         } catch (IllegalStateException error) {
             throw error;
         } catch (Exception error) {
@@ -366,15 +369,22 @@ public class SyncPrecheckExecutor {
                         socketTimeout);
     }
 
+    private record ReservedScan(TargetCommandSession session, List<byte[]> keys) {
+    }
+
     private String reservedNamespace(WorkerSyncTask task, Masters masters) throws Exception {
         // Re-resolve before the existing cleanup of stale keys. Later reads use the refreshed topology.
         masters.invalidate(task.targetClusterId());
         try (WorkerRedisConnectionProfile profile = profiles.get(task.targetClusterId())) {
-            List<TargetCommandSession> sessions = new ArrayList<>();
+            // Keep each successful connection for the ordered cleanup, even if another scan fails.
+            var sessions = new ConcurrentLinkedQueue<TargetCommandSession>();
             try {
-                for (RedisEndpoint node : masters.get(profile))
-                    sessions.add(session(profile, node, task.id(), task.targetDb(), "precheck"));
-                return reconcileReservedKeys(sessions);
+                var scans = readMasters(masters.get(profile), node -> {
+                    var target = session(profile, node, task.id(), task.targetDb(), "precheck");
+                    sessions.add(target);
+                    return new ReservedScan(target, target.foreignReservedKeys());
+                });
+                return reconcileReservedKeys(scans);
             } finally {
                 for (TargetCommandSession session : sessions)
                     session.close();
@@ -389,16 +399,14 @@ public class SyncPrecheckExecutor {
      * tasks that may still recover (any other status) keep blocking, as do keys whose owner cannot be
      * parsed. DELETE is limited to keys matching __redis_ops_sync_* with an attributed, dead owner.
      */
-    private String reconcileReservedKeys(List<TargetCommandSession> sessions) throws Exception {
+    private String reconcileReservedKeys(List<ReservedScan> scans) throws Exception {
         Map<Long, Optional<WorkerSyncTask>> alive = new HashMap<>();
         List<String> conflicts = new ArrayList<>();
         int inspected = 0;
         int cleaned = 0;
-        List<List<byte[]>> scanned = SyncReservedKeyJanitor.scanReservedKeys(sessions.stream()
-                .<Callable<List<byte[]>>>map(session -> session::foreignReservedKeys).toList());
-        for (TargetCommandSession target : sessions) {
+        for (ReservedScan scan : scans) {
             Map<Long, List<byte[]>> byOwner = new LinkedHashMap<>();
-            for (byte[] key : scanned.get(inspected)) {
+            for (byte[] key : scan.keys()) {
                 OptionalLong owner = TargetCommandSession.ownerTaskId(key);
                 byOwner.computeIfAbsent(owner.isPresent() ? owner.getAsLong() : Long.MIN_VALUE,
                         id -> new ArrayList<>()).add(key);
@@ -414,7 +422,7 @@ public class SyncPrecheckExecutor {
                     conflicts.add("task " + owner + " (" + liveOwner.get().taskNo() + ")");
                     continue;
                 }
-                cleaned += target.deleteKeys(entry.getValue());
+                cleaned += scan.session().deleteKeys(entry.getValue());
             }
             inspected++;
         }
@@ -448,14 +456,14 @@ public class SyncPrecheckExecutor {
         if (!task.flushTarget())
             return "resetMode=PRESERVE; target data is kept";
         try (WorkerRedisConnectionProfile profile = profiles.get(task.targetClusterId())) {
-            int inspected = 0;
-            for (RedisEndpoint node : masters.get(profile)) {
+            var nodes = masters.get(profile);
+            readMasters(nodes, node -> {
                 try (TargetCommandSession target = session(profile, node, task.id(), task.targetDb(), "precheck")) {
                     requireFlushdbAvailable(target, node);
-                    inspected++;
+                    return node;
                 }
-            }
-            return "resetMode=FLUSH; FLUSHDB available on " + inspected + " target node(s)";
+            });
+            return "resetMode=FLUSH; FLUSHDB available on " + nodes.size() + " target node(s)";
         }
     }
 
@@ -489,13 +497,11 @@ public class SyncPrecheckExecutor {
 
     private long targetKeyCount(WorkerSyncTask task, Masters masters) throws Exception {
         try (WorkerRedisConnectionProfile profile = profiles.get(task.targetClusterId())) {
-            long total = 0;
-            for (RedisEndpoint node : masters.get(profile)) {
+            return readMasters(masters.get(profile), node -> {
                 try (TargetCommandSession target = session(profile, node, task.id(), task.targetDb(), "precheck")) {
-                    total += target.dbsize();
+                    return target.dbsize();
                 }
-            }
-            return total;
+            }).stream().mapToLong(Long::longValue).sum();
         }
     }
 
@@ -517,17 +523,21 @@ public class SyncPrecheckExecutor {
         int nodes = 0;
         int defaulted = 0;
         try (WorkerRedisConnectionProfile profile = profiles.get(task.targetClusterId())) {
-            for (RedisEndpoint node : masters.get(profile)) {
+            var limits = readMasters(masters.get(profile), node -> {
                 try (TargetCommandSession target = session(profile, node, task.id(), task.targetDb(), "precheck")) {
-                    nodes++;
                     try {
-                        minLimit = Math.min(minLimit, target.protoMaxBulkLen());
+                        return OptionalLong.of(target.protoMaxBulkLen());
                     } catch (Exception unreadable) {
-                        // Design doc §5.2: an unreadable CONFIG falls back to the Redis default.
-                        defaulted++;
-                        minLimit = Math.min(minLimit, 536870912L);
+                        return OptionalLong.empty();
                     }
                 }
+            });
+            nodes = limits.size();
+            for (var limit : limits) {
+                // Design doc §5.2: an unreadable CONFIG falls back to the Redis default.
+                if (limit.isEmpty())
+                    defaulted++;
+                minLimit = Math.min(minLimit, limit.orElse(536870912L));
             }
         }
         if (hardCap >= minLimit)
@@ -562,15 +572,19 @@ public class SyncPrecheckExecutor {
         int defaulted = 0;
         boolean unreadable = false;
         try (WorkerRedisConnectionProfile profile = profiles.get(task.sourceClusterId())) {
-            for (RedisEndpoint node : masters.get(profile)) {
-                nodes++;
+            var backlogs = readMasters(masters.get(profile), node -> {
                 try (TargetCommandSession source = session(profile, node, task.id(), task.sourceDb(), "precheck")) {
-                    minBacklog = Math.min(minBacklog, source.configBytes("repl-backlog-size"));
+                    return OptionalLong.of(source.configBytes("repl-backlog-size"));
                 } catch (Exception failure) {
-                    // An unreachable node counts with the Redis default, as does an unreadable CONFIG.
-                    defaulted++;
-                    minBacklog = Math.min(minBacklog, 1048576L);
+                    return OptionalLong.empty();
                 }
+            });
+            nodes = backlogs.size();
+            for (var backlog : backlogs) {
+                // An unreachable node counts with the Redis default, as does an unreadable CONFIG.
+                if (backlog.isEmpty())
+                    defaulted++;
+                minBacklog = Math.min(minBacklog, backlog.orElse(1048576L));
             }
         } catch (Exception failure) {
             // SOURCE_CONNECTION reports it; here it only leaves the backlog unknown.
@@ -993,16 +1007,21 @@ public class SyncPrecheckExecutor {
         Set<String> replicating = new LinkedHashSet<>();
         boolean fallback = false;
         try (WorkerRedisConnectionProfile profile = profiles.get(task.sourceClusterId())) {
-            for (RedisEndpoint node : masters.get(profile)) {
+            var readings = readMasters(masters.get(profile), node -> {
                 try (TargetCommandSession source = session(profile, node, task.id(), task.sourceDb(),
                         "precheck-source")) {
-                    source.commandStats().forEach((command, calls) -> aggregated.merge(command, calls, Long::sum));
+                    var stats = source.commandStats();
                     try {
-                        replicating.addAll(source.replicatingCommands());
+                        return new SourceCommands(stats, source.replicatingCommands(), false, null);
                     } catch (Exception unavailable) {
-                        fallback = true;
+                        return new SourceCommands(stats, Set.of(), true, null);
                     }
                 }
+            });
+            for (var reading : readings) {
+                reading.calls().forEach((command, calls) -> aggregated.merge(command, calls, Long::sum));
+                replicating.addAll(reading.replicatingCommands());
+                fallback |= reading.commandMetadataFallback();
             }
         }
         if (fallback)

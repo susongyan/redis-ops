@@ -9,7 +9,8 @@ import io.github.susongyan.redisops.worker.persistence.WorkerAssetReadPort;
 import io.github.susongyan.redisops.worker.protocol.RedisErrorException;
 import java.nio.file.Path;
 import java.time.Instant;
-import java.util.ArrayList;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.Set;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -25,7 +26,7 @@ class LiveVersionPrecheckTest {
     private final Map<RedisEndpoint, List<String>> libraries = new HashMap<>();
     /** Nodes whose FUNCTION LIST fails. */
     private final Map<RedisEndpoint, Exception> functionFailures = new HashMap<>();
-    private final List<RedisEndpoint> functionQueries = new ArrayList<>();
+    private final List<RedisEndpoint> functionQueries = new CopyOnWriteArrayList<>();
 
     /** Source masters on 5.0.14 and 6.2.6, target on 7.4.2: an upgrade, nothing to relax. */
     private SyncPrecheckExecutor fixture(WorkerClusterMode mode, boolean downgradeMigration) throws Exception {
@@ -98,6 +99,21 @@ class LiveVersionPrecheckTest {
     }
 
     @Test
+    void versionProbeRequiresANonemptyTopologyAndChecksEveryDistinctMaster() throws Exception {
+        var executor = fixture(WorkerClusterMode.CLUSTER, false);
+        int count = 257;
+        var nodes = java.util.stream.IntStream.range(0, count)
+                .mapToObj(i -> new RedisDataEndpointResolver.ClusterMaster(new RedisEndpoint("node", 7000 + i),
+                        "master-" + i, i * 16384 / count, (i + 1) * 16384 / count - 1))
+                .toList();
+        when(endpoints.resolveClusterMasters(any())).thenReturn(nodes).thenReturn(List.of());
+        when(endpoints.readServerVersion(any(), any())).thenReturn("7.0.10");
+        assertFalse(check(executor, null).failed());
+        verify(endpoints, times(count + 1)).readServerVersion(any(), any());
+        assertThrows(IllegalStateException.class, () -> check(executor, null));
+    }
+
+    @Test
     void newerMigrationFailsWithTheSwitchOffAndPassesAsADowngradeWithItOn() throws Exception {
         var refused = assertThrows(IllegalStateException.class,
                 () -> check(downgrade(WorkerClusterMode.CLUSTER, false), null));
@@ -113,7 +129,8 @@ class LiveVersionPrecheckTest {
         assertEquals("7.0", verdict.sourceLabel());
         assertEquals("5.0", verdict.targetLabel());
         // Both distinct masters are read; the two slot ranges on one node are one query.
-        assertEquals(List.of(source, extra), functionQueries);
+        assertEquals(2, functionQueries.size());
+        assertEquals(Set.of(source, extra), Set.copyOf(functionQueries));
 
         // A disaster recovery task is not relaxed by the switch.
         var executor = downgrade(WorkerClusterMode.CLUSTER, true);
@@ -180,7 +197,8 @@ class LiveVersionPrecheckTest {
                 () -> check(downgrade(WorkerClusterMode.CLUSTER, true), null));
         assertEquals("source node extra:6379 Function library cannot be read: FUNCTION LIST failed: "
                 + "NOPARAM this user has no permissions to access the FUNCTION command", error.getMessage());
-        assertEquals(List.of(source, extra), functionQueries);
+        assertEquals(2, functionQueries.size());
+        assertEquals(Set.of(source, extra), Set.copyOf(functionQueries));
     }
 
     @Test

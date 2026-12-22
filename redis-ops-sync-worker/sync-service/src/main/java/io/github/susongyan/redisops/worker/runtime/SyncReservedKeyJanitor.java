@@ -117,17 +117,14 @@ public class SyncReservedKeyJanitor {
             List<RedisEndpoint> masters, Duration connectTimeout, Duration socketTimeout, LeaseGuard lease)
             throws IOException {
         // The scan socket lives only for the walk. Do not hold an idle socket per master on a large cluster.
-        List<Callable<List<byte[]>>> scans = new ArrayList<>();
-        for (RedisEndpoint master : masters)
-            scans.add(() -> {
+        List<List<byte[]>> keys;
+        try {
+            keys = readMasters(masters, master -> {
                 try (var session = TargetCommandSession.clusterSlot(target, master, taskId, connectTimeout,
                         socketTimeout, "cleanup", 0)) {
                     return session.ownReservedKeys();
                 }
             });
-        List<List<byte[]>> keys;
-        try {
-            keys = scanReservedKeys(scans);
         } catch (IOException | RuntimeException error) {
             throw error;
         } catch (Exception error) {
@@ -148,15 +145,22 @@ public class SyncReservedKeyJanitor {
         return removed;
     }
 
-    /** Each master has its own socket. Only the read-only walks overlap. Results stay in master order. */
-    static List<List<byte[]>> scanReservedKeys(List<Callable<List<byte[]>>> scans) throws Exception {
-        if (scans.size() == 1)
-            return List.of(scans.get(0).call());
-        try (var pool = Executors.newFixedThreadPool(4)) {
-            List<List<byte[]>> keys = new ArrayList<>();
-            for (var scan : pool.invokeAll(scans))
-                keys.add(scan.get());
-            return keys;
+    @FunctionalInterface
+    interface MasterRead<T> {
+        T read(RedisEndpoint node) throws Exception;
+    }
+
+    /** One independent read per distinct master. Join every socket before closing the shared profile. */
+    static <T> List<T> readMasters(List<RedisEndpoint> masters, MasterRead<T> read) throws Exception {
+        if (masters.size() == 1)
+            return List.of(read.read(masters.getFirst()));
+        try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            var requests = masters.stream().<Callable<T>>map(node -> () -> read.read(node)).toList();
+            List<T> results = new ArrayList<>(requests.size());
+            // invokeAll preserves input order even when a later master finishes first.
+            for (var result : pool.invokeAll(requests))
+                results.add(result.get());
+            return results;
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             throw interrupted;

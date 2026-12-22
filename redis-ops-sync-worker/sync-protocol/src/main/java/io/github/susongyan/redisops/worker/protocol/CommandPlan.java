@@ -26,7 +26,7 @@ public record CommandPlan(Disposition disposition, List<PlannedCommand> commands
      */
     public record PlannedCommand(int slot, List<byte[]> arguments, long sourceEndOffset) {
         public PlannedCommand {
-            arguments = arguments.stream().map(byte[]::clone).toList();
+            arguments = ReplicationCommand.own(arguments);
         }
         public PlannedCommand(int slot, List<byte[]> arguments) {
             this(slot, arguments, -1);
