@@ -274,3 +274,71 @@ jobs:
           path: ${{ runner.temp }}/split.txt
           retention-days: 7
           if-no-files-found: warn
+
+  p0:
+    name: Compare isolated ACK and async spool on one runner
+    if: contains(github.event.head_commit.message, '[sync-p0]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: Install the shared contract
+        working-directory: redis-ops-sync-contract
+        run: mvn -B -ntp install
+      - name: Compare four SPOOL paths and isolate ACK in MEMORY
+        shell: bash
+        env:
+          SYNC_PROBE_SECONDS: '8'
+          JAVA_TOOL_OPTIONS: -Xmx4g
+        run: |
+          set -eo pipefail
+          worker=redis-ops-sync-worker
+          runtime="$worker/sync-service/src/main/java/io/github/susongyan/redisops/worker/runtime"
+          # Use the actual commits. The flush-only build retains the old runner's read-triggered ACKs.
+          for variant in original ack flush combined; do
+            case "$variant" in
+              original) ref=ef540383ddfe1408285f201a566e18c48562f40f ;;
+              ack) ref=ec6a7a7d15b6c19e28ac505905b192c193f5ea0a ;;
+              *) ref=HEAD ;;
+            esac
+            mkdir -p "$RUNNER_TEMP/$variant"
+            git archive "$ref" "$worker" | tar -x -C "$RUNNER_TEMP/$variant"
+          done
+          cp "$RUNNER_TEMP/original/$runtime/"{Cluster,Standalone}SyncTaskRunner.java "$RUNNER_TEMP/flush/$runtime/"
+          failed=0
+          for pair in original-SPOOL ack-SPOOL flush-SPOOL combined-SPOOL original-MEMORY combined-MEMORY; do
+            variant=${pair%-*}
+            mode=${pair#*-}
+            export SYNC_TEST_WORKER_POM="$RUNNER_TEMP/$variant/$worker/pom.xml"
+            export SYNC_SPLIT_PROBE="$mode"
+            if ! ./scripts/sync-cluster-it.sh --split-baseline 2>&1 | tee "$RUNNER_TEMP/$pair.log"; then
+              failed=1
+            fi
+            grep -E '^SYNC_(LOAD_RESULT|LOAD_SAMPLE|PATH|NODE|CPU) ' "$RUNNER_TEMP/$pair.log" | sed "s/^/P0 variant=$variant /" | tee -a "$RUNNER_TEMP/p0.txt" || failed=1
+            for size in 1024 1280; do
+              grep -q "^SYNC_LOAD_RESULT mode=$mode size_KiB=$size .*verified_keys=72" "$RUNNER_TEMP/$pair.log" || failed=1
+              grep -q "^SYNC_PATH mode=$mode size_KiB=$size " "$RUNNER_TEMP/$pair.log" || failed=1
+            done
+          done
+          {
+            echo '### ACK and spool comparison'
+            echo '```'
+            grep 'SYNC_LOAD_RESULT' "$RUNNER_TEMP/p0.txt" || echo Incomplete
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$failed"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: sync-p0
+          path: ${{ runner.temp }}/p0.txt
+          retention-days: 7
+          if-no-files-found: warn

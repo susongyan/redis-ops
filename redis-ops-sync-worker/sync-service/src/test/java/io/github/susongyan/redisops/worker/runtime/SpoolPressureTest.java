@@ -70,6 +70,7 @@ class SpoolPressureTest {
             assertTrue(bytes > ping.encodedBytes());
             assertEquals(new EncryptedSpool.Usage(bytes, 8192, bytes, 14), spool.usage());
             spool.sealActiveSegment();
+            spool.flushDurable();
             spool.pruneCommandsThrough(14);
             assertEquals(new EncryptedSpool.Usage(0, 8192, bytes, 14), spool.usage());
         }

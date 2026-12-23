@@ -16,10 +16,14 @@ scrape_configs:
 | 指标或计时器前缀 | 读法 |
 |---|---|
 | `sync_source_received_bytes_sum` | 成功发布到缓冲区的增量复制流累计字节，按命令起止位点计算，含协议开销 |
-| `sync_inbox_publish_seconds` | 成功发布耗时，包含缓冲区等待及同步触发的刷盘 |
+| `sync_inbox_publish_seconds` | 成功发布耗时，包含缓冲区等待和追加。仅显式配置逐条同步刷盘时包含每条的 force |
 | `sync_spool_used_bytes`、`sync_spool_unflushed_bytes` | 活跃任务的 Spool 占用、待刷盘字节。保留的已消费段也可能占空间 |
-| `sync_spool_force_seconds` | 命令段 force 调用。path 为 threshold 表示写入触发，timer 表示定时触发，locked 表示持锁刷盘，例如切段 |
-| `sync_spool_force_failures_total` | 上述 force 的 I/O 异常次数，排除通道关闭异常 |
+| `sync_spool_force_seconds` | 命令段 force 调用。path 为 threshold 表示字节阈值或切段唤醒，timer 表示定时触发，locked 表示同步刷盘或关闭时排空 |
+| `sync_spool_force_failures_total` | 后台刷盘 I/O 失败次数及逐条同步 force 失败次数 |
+| `sync_spool_flush_pending_segments` | 已封段且等待刷盘的文件数。未刷字节总量沿用 `sync_spool_unflushed_bytes` |
+| `sync_source_ack_pending_bytes` | 本连接已满足安全条件、尚未发送 ACK 的字节。无首次 ACK 时暂记为零 |
+| `sync_source_ack_send_seconds` | 后台复制 ACK 发送计时。用 `_count` 统计成功发送次数，含心跳，不含首次同步握手 |
+| `sync_source_ack_failures_total` | 后台 ACK 失败次数，含租约失效导致的退出 |
 | `sync_received_ack_gap_bytes` | Worker 已接收位点减本机最近发出的复制 ACK 位点，不代表源端已收到 ACK |
 | `sync_received_apply_gap_bytes` | Worker 已接收位点减本机记录的已应用位点。两个 gap 均按源通道算非负差再汇总，未知位点不计入，不含尚未读入 Worker 的积压 |
 | `sync_apply_pacer_wait_seconds`、`sync_cluster_target_pipeline_wait_seconds` | 应用限速等待、目标 Pipeline 额度等待 |

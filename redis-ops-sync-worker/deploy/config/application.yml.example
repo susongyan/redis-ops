@@ -50,7 +50,7 @@ sync:
     metric-interval-ms: 1000
     segment-bytes: 268435456
     fsync-interval-ms: 200
-    fsync-batch-bytes: 67108864 # Backstop behind the timer: forces a flush only above 320 MiB/s per channel or behind a stalled disk (ADR-048).
+    fsync-batch-bytes: 67108864 # Background flush wakeup threshold in bytes, not a capacity limit (ADR-080).
     connect-timeout-ms: 10000
     full-apply-concurrency: 4
     full-apply-queue-capacity: 2000

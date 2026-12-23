@@ -38,7 +38,7 @@ final class SyncFlowMetrics {
     enum Reading {
         SPOOL("sync_spool_used_bytes"), UNFLUSHED("sync_spool_unflushed_bytes"), APPLY_GAP(
                 "sync_received_apply_gap_bytes"), ACK_GAP("sync_received_ack_gap_bytes"), ACK_PENDING(
-                        "sync_source_ack_pending_bytes");
+                        "sync_source_ack_pending_bytes"), PENDING_SEGMENTS("sync_spool_flush_pending_segments");
 
         final String name;
 
@@ -60,6 +60,7 @@ final class SyncFlowMetrics {
                 case ACK_GAP -> gap(received, ack);
                 case ACK_PENDING ->
                     gap(Math.min(received, Math.max(applied, spool == null ? -1 : spool.durableEndOffset())), ack);
+                case PENDING_SEGMENTS -> spool == null ? 0 : spool.pendingSegments();
             };
         }
 

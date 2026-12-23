@@ -44,6 +44,7 @@ class EncryptedSpoolTest {
             assertThrows(RespProtocolException.class,
                     () -> writer.forEachCommandAfter(0, command -> fail("must reject before delivery")));
             // The segments this run closed are known from memory: not one byte of them is read.
+            writer.flushDurable();
             writer.pruneCommandsThrough(22);
             assertEquals(List.of("commands-00000002.seg"), segments(writer.directory()));
         }
@@ -65,6 +66,7 @@ class EncryptedSpoolTest {
             long first = recordBytes(spool.directory(), "commands-00000000.pseg");
             assertEquals(first, recordBytes(spool.directory(), "commands-00000002.pseg"));
             assertEquals(3 * first + first / 2, spool.bytes(), "every record on disk is on the books");
+            spool.flushDurable();
             spool.pruneCommandsThrough(4);
             assertEquals(List.of("commands-00000002.pseg", "commands-00000003.pseg"), segments(spool.directory()));
             assertEquals(first / 2 * 3, spool.bytes(), "a deleted segment comes off by what it added");
@@ -79,6 +81,7 @@ class EncryptedSpoolTest {
             spool.prepare();
             for (int i = 1; i <= 7; i++)
                 spool.append(sized(i, i));
+            spool.flushDurable();
             spool.pruneCommandsThrough(3); // 1-2 go; 3-4 and 5-6 stay, their tails are past the cursor
             assertEquals(List.of("commands-00000001.pseg", "commands-00000002.pseg", "commands-00000003.pseg"),
                     segments(spool.directory()));
@@ -108,6 +111,7 @@ class EncryptedSpoolTest {
             long secondBytes = Files.size(second);
             long before = spool.bytes();
             // The earlier segments are read once, headers only: 1-2 go; 3-4 and 5-6 stay, remembered.
+            spool.flushDurable();
             spool.pruneCommandsThrough(2);
             assertEquals(List.of("commands-00000001.pseg", "commands-00000002.pseg", "commands-00000003.pseg"),
                     segments(spool.directory()));
@@ -115,6 +119,7 @@ class EncryptedSpoolTest {
             // What would fail a second read of 3-4. Its tail is known: it is not read.
             Files.write(second, new byte[]{9, 9, 9}, StandardOpenOption.APPEND);
             clock.tick();
+            spool.flushDurable();
             spool.pruneCommandsThrough(4);
             assertEquals(List.of("commands-00000002.pseg", "commands-00000003.pseg"), segments(spool.directory()));
             assertEquals(before - first - secondBytes, spool.bytes());
@@ -129,12 +134,14 @@ class EncryptedSpoolTest {
             spool.prepare();
             for (int i = 1; i <= 7; i++)
                 spool.append(sized(i, i));
+            spool.flushDurable();
             spool.pruneCommandsThrough(4);
             assertEquals(List.of("commands-00000002.pseg", "commands-00000003.pseg"), segments(spool.directory()));
             spool.append(sized(8, 8)); // 7-8 are closed now, behind the cursor
             spool.pruneCommandsThrough(8); // the clock has not moved: nothing happens
             assertEquals(List.of("commands-00000002.pseg", "commands-00000003.pseg"), segments(spool.directory()));
             clock.tick();
+            spool.flushDurable();
             spool.pruneCommandsThrough(8);
             assertEquals(List.of("commands-00000003.pseg"), segments(spool.directory()));
         }
@@ -151,18 +158,22 @@ class EncryptedSpoolTest {
                 for (int i = 1; i <= 4; i++)
                     spool.append(sized(i, i));
                 long held = spool.bytes();
+                spool.flushDurable();
                 spool.pruneCommandsThrough(1);
                 assertEquals(held, spool.bytes(), "only half of the first segment was confirmed");
                 // Twenty rotations at the same instant. Waiting for the next scan would block append #5.
                 for (int end = 2; end <= 40; end += 2) {
+                    spool.flushDurable();
                     spool.pruneCommandsThrough(end);
                     assertEquals(held / 2, spool.bytes());
                     spool.append(sized(end + 3, end + 3));
                     spool.append(sized(end + 4, end + 4));
                 }
+                spool.flushDurable();
                 spool.pruneCommandsThrough(44);
                 assertEquals(held / 2, spool.bytes(), "the active segment must remain");
                 spool.sealActiveSegment();
+                spool.flushDurable();
                 spool.pruneCommandsThrough(44);
                 assertEquals(0, spool.bytes(), "the same cursor now covers a newly sealed segment");
                 assertEquals(1, spool.pruneDirectoryScans);
@@ -184,6 +195,7 @@ class EncryptedSpoolTest {
             spool.prepare();
             spool.pruneCommandsThrough(0);
             spool.limitCommandRecordReads(32); // a second read of the inherited records would fail
+            spool.flushDurable();
             spool.pruneCommandsThrough(2);
             assertEquals(List.of("commands-00000001.pseg"), segments(spool.directory()));
             assertEquals(Files.size(spool.directory().resolve("commands-00000001.pseg")), spool.bytes());
@@ -205,12 +217,14 @@ class EncryptedSpoolTest {
                 // What a reader waiting on the spool limit does: the active segment is left behind as a
                 // rotation leaves one - whole, on disk, and known from memory.
                 spool.sealActiveSegment();
-                assertEquals(5, spool.durableEndOffset(), mode.name());
+                awaitDurable(spool, 5);
                 assertEquals(held, spool.bytes(), mode.name() + ": sealing alone frees nothing");
+                spool.flushDurable();
                 spool.pruneCommandsThrough(4);
                 assertEquals(List.of(segmentName(mode, 2)), segments(spool.directory()),
                         mode.name() + ": past the cursor, it stays until it is applied");
                 clock.tick();
+                spool.flushDurable();
                 spool.pruneCommandsThrough(5);
                 assertEquals(List.of(), segments(spool.directory()),
                         mode.name() + ": applied through its last record, its space is back");
@@ -275,6 +289,7 @@ class EncryptedSpoolTest {
             assertEquals(List.of(1L, 2L, 3L),
                     ends(drain(spool, new EncryptedSpool.ReplayCursor(), 0, 3, 100, 1 << 20)));
             // Room comes back, and the same record goes in.
+            spool.flushDurable();
             spool.pruneCommandsThrough(3);
             spool.append(sized(4, 4));
             assertEquals(List.of(4L), ends(drain(spool, new EncryptedSpool.ReplayCursor(), 3, 4, 100, 1 << 20)));
@@ -317,19 +332,79 @@ class EncryptedSpoolTest {
     }
 
     @Test
-    void durableEndAdvancesOnlyWhenASegmentIsClosed(@TempDir Path path) throws Exception {
+    void blockedFlusherDoesNotStopRotationOrPermitPruningUnflushedSegments(@TempDir Path path)
+            throws Exception {
+        var blocked = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        try (var spool = plain(path, 301)) {
+            spool.fsyncPolicy(10, 1);
+            spool.onTimerFlush(() -> {
+                blocked.countDown();
+                try {
+                    release.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            spool.prepare();
+            try {
+                assertTrue(blocked.await(3, TimeUnit.SECONDS));
+                for (int i = 1; i <= 7; i++)
+                    spool.append(sized(i, i));
+                assertEquals(-1, spool.durableEndOffset());
+                assertEquals(3, spool.pendingSegments());
+                spool.pruneCommandsThrough(4);
+                assertEquals(4, segments(spool.directory()).size());
+            } finally {
+                release.countDown();
+            }
+            awaitDurable(spool, 7);
+            assertEquals(0, spool.pendingSegments());
+            assertEquals(2, segments(spool.directory()).size());
+            assertEquals(0, spool.lockedSegmentForces);
+        }
+    }
+
+    @Test
+    void uncleanRestartNeverPublishesATailOverAnEarlierTornSegment(@TempDir Path path) throws Exception {
+        for (var mode : MODES) {
+            var directory = forMode(path, mode);
+            try (var writer = spool(directory, 302, mode)) {
+                writer.prepare();
+                for (int i = 1; i <= 5; i++)
+                    writer.append(sized(i, i));
+            }
+            var root = directory.resolve("302");
+            Files.delete(root.resolve(".clean"));
+            try (var reader = spool(directory, 302, mode)) {
+                reader.prepare();
+                assertEquals(5, reader.durableEndOffset());
+            }
+            Files.delete(root.resolve(".clean"));
+            Files.write(root.resolve(segmentName(mode, 1)), new byte[]{1}, StandardOpenOption.APPEND);
+            try (var reader = spool(directory, 302, mode)) {
+                assertThrows(IOException.class, reader::prepare);
+                assertEquals(-1, reader.durableEndOffset());
+            }
+            assertFalse(Files.exists(root.resolve(".clean")));
+        }
+    }
+
+    @Test
+    void rotationSchedulesOnlyTheSealedPrefix(@TempDir Path path) throws Exception {
         try (EncryptedSpool spool = plain(path, 41)) {
             spool.fsyncPolicy(Integer.MAX_VALUE, Long.MAX_VALUE); // neither the timer nor the batch rule
             spool.prepare();
             spool.append(sized(1, 1));
             spool.append(sized(2, 2));
             assertEquals(-1, spool.durableEndOffset(), "in the page cache only");
-            spool.append(sized(3, 3)); // closes the segment of 1-2, and a closed segment is on disk
+            spool.append(sized(3, 3)); // closes the segment of 1-2
+            awaitDurable(spool, 2);
             assertEquals(2, spool.durableEndOffset());
             spool.append(sized(4, 4));
             assertEquals(2, spool.durableEndOffset(), "the new segment is not on disk yet");
             spool.append(sized(5, 5));
-            assertEquals(4, spool.durableEndOffset());
+            awaitDurable(spool, 4);
         }
     }
 
@@ -348,19 +423,19 @@ class EncryptedSpoolTest {
                 assertEquals(0, spool.lockedSegmentForces);
                 assertEquals(2, spool.durableEndOffset());
                 spool.sealActiveSegment(); // dirty
-                assertEquals(1, spool.lockedSegmentForces);
-                assertEquals(3, spool.durableEndOffset());
+                awaitDurable(spool, 3);
+                assertEquals(0, spool.lockedSegmentForces);
                 spool.append(sized(4, 4));
                 spool.flushOnTimer();
                 spool.sealActiveSegment(); // clean
-                assertEquals(1, spool.lockedSegmentForces);
+                assertEquals(0, spool.lockedSegmentForces);
                 for (int i = 5; i <= 7; i++)
                     spool.append(sized(i, i)); // rotate dirty 5-6
-                assertEquals(2, spool.lockedSegmentForces);
-                assertEquals(6, spool.durableEndOffset());
+                awaitDurable(spool, 6);
+                assertEquals(0, spool.lockedSegmentForces);
                 spool.flushOnTimer();
             }
-            assertEquals(3, spool.lockedSegmentForces, "close still forces an already clean active segment");
+            assertEquals(0, spool.lockedSegmentForces, "no synchronous force under the append lock");
             assertEquals(7, spool.durableEndOffset());
             assertTrue(Files.exists(spool.directory().resolve(".clean")));
         }
@@ -383,7 +458,7 @@ class EncryptedSpoolTest {
                 spool.flushOnTimer();
             });
             assertEquals(1, spool.durableEndOffset());
-            assertThrows(ClosedChannelException.class, spool::sealActiveSegment);
+            assertThrows(SyncBlockedException.class, spool::sealActiveSegment);
         }
         assertFalse(Files.exists(spool.directory().resolve(".clean")));
     }
@@ -397,10 +472,12 @@ class EncryptedSpoolTest {
             spool.fsyncPolicy(Integer.MAX_VALUE, 4 * recordBytes(spool.directory(), "commands-00000000.pseg"));
             for (int i = 2; i <= 7; i++) {
                 spool.append(command("INCR", "counter", i, i));
+                if (i == 4)
+                    awaitDurable(spool, 4);
                 assertEquals(i < 4 ? -1 : 4, spool.durableEndOffset(), "record " + i);
             }
             spool.append(command("INCR", "counter", 8, 8)); // the second batch
-            assertEquals(8, spool.durableEndOffset());
+            awaitDurable(spool, 8);
         }
     }
 
@@ -1235,6 +1312,7 @@ class EncryptedSpoolTest {
                 spool.append(sized(61, 70));
                 spool.append(sized(71, 80)); // 5-6 are closed now, behind the cursor, and so is 7-8
                 clock.tick();
+                spool.flushDurable();
                 spool.pruneCommandsThrough(80);
                 // The cursor stood in 5-6, which is gone: it is put back behind the cursor, not left lost.
                 assertEquals(List.of("commands-00000003." + extension(mode)), segments(spool.directory()));

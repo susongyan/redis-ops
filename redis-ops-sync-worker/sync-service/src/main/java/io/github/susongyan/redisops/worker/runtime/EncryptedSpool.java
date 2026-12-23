@@ -23,7 +23,8 @@ import java.nio.channels.OverlappingFileLockException;
 import java.nio.file.*;
 import java.security.SecureRandom;
 import java.util.*;
-import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.TimeUnit;
 import java.util.function.LongConsumer;
 import java.util.function.LongSupplier;
@@ -67,12 +68,7 @@ public final class EncryptedSpool implements AutoCloseable {
     private static final int CIPHER_STREAM_CHUNK_BYTES = 64 * 1024;
     private static final int READ_BUFFER_BYTES = 256 * 1024;
     public static final long DEFAULT_FSYNC_INTERVAL_MILLIS = 200;
-    /**
-     * The batch rule is a backstop behind the timer: it only bites once more than this arrives within one
-     * interval, or when the timer falls behind a stalled disk, and it then bounds what a channel holds
-     * unflushed. At 1 MiB it fdatasync-ed every MiB of a big-value stream, which on a disk that takes
-     * milliseconds per force capped the reader (ADR-048, revision of 2026-12-18).
-     */
+    /** Wake the per-spool flusher at this much outstanding data. This is not a cap (ADR-080). */
     public static final long DEFAULT_FSYNC_BATCH_BYTES = 64L * 1024 * 1024;
     private static final long PRUNE_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(1);
     private static final Logger log = LoggerFactory.getLogger(EncryptedSpool.class);
@@ -112,17 +108,31 @@ public final class EncryptedSpool implements AutoCloseable {
     private long fsyncIntervalMillis = DEFAULT_FSYNC_INTERVAL_MILLIS;
     private long fsyncBatchBytes = DEFAULT_FSYNC_BATCH_BYTES;
     // Wake a sleeping timer on close without interrupting an in-flight FileChannel.force.
-    private final CountDownLatch stopTimer = new CountDownLatch(1);
-    /**
-     * Run on the timer's thread behind each of its flushes (ADR-053): the receive-time index writes
-     * itself there, so that it is as fresh as the records the timer made durable, and the last notes
-     * of an idle tail do not wait for a command that may not come.
-     */
-    private volatile Runnable timerFlushListener;
+    private final Semaphore wakeFlush = new Semaphore(0);
+    private final ReentrantLock flushLock = new ReentrantLock();
+    private final NavigableMap<Integer, FlushPoint> sealed = new TreeMap<>();
+    private volatile int pendingSegments;
+    private long requestedThrough;
+    private long pruneThrough = -1;
+    private int pinnedSegment = -1;
     private volatile Runnable durableListener;
+    private volatile IOException flushFailure;
+
+    void checkFlush() {
+        var failure = flushFailure;
+        if (failure != null)
+            throw new SyncBlockedException("BLOCKED_SOURCE_READER_EXITED", "background spool flush failed", failure);
+    }
+
+    private record FlushPoint(int segment, Path path, long bytes, long offset) {
+    }
 
     void onDurable(Runnable listener) {
         durableListener = listener;
+    }
+
+    int pendingSegments() {
+        return pendingSegments;
     }
 
     private void durableChanged() {
@@ -131,6 +141,19 @@ public final class EncryptedSpool implements AutoCloseable {
             listener.run();
     }
 
+    // Called under the append lock. Only a byte position and one wakeup survive coalescing.
+    private void requestFlush() {
+        requestedThrough = appendedBytes;
+        if (wakeFlush.availablePermits() == 0)
+            wakeFlush.release();
+    }
+
+    /**
+     * Run on the timer's thread behind each of its flushes (ADR-053): the receive-time index writes
+     * itself there, so that it is as fresh as the records the timer made durable, and the last notes
+     * of an idle tail do not wait for a command that may not come.
+     */
+    private volatile Runnable timerFlushListener;
     /** End offset of the last record appended, and of the last one known to be on disk: -1 until one is. */
     private long appendedEndOffset = -1;
     private volatile long durableEndOffset = -1;
@@ -526,8 +549,8 @@ public final class EncryptedSpool implements AutoCloseable {
         long crc32 = command.respCrc32();
         long recordBytes = Integer.BYTES + (long) plainLen
                 + (encryption == SpoolEncryption.NONE ? 0L : (long) IV_BYTES + TAG_BYTES);
-        boolean beyondBatch;
         synchronized (this) {
+            checkFlush();
             if (closed || incompleteAppend)
                 throw new IOException("cannot append to a closed or incomplete sync spool");
             // Before anything is written. A record that does not fit under the limit is neither a fault of
@@ -577,24 +600,23 @@ public final class EncryptedSpool implements AutoCloseable {
             if (fsyncIntervalMillis == 0)
                 forceActiveLocked();
             incompleteAppend = false;
-            // Read under the lock: the timer's flush moves syncedBytes from its own thread.
-            beyondBatch = fsyncIntervalMillis > 0 && appendedBytes - syncedBytes >= fsyncBatchBytes;
+            if (fsyncIntervalMillis > 0 && appendedBytes - syncedBytes >= fsyncBatchBytes)
+                requestFlush();
         }
-        if (beyondBatch)
-            flushDurable();
     }
 
     /**
-     * Closes the active segment where it stands, whole and on disk, as a rotation leaves one; the next
+     * Closes the active segment and schedules its force in order, as a rotation does; the next
      * append opens a fresh segment, so nothing empty is left behind. For a reader that waits on the
      * spool limit: space comes back only as closed segments are deleted behind the applier
      * ({@link #pruneCommandsThrough}), and the active segment closed only when the next record did not
      * fit it - so under a limit below {@code segmentBytes / 0.9} that one segment could hold the spool
-     * over the line for good. At most one fdatasync per wait. Nothing to do when nothing was appended since
+     * over the line for good. Nothing to do when nothing was appended since
      * the last seal or rotation, and after {@link #close()}.
      */
     public void sealActiveSegment() throws IOException {
         synchronized (this) {
+            checkFlush();
             if (closed || commandOutput == null || activeRecordBytes == 0)
                 return;
             sealLocked();
@@ -615,7 +637,7 @@ public final class EncryptedSpool implements AutoCloseable {
 
     /**
      * When an appended record is made durable (ADR-048 §2): fdatasync runs on the spool timer every
-     * {@code intervalMillis}, from the append path once {@code batchBytes} are appended without one,
+     * {@code intervalMillis}, in the background once {@code batchBytes} are appended without one,
      * and before close. {@code intervalMillis == 0} fdatasyncs every record before append returns.
      * Set before {@link #prepare()}: the timer is armed there.
      */
@@ -630,8 +652,8 @@ public final class EncryptedSpool implements AutoCloseable {
 
     /**
      * The end offset of the last record on disk: of this run's last flush, or of what the previous
-     * owner of the directory left behind. -1 until one is known. An acknowledgement to the source
-     * never passes it.
+     * owner of the directory left behind. -1 until one is known. Already applied commands may
+     * advance the source ACK beyond this boundary.
      */
     public long durableEndOffset() {
         return durableEndOffset;
@@ -1021,6 +1043,7 @@ public final class EncryptedSpool implements AutoCloseable {
         List<Path> inherited = List.of();
         List<SegmentTail> doomed;
         synchronized (this) {
+            pruneThrough = Math.max(appliedOffset, pruneThrough);
             boolean scan = now >= pruneNotBefore;
             if (!scan && (segmentTails.isEmpty() || bytes < limitBytes - limitBytes / 10 - segmentBytes))
                 return;
@@ -1031,7 +1054,7 @@ public final class EncryptedSpool implements AutoCloseable {
                 inherited = new ArrayList<>();
                 for (Path path : existingSegments()) {
                     int number = segmentNumber(path);
-                    if (number == activeSegment)
+                    if (number == activeSegment || sealed.containsKey(number))
                         continue;
                     SegmentTail tail = segmentTails.get(number);
                     if (tail == null)
@@ -1041,7 +1064,7 @@ public final class EncryptedSpool implements AutoCloseable {
                 }
             } else {
                 for (SegmentTail tail : segmentTails.values()) {
-                    if (tail.endOffset() > appliedOffset)
+                    if (tail.endOffset() > appliedOffset || sealed.containsKey(segmentNumber(tail.path())))
                         break;
                     doomed.add(tail);
                 }
@@ -1178,33 +1201,42 @@ public final class EncryptedSpool implements AutoCloseable {
 
     @Override
     public void close() {
-        stopTimer.countDown();
         synchronized (this) {
+            if (closed)
+                return;
             closed = true;
-            boolean durable = true;
-            if (commandOutput != null) {
-                // The last flush is best effort: nothing acknowledged is at stake, and a start that
-                // finds no clean-close marker checks the tail instead.
-                try {
-                    forceActiveLocked();
-                } catch (IOException error) {
-                    durable = false;
-                    log.warn("Sync spool task {}: the last flush before close failed: {}", taskId,
-                            error.toString());
-                }
-                try {
-                    commandOutput.close();
-                } catch (IOException ignored) {
-                    // Best effort during shutdown.
-                }
-                commandOutput = null;
-                commandFile = null;
+        }
+        wakeFlush.release();
+        flushLock.lock();
+        try {
+            boolean durable = !incompleteAppend && flushFailure == null;
+            try {
+                if (durable)
+                    flushThrough(appendedBytes, metrics == null ? null : metrics.lockedForce);
+            } catch (IOException error) {
+                durable = false;
+                log.warn("Sync spool task {}: failed to drain segments on close", taskId, error);
             }
-            if (key != null)
-                Arrays.fill(key, (byte) 0);
-            if (prepared && durable && !incompleteAppend && directoryLock != null)
-                markCleanLocked();
-            closeLock();
+            synchronized (this) {
+                if (commandOutput != null) {
+                    if (!commandFile.getChannel().isOpen())
+                        durable = false;
+                    try {
+                        commandOutput.close();
+                    } catch (IOException error) {
+                        durable = false;
+                    }
+                    commandOutput = null;
+                    commandFile = null;
+                }
+                if (key != null)
+                    Arrays.fill(key, (byte) 0);
+                if (prepared && durable && !incompleteAppend && directoryLock != null)
+                    markCleanLocked();
+                closeLock();
+            }
+        } finally {
+            flushLock.unlock();
         }
     }
 
@@ -1313,15 +1345,18 @@ public final class EncryptedSpool implements AutoCloseable {
         return command;
     }
 
-    /** Every append flushed its output. Only a completed force can leave the segment clean. */
+    /** No open writer is retained by a pending seal. The flusher opens one path at a time. */
     private void sealLocked() throws IOException {
-        if (appendedBytes != syncedBytes)
-            forceActiveLocked();
-        else if (!commandFile.getChannel().isOpen())
+        if (!commandFile.getChannel().isOpen())
             throw new ClosedChannelException();
         commandOutput.close();
         segmentTails.put(activeSegment,
                 new SegmentTail(activeSegmentPath, activeTailEnd, activeRecordBytes, segmentSize));
+        if (appendedBytes > syncedBytes) {
+            sealed.put(activeSegment, new FlushPoint(activeSegment, activeSegmentPath, appendedBytes, activeTailEnd));
+            pendingSegments = sealed.size();
+            requestFlush();
+        }
     }
 
     private void rotate() throws IOException {
@@ -1347,7 +1382,8 @@ public final class EncryptedSpool implements AutoCloseable {
             // The new file's name goes to disk before any record in it is vouched for, in either
             // format: a record is only ever forced as data, never as a directory entry.
             commandOutput.flush();
-            fsyncDirectory();
+            if (fsyncIntervalMillis == 0)
+                pinSegment(activeSegment);
         } else {
             segmentSize = Files.size(path);
         }
@@ -1363,14 +1399,17 @@ public final class EncryptedSpool implements AutoCloseable {
         durableChanged();
     }
 
-    /**
-     * fdatasync of what has been appended so far, then the durable end is published. Appends go on
-     * meanwhile; a segment rotated or closed under the force is retried on the one now active. What
-     * arrives behind the capture waits for the next flush. Never hold the append lock across this
-     * force. A byte-triggered flush may still wait on the reader thread (ADR-048).
-     */
     void flushDurable() throws IOException {
-        flushDurable(metrics == null ? null : metrics.thresholdForce);
+        flushDurable(false);
+    }
+
+    private void pinSegment(int number) throws IOException {
+        if (number <= pinnedSegment)
+            return;
+        try (FileChannel channel = FileChannel.open(directory, StandardOpenOption.READ)) {
+            channel.force(true);
+        }
+        pinnedSegment = number;
     }
 
     private void forceSegment(FileChannel channel, io.micrometer.core.instrument.Timer timer) throws IOException {
@@ -1378,7 +1417,7 @@ public final class EncryptedSpool implements AutoCloseable {
         try {
             channel.force(false);
         } catch (IOException failed) {
-            if (metrics != null && !(failed instanceof ClosedChannelException))
+            if (metrics != null && fsyncIntervalMillis == 0)
                 metrics.forceFailures.increment();
             throw failed;
         } finally {
@@ -1387,63 +1426,93 @@ public final class EncryptedSpool implements AutoCloseable {
         }
     }
 
-    private void flushDurable(io.micrometer.core.instrument.Timer timer) throws IOException {
-        while (true) {
-            FileChannel channel;
-            long targetBytes;
-            long targetOffset;
+    /** Serialize manual, timer and shutdown flushes without holding up the appender during I/O. */
+    private void flushDurable(boolean requested) throws IOException {
+        flushLock.lock();
+        try {
+            if (closed)
+                return;
+            long goal;
             synchronized (this) {
-                if (commandFile == null || appendedBytes == syncedBytes)
-                    return;
-                channel = commandFile.getChannel();
-                targetBytes = appendedBytes;
-                targetOffset = appendedEndOffset;
+                goal = requested ? requestedThrough : appendedBytes;
             }
-            try {
-                forceSegment(channel, timer);
-            } catch (ClosedChannelException closed) {
-                synchronized (this) {
-                    // Rotation replaces the channel. Retrying a closed current file would spin forever
-                    // and prevent later flushes.
-                    if (commandFile != null && commandFile.getChannel() == channel)
-                        throw closed;
-                }
-                continue;
-            }
-            synchronized (this) {
-                if (targetBytes > syncedBytes) {
-                    syncedBytes = targetBytes;
-                    durableEndOffset = targetOffset;
-                    durableChanged();
-                }
-            }
-            return;
+            flushThrough(goal, metrics == null ? null : requested ? metrics.thresholdForce : metrics.timerForce);
+        } finally {
+            flushLock.unlock();
         }
     }
 
-    /** Fixed delay per spool (ADR-064). A slow force or sidecar cannot queue ticks behind it. */
+    private void flushThrough(long goal, io.micrometer.core.instrument.Timer timer) throws IOException {
+        while (syncedBytes < goal) {
+            FlushPoint point;
+            synchronized (this) {
+                if (!sealed.isEmpty()) {
+                    point = sealed.firstEntry().getValue();
+                } else {
+                    if (commandFile == null || !commandFile.getChannel().isOpen())
+                        throw new ClosedChannelException();
+                    point = new FlushPoint(activeSegment, activeSegmentPath, appendedBytes, appendedEndOffset);
+                }
+            }
+            // A separate handle survives concurrent rotation. No segment is prunable while pending.
+            try (var channel = FileChannel.open(point.path(), StandardOpenOption.WRITE)) {
+                pinSegment(point.segment());
+                forceSegment(channel, timer);
+            }
+            SegmentTail prune = null;
+            synchronized (this) {
+                syncedBytes = point.bytes();
+                durableEndOffset = point.offset();
+                // A rotation during the force may have sealed a longer prefix of the same file.
+                if (sealed.remove(point.segment(), point)) {
+                    pendingSegments = sealed.size();
+                    if (point.offset() <= pruneThrough)
+                        prune = segmentTails.get(point.segment());
+                }
+            }
+            durableChanged();
+            if (prune != null)
+                deleteSegment(prune);
+        }
+    }
+
     private void runFlushTimer() {
         try {
-            while (!stopTimer.await(fsyncIntervalMillis, TimeUnit.MILLISECONDS))
-                flushOnTimer();
+            long interval = TimeUnit.MILLISECONDS.toNanos(fsyncIntervalMillis);
+            long due = System.nanoTime() + interval;
+            while (!closed) {
+                boolean requested = wakeFlush.tryAcquire(Math.max(0, due - System.nanoTime()), TimeUnit.NANOSECONDS);
+                if (closed)
+                    return;
+                if (requested && due - System.nanoTime() > 0)
+                    flushBackground(true);
+                else {
+                    flushOnTimer();
+                    due = System.nanoTime() + interval;
+                }
+                if (flushFailure != null)
+                    return;
+            }
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
         }
     }
 
-    /** Failed flushes leave the durable offset in place. A failed listener must not stop the timer. */
-    void flushOnTimer() {
+    private void flushBackground(boolean requested) {
         try {
-            flushDurable(metrics == null ? null : metrics.timerForce);
+            flushDurable(requested);
         } catch (IOException error) {
-            long now = System.nanoTime();
-            if (now - flushFailureLoggedNanos >= TimeUnit.SECONDS.toNanos(10)) {
-                flushFailureLoggedNanos = now;
-                log.error(
-                        "Sync spool task {}: appended records could not be made durable, the source is acknowledged no further than {} until they are: {}",
-                        taskId, durableEndOffset, error.toString());
-            }
+            if (metrics != null)
+                metrics.forceFailures.increment();
+            flushFailure = error;
+            log.error("Sync spool task {}: cannot flush past durable offset {}", taskId, durableEndOffset, error);
         }
+    }
+
+    void flushOnTimer() {
+        flushBackground(false);
+        if (closed)
+            return;
         Runnable listener = timerFlushListener;
         if (listener == null)
             return;
@@ -1630,28 +1699,28 @@ public final class EncryptedSpool implements AutoCloseable {
     }
 
     /**
-     * Checks the last segment and cuts it back to the last record that is whole and goes on where the
-     * one before it ended. Returns the end offset of that record, or -1 if there is none. Behind its
-     * last fdatasync the previous owner of this directory left whatever the page cache still held when
-     * it died (ADR-048 §3): a record cut in half, or - after a power loss - records that never reached
-     * the disk between two that did. Every other segment was closed whole and on disk. A closed spool
-     * leaves the marker instead and is not read here. What is cut off is asked from the source again
-     * behind the next PSYNC; nothing goes that was ever acknowledged.
+     * A crash may now leave more than one segment unflushed. Never publish a later tail over a
+     * damaged predecessor. Only the final file may be repaired without discarding a later file.
+     * Clean shutdowns still use the existing marker without scanning data.
      */
     private long truncateTornTail() throws IOException {
         List<Path> segments = existingSegments();
-        if (segments.isEmpty())
-            return -1;
-        Path last = segments.get(segments.size() - 1);
-        boolean plainSegment = isPlainSegment(last);
-        // Encrypted segments this run has no key for are neither replayed nor vouched for here.
-        if (!plainSegment && key == null)
-            return -1;
-        long size = Files.size(last);
-        long[] whole = {plainSegment ? RDB_MAGIC_PLAIN.length : 0L};
-        // Offsets of consecutive records go on where the one before ended: a frame starts one byte
-        // behind the offset of the last byte read before it.
         Long[] previousEnd = {null};
+        for (int index = 0; index < segments.size(); index++) {
+            Path path = segments.get(index);
+            if (!isPlainSegment(path) && key == null)
+                return -1;
+            verifySegment(path, previousEnd, index == segments.size() - 1);
+        }
+        if (!segments.isEmpty())
+            pinSegment(segmentNumber(segments.getLast()));
+        return previousEnd[0] == null ? -1 : previousEnd[0];
+    }
+
+    private void verifySegment(Path last, Long[] previousEnd, boolean repairTail) throws IOException {
+        long size = Files.size(last);
+        long[] whole = {isPlainSegment(last) ? RDB_MAGIC_PLAIN.length : 0L};
+        Long before = previousEnd[0];
         long cut;
         try {
             cut = walk(last, size, limitBytes, new Scan() {
@@ -1675,8 +1744,12 @@ public final class EncryptedSpool implements AutoCloseable {
             // rather than be truncated as a torn tail (ADR-051).
             throw exceeded;
         } catch (EOFException | RespProtocolException | SpoolAuthenticationException torn) {
+            if (!repairTail)
+                throw torn;
             cut = whole[0];
         }
+        if (!repairTail && (cut != size || Objects.equals(before, previousEnd[0])))
+            throw new RespProtocolException("non-contiguous sealed spool segment");
         if (cut < size) {
             try (FileChannel channel = FileChannel.open(last, StandardOpenOption.WRITE)) {
                 channel.truncate(cut);
@@ -1690,7 +1763,6 @@ public final class EncryptedSpool implements AutoCloseable {
         try (FileChannel channel = FileChannel.open(last, StandardOpenOption.WRITE)) {
             channel.force(false);
         }
-        return previousEnd[0] == null ? -1 : previousEnd[0];
     }
 
     private static boolean isPlainSegment(Path path) {

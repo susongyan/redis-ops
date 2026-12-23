@@ -48,6 +48,7 @@ public final class SourceReplicationSession implements AutoCloseable {
     /** Whether {@link #acknowledgeUpTo} bound this session to a spool and a target. */
     private volatile boolean acknowledgementBounded;
     private volatile LeaseGuard acknowledgementLease;
+    private EncryptedSpool ackSpool;
     /** Last proven baseline. An in-process reconnect can start reading ahead of this position. */
     private volatile long streamBaseOffset = -1;
     /** The end acknowledged on this link, and when: the same one is not repeated per command. */
@@ -204,6 +205,7 @@ public final class SourceReplicationSession implements AutoCloseable {
      * nothing.
      */
     public void acknowledgeUpTo(EncryptedSpool spool, LongSupplier appliedEnd) {
+        ackSpool = spool;
         durableEnd = spool == null ? () -> -1L : spool::durableEndOffset;
         this.appliedEnd = appliedEnd == null ? () -> -1L : appliedEnd;
         acknowledgementBounded = true;
@@ -265,6 +267,8 @@ public final class SourceReplicationSession implements AutoCloseable {
     }
 
     private ReplicationCommand readOnce(boolean bounded) throws IOException {
+        if (ackSpool != null)
+            ackSpool.checkFlush();
         try {
             return commands.read();
         } catch (SocketTimeoutException idle) {
@@ -412,6 +416,8 @@ public final class SourceReplicationSession implements AutoCloseable {
     }
 
     private void acknowledgeNow(long offset) throws IOException {
+        if (ackSpool != null)
+            ackSpool.checkFlush();
         LeaseGuard lease = acknowledgementLease;
         if (lease != null)
             lease.assertValid();

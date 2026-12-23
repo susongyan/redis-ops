@@ -34,6 +34,9 @@ class SyncFlowMetricsTest {
             assertTrue(scrape.contains("sync_source_received_bytes_sum 55"));
             assertTrue(scrape.contains("sync_inbox_publish_seconds_count 1"));
             assertTrue(scrape.contains("sync_received_ack_gap_bytes 0"));
+            assertTrue(scrape.contains("sync_source_ack_pending_bytes 0"));
+            assertTrue(scrape.contains("sync_source_ack_send_seconds_count 0"));
+            assertTrue(scrape.contains("sync_spool_flush_pending_segments 0"));
             assertFalse(scrape.contains("hidden-test-"));
         } finally {
             meters.close();
