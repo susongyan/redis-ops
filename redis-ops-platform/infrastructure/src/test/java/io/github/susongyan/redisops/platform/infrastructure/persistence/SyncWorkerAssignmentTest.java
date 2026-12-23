@@ -30,8 +30,9 @@ class SyncWorkerAssignmentTest {
         var query = configuration.getMappedStatement(prefix + "findFlushConflict")
                 .getBoundSql(Map.of("taskId", 8, "targetClusterId", 22, "targetDb", 4, "flush", true));
         for (String fragment : List.of("t.target_cluster_id=? AND t.target_db=? AND t.id<>?", "'PAUSED'",
-                "'BLOCKED'", "t.desired_action='RESTART_FULL'", "r.lease_until>=CURRENT_TIMESTAMP(3)", "FOR SHARE"))
+                "'BLOCKED'", "t.desired_action='RESTART_FULL'", "r.lease_until>=CURRENT_TIMESTAMP(3)"))
             assertTrue(query.getSql().contains(fragment), fragment);
+        assertTrue(query.getSql().stripTrailing().endsWith("LIMIT 1 LOCK IN SHARE MODE"), query.getSql());
     }
 
     @Test
