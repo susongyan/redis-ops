@@ -168,7 +168,8 @@ public interface SyncMapper {
     Long findReverseActiveTaskId(@Param("source") long source, @Param("target") long target);
     @Select("SELECT id FROM redis_cluster WHERE id=#{targetClusterId} AND deleted_at IS NULL FOR UPDATE")
     Long lockTargetCluster(@Param("targetClusterId") long targetClusterId);
-    // FOR SHARE reads the current intent after waiting on the asset, even under REPEATABLE READ.
+    // Use the locking-read syntax shared by MySQL and OceanBase MySQL mode.
+    // After waiting on the asset, a snapshot read could miss a newly committed intent.
     // An old FLUSH setting alone does not authorize another reset during ordinary resume.
     @Select("""
             SELECT t.id FROM sync_task t
@@ -184,7 +185,7 @@ public interface SyncMapper {
                     AND r.lease_until>=CURRENT_TIMESTAMP(3)
                     AND r.phase NOT IN ('BLOCKED','FAILED','SHUTDOWN','LEASE_LOST','FINISHED','CANCELLED'))
               )
-            LIMIT 1 FOR SHARE
+            LIMIT 1 LOCK IN SHARE MODE
             """)
     Long findFlushConflict(@Param("taskId") long taskId, @Param("targetClusterId") long targetClusterId,
             @Param("targetDb") int targetDb, @Param("flush") boolean flush);
