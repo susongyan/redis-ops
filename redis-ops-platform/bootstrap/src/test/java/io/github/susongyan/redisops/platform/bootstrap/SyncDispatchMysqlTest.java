@@ -64,7 +64,8 @@ class SyncDispatchMysqlTest {
         sql.execute("CREATE TABLE sync_task_event(operator_id VARCHAR(128) NOT NULL) ENGINE=InnoDB");
         for (String migration : List.of("V39__sync_worker_registry_and_task_assignment.sql",
                 "V51__sync_worker_location.sql",
-                "V53__sync_dispatch.sql"))
+                "V53__sync_dispatch.sql",
+                "V54__sync_event_operator_width.sql"))
             ScriptUtils.executeSqlScript(session.getConnection(), new ClassPathResource("db/migration/" + migration));
         sql.execute(
                 """
@@ -252,10 +253,17 @@ class SyncDispatchMysqlTest {
         assertNull(read("SELECT dispatch_job_id FROM sync_task WHERE id=5"));
         assertEquals("5:b-process:RECOVER",
                 read("SELECT GROUP_CONCAT(CONCAT(id,':',dispatch_owner,':',dispatch_kind)) FROM sync_task"));
+    }
+
+    @Test
+    void longestWorkerIdentityFitsTheLeaseAndEventWithoutTruncation() throws Exception {
+        sql.execute("INSERT INTO sync_runtime(task_id) VALUES(7)");
         sql.execute("UPDATE sync_runtime SET lease_owner=CONCAT(REPEAT('x',128),'-',UUID()) WHERE task_id=7");
         assertEquals("165", read("SELECT LENGTH(lease_owner) FROM sync_runtime WHERE task_id=7"));
         sql.execute("INSERT INTO sync_task_event SELECT CONCAT('sync:',lease_owner) FROM sync_runtime WHERE task_id=7");
         assertEquals("170", read("SELECT LENGTH(operator_id) FROM sync_task_event"));
+        assertEquals("sync:" + read("SELECT lease_owner FROM sync_runtime WHERE task_id=7"),
+                read("SELECT operator_id FROM sync_task_event"));
     }
 
     @Test
