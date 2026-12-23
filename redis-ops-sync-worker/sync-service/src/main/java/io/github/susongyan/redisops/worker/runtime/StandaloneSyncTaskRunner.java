@@ -571,6 +571,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                 TargetCheckpoint checkpoint = existing.get();
                 replicationId = checkpoint.replicationId();
                 appliedOffset.set(checkpoint.appliedOffset());
+                notifyAck();
                 receivedOffset.accumulateAndGet(checkpoint.appliedOffset(), Math::max);
                 sourceDatabase = checkpoint.sourceDatabase();
                 TargetCheckpoint adopted = applyTarget(List.of(),
@@ -703,6 +704,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         logFullStage("RDB_RECEIVE_AND_SPOOL", receiveStarted);
         leaseGuard.assertValid();
         session.acknowledge(full.offset());
+        session.startAckSender(flowMetrics);
         session.readTimeout(Duration.ofSeconds(1));
         reader = workers.submit(this::readLoop);
         applyRdb(full.offset());
@@ -757,6 +759,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                 new TargetCheckpoint(originalTask.fullSyncEpoch(), generation, replicationId,
                         baseOffset, sourceDatabase, Instant.now()));
         appliedOffset.set(checkpoint.appliedOffset());
+        notifyAck();
         persistedOffset = checkpoint.appliedOffset();
         logFullStage("RDB_APPLY_AND_CHECKPOINT", applyStarted);
         fullProgress.completed();
@@ -856,7 +859,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                     }
                 updateChannelThrottled("RUNNING");
             } catch (SocketTimeoutException timeout) {
-                // The session already acknowledged the idle link before rethrowing the timeout.
+                // The connection owns the ACK heartbeat independently of reads.
                 if (finishing)
                     return;
                 // Read-only, and it keeps its failures to itself: only the master refresh may
@@ -1149,6 +1152,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             deferredCursor.written(committed.appliedOffset());
         }
         appliedOffset.set(committed.appliedOffset());
+        notifyAck();
         observations.confirmed();
         if (shouldLeaveCaughtUp(caughtUp, appliedOffset.get(), receivedOffset.get(), inbox.drained())) {
             caughtUp = false;
@@ -1280,6 +1284,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         if (reply instanceof ReplicationReply.Continue continued && continued.replicationId() != null)
             replicationId = continued.replicationId();
         session.startCommands(offset, appliedOffset.get());
+        session.startAckSender(flowMetrics);
         session.readTimeout(Duration.ofSeconds(1));
     }
 
@@ -1767,12 +1772,19 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         inbox.load();
     }
 
+    private void notifyAck() {
+        var session = source;
+        if (session != null)
+            session.progressChanged();
+    }
+
     private EncryptedSpool newSpool(Path directory, boolean continuing) {
         EncryptedSpool spool = new EncryptedSpool(directory, originalTask.id(), null,
                 originalTask.fullSyncEpoch(), continuing, spoolKeys.taskKey(originalTask.id()),
                 spoolKeys.encryption(), applyLimits.segmentBytes(), originalTask.spoolLimitBytes());
         spool.limitCommandReads(replicationLimits.spoolRecordReadLimitBytes(), replicationLimits.maxArguments());
         spool.metrics(flowMetrics);
+        spool.onDurable(this::notifyAck);
         spool.fsyncPolicy(fsyncIntervalMillis, fsyncBatchBytes);
         return spool;
     }

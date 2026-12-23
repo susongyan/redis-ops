@@ -1,5 +1,6 @@
 # Architecture Decision Records
 
+- [ADR-080 源通道后台刷盘与复制 ACK](ADR-080-sync-async-flush-ack.md)
 - [ADR-079 普通同步结束与主备切换分开确认](ADR-079-sync-finish-boundary.md)
 - [ADR-078 Cluster 增量 Pipeline 按目标 Master 滑动](ADR-078-sync-target-pipeline.md)
 - [ADR-077 Platform 派单，Worker 定向领取](ADR-077-sync-platform-dispatch.md)

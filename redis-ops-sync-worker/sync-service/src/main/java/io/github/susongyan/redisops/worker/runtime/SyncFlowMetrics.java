@@ -13,10 +13,14 @@ final class SyncFlowMetrics {
     final Timer thresholdForce;
     final Timer timerForce;
     final Counter forceFailures;
+    final Timer ackSend;
+    final Counter ackFailures;
     private final DistributionSummary received;
     private final Timer publish;
 
     SyncFlowMetrics(MeterRegistry registry) {
+        ackSend = registry.timer("sync_source_ack_send");
+        ackFailures = registry.counter("sync_source_ack_failures");
         lockedForce = registry.timer("sync_spool_force", "path", "locked");
         thresholdForce = registry.timer("sync_spool_force", "path", "threshold");
         timerForce = registry.timer("sync_spool_force", "path", "timer");
@@ -33,7 +37,8 @@ final class SyncFlowMetrics {
     /** Read only atomics and volatile fields. An uninitialized position contributes no bytes. */
     enum Reading {
         SPOOL("sync_spool_used_bytes"), UNFLUSHED("sync_spool_unflushed_bytes"), APPLY_GAP(
-                "sync_received_apply_gap_bytes"), ACK_GAP("sync_received_ack_gap_bytes");
+                "sync_received_apply_gap_bytes"), ACK_GAP("sync_received_ack_gap_bytes"), ACK_PENDING(
+                        "sync_source_ack_pending_bytes");
 
         final String name;
 
@@ -42,6 +47,8 @@ final class SyncFlowMetrics {
         }
 
         long value(EncryptedSpool spool, SourceReplicationSession source, long received, long applied) {
+            if (this == ACK_PENDING)
+                return source == null ? 0 : source.pendingAckBytes();
             return value(spool, source == null ? -1 : source.lastAckOffset(), received, applied);
         }
 
@@ -51,6 +58,8 @@ final class SyncFlowMetrics {
                 case UNFLUSHED -> spool == null ? 0 : spool.unflushedBytes();
                 case APPLY_GAP -> gap(received, applied);
                 case ACK_GAP -> gap(received, ack);
+                case ACK_PENDING ->
+                    gap(Math.min(received, Math.max(applied, spool == null ? -1 : spool.durableEndOffset())), ack);
             };
         }
 

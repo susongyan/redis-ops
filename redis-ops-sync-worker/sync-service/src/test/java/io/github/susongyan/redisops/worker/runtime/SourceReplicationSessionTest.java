@@ -463,6 +463,7 @@ class SourceReplicationSessionTest {
                 assertNull(master.nextCommand(200));
 
                 long fourth = stream(master, session, spool);
+                spool.flushDurable();
                 session.acknowledge(fourth);
                 assertEquals("REPLCONF ACK " + fourth, master.nextCommand(2000), "the batch is on disk");
                 long fifth = stream(master, session, spool);
@@ -481,6 +482,50 @@ class SourceReplicationSessionTest {
             } finally {
                 session.close();
             }
+        }
+    }
+
+    @Test
+    void idleReaderGetsPromptSafeProgressFromEitherProducer(@TempDir Path directory) throws Exception {
+        try (var master = new ScriptedMaster();
+                var spool = new EncryptedSpool(directory, 1, null, null, SpoolEncryption.NONE, 1024, 16384);
+                var session = connect(master, 100)) {
+            var meters = new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+            var lease = new LeaseGuard(Duration.ZERO);
+            lease.grant(Duration.ofMinutes(1));
+            var applied = new AtomicLong(100);
+            spool.fsyncPolicy(Integer.MAX_VALUE, Long.MAX_VALUE);
+            spool.onDurable(session::progressChanged);
+            spool.prepare();
+            session.acknowledgeUpTo(spool, applied::get, lease);
+            var metrics = new SyncFlowMetrics(meters);
+            session.startAckSender(metrics);
+            assertEquals("REPLCONF ACK 100", master.nextCommand(2000));
+            long first = stream(master, session, spool);
+            session.published(first);
+            assertNull(master.nextCommand(50));
+            applied.set(first);
+            session.progressChanged();
+            assertEquals("REPLCONF ACK " + first, master.nextCommand(500));
+            long second = stream(master, session, spool);
+            spool.flushDurable();
+            assertNull(master.nextCommand(50), "flush cannot pass the reader's published boundary");
+            session.published(second);
+            assertEquals("REPLCONF ACK " + second, master.nextCommand(500));
+            long third = stream(master, session, spool);
+            session.published(third);
+            spool.flushDurable();
+            assertEquals("REPLCONF ACK " + third, master.nextCommand(500));
+            assertEquals(0, session.pendingAckBytes());
+            long fourth = stream(master, session, spool);
+            session.published(fourth);
+            lease.revoke();
+            applied.set(fourth);
+            session.progressChanged();
+            assertNull(master.nextCommand(250));
+            assertEquals(third, session.lastAckOffset());
+            assertEquals(4, metrics.ackSend.count());
+            assertEquals(1, metrics.ackFailures.count());
         }
     }
 

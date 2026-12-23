@@ -11,6 +11,8 @@ import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.time.Duration;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.LockSupport;
 import java.util.function.LongConsumer;
 import java.util.function.LongSupplier;
 
@@ -49,6 +51,10 @@ public final class SourceReplicationSession implements AutoCloseable {
     /** Last proven baseline. An in-process reconnect can start reading ahead of this position. */
     private volatile long streamBaseOffset = -1;
     /** The end acknowledged on this link, and when: the same one is not repeated per command. */
+    private volatile Thread ackSender;
+    private volatile long publishedEnd = -1;
+    private final AtomicBoolean pollAck = new AtomicBoolean();
+    private SyncFlowMetrics metrics;
     private volatile long lastAcknowledged = Long.MIN_VALUE;
     private volatile long lastAcknowledgedNanos = Long.MIN_VALUE;
     /** Monotonic clock for handshake stages and acknowledgement heartbeats. */
@@ -86,6 +92,9 @@ public final class SourceReplicationSession implements AutoCloseable {
         output = new BufferedOutputStream(socket.getOutputStream(), 64 * 1024);
         handshake = new ReplicationHandshake(new RespCodec(input, output));
         commands = null;
+        publishedEnd = -1;
+        lastAcknowledged = Long.MIN_VALUE;
+        pollAck.set(false);
         readTimeoutMillis = 0; // as on a new socket: the handshake is read without a timeout
         behindDisklessRdb = false;
     }
@@ -185,6 +194,7 @@ public final class SourceReplicationSession implements AutoCloseable {
         commands = new ReplicationCommandReader(new RespCodec(counting, output), counting, initialOffset,
                 maxFrameBytes, maxArguments);
         streamBaseOffset = Math.min(initialOffset, confirmedBase);
+        publishedEnd = initialOffset;
     }
 
     /**
@@ -258,12 +268,14 @@ public final class SourceReplicationSession implements AutoCloseable {
         try {
             return commands.read();
         } catch (SocketTimeoutException idle) {
-            // An idle link still has to be acknowledged: the master drops replicas whose last
-            // REPLCONF ACK is older than repl-timeout, and without replication traffic this
-            // timeout is the only place that runs. The timeout is rethrown unchanged so the
-            // runner keeps its idle handling (offset watermark, master refresh); a failed write escapes
-            // as an IOException so the runner reconnects as on any read failure.
-            acknowledgeNow(safeEnd(commands.offset()));
+            // Unmanaged clients still acknowledge on idle. Runner sessions own a separate heartbeat.
+            if (ackSender == null) {
+                acknowledgeNow(safeEnd(commands.offset()));
+            } else if (behindDisklessRdb) {
+                // Redis may discard the initial ACK before it reaps the RDB child.
+                pollAck.set(true);
+                LockSupport.unpark(ackSender);
+            }
             throw idle;
         }
     }
@@ -330,11 +342,69 @@ public final class SourceReplicationSession implements AutoCloseable {
      * source that waits on a stalled disk still sees the link alive.
      */
     public void acknowledge(long offset) throws IOException {
+        if (ackSender != null) {
+            published(offset);
+            return;
+        }
         long safe = safeEnd(offset);
         if (safe <= lastAcknowledged
                 && nanoTime.getAsLong() - lastAcknowledgedNanos < TimeUnit.MILLISECONDS.toNanos(ACK_HEARTBEAT_MILLIS))
             return;
         acknowledgeNow(safe);
+    }
+
+    /** Start only after the PSYNC exchange and any initial full-sync ACK. */
+    synchronized void startAckSender(SyncFlowMetrics metrics) throws IOException {
+        if (socket.isClosed() || commands == null || ackSender != null)
+            throw new IOException("source replication link is not ready for ACKs");
+        this.metrics = metrics;
+        Thread sender = Thread.ofVirtual().name("sync-source-ack").unstarted(this::sendAcks);
+        ackSender = sender;
+        sender.start();
+    }
+
+    /** Only the reader raises the ceiling. A flush may complete before publish returns. */
+    void published(long offset) {
+        publishedEnd = offset;
+        progressChanged();
+    }
+
+    void progressChanged() {
+        Thread sender = ackSender;
+        if (sender != null && safeEnd(publishedEnd) > lastAcknowledged)
+            LockSupport.unpark(sender);
+    }
+
+    long pendingAckBytes() {
+        long sent = lastAcknowledged;
+        return sent < 0 ? 0 : Math.max(0, safeEnd(publishedEnd) - sent);
+    }
+
+    private void sendAcks() {
+        Thread self = Thread.currentThread();
+        long heartbeat = TimeUnit.MILLISECONDS.toNanos(ACK_HEARTBEAT_MILLIS);
+        try {
+            while (ackSender == self) {
+                boolean poll = pollAck.getAndSet(false);
+                long safe = safeEnd(publishedEnd);
+                long remaining = heartbeat - (nanoTime.getAsLong() - lastAcknowledgedNanos);
+                if (!poll && lastAcknowledged >= 0 && safe <= lastAcknowledged && remaining > 0) {
+                    LockSupport.parkNanos(remaining);
+                    continue;
+                }
+                if (ackSender != self)
+                    return;
+                long start = System.nanoTime();
+                acknowledgeNow(safe);
+                metrics.ackSend.record(System.nanoTime() - start, TimeUnit.NANOSECONDS);
+            }
+        } catch (IOException | RuntimeException failure) {
+            // Unblock a reader in readCommand. Its normal failure path owns reconnect and lease loss.
+            if (ackSender == self) {
+                metrics.ackFailures.increment();
+                close();
+            }
+        }
     }
 
     long lastAckOffset() {
@@ -367,7 +437,10 @@ public final class SourceReplicationSession implements AutoCloseable {
     }
 
     @Override
-    public void close() {
+    public synchronized void close() {
+        Thread sender = ackSender;
+        ackSender = null;
+        LockSupport.unpark(sender);
         try {
             socket.close();
         } catch (IOException ignored) {

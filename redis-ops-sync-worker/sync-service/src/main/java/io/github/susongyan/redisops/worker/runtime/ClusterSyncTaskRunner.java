@@ -872,6 +872,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             spool.saveFullMetadata(full.replicationId(), full.offset());
             logFullStage("RDB_RECEIVE_AND_SPOOL", receiveStarted);
             source.acknowledge(full.offset());
+            source.startAckSender(flowMetrics);
             source.readTimeout(Duration.ofSeconds(1));
             reader = executor.submit(this::readLoop);
             applyRdb(full.offset());
@@ -991,11 +992,18 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             return durableEnd >= 0 ? Math.max(durableEnd, fallback) : fallback;
         }
 
+        private void notifyAck() {
+            var session = source;
+            if (session != null)
+                session.progressChanged();
+        }
+
         private EncryptedSpool newSpool(boolean continuing) {
             EncryptedSpool spool = new EncryptedSpool(dataDirectory, task.id(), spec.channel(),
                     task.fullSyncEpoch(), continuing, spoolKeys.taskKey(task.id()), spoolKeys.encryption(),
                     applyLimits.segmentBytes(), spoolLimit);
             spool.metrics(flowMetrics);
+            spool.onDurable(this::notifyAck);
             spool.fsyncPolicy(fsyncIntervalMillis, fsyncBatchBytes);
             spool.limitCommandReads(replicationLimits.spoolRecordReadLimitBytes(),
                     replicationLimits.maxArguments());
@@ -1107,6 +1115,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                     : singleTarget.apply(List.of(), checkpoint, channelFence, leaseGuard);
             outage.confirmed(confirmed);
             applied.set(confirmed.appliedOffset());
+            notifyAck();
             persisted = confirmed.appliedOffset();
             logFullStage("RDB_APPLY_AND_CHECKPOINT", applyStarted);
             fullProgress.completed();
@@ -1272,7 +1281,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                             Thread.sleep(100);
                         }
                 } catch (SocketTimeoutException timeout) {
-                    // The session already acknowledged the idle link before rethrowing the timeout.
+                    // The connection owns the ACK heartbeat independently of reads.
                     if (finishing)
                         return;
                     // Read-only, and it keeps its failures to itself: nothing of it may end up in
@@ -1663,6 +1672,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                     persisted = confirmed.appliedOffset();
                     deferredCursor.written(persisted);
                     applied.set(persisted);
+                    notifyAck();
                     SyncCommandObservations.confirmedWindowWrites(count);
                     confirmedWindowWrites.record(count);
                     caughtUp = false;
@@ -1815,6 +1825,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                 if (reply instanceof ReplicationReply.Continue continued && continued.replicationId() != null)
                     replicationId = continued.replicationId();
                 source.startCommands(offset, applied.get());
+                source.startAckSender(flowMetrics);
                 source.readTimeout(Duration.ofSeconds(1));
             } catch (IOException | RuntimeException failure) {
                 closeQuietly(source);
@@ -1883,6 +1894,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             if (planned.isEmpty()) {
                 deferredCursor.mark(endOffset, System.nanoTime());
                 applied.set(endOffset);
+                notifyAck();
                 return true;
             }
             TargetCheckpoint checkpoint = checkpoint(endOffset);
@@ -1890,6 +1902,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             persisted = confirmed.appliedOffset();
             deferredCursor.written(confirmed.appliedOffset());
             applied.set(confirmed.appliedOffset());
+            notifyAck();
             return false;
         }
 

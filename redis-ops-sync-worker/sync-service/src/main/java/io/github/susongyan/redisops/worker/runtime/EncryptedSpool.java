@@ -119,6 +119,18 @@ public final class EncryptedSpool implements AutoCloseable {
      * of an idle tail do not wait for a command that may not come.
      */
     private volatile Runnable timerFlushListener;
+    private volatile Runnable durableListener;
+
+    void onDurable(Runnable listener) {
+        durableListener = listener;
+    }
+
+    private void durableChanged() {
+        var listener = durableListener;
+        if (listener != null)
+            listener.run();
+    }
+
     /** End offset of the last record appended, and of the last one known to be on disk: -1 until one is. */
     private long appendedEndOffset = -1;
     private volatile long durableEndOffset = -1;
@@ -1348,6 +1360,7 @@ public final class EncryptedSpool implements AutoCloseable {
         lockedSegmentForces++;
         syncedBytes = appendedBytes;
         durableEndOffset = appendedEndOffset;
+        durableChanged();
     }
 
     /**
@@ -1401,6 +1414,7 @@ public final class EncryptedSpool implements AutoCloseable {
                 if (targetBytes > syncedBytes) {
                     syncedBytes = targetBytes;
                     durableEndOffset = targetOffset;
+                    durableChanged();
                 }
             }
             return;
