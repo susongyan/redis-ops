@@ -337,7 +337,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
 
     /** Disposable clusters only, freshly created for each path. All paths use the same source-slot key ring. */
     @Test
-    @EnabledIfEnvironmentVariable(named = "SYNC_SPLIT_PROBE", matches = "DIRECT|CHANNEL|MEMORY|SPOOL|TMPFS|PSYNC|MEMORY_FAST")
+    @EnabledIfEnvironmentVariable(named = "SYNC_SPLIT_PROBE", matches = "DIRECT|CHANNEL|MEMORY|SPOOL|TMPFS|PSYNC|MEMORY_FAST|MEMORY_CAP")
     void splitTargetAndSpool(@TempDir(factory = ProbeDirectory.class) Path spoolDirectory) throws Exception {
         assertEquals("7101,7102,7103", System.getenv("SYNC_IT_CLUSTER_SOURCE_PORTS"));
         assertEquals("7201,7202,7203", System.getenv("SYNC_IT_CLUSTER_TARGET_PORTS"));
@@ -355,7 +355,11 @@ class ClusterSyncTaskRunnerIntegrationTest {
         }
         var base = task(901, 1, 2, "split-baseline");
         var limits = task(901, 1, 2, base.fullSyncEpoch(), base.commandPolicyJson(), base.includePatternsJson(),
-                1000, 50000, 4096L << 20, ("MEMORY_FAST".equals(mode) ? 16000L : 2000L) << 20,
+                1000, 50000, 4096L << 20, switch (mode) {
+                    case "MEMORY_FAST" -> 16000L << 20;
+                    case "MEMORY_CAP" -> 256L << 20;
+                    default -> 2000L << 20;
+                },
                 memory ? "MEMORY" : "SPOOL");
         var state = mock(WorkerSyncExecutionPort.class);
         var lease = new LeaseGuard(Duration.ZERO);
@@ -426,6 +430,13 @@ class ClusterSyncTaskRunnerIntegrationTest {
                     long calls = after[i][0] - before[i][0];
                     setCalls += calls;
                     long micros = after[i][1] - before[i][1];
+                    long incoming = after[i][3] - before[i][3];
+                    long evals = after[i][4] - before[i][4];
+                    long evalUs = after[i][5] - before[i][5];
+                    System.out.printf(Locale.ROOT,
+                            "SYNC_TARGET mode=%s size_KiB=%d master=%d received_MiBps=%.2f evals=%d eval_us=%.2f%n",
+                            mode, size, i + 1, incoming * 1e9 / elapsed / 1048576.0, evals,
+                            (double) evalUs / Math.max(1, evals));
                     System.out.printf(Locale.ROOT,
                             "SYNC_NODE mode=%s size_KiB=%d master=%d sets=%d set_us=%.2f cpu_cores=%.3f%n",
                             mode, size, i + 1, calls, (double) micros / Math.max(1, calls),
@@ -512,13 +523,19 @@ class ClusterSyncTaskRunnerIntegrationTest {
     }
 
     private static long[][] targetSetStats(StatefulRedisClusterConnection<byte[], byte[]> target) {
-        var rows = new long[TARGET_PORTS.size()][3];
+        var rows = new long[TARGET_PORTS.size()][6];
         for (int i = 0; i < rows.length; i++) {
             var node = target.getConnection("127.0.0.1", TARGET_PORTS.get(i)).sync();
             var cpu = node.info("cpu");
             rows[i][2] = Math.round(1e6 * (Double.parseDouble(infoField(cpu, "used_cpu_user"))
                     + Double.parseDouble(infoField(cpu, "used_cpu_sys"))));
+            rows[i][3] = Long.parseLong(infoField(node.info("stats"), "total_net_input_bytes"));
             var info = node.info("commandstats");
+            var eval = java.util.regex.Pattern.compile("cmdstat_eval:calls=([0-9]+),usec=([0-9]+)").matcher(info);
+            if (eval.find()) {
+                rows[i][4] = Long.parseLong(eval.group(1));
+                rows[i][5] = Long.parseLong(eval.group(2));
+            }
             var match = java.util.regex.Pattern.compile("cmdstat_set:calls=([0-9]+),usec=([0-9]+)").matcher(info);
             if (match.find()) {
                 rows[i][0] = Long.parseLong(match.group(1));
