@@ -2,6 +2,7 @@ package io.github.susongyan.redisops.worker.runtime;
 
 import io.github.susongyan.redisops.worker.protocol.CommandPlan;
 import io.github.susongyan.redisops.worker.protocol.RespProtocolException;
+import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.DistributionSummary;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
@@ -46,6 +47,11 @@ final class ClusterTargetChannels implements ClusterWriteWindow.Sender, AutoClos
     private final DistributionSummary flushCommands;
     private final DistributionSummary flushBytes;
     private final Timer groupTime;
+    private final Timer queueTime;
+    private final Timer sendTime;
+    private final Timer replyTime;
+    private final Counter rejectedGroups;
+    private final Counter ioFailures;
     private final Timer windowWait;
     private final DistributionSummary outstanding;
 
@@ -60,6 +66,11 @@ final class ClusterTargetChannels implements ClusterWriteWindow.Sender, AutoClos
         this.flushCommands = meters.summary("sync_cluster_target_flush_commands");
         this.flushBytes = meters.summary("sync_cluster_target_flush_bytes");
         this.groupTime = meters.timer("sync_cluster_target_group_time");
+        this.queueTime = meters.timer("sync_cluster_target_queue_time");
+        this.sendTime = meters.timer("sync_cluster_target_send_time");
+        this.replyTime = meters.timer("sync_cluster_target_reply_time");
+        this.rejectedGroups = meters.counter("sync_cluster_target_rejected_groups");
+        this.ioFailures = meters.counter("sync_cluster_target_io_failures");
         this.windowWait = meters.timer("sync_cluster_target_pipeline_wait");
         this.outstanding = meters.summary("sync_cluster_target_pipeline_outstanding");
     }
@@ -145,6 +156,7 @@ final class ClusterTargetChannels implements ClusterWriteWindow.Sender, AutoClos
         final List<CommandPlan.PlannedCommand> commands;
         final CompletableFuture<Void> result = new CompletableFuture<>();
         final long submitted = System.nanoTime();
+        long firstWrite;
         boolean started;
         boolean flushed;
         boolean replied;
@@ -202,6 +214,7 @@ final class ClusterTargetChannels implements ClusterWriteWindow.Sender, AutoClos
                     if (group == null)
                         group = writes.take();
                     int available = awaitCredit();
+                    long sending = System.nanoTime();
                     var finished = new ArrayList<Group>();
                     int count = 0;
                     long bytes = 0;
@@ -213,6 +226,8 @@ final class ClusterTargetChannels implements ClusterWriteWindow.Sender, AutoClos
                                 group.started = true;
                             }
                             // The reader owns one logical group even if it spans several flushes.
+                            group.firstWrite = System.nanoTime();
+                            queueTime.record(group.firstWrite - group.submitted, TimeUnit.NANOSECONDS);
                             replies.add(group);
                         }
                         int size = Math.min(available - count, group.commands.size() - offset);
@@ -230,6 +245,7 @@ final class ClusterTargetChannels implements ClusterWriteWindow.Sender, AutoClos
                         }
                     }
                     session.flushPipeline(lease);
+                    sendTime.record(System.nanoTime() - sending, TimeUnit.NANOSECONDS);
                     flushCommands.record(count);
                     flushBytes.record(bytes);
                     for (Group complete : finished)
@@ -284,6 +300,10 @@ final class ClusterTargetChannels implements ClusterWriteWindow.Sender, AutoClos
                             throw new RespProtocolException("unsolicited target reply");
                     }
                     var rejected = session.readPipelineReplies(group.commands, lease, this::consumed);
+                    // Includes transmitting this group and any earlier work on the same connection.
+                    replyTime.record(System.nanoTime() - group.firstWrite, TimeUnit.NANOSECONDS);
+                    if (rejected != null)
+                        rejectedGroups.increment();
                     // A Redis error is a complete reply. Later groups may include another
                     // source's non-idempotent writes, so continue reading this same socket.
                     finishedSide(group, false, rejected);
@@ -328,6 +348,8 @@ final class ClusterTargetChannels implements ClusterWriteWindow.Sender, AutoClos
                 stopped = true;
             }
             try {
+                if (failure instanceof IOException)
+                    ioFailures.increment();
                 connected.completeExceptionally(failure);
                 if (session != null)
                     session.close();

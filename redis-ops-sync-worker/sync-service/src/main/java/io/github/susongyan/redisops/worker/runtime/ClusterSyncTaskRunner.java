@@ -111,6 +111,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
     private volatile long memorySwitchBytes;
     private volatile long memoryParkNanos;
     private final SplitKeySettings splitSettings;
+    private final SyncFlowMetrics flowMetrics;
     private final io.micrometer.core.instrument.MeterRegistry meters;
 
     ClusterSyncTaskRunner(WorkerSyncTask task, boolean recovery, WorkerRedisConnectionProfilePort profiles,
@@ -138,6 +139,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         this.metricInterval = metricInterval;
         this.splitSettings = splitSettings;
         this.meters = meters;
+        this.flowMetrics = new SyncFlowMetrics(meters);
         this.applyPacer = new ApplyPacer(meters.timer("sync_apply_pacer_wait"));
         this.leaseGuard = new LeaseGuard(leaseSafetyMargin);
         this.limits = task;
@@ -416,6 +418,12 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
     @Override
     public String phase() {
         return phase;
+    }
+
+    @Override
+    public long observe(SyncFlowMetrics.Reading reading) {
+        return channels.stream().mapToLong(c -> reading.value(c.spool, c.source, c.received.get(), c.applied.get()))
+                .sum();
     }
 
     @Override
@@ -987,6 +995,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             EncryptedSpool spool = new EncryptedSpool(dataDirectory, task.id(), spec.channel(),
                     task.fullSyncEpoch(), continuing, spoolKeys.taskKey(task.id()), spoolKeys.encryption(),
                     applyLimits.segmentBytes(), spoolLimit);
+            spool.metrics(flowMetrics);
             spool.fsyncPolicy(fsyncIntervalMillis, fsyncBatchBytes);
             spool.limitCommandReads(replicationLimits.spoolRecordReadLimitBytes(),
                     replicationLimits.maxArguments());
@@ -1242,7 +1251,9 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                     }
                     ReplicationCommand command = source.readCommand();
                     leaseGuard.assertValid();
+                    long publishStart = System.nanoTime();
                     inbox.publish(command);
+                    flowMetrics.published(command, publishStart);
                     source.acknowledge(command.endOffset());
                     watermark.read();
                     updateChannelThrottled();

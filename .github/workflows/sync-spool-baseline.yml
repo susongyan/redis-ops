@@ -33,7 +33,7 @@ jobs:
           trap 'docker rm -f "$container" >/dev/null' EXIT
           timeout 120 bash -c 'until docker exec "$1" mysqladmin --protocol=tcp ping --silent; do sleep 2; done' _ "$container"
           export SYNC_POLICY_TEST_MYSQL='jdbc:mysql://127.0.0.1:13306/'
-          mvn -B -ntp -pl sync-service -am -Dtest=WorkerPolicyMysqlTest,WorkerRegistryMysqlTest,WorkerHeartbeatTest,WorkerIdentityTest,WorkerMyBatisControlJobRepositoryTest,WorkerMyBatisSyncRepositoryTest,SyncControlWorkerTest,NativeSyncCoordinatorTest,SyncPrecheckExecutorTest,ClusterTargetRouterTest,TargetCommandSessionChunkingTest,ClusterSharedBatchTest,RunnerFailureBoundaryTest,SourceReplicationSessionTest,ClusterTargetChannelsTest,ClusterWriteWindowTest,TargetCursorPipelineTest,NativeSyncRecoveryWorkerTest,TargetResetterTest \
+          mvn -B -ntp -pl sync-service -am -Dtest=SyncFlowMetricsTest,WorkerPolicyMysqlTest,WorkerRegistryMysqlTest,WorkerHeartbeatTest,WorkerIdentityTest,WorkerMyBatisControlJobRepositoryTest,WorkerMyBatisSyncRepositoryTest,SyncControlWorkerTest,NativeSyncCoordinatorTest,SyncPrecheckExecutorTest,ClusterTargetRouterTest,TargetCommandSessionChunkingTest,ClusterSharedBatchTest,RunnerFailureBoundaryTest,SourceReplicationSessionTest,ClusterTargetChannelsTest,ClusterWriteWindowTest,TargetCursorPipelineTest,NativeSyncRecoveryWorkerTest,TargetResetterTest \
             -Dsurefire.failIfNoSpecifiedTests=false test
           for suite in WorkerPolicyMysqlTest WorkerRegistryMysqlTest; do
             grep -Eq 'Tests run: [1-9][0-9]*, Failures: 0, Errors: 0, Skipped: 0' sync-service/target/surefire-reports/*"$suite".txt
@@ -215,5 +215,59 @@ jobs:
             ${{ runner.temp }}/source.txt
             ${{ runner.temp }}/high.txt
             ${{ runner.temp }}/tmpfs.txt
+          retention-days: 7
+          if-no-files-found: warn
+
+  split:
+    name: Isolate target, channel, memory and spool
+    if: contains(github.event.head_commit.message, '[sync-split]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: Install the shared contract
+        working-directory: redis-ops-sync-contract
+        run: mvn -B -ntp install
+      - name: Compare paths on the same runner with fresh clusters
+        shell: bash
+        env:
+          SYNC_PROBE_SECONDS: '8'
+          JAVA_TOOL_OPTIONS: -Xmx4g
+        run: |
+          set -eo pipefail
+          nproc
+          df -h /dev/shm "$RUNNER_TEMP"
+          failed=0
+          for mode in DIRECT CHANNEL MEMORY SPOOL TMPFS; do
+            tmpfs=false
+            if [[ "$mode" == TMPFS ]]; then tmpfs=true; fi
+            if ! SYNC_SPLIT_PROBE="$mode" SYNC_PROBE_TMPFS="$tmpfs" ./scripts/sync-cluster-it.sh --split-baseline 2>&1 | tee "$RUNNER_TEMP/$mode.log"; then
+              failed=1
+            fi
+            grep -E '^SYNC_(LOAD_RESULT|LOAD_SAMPLE|PATH|NODE) ' "$RUNNER_TEMP/$mode.log" >> "$RUNNER_TEMP/split.txt" || failed=1
+            for size in 1024 1280; do
+              grep -q "^SYNC_LOAD_RESULT mode=$mode size_KiB=$size .*verified_keys=72" "$RUNNER_TEMP/$mode.log" || failed=1
+              grep -q "^SYNC_PATH mode=$mode size_KiB=$size " "$RUNNER_TEMP/$mode.log" || failed=1
+            done
+          done
+          {
+            echo '### Synthetic split results'
+            echo '```'
+            grep -E '^SYNC_(LOAD_RESULT|PATH) ' "$RUNNER_TEMP/split.txt" || echo 'Incomplete'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$failed"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: sync-split
+          path: ${{ runner.temp }}/split.txt
           retention-days: 7
           if-no-files-found: warn

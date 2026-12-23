@@ -82,6 +82,9 @@ class ClusterTargetChannelsTest {
                 assertEquals(4, flushed.totalAmount());
                 assertTrue(meters.get("sync_cluster_target_flush_bytes").summary().totalAmount() > 0);
                 assertEquals(3, meters.get("sync_cluster_target_group_time").timer().count());
+                assertEquals(3, meters.get("sync_cluster_target_queue_time").timer().count());
+                assertEquals(3, meters.get("sync_cluster_target_send_time").timer().count());
+                assertEquals(3, meters.get("sync_cluster_target_reply_time").timer().count());
             }
         }
     }

@@ -337,6 +337,10 @@ public final class SourceReplicationSession implements AutoCloseable {
         acknowledgeNow(safe);
     }
 
+    long lastAckOffset() {
+        return lastAcknowledged;
+    }
+
     private void acknowledgeNow(long offset) throws IOException {
         LeaseGuard lease = acknowledgementLease;
         if (lease != null)

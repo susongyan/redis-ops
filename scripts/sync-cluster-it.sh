@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if (( $# > 1 )) || [[ $# == 1 && "$1" != --spool-baseline && "$1" != --source-baseline ]]; then
-  echo "Usage: $0 [--spool-baseline|--source-baseline]" >&2
+if (( $# > 1 )) || [[ $# == 1 && "$1" != --spool-baseline && "$1" != --source-baseline && "$1" != --split-baseline ]]; then
+  echo "Usage: $0 [--spool-baseline|--source-baseline|--split-baseline]" >&2
   exit 2
 fi
 selector=ClusterSyncTaskRunnerIntegrationTest
@@ -10,6 +10,9 @@ if [[ "${1:-}" == --spool-baseline ]]; then
   selector+='#largeValueSpoolBaseline'
   export SYNC_SPOOL_BASELINE=true
   export SYNC_IT_CLUSTER_SOURCE_PORTS=7101,7102,7103 SYNC_IT_CLUSTER_TARGET_PORTS=7201,7202,7203
+elif [[ "${1:-}" == --split-baseline ]]; then
+  selector+='#splitTargetAndSpool'
+  export SYNC_PROBE_FIXED=true SYNC_IT_CLUSTER_SOURCE_PORTS=7101,7102,7103 SYNC_IT_CLUSTER_TARGET_PORTS=7201,7202,7203
 elif [[ "${1:-}" == --source-baseline ]]; then
   selector+='#largeValueSourceBaseline'
   export SYNC_SPOOL_BASELINE=true SYNC_SOURCE_ONLY_PROBE=true SYNC_PROBE_FIXED=true
@@ -89,7 +92,7 @@ done
 docker exec "${source_container}" redis-cli --cluster create \
   127.0.0.1:7101 127.0.0.1:7102 127.0.0.1:7103 \
   --cluster-replicas 0 --cluster-yes >/dev/null
-if [[ "${1:-}" == --spool-baseline ]]; then
+if [[ "${1:-}" == --spool-baseline || "${1:-}" == --split-baseline ]]; then
   # Split the second and third source ranges over two destinations each, before adding data.
   for port in 7201 7202 7203; do
     docker exec "${target_container}" redis-cli -e -p "${port}" cluster set-config-epoch "$((port - 7200))"

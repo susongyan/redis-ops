@@ -116,6 +116,10 @@ public interface SyncTaskRunner extends AutoCloseable {
 
     long spoolBytes();
 
+    default long observe(SyncFlowMetrics.Reading reading) {
+        return 0;
+    }
+
     @Override
     void close();
 }

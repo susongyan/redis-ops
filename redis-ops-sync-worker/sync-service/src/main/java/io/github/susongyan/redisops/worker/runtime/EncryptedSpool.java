@@ -99,7 +99,8 @@ public final class EncryptedSpool implements AutoCloseable {
     private int activeSegment = -1;
     private Path activeSegmentPath;
     private long segmentSize;
-    private long bytes;
+    private volatile long bytes;
+    private SyncFlowMetrics metrics;
     private FileChannel lockChannel;
     private FileLock directoryLock;
     private boolean prepared;
@@ -131,8 +132,8 @@ public final class EncryptedSpool implements AutoCloseable {
      */
     private long lastAppendMillis = -1;
     /** Bytes appended and bytes of those fdatasync-ed so far, over every segment of this process. */
-    private long appendedBytes;
-    private long syncedBytes;
+    private volatile long appendedBytes;
+    private volatile long syncedBytes;
     /** Closed or validated segments, oldest first so pressure relief only visits the confirmed prefix. */
     private final Map<Integer, SegmentTail> segmentTails = new TreeMap<>();
     /**
@@ -1080,6 +1081,18 @@ public final class EncryptedSpool implements AutoCloseable {
         }
     }
 
+    void metrics(SyncFlowMetrics metrics) {
+        this.metrics = metrics;
+    }
+
+    long observedBytes() {
+        return bytes;
+    }
+
+    long unflushedBytes() {
+        return Math.max(0, appendedBytes - syncedBytes);
+    }
+
     public synchronized long bytes() {
         return bytes;
     }
@@ -1331,7 +1344,7 @@ public final class EncryptedSpool implements AutoCloseable {
     /** fdatasync of the active segment as far as it is appended; its caller holds the append lock. */
     private void forceActiveLocked() throws IOException {
         commandOutput.flush();
-        commandFile.getChannel().force(false);
+        forceSegment(commandFile.getChannel(), metrics == null ? null : metrics.lockedForce);
         lockedSegmentForces++;
         syncedBytes = appendedBytes;
         durableEndOffset = appendedEndOffset;
@@ -1344,6 +1357,24 @@ public final class EncryptedSpool implements AutoCloseable {
      * force. A byte-triggered flush may still wait on the reader thread (ADR-048).
      */
     void flushDurable() throws IOException {
+        flushDurable(metrics == null ? null : metrics.thresholdForce);
+    }
+
+    private void forceSegment(FileChannel channel, io.micrometer.core.instrument.Timer timer) throws IOException {
+        long start = System.nanoTime();
+        try {
+            channel.force(false);
+        } catch (IOException failed) {
+            if (metrics != null && !(failed instanceof ClosedChannelException))
+                metrics.forceFailures.increment();
+            throw failed;
+        } finally {
+            if (timer != null)
+                timer.record(System.nanoTime() - start, TimeUnit.NANOSECONDS);
+        }
+    }
+
+    private void flushDurable(io.micrometer.core.instrument.Timer timer) throws IOException {
         while (true) {
             FileChannel channel;
             long targetBytes;
@@ -1356,7 +1387,7 @@ public final class EncryptedSpool implements AutoCloseable {
                 targetOffset = appendedEndOffset;
             }
             try {
-                channel.force(false);
+                forceSegment(channel, timer);
             } catch (ClosedChannelException closed) {
                 synchronized (this) {
                     // Rotation replaces the channel. Retrying a closed current file would spin forever
@@ -1389,7 +1420,7 @@ public final class EncryptedSpool implements AutoCloseable {
     /** Failed flushes leave the durable offset in place. A failed listener must not stop the timer. */
     void flushOnTimer() {
         try {
-            flushDurable();
+            flushDurable(metrics == null ? null : metrics.timerForce);
         } catch (IOException error) {
             long now = System.nanoTime();
             if (now - flushFailureLoggedNanos >= TimeUnit.SECONDS.toNanos(10)) {

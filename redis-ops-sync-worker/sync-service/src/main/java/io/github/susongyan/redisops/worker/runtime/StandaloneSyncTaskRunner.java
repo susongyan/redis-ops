@@ -61,6 +61,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     private final int fullApplyQueueCapacity;
     private final long fullApplyQueueMaxBytes;
     private final SplitKeySettings splitSettings;
+    private final SyncFlowMetrics flowMetrics;
     private final io.micrometer.core.instrument.MeterRegistry meters;
     private final io.micrometer.core.instrument.Counter splitFallback;
     private final LeaseGuard leaseGuard;
@@ -191,6 +192,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         this.leaseGuard = new LeaseGuard(leaseSafetyMargin);
         this.splitSettings = splitSettings;
         this.meters = meters;
+        this.flowMetrics = new SyncFlowMetrics(meters);
         this.applyPacer = new ApplyPacer(meters.timer("sync_apply_pacer_wait"));
         // No memory phase event as yet: the first of each kind is written whenever it comes.
         java.util.Arrays.fill(memoryEventNanos, System.nanoTime() - MEMORY_EVENT_INTERVAL_NANOS);
@@ -514,6 +516,11 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     }
 
     @Override
+    public long observe(SyncFlowMetrics.Reading reading) {
+        return reading.value(spool, source, receivedOffset.get(), appliedOffset.get());
+    }
+
+    @Override
     public long spoolBytes() {
         return spool == null ? 0 : spool.bytes();
     }
@@ -829,7 +836,9 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                 // Checked here, the last wait being over: the inbox never waits for the applier.
                 ReplicationCommand command = currentSource.readCommand();
                 leaseGuard.assertValid();
+                long publishStart = System.nanoTime();
                 inbox.publish(command);
+                flowMetrics.published(command, publishStart);
                 currentSource.acknowledge(command.endOffset());
                 watermark.read();
                 refreshSourceMasterIfNeeded();
@@ -1763,6 +1772,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                 originalTask.fullSyncEpoch(), continuing, spoolKeys.taskKey(originalTask.id()),
                 spoolKeys.encryption(), applyLimits.segmentBytes(), originalTask.spoolLimitBytes());
         spool.limitCommandReads(replicationLimits.spoolRecordReadLimitBytes(), replicationLimits.maxArguments());
+        spool.metrics(flowMetrics);
         spool.fsyncPolicy(fsyncIntervalMillis, fsyncBatchBytes);
         return spool;
     }

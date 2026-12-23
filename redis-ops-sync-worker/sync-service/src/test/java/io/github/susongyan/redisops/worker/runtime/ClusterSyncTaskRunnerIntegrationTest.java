@@ -334,6 +334,144 @@ class ClusterSyncTaskRunnerIntegrationTest {
         }
     }
 
+    /** Disposable clusters only, freshly created for each path. All paths use the same source-slot key ring. */
+    @Test
+    @EnabledIfEnvironmentVariable(named = "SYNC_SPLIT_PROBE", matches = "DIRECT|CHANNEL|MEMORY|SPOOL|TMPFS")
+    void splitTargetAndSpool(@TempDir(factory = ProbeDirectory.class) Path spoolDirectory) throws Exception {
+        assertEquals("7101,7102,7103", System.getenv("SYNC_IT_CLUSTER_SOURCE_PORTS"));
+        assertEquals("7201,7202,7203", System.getenv("SYNC_IT_CLUSTER_TARGET_PORTS"));
+        String mode = System.getenv("SYNC_SPLIT_PROBE");
+        assertEquals("TMPFS".equals(mode), TMPFS);
+        boolean targetOnly = "DIRECT".equals(mode) || "CHANNEL".equals(mode);
+        var profiles = clusterProfiles();
+        var resolver = new RedisDataEndpointResolver(5000);
+        var masters = emptyLocalMasters(resolver, profiles.get(1), SOURCE_PORTS);
+        var destinations = emptyLocalMasters(resolver, profiles.get(2), TARGET_PORTS);
+        var base = task(901, 1, 2, "split-baseline");
+        var limits = task(901, 1, 2, base.fullSyncEpoch(), base.commandPolicyJson(), base.includePatternsJson(),
+                1000, 50000, 4096L << 20, 2000L << 20, "MEMORY".equals(mode) ? "MEMORY" : "SPOOL");
+        var state = mock(WorkerSyncExecutionPort.class);
+        var lease = new LeaseGuard(Duration.ZERO);
+        lease.grant(Duration.ofMinutes(5));
+        RedisClusterClient sourceClient = clusterClient(SOURCE_PORTS);
+        RedisClusterClient targetClient = clusterClient(TARGET_PORTS);
+        try (var source = sourceClient.connect(ByteArrayCodec.INSTANCE);
+                var target = targetClient.connect(ByteArrayCodec.INSTANCE);
+                var profile = profiles.get(2);
+                var channels = "CHANNEL".equals(mode)
+                        ? new ClusterTargetChannels(profile, 901, Duration.ofSeconds(5), Duration.ofSeconds(10),
+                                lease, limits::incrementalApplyPipelineSize, probeMeters)
+                        : null;
+                var runner = targetOnly
+                        ? null
+                        : runner(limits, false, profiles, keyRing(), state,
+                                mock(SyncRunnerStateReporter.class), resolver, SPLIT, 256L << 20, spoolDirectory)) {
+            if (runner != null) {
+                if ("MEMORY".equals(mode))
+                    runner.configureMemoryInbox(MemoryInboxSettings.defaults());
+                runner.prepare();
+                runner.leaseAcquired(runtime(limits.id(), 1));
+                runner.leaseRenewed(Duration.ofMinutes(5));
+                runner.prepareFreshTarget();
+                runner.start();
+                awaitPhase(runner, "CAUGHT_UP");
+            }
+            for (int size : new int[]{1024, 1280}) {
+                var writes = new LargeWrites(source, masters, size);
+                if (targetOnly)
+                    writes.targetOnly(target, channels, destinations);
+                // Fill every key before timing and let all source channels leave the initial disk phase.
+                writes.send(System.nanoTime(), System.nanoTime() + TimeUnit.SECONDS.toNanos(30), writes.keys.length,
+                        targetOnly, null);
+                if (runner != null) {
+                    var cursors = masters.stream().map(m -> ClusterSlotKeyspace.cursor(limits.id(),
+                            channelId(m), m.slotStart())).toList();
+                    awaitLargeCursors(runner, target, cursors, offsets(writes));
+                    if ("MEMORY".equals(mode))
+                        await(() -> mockingDetails(state).getInvocations().stream()
+                                .filter(i -> i.getMethod().getName().equals("appendTaskEvent"))
+                                .map(i -> (String) i.getArgument(2))
+                                .filter(line -> line.startsWith("INCREMENTAL_BUFFER_SWITCHED channel="))
+                                .map(line -> line.split(" ")[1]).distinct().count() == masters.size(), runner);
+                }
+                writes.verify(target);
+                var before = targetSetStats(target);
+                var timing = timings();
+                var measured = new LargeWrites(source, masters, size);
+                if (targetOnly)
+                    measured.targetOnly(target, channels, destinations);
+                var os = java.lang.management.ManagementFactory.getPlatformMXBean(
+                        com.sun.management.OperatingSystemMXBean.class);
+                long cpu = os.getProcessCpuTime();
+                long begin = System.nanoTime();
+                sustainedBurst(runner, limits, source, target, masters, size, measured, mode);
+                long elapsed = System.nanoTime() - begin;
+                double cpuCores = (os.getProcessCpuTime() - cpu) / (double) elapsed;
+                var after = targetSetStats(target);
+                long setCalls = 0;
+                for (int i = 0; i < after.length; i++) {
+                    long calls = after[i][0] - before[i][0];
+                    setCalls += calls;
+                    long micros = after[i][1] - before[i][1];
+                    System.out.printf(Locale.ROOT,
+                            "SYNC_NODE mode=%s size_KiB=%d master=%d sets=%d set_us=%.2f cpu_cores=%.3f%n",
+                            mode, size, i + 1, calls, (double) micros / Math.max(1, calls),
+                            (after[i][2] - before[i][2]) * 1e3 / elapsed);
+                }
+                // Redis includes SET inside cursor scripts in commandstats.
+                if (targetOnly)
+                    assertEquals(measured.frames, setCalls);
+                else
+                    assertTrue(setCalls >= measured.frames);
+                if (channels != null || runner != null)
+                    assertEquals((double) measured.frames, timings().get("sent") - timing.get("sent"));
+                var label = new java.util.StringJoiner(" ");
+                timings().forEach(
+                        (key, value) -> label.add(String.format(Locale.ROOT, "%s=%.3f", key, value - timing.get(key))));
+                System.out.printf(Locale.ROOT, "SYNC_PATH mode=%s size_KiB=%d construct_ms=%.3f jvm_cores=%.3f %s%n",
+                        mode, size, measured.constructNanos / 1e6, cpuCores, label);
+            }
+        } finally {
+            sourceClient.shutdown();
+            targetClient.shutdown();
+        }
+    }
+
+    private static long[][] targetSetStats(StatefulRedisClusterConnection<byte[], byte[]> target) {
+        var rows = new long[TARGET_PORTS.size()][3];
+        for (int i = 0; i < rows.length; i++) {
+            var node = target.getConnection("127.0.0.1", TARGET_PORTS.get(i)).sync();
+            var cpu = node.info("cpu");
+            rows[i][2] = Math.round(1e6 * (Double.parseDouble(infoField(cpu, "used_cpu_user"))
+                    + Double.parseDouble(infoField(cpu, "used_cpu_sys"))));
+            var info = node.info("commandstats");
+            var match = java.util.regex.Pattern.compile("cmdstat_set:calls=([0-9]+),usec=([0-9]+)").matcher(info);
+            if (match.find()) {
+                rows[i][0] = Long.parseLong(match.group(1));
+                rows[i][1] = Long.parseLong(match.group(2));
+            }
+        }
+        return rows;
+    }
+
+    private Map<String, Double> timings() {
+        var row = new java.util.LinkedHashMap<String, Double>();
+        for (String name : List.of("inbox_publish", "apply_pacer_wait", "cluster_target_queue_time",
+                "cluster_target_send_time", "cluster_target_reply_time", "cluster_target_pipeline_wait",
+                "cluster_window_cursor_time", "spool_force")) {
+            var timers = probeMeters.find("sync_" + name).timers();
+            row.put(name + "_ms", timers.stream().mapToDouble(t -> t.totalTime(TimeUnit.MILLISECONDS)).sum());
+            row.put(name + "_count", (double) timers.stream().mapToLong(t -> t.count()).sum());
+        }
+        var sent = probeMeters.find("sync_cluster_target_flush_commands").summary();
+        row.put("sent", sent == null ? 0.0 : sent.totalAmount());
+        for (String path : List.of("locked", "threshold", "timer")) {
+            var meter = probeMeters.find("sync_spool_force").tag("path", path).timer();
+            row.put("force_" + path + "_ms", meter == null ? 0.0 : meter.totalTime(TimeUnit.MILLISECONDS));
+        }
+        return row;
+    }
+
     /** Both runs use the same Lettuce connection pattern, key ring, payloads and submission schedule. */
     private static final class LargeWrites {
         private final StatefulRedisClusterConnection<byte[], byte[]> source;
@@ -341,7 +479,33 @@ class ClusterSyncTaskRunnerIntegrationTest {
         private final byte[][] keys;
         private final byte[][] values;
         private final int perSample;
-        private final ArrayDeque<RedisFuture<String>> pending = new ArrayDeque<>();
+        private final ArrayDeque<java.util.concurrent.CompletableFuture<String>> pending = new ArrayDeque<>();
+        private java.util.function.IntFunction<java.util.concurrent.CompletableFuture<String>> write;
+        private long constructNanos;
+
+        void targetOnly(StatefulRedisClusterConnection<byte[], byte[]> target, ClusterTargetChannels channels,
+                List<ClusterMaster> destinations) {
+            if (channels == null) {
+                write = i -> target.async().set(keys[i], values[i]).toCompletableFuture();
+                return;
+            }
+            var endpoints = new RedisEndpoint[keys.length];
+            int[] slots = new int[keys.length];
+            for (int i = 0; i < keys.length; i++) {
+                int slot = RedisSlot.of(keys[i]);
+                slots[i] = slot;
+                endpoints[i] = destinations.stream().filter(m -> m.slotStart() <= slot && slot <= m.slotEnd())
+                        .findFirst().orElseThrow().endpoint();
+            }
+            byte[] set = "SET".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+            write = i -> {
+                long start = System.nanoTime();
+                var command = new io.github.susongyan.redisops.worker.protocol.CommandPlan.PlannedCommand(
+                        slots[i], List.of(set, keys[i], values[i]));
+                constructNanos += System.nanoTime() - start;
+                return channels.submit(endpoints[i], slots[i], List.of(command)).thenApply(done -> "OK");
+            };
+        }
         private int frames;
         private long held;
         private long infoNanos;
@@ -391,7 +555,9 @@ class ClusterSyncTaskRunnerIntegrationTest {
                 // By the next revolution this buffer's source reply has already been checked.
                 int slot = frames % keys.length;
                 java.nio.ByteBuffer.wrap(values[slot]).putInt(acknowledged == null ? frames : ~frames);
-                var reply = source.async().set(keys[slot], values[slot]);
+                var reply = write == null
+                        ? source.async().set(keys[slot], values[slot]).toCompletableFuture()
+                        : write.apply(slot);
                 if (acknowledged != null)
                     reply.thenAccept(result -> {
                         if ("OK".equals(result) && System.nanoTime() <= until)
@@ -444,9 +610,16 @@ class ClusterSyncTaskRunnerIntegrationTest {
             StatefulRedisClusterConnection<byte[], byte[]> source,
             StatefulRedisClusterConnection<byte[], byte[]> target,
             List<ClusterMaster> masters, int sizeKiB) throws Exception {
+        sustainedBurst(runner, limits, source, target, masters, sizeKiB,
+                new LargeWrites(source, masters, sizeKiB), runner == null ? "SOURCE" : "SPOOL");
+    }
+
+    private void sustainedBurst(ClusterSyncTaskRunner runner, WorkerSyncTask limits,
+            StatefulRedisClusterConnection<byte[], byte[]> source,
+            StatefulRedisClusterConnection<byte[], byte[]> target,
+            List<ClusterMaster> masters, int sizeKiB, LargeWrites writes, String mode) throws Exception {
         assertTrue(PROBE_SECONDS >= 3, "need at least two in-load samples");
         boolean sourceOnly = runner == null;
-        var writes = new LargeWrites(source, masters, sizeKiB);
         var cursors = sourceOnly
                 ? List.<byte[]>of()
                 : masters.stream()
@@ -473,7 +646,11 @@ class ClusterSyncTaskRunnerIntegrationTest {
                     long now = System.nanoTime();
                     if (now >= until)
                         break;
-                    points.add(new LoadSample(now - start, replies, gap, sourceOnly ? 0 : runner.spoolBytes()));
+                    points.add(new LoadSample(now - start, replies, gap,
+                            sourceOnly ? 0 : runner.observe(SyncFlowMetrics.Reading.SPOOL),
+                            sourceOnly ? 0 : runner.observe(SyncFlowMetrics.Reading.UNFLUSHED),
+                            sourceOnly ? 0 : runner.observe(SyncFlowMetrics.Reading.ACK_GAP),
+                            sourceOnly ? 0 : runner.observe(SyncFlowMetrics.Reading.APPLY_GAP)));
                 }
                 return points;
             });
@@ -488,30 +665,31 @@ class ClusterSyncTaskRunnerIntegrationTest {
                 observations.cancel(true);
             }
         }
-        writes.verify(sourceOnly ? source : target);
+        writes.verify(target == null ? source : target);
         assertTrue(samples.size() >= 2, "insufficient in-load samples");
         var first = samples.getFirst();
         var last = samples.getLast();
         double slope = (last.gap() - first.gap()) * 1e9 / (last.nanos() - first.nanos());
         for (var point : samples)
             System.out.printf(Locale.ROOT,
-                    "SYNC_LOAD_SAMPLE mode=%s size_KiB=%d elapsed_ms=%.3f source_acks=%d gap_bytes=%d spool_bytes=%d%n",
-                    sourceOnly ? "SOURCE" : "SPOOL", sizeKiB, point.nanos() / 1e6, point.replies(), point.gap(),
-                    point.spool());
+                    "SYNC_LOAD_SAMPLE mode=%s size_KiB=%d elapsed_ms=%.3f source_acks=%d gap_bytes=%d spool_bytes=%d unflushed=%d ack_gap=%d apply_gap=%d%n",
+                    mode, sizeKiB, point.nanos() / 1e6, point.replies(), point.gap(),
+                    point.spool(), point.unflushed(), point.ackGap(), point.applyGap());
         System.out.printf(Locale.ROOT,
                 "SYNC_LOAD_RESULT mode=%s size_KiB=%d seconds=%d limit_Bps=%d offered_ops=1000 submitted=%d "
                         + "source_acks=%d actual_ops=%.2f input=%s guard_ms=%.3f%s "
-                        + "gap_slope_Bps=%s sampled_peak_gap_bytes=%d catchup_ms=%.3f verified_keys=%d%n",
-                sourceOnly ? "SOURCE" : "SPOOL", sizeKiB, PROBE_SECONDS,
+                        + "gap_slope_Bps=%s sampled_peak_gap_bytes=%d catchup_ms=%.3f confirmed_ops=%.2f verified_keys=%d%n",
+                mode, sizeKiB, PROBE_SECONDS,
                 sourceOnly ? 0 : limits.bandwidthLimitBytesPerSecond(), writes.frames, acknowledged.get(),
                 (double) acknowledged.get() / PROBE_SECONDS,
                 acknowledged.get() == offered ? "MET" : "INSUFFICIENT_INPUT", writes.held / 1e6, writes.timings(),
                 sourceOnly ? "NA" : String.format(Locale.ROOT, "%.1f", slope),
                 samples.stream().mapToLong(LoadSample::gap).max().orElseThrow(), (confirmed - written) / 1e6,
-                writes.keys.length);
+                writes.frames * 1e9 / (confirmed - start), writes.keys.length);
     }
 
-    private record LoadSample(long nanos, int replies, long gap, long spool) {
+    private record LoadSample(long nanos, int replies, long gap, long spool, long unflushed, long ackGap,
+            long applyGap) {
     }
 
     private static long[] offsets(LargeWrites writes) {
@@ -2625,12 +2803,20 @@ class ClusterSyncTaskRunnerIntegrationTest {
     private static WorkerSyncTask task(long id, long sourceClusterId, long targetClusterId, String epoch,
             String policy, String includes, int incrementalApplyPipelineSize, long rateLimitOps,
             long spoolLimitBytes, long bandwidthLimitBytesPerSecond) {
+        return task(id, sourceClusterId, targetClusterId, epoch, policy, includes, incrementalApplyPipelineSize,
+                rateLimitOps,
+                spoolLimitBytes, bandwidthLimitBytesPerSecond, "SPOOL");
+    }
+
+    private static WorkerSyncTask task(long id, long sourceClusterId, long targetClusterId, String epoch,
+            String policy, String includes, int incrementalApplyPipelineSize, long rateLimitOps,
+            long spoolLimitBytes, long bandwidthLimitBytesPerSecond, String bufferMode) {
         Instant now = Instant.now();
         return new WorkerSyncTask(id, "SYNC-CLUSTER-IT-" + id, null, sourceClusterId, targetClusterId,
                 "MIGRATION", "FULL_AND_INCREMENTAL", SyncContractStatus.STARTING, "NATIVE_JAVA", 0, 0,
                 includes, "[]", policy, "FLUSH",
                 rateLimitOps,
-                bandwidthLimitBytesPerSecond, spoolLimitBytes, 4, 8, incrementalApplyPipelineSize, "SPOOL", "START",
+                bandwidthLimitBytesPerSecond, spoolLimitBytes, 4, 8, incrementalApplyPipelineSize, bufferMode, "START",
                 true,
                 "cluster integration", null, epoch, null, null, 0, now, now, null);
     }

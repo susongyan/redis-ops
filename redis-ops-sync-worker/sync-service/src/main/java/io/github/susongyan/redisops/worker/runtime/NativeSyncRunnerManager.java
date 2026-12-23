@@ -35,6 +35,13 @@ public class NativeSyncRunnerManager {
     private ScheduledExecutorService renewScheduler;
 
     @Autowired
+    void bindMetrics(io.micrometer.core.instrument.MeterRegistry meters) {
+        for (var reading : SyncFlowMetrics.Reading.values())
+            meters.gauge(reading.name, active,
+                    runners -> runners.values().stream().mapToLong(m -> m.runner().observe(reading)).sum());
+    }
+
+    @Autowired
     public NativeSyncRunnerManager(WorkerSyncStatePort sync, SyncTaskRunnerFactory runners,
             @Value("${sync.engine.max-concurrent-tasks:2}") int maxConcurrentTasks,
             @Value("${sync.engine.lease-renew-interval-ms:10000}") long renewIntervalMillis,
