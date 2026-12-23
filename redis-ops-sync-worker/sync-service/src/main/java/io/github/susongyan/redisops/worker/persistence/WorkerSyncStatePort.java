@@ -21,7 +21,11 @@ public interface WorkerSyncStatePort {
 
     Optional<WorkerSyncRuntime> runtime(long taskId);
 
-    boolean claimRuntime(long taskId, String runtimeId, String owner, long leaseSeconds);
+    /** Best-effort extension while preparing a takeover. It never grants or renews a runtime lease. */
+    void renewRecoveryDispatch(long taskId, String owner, long leaseSeconds);
+
+    /** The original control token, or null exclusively for a Platform-dispatched expired-runtime recovery. */
+    boolean claimRuntime(long taskId, String runtimeId, String owner, long leaseSeconds, WorkerControlJob job);
 
     /**
      * Commit before sending the first FLUSHDB (ADR-066). True registers this attempt. False
@@ -41,11 +45,15 @@ public interface WorkerSyncStatePort {
      */
     void parkRuntime(long taskId, String runtimeId, String owner, String phase, String error);
 
-    List<WorkerSyncTask> findExpiredRecoverableTasks(int limit);
+    List<WorkerSyncTask> findExpiredRecoverableTasks(String owner, int limit);
 
     boolean canTransitionTo(long taskId, SyncContractStatus status);
 
-    /** Publish a start or takeover under its runtime claim. Only pre-claim failures may omit runtimeId. */
+    /** A failure before claiming the runtime belongs to the exact dispatch that was preparing it. */
+    void failPendingStartup(long taskId, long version, String owner, WorkerControlJob job, String error,
+            String message);
+
+    /** Publish a start or takeover only under its own live runtime lease. */
     void startupTransition(long taskId, long version, SyncContractStatus status, String runtimeId,
             String owner, String error, String message);
 

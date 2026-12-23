@@ -4,6 +4,8 @@ import io.github.susongyan.redisops.worker.persistence.WorkerRegistryMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
@@ -14,12 +16,7 @@ import java.sql.SQLException;
 import java.time.Instant;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-/**
- * Publishes this worker's liveness to the registry consumed by the platform assignment UI
- * and by other workers' claim escape hatch. A failed upsert (missing table, missing grants)
- * only degrades to "worker shows offline / tasks stay auto-claimable" — it must never take
- * the worker down.
- */
+/** Platform can dispatch only against a matching heartbeat, process identity and capacity sample. */
 @Component
 @ConditionalOnProperty(name = "sync.engine.enabled", havingValue = "true", matchIfMissing = true)
 public class WorkerHeartbeat {
@@ -30,8 +27,21 @@ public class WorkerHeartbeat {
     private final Instant startedAt = Instant.now();
     private final AtomicBoolean legacyRegistry = new AtomicBoolean();
 
+    private final int maxTasks;
+    private final int maxPrechecks;
+
     public WorkerHeartbeat(WorkerRegistryMapper registry, WorkerIdentity identity,
             ObjectProvider<org.springframework.boot.info.BuildProperties> build) {
+        this(registry, identity, build, 2, 1);
+    }
+
+    @Autowired
+    public WorkerHeartbeat(WorkerRegistryMapper registry, WorkerIdentity identity,
+            ObjectProvider<org.springframework.boot.info.BuildProperties> build,
+            @Value("${sync.engine.max-concurrent-tasks:2}") int maxTasks,
+            @Value("${sync.engine.precheck-concurrency:1}") int maxPrechecks) {
+        this.maxTasks = maxTasks;
+        this.maxPrechecks = maxPrechecks;
         this.registry = registry;
         this.identity = identity;
         var properties = build.getIfAvailable();
@@ -54,17 +64,27 @@ public class WorkerHeartbeat {
 
     private void publish() {
         try {
-            registry.upsertWithLocation(identity.instanceName(), identity.workerIp(), identity.workerPort(), version,
-                    startedAt, identity.regionCode(), identity.idcCode());
+            registry.upsertForDispatch(identity.instanceName(), identity.workerIp(), identity.workerPort(), version,
+                    startedAt, identity.regionCode(), identity.idcCode(), identity.runtimeOwner(), maxTasks,
+                    maxPrechecks);
             legacyRegistry.set(false);
         } catch (RuntimeException error) {
             if (!missingColumn(error))
                 throw error;
-            // Keep liveness working if this worker arrived before V51. Retry the new statement
+            // Keep liveness working if this worker arrived before V53. Retry the new statement
             // on the next heartbeat so a migration takes effect without a process restart.
             if (legacyRegistry.compareAndSet(false, true))
-                log.warn("Worker location columns are unavailable. Reporting liveness only until V51 is applied.");
-            registry.upsert(identity.instanceName(), identity.workerIp(), identity.workerPort(), version, startedAt);
+                log.warn("Worker dispatch unavailable until V53 is applied.");
+            try {
+                registry.upsertWithLocation(identity.instanceName(), identity.workerIp(), identity.workerPort(),
+                        version,
+                        startedAt, identity.regionCode(), identity.idcCode());
+            } catch (RuntimeException legacy) {
+                if (!missingColumn(legacy))
+                    throw legacy;
+                registry.upsert(identity.instanceName(), identity.workerIp(), identity.workerPort(), version,
+                        startedAt);
+            }
         }
     }
 

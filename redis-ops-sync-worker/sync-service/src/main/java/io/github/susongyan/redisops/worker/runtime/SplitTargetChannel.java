@@ -10,9 +10,8 @@ import java.util.List;
  */
 interface SplitTargetChannel extends AutoCloseable {
     /**
-     * Applies one WATCH-fenced MULTI/EXEC batch. {@code slotKey} is any key of the batch (they all
-     * hash to the same slot by construction — the temp key); the Cluster implementation publishes
-     * and watches that slot's fence.
+     * Applies one split-key transaction. {@code slotKey} is any key of the batch (they all
+     * hash to the same slot by construction — the temp key); Cluster routes by that slot.
      */
     void apply(byte[] slotKey, List<byte[][]> commands, TargetFence fence, LeaseGuard leaseGuard)
             throws IOException;

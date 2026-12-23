@@ -49,9 +49,9 @@ Sync Worker ── PSYNC / RDB / RESP ──► Source Redis / Target Redis
 | 事实 | 最终来源 | 约束 |
 |---|---|---|
 | 资产、关系、审批、审计、任务期望状态 | MySQL | Platform 拥有写入权；核心资源用乐观锁。 |
-| Worker 运行资格 | MySQL runtime lease | 领取时递增 fencing generation；过期可安全接管。 |
+| Worker 运行资格 | MySQL runtime lease | Platform 定向派单，Worker 领取时递增 generation，过期后才可接管（ADR-077）。 |
 | 同步数据已应用 offset | 目标 Redis checkpoint | MySQL 只保存摘要；崩溃恢复必须以 checkpoint 为准。 |
-| 当前目标写资格 | 目标 Redis fence | 增量准备、业务执行和确认各自受同一 fence/pending 校验保护；只有核对全部成功回复后才写成功 checkpoint（ADR-025）。 |
+| 当前目标写资格 | 目标 Redis fence | Cluster 发送前检查本地租约，收到连续成功回复后在目标原子比较 fence 与原游标再推进 checkpoint（ADR-076）。 |
 | 全量进度 | `sync_full_progress` | 仅观测，按 task/epoch/channel/lane 单调累积；写入故障不得降低同步安全。 |
 | 高频指标 | Prometheus/TSDB（规划） | MySQL 仅保存低频摘要，禁止把高频采集点持续写入事务库。 |
 | 告警状态 | MySQL `alert_event` | 规则按资源去重收敛；Webhook 投递失败不得改变告警本身状态。 |
@@ -71,9 +71,10 @@ migration 是不可变历史；任何 schema 演进均新增版本化 migration�
 5. 默认未知命令、Module 数据、未知 RDB 编码、不安全过滤边界和不等价跨 slot 命令均失败关闭，
    记录命令名、offset、数量和 hash 摘要，禁止记录原始 key/value。
 6. 保留命名空间 `__redis_ops_sync_*` 不得同步为业务数据；发现业务冲突时预检查失败。
-7. 全量 `RESTORE ... REPLACE ABSTTL` 可以重放，但每个并发 lane 仍必须经过 fence，避免旧快照
-   覆盖接管后的数据。
-8. 按 ADR-025，增量执行结果不确定时保留目标 pending 并阻塞，不自动重放或推进成功 checkpoint。
+7. 全量 `RESTORE ... REPLACE ABSTTL` 可以重放。发布 fence 后，各 lane 受本地租约约束，单机另查 owner。
+   已在途写不能撤销，接管后需核对目标数据（ADR-076）。
+8. ADR-040、ADR-076 取代 ADR-025 新写 pending 的机制。业务回复未知按现有上限重发，
+   非幂等操作可能重复。旧 pending 阻塞。确认回复丢失时重读目标，禁止跳过未确认位置。
    增量 FLUSHDB/FLUSHALL 禁止执行，历史允许标记不再生效；首次全量经确认的初始化清空不受影响。
 9. 源事务仅显式 v3 接纳，完整 EXEC 是提交边界；禁止混合范围过滤和跨 Slot 拆分事务。
    v1 / v2 不自动扩大范围。源帧、事务组装、待应用队列及 spool 回放均保持有界。
@@ -119,9 +120,10 @@ migration 是不可变历史；任何 schema 演进均新增版本化 migration�
 - 每个执行路径应能关联 requestId、jobId、taskId、clusterId、runtimeId 和 workerId。
 - 运行异常必须可定位阶段、错误码和操作人，不泄露敏感数据。
 - MySQL 超过租约安全窗口不可用时，Worker 必须停止目标应用；不能脱离控制面无限执行。
-- API 可横向扩展；Worker 通过 lease、fence 与 checkpoint 保证单一有效写者。
+- API 可横向扩展；Worker 通过 lease、fence 与 checkpoint 限制提交资格。已发出的跨槽业务请求不能撤销。
 - 全量进度页面的总体百分比是观测估算：RDB 接收 30%、解析 20%、RESTORE 50%。它不可作为
   数据一致性或切换依据；切换使用 checkpoint、RPO 和预检查规则。
+- 普通 FINISH 只确认各通道已接收数据的目标 Checkpoint，CANCEL 不等待排空。主备切换独立确认停写、位点与延迟，见 [ADR-079](adr/ADR-079-sync-finish-boundary.md)。
 - Collector 和风险扫描为只读路径：不得调用 `KEYS` 或 Redis 写命令。Collector 抓取高频指标至
   Prometheus；风险扫描仅保存 key hash、类型、大小/元素数、TTL、节点和风险等级。
 - AI 分析只消费标准化分析上下文；A2A、ACP、HTTP/JSON 和规则引擎必须通过适配器接入，领域层不得依赖具体模型或 Agent SDK。Agent 不得直接访问 Redis、凭证表或生产写接口；输出仅为结论、证据、建议和审批要求。

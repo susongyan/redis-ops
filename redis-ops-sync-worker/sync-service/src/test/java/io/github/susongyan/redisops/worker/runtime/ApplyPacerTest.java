@@ -36,6 +36,16 @@ class ApplyPacerTest {
     }
 
     @Test
+    void pollingBeforeCursorWriteCannotWaitOrChargeAnUnavailableSlice() {
+        var clock = new Clock();
+        assertTrue(clock.pacer.acquire(1, MIB, OFF, MIB, () -> false, false));
+        assertFalse(clock.pacer.acquire(1, MIB, OFF, MIB, () -> false, false));
+        assertEquals(0, clock.elapsed());
+        assertTrue(clock.pacer.acquire(1, MIB, OFF, MIB, () -> false));
+        assertEquals(TimeUnit.SECONDS.toNanos(1), clock.elapsed());
+    }
+
+    @Test
     void measuredWaitCountsOnlyParksAndUsesElapsedTimeInsteadOfTheRequestedDelay() {
         var registry = new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
         var timer = registry.timer("sync_apply_pacer_wait");

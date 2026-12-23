@@ -161,6 +161,6 @@ class FencePublicationRetryTest {
     }
 
     private static RedisErrorException refused(String errorText) {
-        return new RedisErrorException("WATCH", errorText);
+        return new RedisErrorException("EVAL", errorText);
     }
 }

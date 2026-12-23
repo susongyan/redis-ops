@@ -33,14 +33,13 @@ public class NativeSyncRecoveryWorker {
     public void recoverExpiredRuntimes() {
         if (coordinator.isAtCapacity())
             return;
-        for (var task : sync.findExpiredRecoverableTasks(scanBatchSize)) {
+        for (var task : sync.findExpiredRecoverableTasks(coordinator.instanceId(), scanBatchSize)) {
             if (coordinator.isAtCapacity())
                 return;
             try {
                 coordinator.recover(task);
             } catch (RuntimeException error) {
-                // Another worker may have won the atomic MySQL claim, or one candidate hit a
-                // transient error — keep scanning remaining candidates (ADR-050).
+                // The dispatch may have changed since selection. Keep processing the other assignments.
                 log.warn("sync recovery scan skipped task {}: {}", task.id(), FailureDetail.describe(error));
             }
         }

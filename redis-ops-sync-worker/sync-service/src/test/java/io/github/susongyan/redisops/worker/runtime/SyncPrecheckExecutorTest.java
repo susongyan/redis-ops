@@ -37,8 +37,19 @@ class SyncPrecheckExecutorTest {
     private final AtomicInteger scans = new AtomicInteger();
     private final AtomicInteger deletes = new AtomicInteger();
     private long segment = 1024;
+    private String evalReply = ":1\r\n";
     @TempDir
     Path data;
+
+    @Test
+    void missingMetadataPermissionFailsBeforeCleanup() throws Exception {
+        evalReply = "-NOPERM EVAL denied\r\n";
+        var report = check(List.of(STALE), () -> true);
+        assertEquals("FAILED", report.status());
+        assertTrue(report.reportJson().contains("EVAL"));
+        assertEquals(0, deletes.get());
+        assertEquals(0, scans.get());
+    }
 
     @Test
     void anExpiredJobCannotStartProbing() {
@@ -143,6 +154,7 @@ class SyncPrecheckExecutorTest {
                     var args = codec.readCommandArguments(4096, 16);
                     String response = switch (new String(args.getFirst(), US_ASCII)) {
                         case "INFO" -> "$0\r\n\r\n";
+                        case "EVAL" -> evalReply;
                         case "COMMAND" -> "*0\r\n";
                         case "DBSIZE" -> ":0\r\n";
                         case "SCAN" -> {

@@ -85,7 +85,15 @@ final class TargetBatchApplier {
         private final Supplier<TargetCommandSession> session;
         private final List<CommandPlan.PlannedCommand> commands;
 
+        private final boolean transaction;
+
         SessionBatch(Supplier<TargetCommandSession> session, List<CommandPlan.PlannedCommand> commands) {
+            this(session, commands, false);
+        }
+
+        SessionBatch(Supplier<TargetCommandSession> session, List<CommandPlan.PlannedCommand> commands,
+                boolean transaction) {
+            this.transaction = transaction;
             this.session = session;
             this.commands = List.copyOf(commands);
         }
@@ -102,7 +110,15 @@ final class TargetBatchApplier {
 
         @Override
         public void send(TargetFence fence, LeaseGuard leaseGuard) throws IOException {
-            session.get().applyMulti(commands, fence, leaseGuard);
+            if (transaction) {
+                session.get().applyMulti(commands, fence, leaseGuard);
+                return;
+            }
+            try {
+                session.get().applyPipeline(commands, leaseGuard);
+            } catch (TargetCommandRejectedException rejected) {
+                throw rejected.beside(commands.size() - rejected.rejected());
+            }
         }
 
         @Override
@@ -111,7 +127,7 @@ final class TargetBatchApplier {
         }
     }
 
-    /** The window may accept more source reads under the same WATCH. Never guess its last reply. */
+    /** The window may accept more source reads before the same cursor confirmation. Never guess its last reply. */
     interface ProgressiveBatch extends Batch {
         TargetCheckpoint contiguousCheckpoint();
     }
@@ -198,7 +214,7 @@ final class TargetBatchApplier {
                     batch.send(fence, leaseGuard);
                     businessRead = true;
                     if (batch instanceof ProgressiveBatch window) {
-                        // Retain this exact position through a lost EXEC reply. A later group's
+                        // Retain this exact position through a lost metadata reply. A later group's
                         // success cannot advance the checkpoint across a hole in the source stream.
                         next = window.contiguousCheckpoint();
                         decision = new CursorDecision(next, false, true);
@@ -218,7 +234,8 @@ final class TargetBatchApplier {
                 lastFailure = rejected;
                 log.warn("The target refused a command of an incremental batch ({}): {}", rejected.errorClass(),
                         FailureDetail.describe(rejected));
-                if (rejected.errorClass() == TargetErrorClass.PERMANENT || resends >= maxResends)
+                if (rejected.errorClass() == TargetErrorClass.PERMANENT || resends >= maxResends
+                        || (batch instanceof SessionBatch && rejected.partial()))
                     throw blocked(rejected);
                 // The refused command did not execute; wait for the cause to clear, then resend.
                 pause.pause(TRANSIENT_PAUSE, leaseGuard);

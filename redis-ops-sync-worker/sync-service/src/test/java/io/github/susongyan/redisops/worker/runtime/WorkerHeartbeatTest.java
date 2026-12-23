@@ -35,15 +35,16 @@ class WorkerHeartbeatTest {
     void upsertsStableIdentityIpVersionAndPort() {
         WorkerRegistryMapper registry = mock(WorkerRegistryMapper.class);
         WorkerHeartbeat heartbeat = new WorkerHeartbeat(registry,
-                new WorkerIdentity("worker-1", "10.1.2.3", 8081, 15295, " cn-east ", " sh-idc-01 "), build("0.1.0"));
+                new WorkerIdentity("worker-1", "10.1.2.3", 8081, 15295, " cn-east ", " sh-idc-01 "), build("0.1.0"), 7,
+                3);
 
         heartbeat.beat();
 
         ArgumentCaptor<Instant> started = ArgumentCaptor.forClass(Instant.class);
         // The actuator port (15295), not server.port, is what the registry row must carry —
         // that is the port the platform fetches /actuator/workerload on.
-        verify(registry).upsertWithLocation(eq("worker-1"), eq("10.1.2.3"), eq(15295), eq("0.1.0"),
-                started.capture(), eq("cn-east"), eq("sh-idc-01"));
+        verify(registry).upsertForDispatch(eq("worker-1"), eq("10.1.2.3"), eq(15295), eq("0.1.0"),
+                started.capture(), eq("cn-east"), eq("sh-idc-01"), startsWith("worker-1-"), eq(7), eq(3));
         assertNotNull(started.getValue());
         verifyNoMoreInteractions(registry);
     }
@@ -56,16 +57,19 @@ class WorkerHeartbeatTest {
 
         heartbeat.beat();
 
-        verify(registry).upsertWithLocation(eq("worker-1"), any(), anyInt(), eq("unknown"), any(Instant.class),
-                eq(""), eq(""));
+        verify(registry).upsertForDispatch(eq("worker-1"), any(), anyInt(), eq("unknown"), any(Instant.class),
+                eq(""), eq(""), anyString(), eq(2), eq(1));
     }
 
     @Test
     void missingColumnsFallBackUntilTheMigrationIsAppliedAndWarnOnlyOnce() {
         WorkerRegistryMapper registry = mock(WorkerRegistryMapper.class);
         var missing = new IllegalStateException(new SQLException("unknown column", "42S22", 1054));
-        when(registry.upsertWithLocation(anyString(), any(), anyInt(), anyString(), any(), anyString(), anyString()))
+        when(registry.upsertForDispatch(anyString(), any(), anyInt(), anyString(), any(), anyString(), anyString(),
+                anyString(), anyInt(), anyInt()))
                 .thenThrow(missing).thenThrow(missing).thenReturn(1);
+        when(registry.upsertWithLocation(anyString(), any(), anyInt(), anyString(), any(), anyString(), anyString()))
+                .thenThrow(missing);
         WorkerHeartbeat heartbeat = new WorkerHeartbeat(registry,
                 new WorkerIdentity("worker-1", "10.1.2.3", 8081, -1, "east", "a"), build("1"));
         Logger logger = (Logger) LoggerFactory.getLogger(WorkerHeartbeat.class);
@@ -76,11 +80,11 @@ class WorkerHeartbeatTest {
             heartbeat.onReady();
             heartbeat.beat();
             heartbeat.beat();
-            verify(registry, times(3)).upsertWithLocation(eq("worker-1"), eq("10.1.2.3"), eq(8081), eq("1"),
-                    any(Instant.class), eq("east"), eq("a"));
+            verify(registry, times(3)).upsertForDispatch(eq("worker-1"), eq("10.1.2.3"), eq(8081), eq("1"),
+                    any(Instant.class), eq("east"), eq("a"), anyString(), eq(2), eq(1));
             verify(registry, times(2)).upsert(eq("worker-1"), eq("10.1.2.3"), eq(8081), eq("1"), any(Instant.class));
             assertEquals(1,
-                    messages.list.stream().filter(event -> event.getFormattedMessage().contains("V51")).count());
+                    messages.list.stream().filter(event -> event.getFormattedMessage().contains("V53")).count());
         } finally {
             logger.detachAppender(messages);
             messages.stop();
@@ -90,7 +94,8 @@ class WorkerHeartbeatTest {
     @Test
     void heartbeatFailureDoesNotPropagate() {
         WorkerRegistryMapper registry = mock(WorkerRegistryMapper.class);
-        when(registry.upsertWithLocation(anyString(), any(), anyInt(), anyString(), any(), anyString(), anyString()))
+        when(registry.upsertForDispatch(anyString(), any(), anyInt(), anyString(), any(), anyString(), anyString(),
+                anyString(), anyInt(), anyInt()))
                 .thenThrow(new IllegalStateException(new SQLException("grants missing", "42000", 1142)));
         WorkerHeartbeat heartbeat = new WorkerHeartbeat(registry, new WorkerIdentity("worker-1", "", 8081, -1),
                 build("0.1.0"));

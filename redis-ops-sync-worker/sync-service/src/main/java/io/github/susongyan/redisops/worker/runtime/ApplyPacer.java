@@ -97,6 +97,11 @@ final class ApplyPacer {
      */
     boolean acquire(long operations, long bytes, long rateLimitOps, long bandwidthLimitBytesPerSecond,
             BooleanSupplier abortWait) {
+        return acquire(operations, bytes, rateLimitOps, bandwidthLimitBytesPerSecond, abortWait, true);
+    }
+
+    boolean acquire(long operations, long bytes, long rateLimitOps, long bandwidthLimitBytesPerSecond,
+            BooleanSupplier abortWait, boolean mayWait) {
         long slice = Math.max(nanosFor(operations, rateLimitOps), nanosFor(bytes, bandwidthLimitBytesPerSecond));
         if (slice <= 0)
             return !abortWait.getAsBoolean() && !Thread.currentThread().isInterrupted();
@@ -115,6 +120,8 @@ final class ApplyPacer {
                 }
                 wait = nextFreeNanos - now;
             }
+            if (!mayWait)
+                return false;
             park(Math.min(wait, MAX_PARK_SLICE_NANOS));
         }
     }

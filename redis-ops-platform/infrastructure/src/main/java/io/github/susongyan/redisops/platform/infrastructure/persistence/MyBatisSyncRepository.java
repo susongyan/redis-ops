@@ -1,5 +1,6 @@
 package io.github.susongyan.redisops.platform.infrastructure.persistence;
 
+import io.github.susongyan.redisops.platform.common.BusinessException;
 import io.github.susongyan.redisops.platform.domain.sync.*;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Propagation;
@@ -66,6 +67,10 @@ public class MyBatisSyncRepository implements SyncRepository {
         return mapper.findIntermediateTasksWithEntryTime();
     }
     @Override
+    public List<SyncProgressSample> findRunningProgress(long lookbackSeconds) {
+        return mapper.findRunningProgress(lookbackSeconds);
+    }
+    @Override
     public boolean existsStuckEventSince(long taskId, Instant enteredAt, long cooldownSeconds) {
         return mapper.existsStuckEventSince(taskId, enteredAt, cooldownSeconds);
     }
@@ -86,6 +91,14 @@ public class MyBatisSyncRepository implements SyncRepository {
     }
     public Optional<Long> findReverseActiveTaskId(long source, long target) {
         return Optional.ofNullable(mapper.findReverseActiveTaskId(source, target));
+    }
+    @Override
+    @Transactional(propagation = Propagation.MANDATORY)
+    public Optional<Long> lockTargetAndFindFlushConflict(long taskId, long targetClusterId, int targetDb,
+            boolean flush) {
+        if (mapper.lockTargetCluster(targetClusterId) == null)
+            throw BusinessException.notFound("target cluster", targetClusterId);
+        return Optional.ofNullable(mapper.findFlushConflict(taskId, targetClusterId, targetDb, flush));
     }
     public Switchover saveSwitchover(Switchover x) {
         var r = SyncMapper.SwitchoverRow.from(x);

@@ -19,8 +19,8 @@ import java.util.List;
 /**
  * Rebuilds one oversized key element-by-element on the target through a private temporary key
  * (design doc §6/§7). All callbacks run inline on the single parse thread — element order must be
- * strict, so batches never enter the restore pool's shared lanes. Every batch rides the standard
- * WATCH-fence transaction; the finalize batch is a pure RENAME(+PEXPIREAT) so the target switches
+ * strict, so batches never enter the restore pool's shared lanes. Each batch uses a single-key
+ * transaction; the finalize batch is a pure RENAME(+PEXPIREAT) so the target switches
  * from the complete old value to the complete new value atomically.
  *
  * <p>

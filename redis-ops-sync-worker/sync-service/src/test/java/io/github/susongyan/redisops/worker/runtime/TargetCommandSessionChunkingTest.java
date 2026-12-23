@@ -58,20 +58,43 @@ class TargetCommandSessionChunkingTest {
     }
 
     @Test
+    void sharedPipelineChecksLeaseOncePerReplyGroupButStillValidatesEveryReply() throws Exception {
+        var clockReads = new AtomicInteger();
+        var lease = new LeaseGuard(clockReads::incrementAndGet, Duration.ZERO);
+        lease.grant(Duration.ofSeconds(60));
+        try (var server = new FakeRedisTarget(FENCE); var session = clusterSession(server)) {
+            var commands = setCommands(1000, "v");
+            server.holdPipelineCount = commands.size();
+            server.execErrors = Map.of(999, "WRONGTYPE last command refused");
+            int start = clockReads.get();
+            session.writePipelineBuffered(commands, lease);
+            session.flushPipeline(lease);
+            assertEquals(commands.size() + 1, clockReads.get() - start);
+
+            int beforeReplies = clockReads.get();
+            var rejected = session.readPipelineReplies(commands, lease);
+            assertEquals(999, rejected.index());
+            assertEquals(1, clockReads.get() - beforeReplies);
+            lease.revoke();
+            assertThrows(LeaseGuard.LeaseLostException.class, () -> session.readPipelineReplies(commands, lease));
+        }
+    }
+
+    @Test
     void singleChunkApplyMultiAndPipelineIssueSingleFlush() throws Exception {
-        // Hold all MULTI..WATCH replies until GET arrives: any premature client read would deadlock until timeout.
+        // Hold all transaction replies until EXEC arrives: any premature client read would deadlock until timeout.
         try (var server = new FakeRedisTarget(FENCE)) {
-            server.holdUntilGet = true;
+            server.holdUntilExec = true;
             try (var session = standaloneSession(server)) {
                 LeaseGuard lease = validLease();
                 session.applyMulti(setCommands(100, "v"), FENCE, lease);
-                session.applyMulti(setCommands(TargetCommandSession.MULTI_IO_CHUNK_COMMANDS, "v"), FENCE, lease);
+                session.applyMulti(setCommands(1000, "v"), FENCE, lease);
             }
             server.awaitClosed();
             assertNull(server.failure.get());
             assertEquals(2, server.multiCount.get());
             assertEquals(2, server.execCount.get());
-            assertEquals(List.of(100, TargetCommandSession.MULTI_IO_CHUNK_COMMANDS), server.commandsPerMulti);
+            assertEquals(List.of(100, 1000), server.commandsPerMulti);
         }
 
         // Even with all replies held back the entire group must reach the target.
@@ -90,8 +113,8 @@ class TargetCommandSessionChunkingTest {
     @Test
     void multiChunkApplyMultiHandlesOverThreeThousandCommandsAndByteChunksAtomically() throws Exception {
         try (var server = new FakeRedisTarget(FENCE)) {
-            // Synchronize on exact 1,000-command chunk boundaries (1000, 2000, 3000, then GET) to prove chunked drain.
-            server.multiReplyBarriers = List.of(1000, 2000, 3000);
+            // Withhold every reply until EXEC. A hidden count or byte limit would deadlock.
+            server.holdUntilExec = true;
             try (var session = standaloneSession(server)) {
                 LeaseGuard lease = validLease();
                 session.applyMulti(setCommands(3250, "val"), FENCE, lease);
@@ -158,7 +181,7 @@ class TargetCommandSessionChunkingTest {
                 assertEquals("ERR", rejected.errorWord());
                 assertEquals("k:1500", rejected.key());
 
-                // Session stays clean after EXECABORT + WATCH + GET replies are drained.
+                // Session stays clean after EXECABORT replies are drained.
                 server.queueErrors = Map.of();
                 session.applyMulti(setCommands(2, "ok"), FENCE, lease);
             }
@@ -315,7 +338,8 @@ class TargetCommandSessionChunkingTest {
     void midChunkLeaseExpiryClosesSocketWithoutSendingExec() throws Exception {
         try (var server = new FakeRedisTarget(FENCE)) {
             AtomicInteger clockReads = new AtomicInteger();
-            // Reads 1 (grant), 2 (applyMulti entry), 3 (chunk 1) stay at t=0; read 4 (chunk 2) expires the 1s lease.
+            // Reads 1 (grant), 2 (applyMulti entry), 3 (first command) stay at t=0; read 4 (second command) expires the
+            // 1s lease.
             LeaseGuard expiringLease = new LeaseGuard(
                     () -> clockReads.incrementAndGet() <= 3 ? 0L : Duration.ofSeconds(10).toNanos(),
                     Duration.ZERO);
@@ -327,9 +351,8 @@ class TargetCommandSessionChunkingTest {
             }
             server.awaitClosed();
             assertNull(server.failure.get());
-            assertEquals(1, server.multiCount.get());
             assertEquals(0, server.execCount.get());
-            assertEquals(TargetCommandSession.MULTI_IO_CHUNK_COMMANDS, server.receivedKeys.size());
+            assertTrue(server.receivedKeys.size() <= 1);
         }
     }
 
@@ -381,7 +404,7 @@ class TargetCommandSessionChunkingTest {
         final List<Integer> commandsPerMulti = Collections.synchronizedList(new ArrayList<>());
         final List<String> receivedKeys = Collections.synchronizedList(new ArrayList<>());
 
-        volatile boolean holdUntilGet;
+        volatile boolean holdUntilExec;
         volatile int holdPipelineCount;
         volatile int disconnectAt;
         volatile List<Integer> multiReplyBarriers = List.of();
@@ -444,7 +467,7 @@ class TargetCommandSessionChunkingTest {
                         txCommands = 0;
                         txAborted = false;
                         barrierCursor = 0;
-                        if (holdUntilGet || !multiReplyBarriers.isEmpty()) {
+                        if (holdUntilExec || !multiReplyBarriers.isEmpty()) {
                             writeSimple(held, "+OK\r\n");
                         } else {
                             writeSimple(rawOut, "+OK\r\n");
@@ -455,9 +478,7 @@ class TargetCommandSessionChunkingTest {
                         commandsPerMulti.add(txCommands);
                         inMulti = false;
                         OutputStream dst = rawOut;
-                        if (holdUntilGet) {
-                            dst = held;
-                        } else if (held.size() > 0) {
+                        if (held.size() > 0) {
                             // Replies held back for a barrier go out ahead of the EXEC reply.
                             held.writeTo(rawOut);
                             held.reset();
@@ -471,19 +492,6 @@ class TargetCommandSessionChunkingTest {
                                 String err = errors.get(i);
                                 writeSimple(dst, err == null ? "+OK\r\n" : "-" + err + "\r\n");
                             }
-                        }
-                        if (!holdUntilGet)
-                            rawOut.flush();
-                    } else if ("WATCH".equals(verb)) {
-                        OutputStream dst = holdUntilGet ? held : rawOut;
-                        writeSimple(dst, "+OK\r\n");
-                        if (!holdUntilGet)
-                            rawOut.flush();
-                    } else if ("GET".equals(verb)) {
-                        writeBulk(holdUntilGet ? held : rawOut, fenceBytes);
-                        if (holdUntilGet) {
-                            held.writeTo(rawOut);
-                            held.reset();
                         }
                         rawOut.flush();
                     } else if (inMulti) {
@@ -499,7 +507,7 @@ class TargetCommandSessionChunkingTest {
                             reply = "+QUEUED\r\n";
                         }
                         List<Integer> barriers = multiReplyBarriers;
-                        if (holdUntilGet) {
+                        if (holdUntilExec) {
                             writeSimple(held, reply);
                         } else if (!barriers.isEmpty()) {
                             writeSimple(held, reply);

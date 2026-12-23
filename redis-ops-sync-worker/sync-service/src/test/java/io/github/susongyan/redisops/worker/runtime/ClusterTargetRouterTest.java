@@ -61,7 +61,7 @@ class ClusterTargetRouterTest {
                 try (var peer = listener.accept()) {
                     peer.setSoTimeout(5000);
                     var codec = new RespCodec(peer.getInputStream(), peer.getOutputStream());
-                    for (String verb : List.of("WATCH", "GET", "GET"))
+                    for (String verb : List.of("GET", "GET"))
                         assertEquals(verb, new String(codec.readCommandArguments(4096, 3).getFirst(), US_ASCII));
                     // Keep the peer open without replying until the router itself closes the socket.
                     lease.revoke();

@@ -36,7 +36,10 @@ class WorkerMyBatisSyncRepositoryTest {
                         "workerIp", "10.0.0.12"))
                 .getSql();
         assertThat(sql).contains("worker_ip=?", "worker_ip_runtime_id=?", "fencing_generation=fencing_generation+1",
-                "lease_until<CURRENT_TIMESTAMP(3)", "phase IN ('BLOCKED','FAILED','SHUTDOWN')");
+                "lease_until<CURRENT_TIMESTAMP(3)", "phase IN ('BLOCKED','FAILED','SHUTDOWN')",
+                "dispatch_owner=CAST(? AS BINARY)", "dispatch_until>CURRENT_TIMESTAMP(3)",
+                "dispatch_kind=CAST('RECOVER' AS BINARY)", "dispatch_kind=CAST('CONTROL' AS BINARY)",
+                WorkerSyncMapper.RECOVERABLE.strip());
     }
     @Test
     void runtimeWritesRequireTheCurrentClaimEvenWhenTheOwnerIsUnchanged() {
@@ -67,7 +70,9 @@ class WorkerMyBatisSyncRepositoryTest {
                 .getBoundSql(java.util.Map.of("limit", 10)).getSql();
         assertThat(sql).startsWith("SELECT id,").contains("finished_at FROM sync_task capability_task WHERE id IN (")
                 .contains(WorkerPolicySql.SUPPORTED)
-                .contains("lease_until<CURRENT_TIMESTAMP(3)").contains("LIMIT ?")
+                .contains("lease_until<CURRENT_TIMESTAMP(3)", "dispatch_owner=CAST(? AS BINARY)",
+                        "dispatch_kind=CAST('RECOVER' AS BINARY)", "dispatch_until>CURRENT_TIMESTAMP(3)")
+                .doesNotContain("sync_worker_registry", "affinityMs").contains("LIMIT ?")
                 // A STARTING task belongs to its START job; only a task whose job is gone is adoptable.
                 .contains("(capability_task.status<>'STARTING' OR NOT EXISTS (SELECT 1 FROM async_job start_job ")
                 .contains("start_job.job_type='SYNC_START' AND start_job.biz_id=capability_task.id ")
@@ -92,6 +97,7 @@ class WorkerMyBatisSyncRepositoryTest {
 
     private final WorkerSyncMapper mapper = mock(WorkerSyncMapper.class);
     private final WorkerMyBatisSyncRepository repository = new WorkerMyBatisSyncRepository(mapper, "10.0.0.12");
+    private final WorkerControlJob start = new WorkerControlJob(40, "SYNC_START", 7, "claim-start", "epoch");
     private final WorkerControlJob precheck = new WorkerControlJob(41, "SYNC_PRECHECK", 7, "claim-A", null);
 
     @Test
@@ -228,15 +234,30 @@ class WorkerMyBatisSyncRepositoryTest {
     }
 
     @Test
+    void recoveryCannotCreateARuntimeAndAnUnassignedClaimDoesNotWrite() {
+        when(mapper.lockRuntimeClaim(7, "worker-a", null)).thenReturn(7L);
+        when(mapper.lockRuntimeClaim(7, "worker-a", start)).thenReturn(null);
+        when(mapper.claimRuntime(7, "recovery", "worker-a", 30, "10.0.0.12", null)).thenReturn(1);
+        when(mapper.consumeRecoveryDispatch(7, "worker-a")).thenReturn(1);
+        assertThat(repository.claimRuntime(7, "recovery", "worker-a", 30, null)).isTrue();
+        verify(mapper).consumeRecoveryDispatch(7, "worker-a");
+        assertThat(repository.claimRuntime(7, "wrong-kind", "worker-a", 30, start)).isFalse();
+        verify(mapper, never()).ensureRuntime(anyLong(), anyString());
+        verify(mapper, never()).claimRuntime(anyLong(), any(), any(), anyLong(), any(), eq(start));
+    }
+
+    @Test
     void claimsThenRenewsWithProvidedOwner() {
-        when(mapper.claimRuntime(7, "runtime", "worker-a", 30, "10.0.0.12")).thenReturn(1);
+        when(mapper.lockRuntimeClaim(7, "worker-a", start)).thenReturn(7L);
+        when(mapper.claimRuntime(7, "runtime", "worker-a", 30, "10.0.0.12", start)).thenReturn(1);
         when(mapper.renewRuntime(7, "runtime", "worker-a", 30, "RUNNING", 9)).thenReturn(1);
 
-        assertThat(repository.claimRuntime(7, "runtime", "worker-a", 30)).isTrue();
+        assertThat(repository.claimRuntime(7, "runtime", "worker-a", 30, start)).isTrue();
         assertThat(repository.renewRuntime(7, "runtime", "worker-a", 30, "RUNNING", 9)).isTrue();
         assertThat(repository.renewRuntime(7, "previous", "worker-a", 30, "RUNNING", 9)).isFalse();
         repository.parkRuntime(7, "runtime", "worker-a", "SHUTDOWN", null);
         repository.releaseRuntime(7, "runtime", "worker-a", "STOPPED", null);
+        verify(mapper, never()).consumeRecoveryDispatch(anyLong(), any());
         verify(mapper).ensureRuntime(7, "runtime");
         verify(mapper).parkRuntime(7, "runtime", "worker-a", "SHUTDOWN", null);
         verify(mapper).releaseRuntime(7, "runtime", "worker-a", "STOPPED", null);
@@ -279,7 +300,7 @@ class WorkerMyBatisSyncRepositoryTest {
         repository.finishPause(pause, null, "other");
         verify(mapper).insertEvent(eq(7L), eq("PAUSING"), eq("BLOCKED"), eq("sync:other"), contains("manual resume"));
         verify(mapper, never()).releaseRuntime(anyLong(), any(), any(), any(), any());
-        verify(mapper, never()).claimRuntime(anyLong(), any(), any(), anyLong(), any());
+        verify(mapper, never()).claimRuntime(anyLong(), any(), any(), anyLong(), any(), any());
     }
 
     @Test

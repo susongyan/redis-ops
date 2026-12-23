@@ -1,6 +1,7 @@
 package io.github.susongyan.redisops.worker.runtime;
 
 import io.github.susongyan.redisops.worker.protocol.CommandPlan;
+import io.github.susongyan.redisops.worker.protocol.RespProtocolException;
 import io.micrometer.core.instrument.DistributionSummary;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
@@ -18,10 +19,12 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.LockSupport;
 import java.util.function.IntSupplier;
 
 /**
- * One task's business sockets (ADR-075). Each source owns its WATCH, checkpoints and retry
+ * One task's business sockets (ADR-075). Each source owns its checkpoints and retry
  * policy. A socket writes ordered groups and attributes each reply to its group.
  */
 final class ClusterTargetChannels implements ClusterWriteWindow.Sender, AutoCloseable {
@@ -43,6 +46,8 @@ final class ClusterTargetChannels implements ClusterWriteWindow.Sender, AutoClos
     private final DistributionSummary flushCommands;
     private final DistributionSummary flushBytes;
     private final Timer groupTime;
+    private final Timer windowWait;
+    private final DistributionSummary outstanding;
 
     ClusterTargetChannels(WorkerRedisConnectionProfile profile, long taskId, Duration connectTimeout,
             Duration socketTimeout, LeaseGuard lease, IntSupplier pipelineSize, MeterRegistry meters) {
@@ -55,6 +60,13 @@ final class ClusterTargetChannels implements ClusterWriteWindow.Sender, AutoClos
         this.flushCommands = meters.summary("sync_cluster_target_flush_commands");
         this.flushBytes = meters.summary("sync_cluster_target_flush_bytes");
         this.groupTime = meters.timer("sync_cluster_target_group_time");
+        this.windowWait = meters.timer("sync_cluster_target_pipeline_wait");
+        this.outstanding = meters.summary("sync_cluster_target_pipeline_outstanding");
+    }
+
+    synchronized void limitsUpdated() {
+        for (Channel channel : channels.values())
+            LockSupport.unpark(channel.writer);
     }
 
     private Channel channel(RedisEndpoint endpoint, int slot) {
@@ -150,6 +162,10 @@ final class ClusterTargetChannels implements ClusterWriteWindow.Sender, AutoClos
         final ArrayDeque<Group> pending = new ArrayDeque<>();
         final CompletableFuture<Void> connected = new CompletableFuture<>();
         final CountDownLatch retired = new CountDownLatch(1);
+        // One writer reserves command slots, one reader returns them. Each socket generation owns
+        // its counter so a late reply cannot grant credit to its successor.
+        final AtomicInteger inFlight = new AtomicInteger();
+        volatile boolean waitingForCredit;
         final Thread writer;
         Thread reader;
         TargetCommandSession session;
@@ -180,48 +196,94 @@ final class ClusterTargetChannels implements ClusterWriteWindow.Sender, AutoClos
                     return;
                 }
                 connected.complete(null);
+                Group group = null;
+                int offset = 0;
                 while (true) {
-                    Group first = writes.take();
-                    var batch = new ArrayList<Group>();
-                    batch.add(first);
-                    int remaining = pipelineSize.getAsInt() - first.commands.size();
-                    Group next;
-                    while ((next = writes.peek()) != null && next.commands.size() <= remaining) {
-                        batch.add(writes.remove());
-                        remaining -= next.commands.size();
-                    }
+                    if (group == null)
+                        group = writes.take();
+                    int available = awaitCredit();
+                    var finished = new ArrayList<Group>();
                     int count = 0;
                     long bytes = 0;
-                    for (Group group : batch) {
-                        synchronized (ClusterTargetChannels.this) {
-                            if (stopped || closed)
-                                return;
-                            // Once a write is possible, even a failed flush has an uncertain outcome.
-                            group.started = true;
+                    while (group != null && count < available) {
+                        if (offset == 0) {
+                            synchronized (ClusterTargetChannels.this) {
+                                if (stopped || closed)
+                                    return;
+                                group.started = true;
+                            }
+                            // The reader owns one logical group even if it spans several flushes.
+                            replies.add(group);
                         }
-                        // Start draining before a large group finishes writing.
-                        replies.add(group);
-                        session.writePipelineBuffered(group.commands, lease);
-                        count += group.commands.size();
-                        for (var command : group.commands)
+                        int size = Math.min(available - count, group.commands.size() - offset);
+                        var part = group.commands.subList(offset, offset + size);
+                        outstanding.record(inFlight.addAndGet(size));
+                        session.writePipelineBuffered(part, lease);
+                        count += size;
+                        for (var command : part)
                             bytes += command.encodedBytes();
+                        offset += size;
+                        if (offset == group.commands.size()) {
+                            finished.add(group);
+                            offset = 0;
+                            group = count < available ? writes.poll() : null;
+                        }
                     }
                     session.flushPipeline(lease);
                     flushCommands.record(count);
                     flushBytes.record(bytes);
-                    for (Group group : batch)
-                        finishedSide(group, true, null);
+                    for (Group complete : finished)
+                        finishedSide(complete, true, null);
                 }
             } catch (Throwable failure) {
                 stop(failure);
             }
         }
 
+        private int awaitCredit() throws InterruptedException {
+            int room = pipelineSize.getAsInt() - inFlight.get();
+            if (room > 0)
+                return room;
+            long start = System.nanoTime();
+            waitingForCredit = true;
+            try {
+                // Recheck after publishing the waiter. Resize, shutdown and replies all wake it.
+                while ((room = pipelineSize.getAsInt() - inFlight.get()) <= 0) {
+                    lease.assertValid();
+                    if (Thread.interrupted())
+                        throw new InterruptedException();
+                    LockSupport.park(this);
+                }
+                return room;
+            } finally {
+                waitingForCredit = false;
+                windowWait.record(System.nanoTime() - start, TimeUnit.NANOSECONDS);
+            }
+        }
+
+        private void consumed() {
+            inFlight.decrementAndGet();
+            if (waitingForCredit)
+                LockSupport.unpark(writer);
+        }
+
         private void read() {
             try {
                 while (true) {
-                    Group group = replies.take();
-                    var rejected = session.readPipelineReplies(group.commands, lease);
+                    Group group = replies.poll();
+                    if (group == null) {
+                        // Retire dead idle sockets before a new, possibly non-repeatable write.
+                        // The writer registers its group before emitting any command bytes.
+                        try {
+                            session.awaitPipelineInput();
+                        } catch (java.net.SocketTimeoutException idle) {
+                            continue;
+                        }
+                        group = replies.poll();
+                        if (group == null)
+                            throw new RespProtocolException("unsolicited target reply");
+                    }
+                    var rejected = session.readPipelineReplies(group.commands, lease, this::consumed);
                     // A Redis error is a complete reply. Later groups may include another
                     // source's non-idempotent writes, so continue reading this same socket.
                     finishedSide(group, false, rejected);

@@ -9,15 +9,15 @@ import io.github.susongyan.redisops.platform.domain.sync.SyncRuntime;
 import io.github.susongyan.redisops.platform.domain.sync.SyncTask;
 import io.github.susongyan.redisops.platform.domain.sync.SyncTaskStatus;
 import java.time.Instant;
-import java.util.Optional;
+import java.util.*;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 /**
- * Alert-only watchdog for sync tasks lingering in intermediate control states
- * ({@code STARTING}, {@code RESUMING}, {@code PAUSING}, {@code STOPPING}).
+ * Alert-only watchdog for missing data progress and intermediate control states
+ * ({@code CHECKING}, {@code STARTING}, {@code RESUMING}, {@code PAUSING}, {@code STOPPING}).
  *
  * <p>
  * Never mutates {@code sync_task.status}: slow target flushes or valid capacity waits are not
@@ -47,6 +47,9 @@ public class SyncStuckTaskWatchdogService {
     private final SyncRepository sync;
     private final JobRepository jobs;
     private final AlertService alerts;
+    private final SyncProgressWatchdog progress = new SyncProgressWatchdog();
+    private final long checkingThresholdSeconds;
+    private final long progressThresholdSeconds;
     private final long startingThresholdSeconds;
     private final long resumingThresholdSeconds;
     private final long pausingThresholdSeconds;
@@ -54,6 +57,8 @@ public class SyncStuckTaskWatchdogService {
     private final long eventCooldownSeconds;
 
     public SyncStuckTaskWatchdogService(SyncRepository sync, JobRepository jobs, AlertService alerts,
+            @Value("${sync.stuck-watchdog.checking-threshold-seconds:300}") long checkingThresholdSeconds,
+            @Value("${sync.stuck-watchdog.progress-threshold-seconds:300}") long progressThresholdSeconds,
             @Value("${sync.stuck-watchdog.starting-threshold-seconds:300}") long startingThresholdSeconds,
             @Value("${sync.stuck-watchdog.resuming-threshold-seconds:300}") long resumingThresholdSeconds,
             @Value("${sync.stuck-watchdog.pausing-threshold-seconds:180}") long pausingThresholdSeconds,
@@ -62,6 +67,8 @@ public class SyncStuckTaskWatchdogService {
         this.sync = sync;
         this.jobs = jobs;
         this.alerts = alerts;
+        this.checkingThresholdSeconds = Math.max(1L, checkingThresholdSeconds);
+        this.progressThresholdSeconds = Math.max(1L, progressThresholdSeconds);
         this.startingThresholdSeconds = Math.max(1L, startingThresholdSeconds);
         this.resumingThresholdSeconds = Math.max(1L, resumingThresholdSeconds);
         this.pausingThresholdSeconds = Math.max(1L, pausingThresholdSeconds);
@@ -83,34 +90,59 @@ public class SyncStuckTaskWatchdogService {
                 Optional<SyncRuntime> runtime = sync.findRuntime(task.taskId());
                 String evidence = buildEvidence(task, threshold, latestJob.orElse(null), runtime.orElse(null));
 
-                boolean recentlyLogged = sync.existsStuckEventSince(task.taskId(), enteredAt, eventCooldownSeconds);
-                if (!recentlyLogged) {
-                    String eventMessage = truncate("SYNC_TASK_STUCK " + evidence, MAX_EVENT_MESSAGE_LENGTH);
-                    SyncRepository.StuckEventAppendResult appendResult = sync.appendStuckEventIfStillInStatus(
-                            task.taskId(), task.status(), enteredAt, eventCooldownSeconds, WATCHDOG_OPERATOR,
-                            eventMessage);
-                    if (appendResult == SyncRepository.StuckEventAppendResult.STATUS_CHANGED)
-                        continue;
-                    if (appendResult == SyncRepository.StuckEventAppendResult.APPENDED)
-                        eventsAppended++;
-                }
-
-                detected++;
-                if (alerts.triggerIfUnresolved(RULE_TYPE, RESOURCE_TYPE, Long.toString(task.taskId()),
-                        (double) task.stuckSeconds(), evidence).isPresent()) {
-                    alertsRaised++;
-                }
+                ScanResult result = report(task.taskId(), task.status(), enteredAt, task.stuckSeconds(), evidence);
+                detected += result.detected();
+                eventsAppended += result.eventsAppended();
+                alertsRaised += result.alertsRaised();
             } catch (RuntimeException error) {
                 log.warn("stuck-task watchdog failed for taskId={} status={}", task.taskId(), task.status(), error);
             }
         }
+        // Use the existing per-task cooldown and alert identity. Include all affected channels
+        // in a single event so the first channel does not silence diagnostics for its siblings.
+        Map<Long, List<SyncProgressWatchdog.Finding>> byTask = new LinkedHashMap<>();
+        for (var finding : progress.scan(sync.findRunningProgress(progressThresholdSeconds), progressThresholdSeconds))
+            byTask.computeIfAbsent(finding.sample().taskId(), ignored -> new ArrayList<>()).add(finding);
+        for (var findings : byTask.values()) {
+            var longest = Collections.max(findings, Comparator.comparingLong(SyncProgressWatchdog.Finding::seconds));
+            var sample = longest.sample();
+            try {
+                StringJoiner details = new StringJoiner(" | ");
+                findings.forEach(f -> details.add(f.evidence()));
+                String evidence = "taskId=" + sample.taskId() + " status=" + sample.status() + " generation="
+                        + sample.generation() + " affectedChannels=" + findings.size() + " " + details;
+                ScanResult result = report(sample.taskId(), sample.status(), longest.since(), longest.seconds(),
+                        truncate(evidence, MAX_EVENT_MESSAGE_LENGTH));
+                detected += result.detected();
+                eventsAppended += result.eventsAppended();
+                alertsRaised += result.alertsRaised();
+            } catch (RuntimeException error) {
+                log.warn("progress watchdog failed for taskId={}", sample.taskId(), error);
+            }
+        }
         return new ScanResult(detected, eventsAppended, alertsRaised);
+    }
+
+    private ScanResult report(long taskId, SyncTaskStatus status, Instant since, long seconds, String evidence) {
+        int appended = 0;
+        if (!sync.existsStuckEventSince(taskId, since, eventCooldownSeconds)) {
+            var result = sync.appendStuckEventIfStillInStatus(taskId, status, since, eventCooldownSeconds,
+                    WATCHDOG_OPERATOR, truncate("SYNC_TASK_STUCK " + evidence, MAX_EVENT_MESSAGE_LENGTH));
+            if (result == SyncRepository.StuckEventAppendResult.STATUS_CHANGED)
+                return new ScanResult(0, 0, 0);
+            if (result == SyncRepository.StuckEventAppendResult.APPENDED)
+                appended++;
+        }
+        boolean raised = alerts.triggerIfUnresolved(RULE_TYPE, RESOURCE_TYPE, Long.toString(taskId),
+                (double) seconds, evidence).isPresent();
+        return new ScanResult(1, appended, raised ? 1 : 0);
     }
 
     private long thresholdSeconds(SyncTaskStatus status) {
         if (status == null)
             return Long.MAX_VALUE;
         return switch (status) {
+            case CHECKING -> checkingThresholdSeconds;
             case STARTING -> startingThresholdSeconds;
             case RESUMING -> resumingThresholdSeconds;
             case PAUSING -> pausingThresholdSeconds;

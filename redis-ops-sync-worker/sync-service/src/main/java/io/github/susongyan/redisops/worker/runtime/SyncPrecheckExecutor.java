@@ -418,6 +418,7 @@ public class SyncPrecheckExecutor {
                 var scans = readMasters(masters.get(profile), node -> {
                     var target = session(profile, node, task.id(), task.targetDb(), "precheck");
                     sessions.add(target);
+                    target.requireMetadataScript();
                     return new ReservedScan(target, target.foreignReservedKeys());
                 });
                 requireCurrent(current);

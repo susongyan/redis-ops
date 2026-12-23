@@ -48,42 +48,48 @@ public interface WorkerSyncMapper {
     @Update("UPDATE sync_runtime SET spool_bytes=0 WHERE task_id=#{taskId}")
     void zeroRuntimeSpoolBytes(@Param("taskId") long taskId);
 
-    String EXPIRED_QUERY = "SELECT " + TASK_COLUMNS
-            + " FROM sync_task capability_task WHERE id IN (SELECT task_id FROM sync_runtime "
-            + "WHERE lease_owner IS NOT NULL AND lease_until<CURRENT_TIMESTAMP(3) ";
-    String RECOVERABLE = ") AND status IN ('STARTING','FULL_SYNCING','INCR_SYNCING','CAUGHT_UP','RESUMING') "
-            // RESUMING + RESTART_FULL belongs to the routed restart, even when its job is delayed.
-            // Older workers left that action on running tasks after the restart succeeded (ADR-058).
-            + "AND (desired_action IS NULL OR desired_action<>'RESTART_FULL' "
-            + "OR status IN ('FULL_SYNCING','INCR_SYNCING','CAUGHT_UP')) "
-            // A STARTING task belongs to its START job, which begins a fresh full sync on the
-            // assigned instance. Resuming it here instead has no checkpoint to continue from, so
-            // the takeover ends BLOCKED_REQUIRES_FULL_RESYNC before the job even runs - the usual
-            // outcome of a start issued while the previous holder's lease is still parked. Once
-            // the job is gone (lost with its worker, or out of retries) the task is adoptable
-            // again and recover() starts it over.
+    String RECOVERABLE = "capability_task.status IN ('STARTING','FULL_SYNCING','INCR_SYNCING','CAUGHT_UP','RESUMING') "
+            // A RESUMING restart still needs its explicit command. Legacy markers may remain after success.
+            + "AND (capability_task.desired_action IS NULL OR capability_task.desired_action<>'RESTART_FULL' "
+            + "OR capability_task.status IN ('FULL_SYNCING','INCR_SYNCING','CAUGHT_UP')) "
+            // A STARTING task is adopted as a fresh start only when its original job is gone.
             + "AND (capability_task.status<>'STARTING' OR NOT EXISTS (SELECT 1 FROM async_job start_job "
             + "WHERE start_job.job_type='SYNC_START' AND start_job.biz_id=capability_task.id "
-            + "AND start_job.status IN ('PENDING','RETRY','RUNNING'))) "
-            + "AND " + WorkerPolicySql.SUPPORTED
-            + " ORDER BY (SELECT lease_until FROM sync_runtime WHERE task_id=capability_task.id),id LIMIT #{limit}";
+            + "AND start_job.status IN ('PENDING','RETRY','RUNNING'))) ";
+    String DISPATCHED = "capability_task.dispatch_owner=CAST(#{owner} AS BINARY) "
+            + "AND capability_task.dispatch_until>CURRENT_TIMESTAMP(3) ";
+    String RECOVERY_DISPATCH = DISPATCHED + "AND capability_task.dispatch_kind=CAST('RECOVER' AS BINARY) "
+            + "AND capability_task.dispatch_job_id IS NULL ";
+    String RECOVERY_ROUTE = RECOVERY_DISPATCH + "AND " + RECOVERABLE;
 
-    @Select(EXPIRED_QUERY + RECOVERABLE)
-    List<WorkerSyncTask> findExpiredRecoverableTasks(@Param("limit") int limit);
+    @Select("SELECT " + TASK_COLUMNS
+            + " FROM sync_task capability_task WHERE id IN (SELECT task_id FROM sync_runtime "
+            + "WHERE lease_owner IS NOT NULL AND lease_until<CURRENT_TIMESTAMP(3)) "
+            + "AND " + RECOVERY_ROUTE + "AND " + WorkerPolicySql.SUPPORTED
+            + " ORDER BY (SELECT lease_until FROM sync_runtime WHERE task_id=capability_task.id),id LIMIT #{limit}")
+    List<WorkerSyncTask> findExpiredRecoverableTasks(@Param("owner") String owner, @Param("limit") int limit);
 
-    // Apply preference *before* LIMIT. A remote candidate must not hide an eligible local one.
-    String ORIGINAL_WORKER = "AND (capability_task.status='STARTING' "
-            + "OR TIMESTAMPDIFF(MICROSECOND,lease_until,CURRENT_TIMESTAMP(3)) DIV 1000>=#{affinityMs} "
-            + "OR NOT EXISTS (SELECT 1 FROM sync_worker_registry w "
-            + "WHERE w.heartbeat_at>=DATE_SUB(CURRENT_TIMESTAMP(3),INTERVAL #{staleSeconds} SECOND) "
-            + "AND CAST(w.instance_name AS BINARY)<>CAST(#{instanceName} AS BINARY) "
-            + "AND CAST(lease_owner AS BINARY)=CAST(CONCAT(w.instance_name,'-',RIGHT(lease_owner,36)) AS BINARY) "
-            + "AND IS_UUID(RIGHT(lease_owner,36)))) ";
+    // The same thread renews live runtimes. Skip busy task/runtime rows instead of waiting
+    // for a competing control or takeover. The UPDATE reads the clock again under both locks.
+    @Select("SELECT capability_task.id FROM sync_task capability_task JOIN sync_runtime r "
+            + "ON r.task_id=capability_task.id WHERE capability_task.id=#{taskId} "
+            + "AND r.lease_owner IS NOT NULL AND r.lease_until<CURRENT_TIMESTAMP(3) "
+            + "AND " + RECOVERY_ROUTE + "AND " + WorkerPolicySql.SUPPORTED + " FOR UPDATE SKIP LOCKED")
+    Long tryLockRecoveryDispatch(@Param("taskId") long taskId, @Param("owner") String owner);
 
-    @Select(EXPIRED_QUERY + ORIGINAL_WORKER + RECOVERABLE)
-    List<WorkerSyncTask> findRecoverableWithPreference(@Param("limit") int limit,
-            @Param("instanceName") String instanceName, @Param("affinityMs") long affinityMs,
-            @Param("staleSeconds") long staleSeconds);
+    @Update("UPDATE sync_task capability_task SET dispatch_until=GREATEST(dispatch_until,"
+            + "DATE_ADD(CURRENT_TIMESTAMP(3),INTERVAL #{leaseSeconds} SECOND)),updated_at=updated_at "
+            + "WHERE capability_task.id=#{taskId} AND " + RECOVERY_DISPATCH)
+    void extendRecoveryDispatch(@Param("taskId") long taskId, @Param("owner") String owner,
+            @Param("leaseSeconds") long leaseSeconds);
+
+    // Called under lockRuntimeClaim after successful acquisition. A later expiry must need a new grant.
+    @Update("""
+            UPDATE sync_task SET dispatch_owner=NULL,dispatch_kind=NULL,dispatch_until=NULL,updated_at=updated_at
+            WHERE id=#{taskId} AND dispatch_owner=CAST(#{owner} AS BINARY)
+              AND dispatch_kind='RECOVER' AND dispatch_job_id IS NULL
+            """)
+    int consumeRecoveryDispatch(@Param("taskId") long taskId, @Param("owner") String owner);
 
     @Select("""
             SELECT task_id,runtime_id,lease_owner,lease_until,fencing_generation,phase,heartbeat_at,spool_bytes,
@@ -95,13 +101,39 @@ public interface WorkerSyncMapper {
     @Insert("INSERT IGNORE INTO sync_runtime(task_id,runtime_id,phase) VALUES(#{taskId},#{runtimeId},'IDLE')")
     void ensureRuntime(@Param("taskId") long taskId, @Param("runtimeId") String runtimeId);
 
-    // Three phases under a live lease have no worker behind them: BLOCKED/FAILED belong to a
-    // torn-down runner that is still managed and keeps renewing the lease until its instance goes
-    // away, SHUTDOWN to a runner parked by its instance's shutdown and never renewed again. A new
-    // attempt (the platform start that supersedes it, typically right after a worker restart) may
-    // claim the runtime at once instead of waiting for the lease to expire: from that moment on
-    // the task was adoptable by every worker's recovery scan. The old holder, if any, drops out on
-    // its next renewal, which no longer matches the lease owner.
+    // Lock the task, existing runtime and any assigned job before reading the clock again.
+    // A new dispatch, superseded control token or expiry during preparation invalidates the candidate.
+    @Select("SELECT capability_task.id FROM sync_task capability_task "
+            + "LEFT JOIN sync_runtime r ON r.task_id=capability_task.id "
+            + "LEFT JOIN async_job j ON j.id=capability_task.dispatch_job_id "
+            + "WHERE capability_task.id=#{taskId} AND " + DISPATCHED
+            + "AND capability_task.dispatch_job_id <=> #{job.id} "
+            + "AND capability_task.dispatch_kind=CAST(IF(#{job.id} IS NULL,'RECOVER','CONTROL') AS BINARY) FOR UPDATE")
+    Long lockRuntimeClaim(@Param("taskId") long taskId, @Param("owner") String owner,
+            @Param("job") WorkerControlJob job);
+
+    // Recheck the same authority both for acquiring the lease and for publishing a failure
+    // before acquisition. An older attempt of the same job and process has a different token.
+    String VALID_DISPATCH = "((#{job.id} IS NULL AND sync_runtime.lease_owner IS NOT NULL "
+            + "AND sync_runtime.lease_until<CURRENT_TIMESTAMP(3) AND " + RECOVERY_ROUTE + ") "
+            + "OR (capability_task.dispatch_job_id=#{job.id} AND " + DISPATCHED
+            + "AND capability_task.dispatch_kind=CAST('CONTROL' AS BINARY) "
+            + "AND EXISTS (SELECT 1 FROM async_job j WHERE j.id=capability_task.dispatch_job_id "
+            + "AND j.biz_id=capability_task.id AND j.job_type=CAST(#{job.type} AS BINARY) "
+            + "AND j.status='RUNNING' AND j.lease_owner=CAST(#{job.leaseOwner} AS BINARY) "
+            + "AND j.lease_until>CURRENT_TIMESTAMP(3))))";
+
+    @Select("SELECT capability_task.version FROM sync_task capability_task "
+            + "LEFT JOIN sync_runtime ON sync_runtime.task_id=capability_task.id "
+            + "WHERE capability_task.id=#{taskId} AND capability_task.version=#{version} "
+            + "AND (sync_runtime.lease_owner IS NULL OR sync_runtime.lease_until<CURRENT_TIMESTAMP(3) "
+            + "OR sync_runtime.phase IN ('BLOCKED','FAILED','SHUTDOWN')) "
+            + "AND " + VALID_DISPATCH + " FOR UPDATE")
+    Long pendingStartupVersion(@Param("taskId") long taskId, @Param("version") long version,
+            @Param("owner") String owner, @Param("job") WorkerControlJob job);
+
+    // Only an explicit control operation may replace a torn-down runner before lease expiry.
+    // Recovery always requires an expired, owned runtime, even on the original worker.
     @Update("""
             UPDATE sync_runtime SET runtime_id=#{runtimeId},worker_ip=#{workerIp},worker_ip_runtime_id=#{runtimeId},
               takeover_count=takeover_count+IF(lease_owner IS NOT NULL AND lease_owner<>#{owner},1,0),
@@ -110,14 +142,15 @@ public interface WorkerSyncMapper {
               lease_until=DATE_ADD(CURRENT_TIMESTAMP(3),INTERVAL #{leaseSeconds} SECOND),
               fencing_generation=fencing_generation+1,heartbeat_at=CURRENT_TIMESTAMP(3),
               started_at=COALESCE(started_at,CURRENT_TIMESTAMP(3))
-            WHERE task_id=#{taskId} AND (lease_owner=#{owner} OR lease_until IS NULL OR lease_until<CURRENT_TIMESTAMP(3)
-              OR phase IN ('BLOCKED','FAILED','SHUTDOWN'))
+            WHERE task_id=#{taskId}
               AND EXISTS (SELECT 1 FROM sync_task capability_task WHERE capability_task.id=sync_runtime.task_id AND
             """
-            + WorkerPolicySql.SUPPORTED + ")")
+            + WorkerPolicySql.SUPPORTED + " AND " + VALID_DISPATCH + ") "
+            + "AND (lease_owner=CAST(#{owner} AS BINARY) OR lease_until IS NULL "
+            + "OR lease_until<CURRENT_TIMESTAMP(3) OR phase IN ('BLOCKED','FAILED','SHUTDOWN'))")
     int claimRuntime(@Param("taskId") long taskId, @Param("runtimeId") String runtimeId,
             @Param("owner") String owner, @Param("leaseSeconds") long leaseSeconds,
-            @Param("workerIp") String workerIp);
+            @Param("workerIp") String workerIp, @Param("job") WorkerControlJob job);
 
     record FlushIntent(boolean started, long version) {
     }
@@ -146,12 +179,9 @@ public interface WorkerSyncMapper {
     Long lockStartupVersion(@Param("taskId") long taskId, @Param("version") long version);
 
     @Select("""
-            SELECT CASE WHEN #{runtimeId} IS NULL THEN
-                (r.lease_owner IS NULL OR r.lease_until<CURRENT_TIMESTAMP(3)
-                  OR r.phase IN ('BLOCKED','FAILED','SHUTDOWN'))
-              ELSE (r.runtime_id=CAST(#{runtimeId} AS BINARY) AND r.lease_owner=CAST(#{owner} AS BINARY)
-                  AND r.lease_until>CURRENT_TIMESTAMP(3)) END
-            FROM sync_task t LEFT JOIN sync_runtime r ON r.task_id=t.id WHERE t.id=#{taskId} FOR UPDATE
+            SELECT runtime_id=CAST(#{runtimeId} AS BINARY) AND lease_owner=CAST(#{owner} AS BINARY)
+              AND lease_until>CURRENT_TIMESTAMP(3)
+            FROM sync_runtime WHERE task_id=#{taskId} FOR UPDATE
             """)
     Boolean ownsStartup(@Param("taskId") long taskId, @Param("runtimeId") String runtimeId,
             @Param("owner") String owner);

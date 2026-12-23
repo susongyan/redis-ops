@@ -7,6 +7,7 @@ import io.github.susongyan.redisops.worker.protocol.TargetErrorClass;
 import java.io.IOException;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.locks.LockSupport;
 import java.util.function.BooleanSupplier;
 import java.util.function.IntSupplier;
 import java.util.function.LongFunction;
@@ -14,12 +15,17 @@ import java.util.function.LongFunction;
 /**
  * One source's ordered, uncheckpointed replayable writes (ADR-075). Only the source applier touches the
  * deque. The task's shared connections complete individual node groups in their wire order.
- * Every WATCH belongs to this source and covers one or more actual reads from its inbox.
+ * Each confirmed prefix belongs to one source and may cover multiple reads from its inbox.
  */
 final class ClusterWriteWindow implements TargetBatchApplier.ProgressiveBatch {
     @FunctionalInterface
     interface Feed {
         List<PlannedCommand> more(int room, BooleanSupplier stopWaiting);
+
+        /** Already available work only. Never hold a ready cursor waiting for input or pacing. */
+        default List<PlannedCommand> poll(int room) {
+            return List.of();
+        }
     }
 
     @FunctionalInterface
@@ -31,12 +37,15 @@ final class ClusterWriteWindow implements TargetBatchApplier.ProgressiveBatch {
     }
 
     private static final class Entry {
-        final PlannedCommand command;
+        PlannedCommand command;
+        long end;
+        int span = 1;
         Delivery delivery;
         int groupIndex;
 
         Entry(PlannedCommand command) {
             this.command = command;
+            end = command.sourceEndOffset();
         }
     }
 
@@ -52,6 +61,10 @@ final class ClusterWriteWindow implements TargetBatchApplier.ProgressiveBatch {
     private final Runnable wake;
     private final io.micrometer.core.instrument.Timer cursorTime;
     private final Deque<Entry> entries = new ArrayDeque<>();
+    private final Map<RedisEndpoint, Integer> retained = new HashMap<>();
+    private int largest;
+    private int pending;
+    private volatile boolean completed;
     private volatile boolean failed;
     private TargetCheckpoint contiguous;
     private boolean barrier;
@@ -78,28 +91,29 @@ final class ClusterWriteWindow implements TargetBatchApplier.ProgressiveBatch {
     }
 
     TargetCheckpoint firstCheckpoint() {
-        return checkpoint.apply(entries.getFirst().command.sourceEndOffset());
+        return checkpoint.apply(entries.getFirst().end);
     }
 
     /** Release only after the cursor was written or its lost reply was resolved. */
     int confirmed(TargetCheckpoint written) {
         if (contiguous == null || written.appliedOffset() != contiguous.appliedOffset())
             throw new SyncBlockedException("BLOCKED_RESERVED_NAMESPACE", "unexpected incremental window checkpoint");
-        int before = entries.size();
-        while (!entries.isEmpty() && entries.getFirst().command.sourceEndOffset() <= written.appliedOffset())
-            entries.removeFirst();
+        int before = pending;
+        while (!entries.isEmpty() && entries.getFirst().end <= written.appliedOffset())
+            pending -= entries.removeFirst().span;
         contiguous = null;
-        return before - entries.size();
+        return before - pending;
     }
 
     private List<Entry> append(List<PlannedCommand> commands) {
         var added = new ArrayList<Entry>(commands.size());
         for (var command : commands) {
             if (command.replayFamily() != family || (!entries.isEmpty()
-                    && entries.getLast().command.sourceEndOffset() >= command.sourceEndOffset()))
+                    && entries.getLast().end >= command.sourceEndOffset()))
                 throw new IllegalArgumentException("expected ordered replayable writes");
             var entry = new Entry(command);
             entries.addLast(entry);
+            pending++;
             added.add(entry);
         }
         return added;
@@ -133,7 +147,7 @@ final class ClusterWriteWindow implements TargetBatchApplier.ProgressiveBatch {
 
     @Override
     public int pendingCommands() {
-        return entries.size();
+        return pending;
     }
 
     @Override
@@ -165,9 +179,14 @@ final class ClusterWriteWindow implements TargetBatchApplier.ProgressiveBatch {
         }
         var head = entries.getFirst().delivery.result();
         while (!barrier && !head.isDone() && !failed) {
-            int room = pipeline.getAsInt() - entries.size();
-            if (room <= 0)
+            if (completed)
+                compact();
+            int size = pipeline.getAsInt();
+            // At most one extra inbox read can queue behind a full target. Its writer
+            // can use the very first credit returned by the reader, before group completion.
+            if (largest > size)
                 break;
+            int room = largest == size ? size : size - largest;
             var more = feed.more(room, () -> head.isDone() || failed);
             if (more.isEmpty()) {
                 // No look-ahead across a transaction, mixed batch, pause or a pacing wait.
@@ -180,22 +199,72 @@ final class ClusterWriteWindow implements TargetBatchApplier.ProgressiveBatch {
                 dispatch(tail);
         }
 
-        // The first outstanding reply, not the slowest master, gates the next cursor.
+        // When prefetch stops, a blocked head must not pin other masters' successful Values.
+        // Completion publishes the flag before waking this applier, including while it parks.
+        while (!head.isDone() && retained.size() > 1) {
+            if (Thread.currentThread().isInterrupted())
+                throw new CancellationException("interrupted waiting for target write replies");
+            if (completed)
+                compact();
+            else
+                LockSupport.park(this);
+        }
         await(head);
         lease.assertValid();
         if (head.isCompletedExceptionally())
             settleFailure();
-        long offset = entries.getFirst().command.sourceEndOffset();
-        for (var entry : entries) {
-            if (entry.delivery == null || !entry.delivery.result().isDone()
-                    || entry.delivery.result().isCompletedExceptionally())
-                break;
-            offset = entry.command.sourceEndOffset();
+        compact();
+        contiguous = checkpoint.apply(entries.getFirst().end);
+        // Freeze the exact prefix before overlapping the metadata round trip with the next
+        // send. A lost cursor reply must never cause this tail to be sent a second time.
+        if (!barrier && !failed && entries.size() == 1) {
+            var next = feed.poll(pipeline.getAsInt());
+            if (!next.isEmpty())
+                dispatch(append(next));
         }
-        contiguous = checkpoint.apply(offset);
+    }
+
+    /**
+     * Only the applier mutates entries. A later success on an unresolved node or slot may
+     * need ordered replay after reconnect. Other successes need just their last offset and count.
+     */
+    private void compact() {
+        completed = false;
+        retained.clear();
+        largest = 0;
+        var uncertainSlots = new BitSet();
+        Entry run = null;
+        for (int left = entries.size(); left > 0; left--) {
+            var entry = entries.removeFirst();
+            if (entry.command != null) {
+                var delivery = entry.delivery;
+                if (delivery == null || !delivery.result().isDone() || delivery.result().isCompletedExceptionally()
+                        || retained.containsKey(delivery.node()) || uncertainSlots.get(entry.command.slot())) {
+                    uncertainSlots.set(entry.command.slot());
+                    if (delivery != null)
+                        retain(delivery.node(), 1);
+                    entries.addLast(entry);
+                    run = null;
+                    continue;
+                }
+                entry.command = null;
+            }
+            if (run != null) {
+                run.end = entry.end;
+                run.span += entry.span;
+            } else {
+                run = entry;
+                entries.addLast(entry);
+            }
+        }
+    }
+
+    private void retain(RedisEndpoint node, int count) {
+        largest = Math.max(largest, retained.merge(node, count, Integer::sum));
     }
 
     private void dispatch(Collection<Entry> candidates) {
+        Thread applier = Thread.currentThread();
         var groups = new LinkedHashMap<RedisEndpoint, List<Entry>>();
         for (var entry : candidates) {
             if (entry.delivery == null)
@@ -206,6 +275,7 @@ final class ClusterWriteWindow implements TargetBatchApplier.ProgressiveBatch {
             var commands = group.getValue().stream().map(e -> e.command).toList();
             var reply = sender.submit(group.getKey(), commands.getFirst().slot(), commands);
             var delivery = new Delivery(group.getKey(), reply);
+            retain(group.getKey(), commands.size());
             int index = 0;
             for (var entry : group.getValue()) {
                 entry.delivery = delivery;
@@ -214,7 +284,9 @@ final class ClusterWriteWindow implements TargetBatchApplier.ProgressiveBatch {
             reply.whenComplete((ignored, failure) -> {
                 if (failure != null)
                     failed = true;
+                completed = true;
                 wake.run();
+                LockSupport.unpark(applier);
             });
         }
     }
@@ -229,6 +301,10 @@ final class ClusterWriteWindow implements TargetBatchApplier.ProgressiveBatch {
         Throwable selected = null;
         int index = 0;
         for (var entry : entries) {
+            if (entry.command == null) {
+                index += entry.span;
+                continue;
+            }
             var delivery = entry.delivery;
             if (delivery != null) {
                 await(delivery.result());

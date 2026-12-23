@@ -213,18 +213,18 @@ class TargetBatchRedisTest {
     }
 
     @Test
-    void takeoverBetweenReadAndBusinessExecAbortsTheStaleBatch() throws Exception {
+    void takeoverCannotWithdrawInFlightDataButRejectsStaleConfirmation() throws Exception {
         try (var direct = session(); var takeover = session()) {
             direct.publishFence(fence, guard);
             var newer = new TargetFence("epoch", 2, "new-runtime", "worker", Instant.now());
-            try (var proxy = new TargetFaultProxy(port(), TargetFaultProxy.hookExec(1, () -> {
+            try (var proxy = new TargetFaultProxy(port(), TargetFaultProxy.beforeCommand("INCR", () -> {
                 takeover.publishFence(newer, guard);
             })); var stale = session(proxy.endpoint())) {
-                // The fence changed inside the WATCH window: the business EXEC aborts.
+                // Already submitted requests may land. The old owner cannot confirm them.
                 assertThrows(FencingException.class,
                         () -> stale.apply(List.of(planned("INCR", key("counter"))), next(), fence, guard));
             }
-            assertEquals(RespValue.NullValue.INSTANCE, call("GET", key("counter")));
+            assertEquals("1", counter());
             assertTrue(direct.checkpoint().isEmpty());
             assertEquals(2, takeover.currentFence().orElseThrow().generation());
         }
@@ -235,7 +235,7 @@ class TargetBatchRedisTest {
         try (var direct = session(); var takeover = session()) {
             direct.publishFence(fence, guard);
             var newer = new TargetFence("epoch", 2, "new-runtime", "worker", Instant.now());
-            try (var proxy = new TargetFaultProxy(port(), TargetFaultProxy.hookExec(2, () -> {
+            try (var proxy = new TargetFaultProxy(port(), TargetFaultProxy.beforeCommand("EVAL", () -> {
                 takeover.publishFence(newer, guard);
             })); var stale = session(proxy.endpoint())) {
                 assertThrows(FencingException.class,
@@ -252,8 +252,7 @@ class TargetBatchRedisTest {
     void lostBusinessReplyResendsTheBatchOnce() throws Exception {
         publishDirectFence();
         var events = new ArrayList<String>();
-        try (var proxy = new TargetFaultProxy(port(), TargetFaultProxy.cutExec(1, false, () -> {
-        }));
+        try (var proxy = new TargetFaultProxy(port(), TargetFaultProxy.cutCommand("INCR", 1, false));
                 var proxied = applierOver(proxy, events)) {
             var applied = proxied.apply(List.of(planned("INCR", key("counter"))), next());
             assertEquals(next().appliedOffset(), applied.appliedOffset());
@@ -268,8 +267,7 @@ class TargetBatchRedisTest {
     void cutBeforeBusinessExecResendsABatchThatNeverLanded() throws Exception {
         publishDirectFence();
         var events = new ArrayList<String>();
-        try (var proxy = new TargetFaultProxy(port(), TargetFaultProxy.cutExec(1, true, () -> {
-        }));
+        try (var proxy = new TargetFaultProxy(port(), TargetFaultProxy.cutCommand("INCR", 1, true));
                 var proxied = applierOver(proxy, events)) {
             proxied.apply(List.of(planned("INCR", key("counter"))), next());
         }
@@ -282,8 +280,7 @@ class TargetBatchRedisTest {
     void lostCursorReplyContinuesWithoutResend() throws Exception {
         publishDirectFence();
         var events = new ArrayList<String>();
-        try (var proxy = new TargetFaultProxy(port(), TargetFaultProxy.cutExec(2, false, () -> {
-        }));
+        try (var proxy = new TargetFaultProxy(port(), TargetFaultProxy.cutCommand("EVAL", 1, false));
                 var proxied = applierOver(proxy, events)) {
             proxied.apply(List.of(planned("INCR", key("counter"))), next());
         }
@@ -296,8 +293,7 @@ class TargetBatchRedisTest {
     void cutBeforeCursorWriteOnlyRewritesTheCursor() throws Exception {
         publishDirectFence();
         var events = new ArrayList<String>();
-        try (var proxy = new TargetFaultProxy(port(), TargetFaultProxy.cutExec(2, true, () -> {
-        }));
+        try (var proxy = new TargetFaultProxy(port(), TargetFaultProxy.cutCommand("EVAL", 1, true));
                 var proxied = applierOver(proxy, events)) {
             proxied.apply(List.of(planned("INCR", key("counter"))), next());
         }
@@ -310,10 +306,8 @@ class TargetBatchRedisTest {
     void secondLossBlocksAsUnreachableAndKeepsTheKeys() throws Exception {
         publishDirectFence();
         var events = new ArrayList<String>();
-        try (var first = new TargetFaultProxy(port(), TargetFaultProxy.cutExec(1, false, () -> {
-        }));
-                var second = new TargetFaultProxy(port(), TargetFaultProxy.cutExec(1, false, () -> {
-                }));
+        try (var first = new TargetFaultProxy(port(), TargetFaultProxy.cutCommand("INCR", 1, false));
+                var second = new TargetFaultProxy(port(), TargetFaultProxy.cutCommand("INCR", 1, false));
                 // The resend goes through a second proxy whose EXEC reply is dropped as well.
                 var proxied = applierOver(first.endpoint(), events,
                         rebuild -> rebuild == 0 ? second.endpoint() : endpoint)) {

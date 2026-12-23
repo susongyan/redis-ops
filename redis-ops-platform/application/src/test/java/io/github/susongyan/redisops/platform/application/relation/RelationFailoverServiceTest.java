@@ -119,8 +119,8 @@ class RelationFailoverServiceTest {
         when(failovers.find(9L)).thenReturn(Optional.of(ticket(FailoverMode.PLANNED, FailoverState.PRECHECKING)));
         when(sync.findTasks(3L)).thenReturn(List.of(
                 task(8, SyncTaskStatus.INCR_SYNCING, 5L),
-                task(12, SyncTaskStatus.BLOCKED, 2L),
-                task(13, SyncTaskStatus.PAUSED, null)));
+                task(12, SyncTaskStatus.BLOCKED, 0L),
+                task(13, SyncTaskStatus.PAUSED, 2L)));
         when(failovers.update(any(RelationFailover.class), anyLong())).thenReturn(true);
 
         service.pauseForward(9, 2, false, "op");
@@ -131,7 +131,8 @@ class RelationFailoverServiceTest {
         var captor = ArgumentCaptor.forClass(RelationFailover.class);
         verify(failovers).update(captor.capture(), eq(2L));
         assertEquals(FailoverState.AWAITING_TRAFFIC, captor.getValue().state());
-        assertEquals(2L, captor.getValue().rpoSecondsAtSwitch()); // 保险丝时刻取最小已知 RPO
+        assertEquals(5L, captor.getValue().rpoSecondsAtSwitch());
+        assertFalse(captor.getValue().rpoUnknown());
     }
 
     @Test
@@ -147,6 +148,10 @@ class RelationFailoverServiceTest {
         verify(syncService).requestCancel(eq(8L), anyLong(), anyString(), anyString());
         verify(syncService).requestCancel(eq(13L), anyLong(), anyString(), anyString());
         verify(syncService, never()).requestPause(anyLong(), anyLong(), anyString(), anyString());
+        var captor = ArgumentCaptor.forClass(RelationFailover.class);
+        verify(failovers).update(captor.capture(), eq(2L));
+        assertTrue(captor.getValue().rpoUnknown());
+        assertEquals(1L, captor.getValue().rpoSecondsAtSwitch());
     }
 
     @Test

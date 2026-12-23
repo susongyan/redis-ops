@@ -88,7 +88,7 @@ public interface SyncTaskRunner extends AutoCloseable {
     }
 
     /**
-     * Drain every source channel to its final offset and stop normally.
+     * Drain every source channel through its last received offset and stop normally.
      */
     void finish();
 

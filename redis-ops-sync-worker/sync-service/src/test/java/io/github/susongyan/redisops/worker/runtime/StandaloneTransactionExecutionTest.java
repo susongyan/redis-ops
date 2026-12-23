@@ -78,8 +78,8 @@ class StandaloneTransactionExecutionTest {
         try (var fixture = new Fixture()) {
             when(fixture.task.incrementalApplyPipelineSize()).thenReturn(40);
             fixture.apply(ordinaryCommands(250));
-            verify(fixture.target, times(6)).applyMulti(argThat(commands -> commands.size() == 40), any(), any());
-            verify(fixture.target).applyMulti(argThat(commands -> commands.size() == 10), any(), any());
+            verify(fixture.target, times(6)).applyPipeline(argThat(commands -> commands.size() == 40), any());
+            verify(fixture.target).applyPipeline(argThat(commands -> commands.size() == 10), any());
             verify(fixture.target, times(7)).writeCursor(any(), any());
         }
     }
@@ -87,8 +87,8 @@ class StandaloneTransactionExecutionTest {
     void workerDefaultCutsOrdinaryCommandsWhenTheTaskRowNamesNoSize() throws Exception {
         try (var fixture = new Fixture()) {
             fixture.apply(ordinaryCommands(250));
-            verify(fixture.target, times(2)).applyMulti(argThat(commands -> commands.size() == 100), any(), any());
-            verify(fixture.target).applyMulti(argThat(commands -> commands.size() == 50), any(), any());
+            verify(fixture.target, times(2)).applyPipeline(argThat(commands -> commands.size() == 100), any());
+            verify(fixture.target).applyPipeline(argThat(commands -> commands.size() == 50), any());
             verify(fixture.target, times(3)).writeCursor(any(), any());
         }
     }
@@ -132,7 +132,7 @@ class StandaloneTransactionExecutionTest {
             @SuppressWarnings("unchecked")
             ArgumentCaptor<List<CommandPlan.PlannedCommand>> batches = ArgumentCaptor.forClass(List.class);
             var checkpoints = ArgumentCaptor.forClass(TargetCheckpoint.class);
-            verify(fixture.target, times(4)).applyMulti(batches.capture(), any(), any());
+            verify(fixture.target, times(4)).applyPipeline(batches.capture(), any());
             verify(fixture.target, times(4)).writeCursor(checkpoints.capture(), any());
 
             assertEquals(List.of(4, 1, 3, 1),

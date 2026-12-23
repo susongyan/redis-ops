@@ -5,45 +5,49 @@ import org.apache.ibatis.annotations.*;
 
 @Mapper
 interface WorkerControlJobMapper {
-    @Update("""
-            UPDATE async_job SET status='RUNNING',lease_owner=#{owner},
-              lease_until=DATE_ADD(CURRENT_TIMESTAMP(3),INTERVAL #{leaseSeconds} SECOND),attempts=attempts+1
-            WHERE job_type=#{type} AND status IN ('PENDING','RETRY','RUNNING') AND next_run_at<=CURRENT_TIMESTAMP(3)
-              AND (lease_until IS NULL OR lease_until<CURRENT_TIMESTAMP(3))
-              AND EXISTS (SELECT 1 FROM sync_task capability_task WHERE capability_task.id=async_job.biz_id AND
-            """ + WorkerPolicySql.SUPPORTED + """
-              AND (capability_task.assigned_worker=#{instanceName}
-                OR (#{allowUnassigned}=TRUE AND (capability_task.assigned_worker IS NULL
-                  OR NOT EXISTS (SELECT 1 FROM sync_worker_registry assigned
-                       WHERE assigned.instance_name=capability_task.assigned_worker
-                         AND assigned.heartbeat_at>=DATE_SUB(CURRENT_TIMESTAMP(3),INTERVAL #{staleSeconds} SECOND))))))
-            ORDER BY id LIMIT 1""")
-    int claim(@Param("type") String type, @Param("owner") String owner, @Param("leaseSeconds") long leaseSeconds,
-            @Param("instanceName") String instanceName, @Param("staleSeconds") long staleSeconds,
-            @Param("allowUnassigned") boolean allowUnassigned);
-
-    // A second claimant can have selected the same candidate before the first commits.
-    // Recheck eligibility on the row actually updated, keeping routing in the candidate query.
-    @Update("""
-            UPDATE async_job SET status='RUNNING',lease_owner=#{owner},
-              lease_until=DATE_ADD(CURRENT_TIMESTAMP(3),INTERVAL #{leaseSeconds} SECOND),attempts=attempts+1
-            WHERE id=(SELECT candidate.id FROM (SELECT j.id FROM async_job j LEFT JOIN sync_runtime r ON r.task_id=j.biz_id
-              JOIN sync_task capability_task ON capability_task.id=j.biz_id
-              WHERE j.job_type=#{type} AND j.status IN ('PENDING','RETRY','RUNNING') AND j.next_run_at<=CURRENT_TIMESTAMP(3)
-                AND (j.lease_until IS NULL OR j.lease_until<CURRENT_TIMESTAMP(3))
-                AND (r.lease_owner=#{runtimeOwner} OR (#{allowExpiredRuntime}=TRUE AND
-                  (r.task_id IS NULL OR r.lease_owner IS NULL OR r.lease_until<CURRENT_TIMESTAMP(3))))
+    String ROUTE = """
+            async_job j JOIN sync_task capability_task ON capability_task.id=j.biz_id
+            LEFT JOIN sync_runtime r ON r.task_id=j.biz_id
+            """;
+    String CLAIMABLE = """
+            j.job_type=#{type} AND j.status IN ('PENDING','RETRY','RUNNING') AND j.next_run_at<=CURRENT_TIMESTAMP(3)
+              AND (j.lease_until IS NULL OR j.lease_until<CURRENT_TIMESTAMP(3))
+              AND capability_task.dispatch_job_id=j.id
+              AND capability_task.dispatch_owner=CAST(#{runtimeOwner} AS BINARY)
+              AND capability_task.dispatch_kind=CAST('CONTROL' AS BINARY)
+              AND capability_task.dispatch_until>CURRENT_TIMESTAMP(3)
+              AND (r.lease_owner=CAST(#{runtimeOwner} AS BINARY)
+                OR (j.job_type IN ('SYNC_START','SYNC_PRECHECK') AND r.phase IN ('BLOCKED','FAILED','SHUTDOWN'))
+                OR (#{allowExpiredRuntime}=TRUE AND
+                    (r.task_id IS NULL OR r.lease_owner IS NULL OR r.lease_until<CURRENT_TIMESTAMP(3))))
               AND
-            """
-            + WorkerPolicySql.SUPPORTED
-            + """
-                      ORDER BY j.id LIMIT 1) candidate)
-                      AND job_type=#{type} AND status IN ('PENDING','RETRY','RUNNING') AND next_run_at<=CURRENT_TIMESTAMP(3)
-                      AND (lease_until IS NULL OR lease_until<CURRENT_TIMESTAMP(3))
-                    """)
-    int claimRouted(@Param("type") String type, @Param("owner") String owner,
+            """ + WorkerPolicySql.SUPPORTED;
+
+    // Lock only the chosen job and its task/runtime. MySQL freezes CURRENT_TIMESTAMP at statement
+    // start, so the actual update rechecks the entire route and all three deadlines after any wait.
+    @Select("SELECT j.id FROM " + ROUTE + " WHERE j.id=(SELECT candidate.id FROM (SELECT j.id FROM "
+            + ROUTE + " WHERE " + CLAIMABLE + " ORDER BY j.id LIMIT 1) candidate) FOR UPDATE")
+    @Options(flushCache = Options.FlushCachePolicy.TRUE)
+    Long lockCandidate(@Param("type") String type, @Param("runtimeOwner") String runtimeOwner,
+            @Param("allowExpiredRuntime") boolean allowExpiredRuntime);
+
+    @Update("UPDATE " + ROUTE + """
+            SET j.status='RUNNING',j.lease_owner=#{owner},j.attempts=j.attempts+1,
+              j.lease_until=DATE_ADD(CURRENT_TIMESTAMP(3),INTERVAL #{leaseSeconds} SECOND),
+              capability_task.dispatch_until=GREATEST(capability_task.dispatch_until,
+                DATE_ADD(CURRENT_TIMESTAMP(3),INTERVAL #{leaseSeconds} SECOND)),
+              capability_task.updated_at=capability_task.updated_at
+            WHERE j.id=#{id} AND
+            """ + CLAIMABLE)
+    int claimLocked(@Param("id") long id, @Param("type") String type, @Param("owner") String owner,
             @Param("runtimeOwner") String runtimeOwner, @Param("leaseSeconds") long leaseSeconds,
             @Param("allowExpiredRuntime") boolean allowExpiredRuntime);
+
+    default int claimRouted(String type, String owner, String runtimeOwner, long leaseSeconds,
+            boolean allowExpiredRuntime) {
+        Long id = lockCandidate(type, runtimeOwner, allowExpiredRuntime);
+        return id != null && claimLocked(id, type, owner, runtimeOwner, leaseSeconds, allowExpiredRuntime) > 0 ? 1 : 0;
+    }
 
     @Select("""
             SELECT id,job_type AS type,biz_id AS taskId,lease_owner AS leaseOwner,
@@ -76,6 +80,17 @@ interface WorkerControlJobMapper {
             UPDATE async_job SET lease_until=DATE_ADD(CURRENT_TIMESTAMP(3),INTERVAL #{leaseSeconds} SECOND)
             """ + LIVE_CLAIM)
     int renew(@Param("id") long id, @Param("owner") String owner, @Param("leaseSeconds") long leaseSeconds);
+
+    // A live job can outlive the original dispatch. Keep this same route usable for the
+    // runtime claim, without touching a new dispatch or making job renewal depend on Platform.
+    @Update("""
+            UPDATE sync_task t JOIN async_job j ON j.biz_id=t.id
+            SET t.dispatch_until=GREATEST(t.dispatch_until,j.lease_until),t.updated_at=t.updated_at
+            WHERE j.id=#{id} AND j.lease_owner=CAST(#{owner} AS BINARY) AND j.status='RUNNING'
+              AND j.lease_until>CURRENT_TIMESTAMP(3) AND t.dispatch_kind=CAST('CONTROL' AS BINARY)
+              AND t.dispatch_job_id=j.id AND t.dispatch_owner=CAST(#{runtimeOwner} AS BINARY)
+            """)
+    void extendDispatch(@Param("id") long id, @Param("owner") String owner, @Param("runtimeOwner") String runtimeOwner);
 
     @Update("UPDATE async_job SET status='SUCCEEDED',lease_owner=NULL,lease_until=NULL " + LIVE_CLAIM)
     int complete(@Param("id") long id, @Param("owner") String owner);

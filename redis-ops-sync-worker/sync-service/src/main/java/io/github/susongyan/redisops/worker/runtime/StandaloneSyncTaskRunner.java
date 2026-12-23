@@ -1004,7 +1004,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             var observations = new SyncCommandObservations.Batch();
             observations.transaction(unit, plan);
             paceAndCommit(plan.commands(), unit.endOffset(), result.sourceDatabase(), unit.commands().size(),
-                    ApplyPacer.encodedBytes(unit.commands()), observations, gated);
+                    ApplyPacer.encodedBytes(unit.commands()), observations, gated, true);
         }
     }
 
@@ -1051,7 +1051,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             List<CommandPlan.PlannedCommand> cmdPlanned = plan.commands();
             // Commands expanded from one source offset share a single cursor update.
             if (!planned.isEmpty() && planned.size() + cmdPlanned.size() > maxCommands) {
-                paceAndCommit(planned, last.endOffset(), db, operations, sourceBytes, observations, gated);
+                paceAndCommit(planned, last.endOffset(), db, operations, sourceBytes, observations, gated, false);
                 planned = new java.util.ArrayList<>();
                 observations = new SyncCommandObservations.Batch();
                 operations = 0;
@@ -1064,7 +1064,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             sourceBytes += ApplyPacer.encodedBytes(command);
             last = command;
             if (planned.size() >= maxCommands) {
-                paceAndCommit(planned, last.endOffset(), db, operations, sourceBytes, observations, gated);
+                paceAndCommit(planned, last.endOffset(), db, operations, sourceBytes, observations, gated, false);
                 planned = new java.util.ArrayList<>();
                 observations = new SyncCommandObservations.Batch();
                 operations = 0;
@@ -1073,17 +1073,18 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             }
         }
         if (last != null)
-            paceAndCommit(planned, last.endOffset(), db, operations, sourceBytes, observations, gated);
+            paceAndCommit(planned, last.endOffset(), db, operations, sourceBytes, observations, gated, false);
     }
 
     private void paceAndCommit(List<CommandPlan.PlannedCommand> planned, long endOffset, int nextSourceDatabase,
-            long operations, long sourceBytes, SyncCommandObservations.Batch observations, boolean gated)
+            long operations, long sourceBytes, SyncCommandObservations.Batch observations, boolean gated,
+            boolean transaction)
             throws IOException {
         if (!gated) {
             applyPacer.acquire(operations, sourceBytes, limits.rateLimitOps(),
                     limits.bandwidthLimitBytesPerSecond());
             sourceDatabase = nextSourceDatabase;
-            commitPlanned(planned, endOffset, observations);
+            commitPlanned(planned, endOffset, observations, transaction);
             return;
         }
         while (true) {
@@ -1113,7 +1114,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             waitForApplyPermission();
             try {
                 sourceDatabase = nextSourceDatabase;
-                commitPlanned(planned, endOffset, observations);
+                commitPlanned(planned, endOffset, observations, transaction);
             } finally {
                 targetApplyFinished();
             }
@@ -1122,7 +1123,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     }
 
     private void commitPlanned(List<CommandPlan.PlannedCommand> planned, long endOffset,
-            SyncCommandObservations.Batch observations)
+            SyncCommandObservations.Batch observations, boolean transaction)
             throws IOException {
         TargetCheckpoint committed;
         if (planned.isEmpty()) {
@@ -1134,7 +1135,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                     endOffset, sourceDatabase, Instant.now());
         } else {
             committed = applyTarget(planned, new TargetCheckpoint(originalTask.fullSyncEpoch(), generation,
-                    replicationId, endOffset, sourceDatabase, Instant.now()));
+                    replicationId, endOffset, sourceDatabase, Instant.now()), transaction);
             persistedOffset = committed.appliedOffset();
             deferredCursor.written(committed.appliedOffset());
         }
@@ -1375,7 +1376,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
 
     /**
      * Commands per incremental target batch (ADR-040 §3), live and replay alike. Read on every batch, so a
-     * changed task row applies without a restart; a larger batch is one longer MULTI on the target and a
+     * changed task row applies without a restart; a larger batch also means a
      * larger replay window after an uncertain result.
      */
     private int incrementalBatchSize() {
@@ -1417,8 +1418,8 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     }
 
     /**
-     * The deferred cursor write on the apply thread: read-validate, then the WATCH-protected write
-     * (two round trips, through the same recovery loop as every batch). Counted as an apply so a
+     * The deferred cursor write on the apply thread: one conditional update through the usual
+     * recovery loop. Counted as an apply so a
      * pause or drain waits for it.
      */
     private void flushDeferredCursor() throws IOException {
@@ -1439,8 +1440,14 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
 
     private TargetCheckpoint applyTarget(List<CommandPlan.PlannedCommand> commands, TargetCheckpoint checkpoint)
             throws IOException {
+        return applyTarget(commands, checkpoint, false);
+    }
+
+    private TargetCheckpoint applyTarget(List<CommandPlan.PlannedCommand> commands, TargetCheckpoint checkpoint,
+            boolean transaction) throws IOException {
         TargetCheckpoint previous = live && memoryPool == null ? outage.previous() : null;
-        TargetCheckpoint confirmed = targetBatches.apply(new TargetBatchApplier.SessionBatch(() -> target, commands),
+        TargetCheckpoint confirmed = targetBatches.apply(
+                new TargetBatchApplier.SessionBatch(() -> target, commands, transaction),
                 checkpoint, targetFence, leaseGuard, previous, this::awaitTarget);
         outage.confirmed(confirmed);
         return confirmed;

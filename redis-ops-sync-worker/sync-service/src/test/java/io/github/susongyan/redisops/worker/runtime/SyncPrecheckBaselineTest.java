@@ -119,6 +119,7 @@ class SyncPrecheckBaselineTest {
                             String info = "redis_version:7.0.10\r\nrole:master\r\n";
                             yield "$" + info.length() + "\r\n" + info + "\r\n";
                         }
+                        case "EVAL" -> ":1\r\n";
                         case "COMMAND" -> "*0\r\n";
                         case "DBSIZE" -> ":0\r\n";
                         case "SCAN" -> {

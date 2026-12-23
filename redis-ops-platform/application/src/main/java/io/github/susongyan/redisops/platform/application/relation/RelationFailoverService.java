@@ -121,7 +121,8 @@ public class RelationFailoverService {
         }
         var fused = new RelationFailover(ticket.id(), ticket.relationId(), ticket.switchType(), ticket.mode(),
                 ticket.postHoc(), ticket.forced(), FailoverState.AWAITING_TRAFFIC,
-                ticket.fromClusterId(), ticket.toClusterId(), lastKnownRpo(forward), false,
+                ticket.fromClusterId(), ticket.toClusterId(), lastKnownRpo(forward),
+                forward.isEmpty() || forward.stream().anyMatch(t -> t.lastRpoSeconds() == null),
                 ticket.precheckJson(), ticket.operator(), ticket.note(), ticket.switchedAt(),
                 ticket.version(), ticket.createdAt(), Instant.now(), ticket.finishedAt());
         if (!failovers.update(fused, version))
@@ -262,10 +263,10 @@ public class RelationFailoverService {
         return tasks.stream().filter(t -> isTransient(t.status())).map(SyncTask::id).collect(Collectors.toList());
     }
 
-    /** 保险丝时刻的最后已知 RPO:取正向任务里最小的 lastRpoSeconds(最保守)。 */
+    /** 记录最慢正向任务的已知延迟。部分缺报时仍保留观测值，整体标为未知。 */
     private static Long lastKnownRpo(List<SyncTask> forward) {
         return forward.stream().map(SyncTask::lastRpoSeconds).filter(x -> x != null)
-                .min(Long::compareTo).orElse(null);
+                .max(Long::compareTo).orElse(null);
     }
 
     /** 提示级预检快照(§4.1 ②):平台是眼睛,只陈述任务侧事实,不下结论、不拦截。 */

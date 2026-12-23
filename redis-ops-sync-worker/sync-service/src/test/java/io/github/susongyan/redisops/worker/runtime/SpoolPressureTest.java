@@ -88,7 +88,8 @@ class SpoolPressureTest {
             pressure.observe(42, "slot-0", HIGH, sample(3, 470, 1000, 1400, 1200, 1000, 1500));
             pressure.observe(42, "slot-0", HIGH, sample(4, 970, 1500, 1800, 1200, 1000, 1900));
             pressure.observe(42, "slot-0", HIGH, sample(5, 100, 1500, 1800, 1800, 1800, 1800));
-            var lines = messages.list.stream().filter(event -> event.getLevel() == Level.INFO)
+            assertEquals(1, messages.list.stream().filter(event -> event.getLevel() == Level.WARN).count());
+            var lines = messages.list.stream().filter(event -> event.getLevel().isGreaterOrEqual(Level.INFO))
                     .map(ILoggingEvent::getFormattedMessage).toList();
             assertEquals(4, lines.size());
             assertTrue(lines.getFirst().contains("estimatedHighWaterSeconds=UNKNOWN estimatedCatchUpSeconds=UNKNOWN"));

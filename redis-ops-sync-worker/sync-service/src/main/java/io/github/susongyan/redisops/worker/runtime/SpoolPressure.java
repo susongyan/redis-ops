@@ -67,6 +67,7 @@ final class SpoolPressure {
         Estimate estimate = estimate(highWaterBytes, previous, current);
         boolean reached = estimate.highWaterRemainingBytes == 0;
         boolean first = previous == null;
+        boolean warn = reached && !atHighWater;
         boolean report = first || reached != atHighWater
                 || current.backlog() > 0 && current.nanos - lastReport >= REPORT_NANOS;
         previous = current;
@@ -75,7 +76,7 @@ final class SpoolPressure {
             lastReport = first ? current.nanos - REPORT_NANOS : current.nanos;
         else if (!log.isDebugEnabled())
             return;
-        (report ? log.atInfo() : log.atDebug()).log(
+        (warn ? log.atWarn() : report ? log.atInfo() : log.atDebug()).log(
                 "SYNC_SPOOL taskId={} channel={} usedBytes={} highWaterBytes={} highWaterRemainingBytes={} "
                         + "hardRemainingBytes={} backlogBytes={} estimatedHighWaterSeconds={} estimatedCatchUpSeconds={}",
                 taskId, channel, current.usage.usedBytes(), highWaterBytes, estimate.highWaterRemainingBytes,

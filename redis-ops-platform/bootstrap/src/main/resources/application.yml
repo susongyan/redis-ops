@@ -66,9 +66,16 @@ platform:
     validation:
       poll-interval-ms: 1000
 sync:
+  dispatch:
+    interval-ms: ${SYNC_DISPATCH_INTERVAL_MS:1000}
+    ttl-seconds: ${SYNC_DISPATCH_TTL_SECONDS:30}
+  worker:
+    heartbeat-stale-seconds: ${SYNC_WORKER_HEARTBEAT_STALE_SECONDS:60}
   stuck-watchdog:
     initial-delay-ms: ${SYNC_STUCK_WATCHDOG_INITIAL_DELAY_MS:90000}
     interval-ms: ${SYNC_STUCK_WATCHDOG_INTERVAL_MS:60000}
+    checking-threshold-seconds: ${SYNC_STUCK_WATCHDOG_CHECKING_THRESHOLD_SECONDS:300}
+    progress-threshold-seconds: ${SYNC_STUCK_WATCHDOG_PROGRESS_THRESHOLD_SECONDS:300}
     starting-threshold-seconds: ${SYNC_STUCK_WATCHDOG_STARTING_THRESHOLD_SECONDS:300}
     resuming-threshold-seconds: ${SYNC_STUCK_WATCHDOG_RESUMING_THRESHOLD_SECONDS:300}
     pausing-threshold-seconds: ${SYNC_STUCK_WATCHDOG_PAUSING_THRESHOLD_SECONDS:180}

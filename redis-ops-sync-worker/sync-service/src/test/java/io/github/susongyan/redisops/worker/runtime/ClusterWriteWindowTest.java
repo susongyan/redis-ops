@@ -66,6 +66,99 @@ class ClusterWriteWindowTest {
         order.verify(router).writeWindowCursor(checkpoint(20), lease);
     }
 
+    @Test
+    void fullSourceReadCanFeedFastTargetsBehindAGapAndCompactTheirResults() throws Exception {
+        var gap = new CompletableFuture<Void>();
+        var slow = set(1, 10);
+        when(sender.submit(A, 1, List.of(slow))).thenReturn(gap);
+        var reads = new java.util.concurrent.atomic.AtomicInteger();
+        var window = window(List.of(slow, set(2, 20)), 2, (room, stop) -> {
+            assertEquals(1, room);
+            int n = reads.incrementAndGet();
+            if (n == 10) {
+                gap.complete(null);
+                return List.of();
+            }
+            return List.of(set(2, 20 + 10L * n));
+        });
+        var prefix = apply(window, 0);
+        assertEquals(checkpoint(110), prefix);
+        assertEquals(11, window.pendingCommands());
+        assertEquals(11, window.confirmed(prefix));
+        assertTrue(window.drained());
+        verify(sender, times(10)).submit(eq(B), eq(2), anyList());
+    }
+
+    @Test
+    void aCompletedNodeReleasesValuesWhileTheHeadIsStillWaitingAtABarrier() throws Exception {
+        var fast = new CompletableFuture<Void>();
+        var ref = new AtomicReference<ClusterWriteWindow>();
+        var slow = new CompletableFuture<Void>() {
+            @Override
+            public Void get() {
+                var entries = (java.util.Deque<?>) org.springframework.test.util.ReflectionTestUtils
+                        .getField(ref.get(), "entries");
+                assertEquals(2, entries.size());
+                assertNull(org.springframework.test.util.ReflectionTestUtils.getField(entries.getLast(), "command"));
+                assertFalse(isDone());
+                complete(null);
+                return null;
+            }
+        };
+        when(sender.submit(eq(A), anyInt(), anyList())).thenReturn(slow);
+        when(sender.submit(eq(B), anyInt(), anyList())).thenReturn(fast);
+        var window = window(List.of(set(1, 10), set(2, 20), set(2, 30)), 3, (room, stop) -> {
+            fast.complete(null);
+            return List.of();
+        });
+        ref.set(window);
+        assertEquals(3, window.confirmed(apply(window, 0)));
+        verify(router).writeWindowCursor(checkpoint(30), lease);
+    }
+
+    @Test
+    void aFullTargetOnlyStagesOneMoreInboxRead() throws Exception {
+        var first = new CompletableFuture<Void>() {
+            @Override
+            public Void get() {
+                complete(null);
+                return null;
+            }
+        };
+        var second = new CompletableFuture<Void>();
+        when(sender.submit(eq(A), anyInt(), anyList())).thenReturn(first).thenReturn(second);
+        var reads = new java.util.concurrent.atomic.AtomicInteger();
+        var window = window(List.of(set(1, 10), set(1, 20)), 2, (room, stop) -> {
+            assertEquals(1, reads.incrementAndGet());
+            assertEquals(2, room);
+            return List.of(set(1, 30), set(1, 40));
+        });
+        var prefix = apply(window, 0);
+        assertEquals(checkpoint(20), prefix);
+        assertEquals(2, window.confirmed(prefix));
+        assertEquals(2, window.pendingCommands());
+        second.complete(null);
+        when(router.readWindowState(lease)).thenReturn(state(20));
+        assertEquals(2, window.confirmed(apply(window, 20)));
+    }
+
+    @Test
+    void aLostCursorReplyDoesNotResendTheOverlappedNextBatch() throws Exception {
+        var next = set(2, 20);
+        var feed = mock(ClusterWriteWindow.Feed.class);
+        when(feed.poll(1)).thenReturn(List.of(next)).thenReturn(List.of());
+        var window = window(List.of(set(1, 10)), 1, feed);
+        when(router.readWindowState(lease)).thenReturn(state(0), state(0), state(10));
+        doThrow(new EOFException()).doNothing().when(router).writeWindowCursor(checkpoint(10), lease);
+        assertEquals(1, window.confirmed(apply(window, 0)));
+        var order = inOrder(sender, router);
+        order.verify(sender).submit(B, 2, List.of(next));
+        order.verify(router, times(2)).writeWindowCursor(checkpoint(10), lease);
+        assertEquals(1, window.confirmed(apply(window, 10)));
+        verify(sender, times(1)).submit(B, 2, List.of(next));
+        verify(router).writeWindowCursor(checkpoint(20), lease);
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void aLostExecReplyRecoversOnlyTheSubmittedPrefixEvenWhenTheGapCloses(boolean executed) throws Exception {

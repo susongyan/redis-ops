@@ -30,8 +30,6 @@ public class SyncControlWorker {
             "SYNC_RESTART_FULL");
     private final WorkerControlJobPort jobs;
     private final NativeSyncCoordinator coordinator;
-    private final WorkerIdentity identity;
-    private final long assignmentStaleSeconds;
     private final long capacityDeferSeconds;
     private final Duration controlLease;
     private final ExecutorService background = Executors.newVirtualThreadPerTaskExecutor();
@@ -40,8 +38,7 @@ public class SyncControlWorker {
     private final int precheckConcurrency;
 
     @Autowired
-    public SyncControlWorker(WorkerControlJobPort jobs, NativeSyncCoordinator coordinator, WorkerIdentity identity,
-            @Value("${sync.engine.assignment-stale-seconds:60}") long assignmentStaleSeconds,
+    public SyncControlWorker(WorkerControlJobPort jobs, NativeSyncCoordinator coordinator,
             @Value("${sync.engine.capacity-defer-seconds:5}") long capacityDeferSeconds,
             @Value("${sync.engine.control-lease-seconds:30}") long controlLeaseSeconds,
             @Value("${sync.engine.precheck-concurrency:1}") int precheckConcurrency) {
@@ -53,24 +50,11 @@ public class SyncControlWorker {
         this.controlLease = Duration.ofSeconds(controlLeaseSeconds);
         this.jobs = jobs;
         this.coordinator = coordinator;
-        this.identity = identity;
-        this.assignmentStaleSeconds = assignmentStaleSeconds;
         this.capacityDeferSeconds = Math.max(1L, capacityDeferSeconds);
     }
 
-    SyncControlWorker(WorkerControlJobPort jobs, NativeSyncCoordinator coordinator, WorkerIdentity identity,
-            long assignmentStaleSeconds) {
-        this(jobs, coordinator, identity, assignmentStaleSeconds, 5);
-    }
-
-    SyncControlWorker(WorkerControlJobPort jobs, NativeSyncCoordinator coordinator, WorkerIdentity identity,
-            long assignmentStaleSeconds, long capacityDeferSeconds) {
-        this(jobs, coordinator, identity, assignmentStaleSeconds, capacityDeferSeconds, 30);
-    }
-
-    SyncControlWorker(WorkerControlJobPort jobs, NativeSyncCoordinator coordinator, WorkerIdentity identity,
-            long assignmentStaleSeconds, long capacityDeferSeconds, long controlLeaseSeconds) {
-        this(jobs, coordinator, identity, assignmentStaleSeconds, capacityDeferSeconds, controlLeaseSeconds, 1);
+    SyncControlWorker(WorkerControlJobPort jobs, NativeSyncCoordinator coordinator) {
+        this(jobs, coordinator, 5, 30, 1);
     }
 
     @PreDestroy
@@ -145,30 +129,13 @@ public class SyncControlWorker {
         // its acknowledgement failed, so only the runtime owner may be shared across polls.
         // The independent token must fit async_job.lease_owner even for long instance names.
         String claimOwner = "control:" + UUID.randomUUID() + ":" + type;
-        boolean hasFreeSlot = !coordinator.isAtCapacity();
-        return switch (type) {
-            // Precheck does not occupy a sync concurrency slot.
-            case "SYNC_PRECHECK" ->
-                jobs.claim(type, claimOwner, controlLease, identity.instanceName(),
-                        assignmentStaleSeconds, true);
-            // When at capacity, only claim START jobs explicitly assigned to this worker (to record
-            // WAITING_FOR_SLOT or fail expired prechecks) without stealing unassigned or
-            // dead-assignee starts from free workers (ADR-050).
-            case "SYNC_START" ->
-                jobs.claim(type, claimOwner, controlLease, identity.instanceName(),
-                        assignmentStaleSeconds, hasFreeSlot);
-            // When at capacity, only claim RESUME/RESTART_FULL for tasks this worker still leases
-            // (PAUSED resumes in place; local zombies wait up to slot-handover-seconds then drop
-            // their lease). Once released, a full worker will not re-claim the unowned job.
-            case "SYNC_RESUME", "SYNC_RESTART_FULL" ->
-                jobs.claimForRuntime(type, claimOwner, coordinator.instanceId(), controlLease, hasFreeSlot);
-            // These controls never start a runner. After lease expiry PAUSE can only record
-            // an unconfirmed pause, not assume that the previous owner drained (ADR-071).
-            case "SYNC_CANCEL", "SYNC_FINISH", "SYNC_RATE_LIMIT", "SYNC_PAUSE" ->
-                jobs.claimForRuntime(type, claimOwner, coordinator.instanceId(), controlLease, true);
-            default ->
-                jobs.claimForRuntime(type, claimOwner, coordinator.instanceId(), controlLease, false);
+        // A live owner can resume in place or hand over its own torn-down runner when full.
+        // A START still checks capacity locally and defers without consuming a retry.
+        boolean allowExpiredRuntime = switch (type) {
+            case "SYNC_RESUME", "SYNC_RESTART_FULL" -> !coordinator.isAtCapacity();
+            default -> true;
         };
+        return jobs.claimForRuntime(type, claimOwner, coordinator.instanceId(), controlLease, allowExpiredRuntime);
     }
 
     private void execute(WorkerControlJob job) {
@@ -183,14 +150,14 @@ public class SyncControlWorker {
                     outcome = "RETURNED";
                     return; // finishPrecheck closes the job in the report transaction.
                 }
-                case "SYNC_START" -> coordinator.start(job.taskId(), job.fullSyncEpoch());
+                case "SYNC_START" -> coordinator.start(job);
                 case "SYNC_PAUSE" -> {
                     coordinator.pause(job);
                     outcome = "RETURNED";
                     return; // finishPause closes the job in the transition transaction.
                 }
-                case "SYNC_RESUME" -> coordinator.resume(job.taskId());
-                case "SYNC_RESTART_FULL" -> coordinator.restartFull(job.taskId(), job.fullSyncEpoch());
+                case "SYNC_RESUME" -> coordinator.resume(job);
+                case "SYNC_RESTART_FULL" -> coordinator.restartFull(job);
                 case "SYNC_FINISH" -> coordinator.finish(job.taskId());
                 case "SYNC_CANCEL" -> coordinator.cancel(job.taskId());
                 case "SYNC_RATE_LIMIT" -> coordinator.limits(job.taskId());
@@ -241,7 +208,7 @@ public class SyncControlWorker {
         while (!Thread.currentThread().isInterrupted()) {
             try {
                 Thread.sleep(interval);
-                if (!jobs.renew(job.id(), job.leaseOwner(), controlLease))
+                if (!jobs.renew(job.id(), job.leaseOwner(), coordinator.instanceId(), controlLease))
                     return;
             } catch (InterruptedException stopped) {
                 return;

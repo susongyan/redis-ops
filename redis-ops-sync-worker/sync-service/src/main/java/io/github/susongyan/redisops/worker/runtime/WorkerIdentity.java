@@ -18,6 +18,7 @@ import org.springframework.stereotype.Component;
 @Component
 public class WorkerIdentity {
     private final String instanceName;
+    private final String runtimeOwner;
     private final String workerIp;
     private final int workerPort;
     private final String regionCode;
@@ -35,6 +36,7 @@ public class WorkerIdentity {
             @Value("${sync.engine.region-code:}") String regionCode,
             @Value("${sync.engine.idc-code:}") String idcCode) {
         this.instanceName = instanceId == null || instanceId.isBlank() ? "local-sync" : instanceId.trim();
+        this.runtimeOwner = instanceName + "-" + java.util.UUID.randomUUID();
         this.workerIp = WorkerMyBatisSyncRepository.resolveIp(workerIp);
         this.workerPort = managementPort > 0 ? managementPort : serverPort;
         this.regionCode = locationCode(regionCode);
@@ -49,6 +51,10 @@ public class WorkerIdentity {
 
     public String instanceName() {
         return instanceName;
+    }
+
+    public String runtimeOwner() {
+        return runtimeOwner;
     }
 
     public String workerIp() {

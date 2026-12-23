@@ -8,7 +8,7 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
 /**
- * Periodically checks intermediate-state sync tasks ({@code STARTING}/{@code RESUMING}/
+ * Checks running progress and intermediate states ({@code CHECKING}, {@code STARTING}/{@code RESUMING}/
  * {@code PAUSING}/{@code STOPPING}) and raises {@code SYNC_TASK_STUCK} diagnostic events and
  * alerts. Multi-instance safe via {@code SELECT ... FOR UPDATE} on timeline writes and
  * {@code uk_alert_event_dedup} on alerts (see {@link SyncStuckTaskWatchdogService}).

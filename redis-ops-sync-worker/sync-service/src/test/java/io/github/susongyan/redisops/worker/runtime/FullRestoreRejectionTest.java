@@ -47,8 +47,8 @@ class FullRestoreRejectionTest {
     }
 
     @Test
-    void aRefusalInsideTheTransactionNamesTheValueAndTheReply() throws Exception {
-        ScriptedTarget target = target(new FencedTransaction(key -> simple("QUEUED"),
+    void aRefusalInThePipelineNamesTheValueAndTheReply() throws Exception {
+        ScriptedTarget target = target(new RestorePipeline(
                 key -> key.equals("orders:2") ? error(BAD_PAYLOAD) : simple("OK")));
         try (TargetCommandSession session = session(target)) {
             FullRestoreRejectedException refused = assertThrows(FullRestoreRejectedException.class,
@@ -68,18 +68,27 @@ class FullRestoreRejectionTest {
             assertEquals(1, refused.index());
             assertEquals(3, refused.batchSize());
         }
-        // The refused transaction was unwound: the key it watched is not left watched.
-        assertEquals(List.of("UNWATCH"), target.commands.get(target.commands.size() - 1));
+        assertEquals(3, count(target, "RESTORE"));
+        for (var forbidden : List.of("WATCH", "MULTI", "EXEC", "SET"))
+            assertEquals(0, count(target, forbidden));
     }
 
     @Test
-    void aRefusalAtQueueTimeIsThatValuesToo() throws Exception {
-        // A target whose ACL user lacks RESTORE refuses the command when it is queued, before EXEC.
-        ScriptedTarget target = target(new FencedTransaction(
-                key -> key.equals("orders:2")
-                        ? error("NOPERM no permissions to run the RESTORE command")
-                        : simple("QUEUED"),
-                key -> simple("OK")));
+    void staleFullOwnerCannotStartRestoring() throws Exception {
+        var target = target(
+                (name, args) -> name.equals("GET") ? "$-1\r\n".getBytes(StandardCharsets.US_ASCII) : simple("OK"));
+        try (var session = session(target)) {
+            assertThrows(TargetCommandSession.FencingException.class,
+                    () -> session.restoreBatch(List.of(request("orders:1", 0)), FENCE, 0, LEASE));
+        }
+        assertEquals(0, count(target, "RESTORE"));
+    }
+
+    @Test
+    void aclFailureNamesTheRefusedValue() throws Exception {
+        ScriptedTarget target = target(new RestorePipeline(key -> key.equals("orders:2")
+                ? error("NOPERM no permissions to run the RESTORE command")
+                : simple("OK")));
         try (TargetCommandSession session = session(target)) {
             FullRestoreRejectedException refused = assertThrows(FullRestoreRejectedException.class,
                     () -> session.restoreBatch(
@@ -90,12 +99,12 @@ class FullRestoreRejectionTest {
                     + "(PERMANENT): RDB type 1 (list), 14 payload bytes, footer RDB version 10, batch item 2 "
                     + "of 3; key=orders:2", refused.getMessage());
         }
-        assertEquals(0, count(target, "EXEC"), "a batch that lost a value is never executed");
+        assertEquals(3, count(target, "RESTORE"));
     }
 
     @Test
     void aTransientRefusalKeepsItsClass() throws Exception {
-        ScriptedTarget target = target(new FencedTransaction(key -> simple("QUEUED"), key -> error(LOADING)));
+        ScriptedTarget target = target(new RestorePipeline(key -> error(LOADING)));
         try (TargetCommandSession session = session(target)) {
             FullRestoreRejectedException refused = assertThrows(FullRestoreRejectedException.class,
                     () -> session.restoreBatch(List.of(request("orders:1", 0)), FENCE, 0, LEASE));
@@ -131,19 +140,19 @@ class FullRestoreRejectionTest {
 
     @Test
     void aPermanentRefusalFailsTheBatchOnTheFirstAttempt() throws Exception {
-        ScriptedTarget target = target(new FencedTransaction(key -> simple("QUEUED"), key -> error(BAD_PAYLOAD)));
+        ScriptedTarget target = target(new RestorePipeline(key -> error(BAD_PAYLOAD)));
         FullRestoreRejectedException refused = assertThrows(FullRestoreRejectedException.class,
                 () -> restoreThrough(target, List.of(request("orders:1", 0))));
-        assertEquals(1, count(target, "EXEC"), "a refusal the target gives every time is not retried");
+        assertEquals(1, count(target, "RESTORE"), "a refusal the target gives every time is not retried");
         assertEquals("orders:1", new String(refused.key(), StandardCharsets.US_ASCII));
     }
 
     @Test
     void aTransientRefusalCostsEveryAttemptAndTheFailureNamesThemAll() throws Exception {
-        ScriptedTarget target = target(new FencedTransaction(key -> simple("QUEUED"), key -> error(LOADING)));
+        ScriptedTarget target = target(new RestorePipeline(key -> error(LOADING)));
         IOException failure = assertThrows(IOException.class,
                 () -> restoreThrough(target, List.of(request("orders:1", 0))));
-        assertEquals(3, count(target, "EXEC"));
+        assertEquals(3, count(target, "RESTORE"));
         String reason = "target rejected RESTORE with \"" + LOADING + "\" (TRANSIENT): RDB type 0 (string), "
                 + "14 payload bytes, footer RDB version 10, batch item 1 of 1; key=orders:1";
         String attempt = " on " + target.endpoint() + ": " + reason;
@@ -235,13 +244,6 @@ class FullRestoreRejectionTest {
                 "\r\n".getBytes(StandardCharsets.US_ASCII));
     }
 
-    private static byte[] array(List<byte[]> replies) {
-        List<byte[]> parts = new ArrayList<>(replies.size() + 2);
-        parts.add(("*" + replies.size() + "\r\n").getBytes(StandardCharsets.US_ASCII));
-        parts.addAll(replies);
-        return concat(parts.toArray(byte[][]::new));
-    }
-
     private static byte[] concat(byte[]... parts) {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         for (byte[] part : parts)
@@ -249,42 +251,12 @@ class FullRestoreRejectionTest {
         return out.toByteArray();
     }
 
-    /**
-     * A target's side of the fenced full restore transaction: WATCH, the fence GET, MULTI, every
-     * RESTORE queued as {@code queueReply} says, the progress SET, then EXEC with every RESTORE
-     * answered as {@code execReply} says. Both are asked by key.
-     */
-    private static final class FencedTransaction implements BiFunction<String, List<String>, byte[]> {
-        private final Function<String, byte[]> queueReply;
-        private final Function<String, byte[]> execReply;
-        private final List<String> queued = new ArrayList<>();
-
-        FencedTransaction(Function<String, byte[]> queueReply, Function<String, byte[]> execReply) {
-            this.queueReply = queueReply;
-            this.execReply = execReply;
-        }
-
-        @Override
+    private record RestorePipeline(Function<String, byte[]> reply) implements BiFunction<String, List<String>, byte[]> {
         public byte[] apply(String name, List<String> arguments) {
             return switch (name) {
-                case "MULTI" -> {
-                    queued.clear();
-                    yield simple("OK");
-                }
-                case "SELECT", "WATCH", "UNWATCH" -> simple("OK");
+                case "SELECT" -> simple("OK");
                 case "GET" -> bulk(FENCE.encode());
-                case "RESTORE" -> {
-                    queued.add(arguments.get(1));
-                    yield queueReply.apply(arguments.get(1));
-                }
-                case "SET" -> simple("QUEUED");
-                case "EXEC" -> {
-                    List<byte[]> replies = new ArrayList<>(queued.size() + 1);
-                    for (String key : queued)
-                        replies.add(execReply.apply(key));
-                    replies.add(simple("OK"));
-                    yield array(replies);
-                }
+                case "RESTORE" -> reply.apply(arguments.get(1));
                 default -> null;
             };
         }

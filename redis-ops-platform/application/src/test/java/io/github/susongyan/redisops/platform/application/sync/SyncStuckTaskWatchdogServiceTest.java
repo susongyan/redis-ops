@@ -149,12 +149,41 @@ class SyncStuckTaskWatchdogServiceTest {
                 anyString());
     }
 
+    @Test
+    void checkingUsesItsOwnThreshold() {
+        Fixture f = new Fixture();
+        when(f.sync.findIntermediateTasksWithEntryTime()).thenReturn(List.of(
+                new SyncIntermediateTask(10L, "SYNC-10", SyncTaskStatus.CHECKING, "PRECHECK", null, "PRESERVE",
+                        Instant.EPOCH, 300)));
+        assertEquals(1, f.service.scanStuckTasks().detected());
+        verify(f.alerts).triggerIfUnresolved(eq("SYNC_TASK_STUCK"), eq("SYNC_TASK"), eq("10"), eq(300.0),
+                contains("status=CHECKING"));
+    }
+
+    @Test
+    void oneDiagnosticPerTaskContainsBothAffectedChannels() {
+        Fixture f = new Fixture();
+        when(f.sync.findRunningProgress(300)).thenReturn(List.of(
+                SyncProgressWatchdogTest.sample("a", 0, 10, 10, 0, 1),
+                SyncProgressWatchdogTest.sample("b", 0, 10, 10, 0, 1)));
+        assertEquals(0, f.service.scanStuckTasks().detected());
+        when(f.sync.findRunningProgress(300)).thenReturn(List.of(
+                SyncProgressWatchdogTest.sample("a", 300, 10, 10, 0, 1),
+                SyncProgressWatchdogTest.sample("b", 300, 50, 10, 40, 2)));
+        assertEquals(1, f.service.scanStuckTasks().detected());
+        verify(f.sync).appendStuckEventIfStillInStatus(eq(1L), eq(SyncTaskStatus.INCR_SYNCING), eq(Instant.EPOCH),
+                eq(1800L), eq("sync-watchdog"), contains("affectedChannels=2"));
+        verify(f.alerts).triggerIfUnresolved(eq("SYNC_TASK_STUCK"), eq("SYNC_TASK"), eq("1"), eq(300.0),
+                contains("channel=b reason=APPLY_STALLED"));
+        verifyNoInteractions(f.jobs);
+    }
+
     private static final class Fixture {
         private final SyncRepository sync = mock(SyncRepository.class);
         private final JobRepository jobs = mock(JobRepository.class);
         private final AlertService alerts = mock(AlertService.class);
         private final SyncStuckTaskWatchdogService service = new SyncStuckTaskWatchdogService(
-                sync, jobs, alerts, 300, 300, 180, 180, 1800);
+                sync, jobs, alerts, 300, 300, 300, 300, 180, 180, 1800);
 
         private AlertEvent openEvent(long taskId) {
             return new AlertEvent(100L, 5L, "SYNC_TASK", Long.toString(taskId), AlertStatus.OPEN, AlertSeverity.P2,

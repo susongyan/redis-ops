@@ -336,6 +336,7 @@ public class SyncService {
         String assigned = clearWorkerAssignment ? null : (worker != null ? worker : previousAssigned);
         if (assigned != null)
             requireOnlineWorker(assigned, !clearWorkerAssignment && worker == null);
+        guardTargetFlush(old, flush);
         String epoch = UUID.randomUUID().toString();
         var updated = replace(old, SyncTaskStatus.STARTING, SyncAction.START.name(), writeFenced, writeFenceNote,
                 null, epoch, null).withResetMode(mode).withAssignedWorker(assigned);
@@ -377,6 +378,7 @@ public class SyncService {
         guardSingleDirection(old.relationId(), old.sourceClusterId(), old.targetClusterId());
         if (!(old.status() == SyncTaskStatus.PAUSED || old.status() == SyncTaskStatus.BLOCKED))
             throw invalid("task must be PAUSED or BLOCKED");
+        guardTargetFlush(old, false);
         update(replace(old, SyncTaskStatus.RESUMING, SyncAction.RESUME.name(), old.writeFenced(),
                 old.writeFenceNote(), null, null, null), version, operator, "resume requested");
         enqueue(SyncAction.RESUME, id, requestKey, Map.of("taskId", id));
@@ -396,6 +398,7 @@ public class SyncService {
         boolean flush = SyncTask.RESET_MODE_FLUSH.equals(mode);
         if (flush && !allowTargetFlush)
             throw invalid("FLUSH reset mode requires allowTargetFlush=true");
+        guardTargetFlush(old, flush);
         // null keeps the current source-fence choice; an explicit value overrides it.
         boolean fenced = writeFenced == null ? old.writeFenced() : writeFenced;
         String fenceNote = writeFenced == null ? old.writeFenceNote() : writeFenceNote;
@@ -417,15 +420,13 @@ public class SyncService {
         var old = get(id);
         if (!(old.status() == SyncTaskStatus.CAUGHT_UP || old.status() == SyncTaskStatus.INCR_SYNCING))
             throw invalid("task must be caught up or incrementally syncing");
-        if (!sourceWriteFenced)
-            throw invalid("sourceWriteFenced=true is required");
         boolean noted = note != null && !note.isBlank();
         update(replace(old, SyncTaskStatus.STOPPING, SyncAction.FINISH.name(), old.writeFenced(),
                 old.writeFenceNote(), null, null, null), version, operator,
-                noted ? "final offset drain requested: " + note : "final offset drain requested");
+                noted ? "received data drain requested: " + note : "received data drain requested");
         enqueue(SyncAction.FINISH, id, requestKey, noted
-                ? Map.of("taskId", id, "sourceWriteFenced", true, "note", note)
-                : Map.of("taskId", id, "sourceWriteFenced", true));
+                ? Map.of("taskId", id, "sourceWriteFenced", sourceWriteFenced, "note", note)
+                : Map.of("taskId", id, "sourceWriteFenced", sourceWriteFenced));
         return get(id);
     }
 
@@ -760,6 +761,16 @@ public class SyncService {
             throw inUse("cluster pair already has an active task in the opposite direction (task " + reverse
                     + "); only one direction may sync at a time — cancel or finish it first");
         });
+    }
+    private void guardTargetFlush(SyncTask task, boolean flush) {
+        sync.lockTargetAndFindFlushConflict(task.id(), task.targetClusterId(), task.targetDb(), flush)
+                .ifPresent(conflict -> {
+                    throw inUse("FLUSH conflict on target cluster " + task.targetClusterId() + " DB " + task.targetDb()
+                            + " with sync task " + conflict + ". Check its status and target data before retrying. "
+                            + (flush
+                                    ? "Finish or cancel that task first, or use a separate target database."
+                                    : "Wait for its target reset to finish before retrying."));
+                });
     }
     private static int validateDb(String field, ClusterMode mode, Integer value) {
         if (mode == ClusterMode.CLUSTER) {

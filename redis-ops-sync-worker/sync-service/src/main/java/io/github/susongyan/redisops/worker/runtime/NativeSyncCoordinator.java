@@ -17,7 +17,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
 @Component
@@ -39,10 +38,10 @@ public class NativeSyncCoordinator {
     @Autowired
     public NativeSyncCoordinator(WorkerSyncStatePort service, SyncPrecheckExecutor prechecks, TargetResetter resetter,
             NativeSyncRunnerManager runners, SyncReservedKeyJanitor janitor,
-            @Value("${sync.engine.instance-id:local-sync}") String instanceId,
-            @Value("${sync.engine.lease-seconds:30}") long leaseSeconds,
+            WorkerIdentity identity,
+            @Value("${sync.engine.lease-seconds:60}") long leaseSeconds,
             @Value("${sync.engine.slot-handover-seconds:300}") long slotHandoverSeconds) {
-        this(service, prechecks, resetter, runners, janitor, instanceId, leaseSeconds, slotHandoverSeconds,
+        this(service, prechecks, resetter, runners, janitor, identity.runtimeOwner(), leaseSeconds, slotHandoverSeconds,
                 Clock.systemUTC());
     }
 
@@ -59,7 +58,7 @@ public class NativeSyncCoordinator {
         this.resetter = resetter;
         this.runners = runners;
         this.janitor = janitor;
-        this.instanceId = instanceId + "-" + UUID.randomUUID();
+        this.instanceId = instanceId;
         this.leaseSeconds = leaseSeconds;
         this.slotHandoverSeconds = slotHandoverSeconds;
         this.clock = clock;
@@ -84,17 +83,19 @@ public class NativeSyncCoordinator {
         }
         service.finishPrecheck(job, report, "sync:" + instanceId);
     }
-    public void start(long taskId, String commandEpoch) {
+    public void start(WorkerControlJob job) {
+        long taskId = job.taskId();
+        String commandEpoch = job.fullSyncEpoch();
         WorkerSyncTask task = service.get(taskId);
         if (commandEpoch == null || commandEpoch.isBlank() || !commandEpoch.equals(task.fullSyncEpoch()))
             return;
-        startFresh(task);
+        startFresh(task, job);
     }
     /**
      * Brings a STARTING task up as a fresh full sync: the path of its START job and, once that job
      * is gone, of the recovery scan that picks the task up.
      */
-    private void startFresh(WorkerSyncTask task) {
+    private void startFresh(WorkerSyncTask task, WorkerControlJob job) {
         long taskId = task.id();
         if (task.status() != SyncContractStatus.STARTING)
             throw new IllegalStateException("sync task must be STARTING");
@@ -111,7 +112,7 @@ public class NativeSyncCoordinator {
             if (service.isPrecheckExpired(taskId)) {
                 IllegalStateException expired = new IllegalStateException(
                         "precheck report expired before sync task could start");
-                failFreshIfCurrent(task, expired, "sync precheck expired");
+                failFreshIfCurrent(task, job, expired, "sync precheck expired");
                 return;
             }
             // The task ran before and ended BLOCKED/FAILED. Every platform start carries a new full
@@ -120,11 +121,13 @@ public class NativeSyncCoordinator {
             // the target fence of the old attempt rejects the new epoch - so drop the zombie and
             // begin a fresh full sync, exactly like restartFull().
             runners.discardTornDown(taskId, "superseded by a new start");
-            runtimeId = runners.prepare(task, instanceId, leaseSeconds, false);
+            runtimeId = job == null
+                    ? runners.prepareStartingRecovery(task, instanceId, leaseSeconds)
+                    : runners.prepare(task, instanceId, leaseSeconds, job);
         } catch (SyncCapacityException | SyncRuntimeLeasedException deferred) {
             throw deferred;
         } catch (RuntimeException error) {
-            failFreshIfCurrent(task, error, "sync runner failed");
+            failFreshIfCurrent(task, job, error, "sync runner failed");
             throw error;
         }
         startPrepared(task, runtimeId, "target reset completed; starting replication runner");
@@ -142,7 +145,8 @@ public class NativeSyncCoordinator {
         }
     }
 
-    public void resume(long taskId) {
+    public void resume(WorkerControlJob job) {
+        long taskId = job.taskId();
         WorkerSyncTask task = service.get(taskId);
         if (task.status() != SyncContractStatus.RESUMING) {
             slotWaitSince.remove(taskId);
@@ -159,7 +163,7 @@ public class NativeSyncCoordinator {
             boolean alreadyResumable = runners.resumableInPlace(taskId);
             // Prepare before mutating the task row so capacity backpressure or a competing recovery
             // takeover never leaves the task in INCR_SYNCING with no runner (ADR-050).
-            runners.prepareForResume(task, instanceId, leaseSeconds);
+            runners.prepareForResume(task, instanceId, leaseSeconds, job);
             preparedHere = !alreadyResumable;
             slotWaitSince.remove(taskId);
             WorkerSyncTask current = service.get(taskId);
@@ -183,9 +187,12 @@ public class NativeSyncCoordinator {
         } catch (SyncCapacityException capacity) {
             throw maybeHandOverZombieForResume(taskId, capacity);
         } catch (SyncRuntimeLeasedException leased) {
-            // Another worker's recovery scan already claimed and resumed this task; ack the stale
-            // SYNC_RESUME job quietly instead of failing the live task or looping retries (ADR-050).
+            // Losing a dispatch before acquiring a runtime may leave no lease for the recovery
+            // scan to discover. Keep the command pending until the resume has really moved on.
             slotWaitSince.remove(taskId);
+            WorkerSyncTask current = service.get(taskId);
+            if (current.status() == SyncContractStatus.RESUMING && !"RESTART_FULL".equals(current.desiredAction()))
+                throw leased;
             log.info("Sync task {} resume skipped: runtime is already leased by another worker", taskId);
         } catch (RuntimeException error) {
             slotWaitSince.remove(taskId);
@@ -194,7 +201,9 @@ public class NativeSyncCoordinator {
             throw error;
         }
     }
-    public void restartFull(long taskId, String commandEpoch) {
+    public void restartFull(WorkerControlJob job) {
+        long taskId = job.taskId();
+        String commandEpoch = job.fullSyncEpoch();
         WorkerSyncTask task = service.get(taskId);
         if (commandEpoch == null || commandEpoch.isBlank() || !commandEpoch.equals(task.fullSyncEpoch()))
             return;
@@ -222,11 +231,11 @@ public class NativeSyncCoordinator {
                 // slot) may still hold the runtime lease — abort first.
                 runners.abortPrepared(taskId, previous, new IllegalStateException("full resync restart requested"));
             }
-            runtimeId = runners.prepare(task, instanceId, leaseSeconds, false);
+            runtimeId = runners.prepare(task, instanceId, leaseSeconds, job);
         } catch (SyncCapacityException | SyncRuntimeLeasedException deferred) {
             throw deferred;
         } catch (RuntimeException error) {
-            failFreshIfCurrent(task, error, "sync runner failed");
+            failFreshIfCurrent(task, job, error, "sync runner failed");
             throw error;
         }
         startPrepared(task, runtimeId,
@@ -342,16 +351,25 @@ public class NativeSyncCoordinator {
         }
     }
 
-    private void failFreshIfCurrent(WorkerSyncTask expected, RuntimeException error, String message) {
+    private void failFreshIfCurrent(WorkerSyncTask expected, WorkerControlJob job, RuntimeException error,
+            String message) {
         WorkerSyncTask current = service.get(expected.id());
-        if (freshIntent(expected, current))
-            failStartup(current, null, error, message);
+        if (!freshIntent(expected, current))
+            return;
+        service.failPendingStartup(current.id(), current.version(), instanceId, job,
+                FailureDetail.lastError(current.status().name(), error),
+                FailureDetail.event(message + " (" + current.status() + "): ", error));
+        startupFailed(current, error);
     }
 
     private void failStartup(WorkerSyncTask task, String runtimeId, RuntimeException error, String message) {
         service.startupTransition(task.id(), task.version(), SyncContractStatus.FAILED, runtimeId, instanceId,
                 FailureDetail.lastError(task.status().name(), error),
                 FailureDetail.event(message + " (" + task.status() + "): ", error));
+        startupFailed(task, error);
+    }
+
+    private void startupFailed(WorkerSyncTask task, RuntimeException error) {
         log.error("Sync task {} failed in {}: {}", task.id(), task.status(), FailureDetail.describe(error), error);
         janitor.purgeIfTerminal(task.id());
     }
@@ -366,7 +384,7 @@ public class NativeSyncCoordinator {
             // have run. The fresh path checks the durable marker before sending any reset.
             try {
                 if (freshIntent(task, current))
-                    startFresh(current);
+                    startFresh(current, null);
             } catch (SyncCapacityException | SyncRuntimeLeasedException skipped) {
                 log.debug("Sync task {} STARTING recovery skipped: {}", task.id(), safe(skipped));
             }
@@ -442,7 +460,7 @@ public class NativeSyncCoordinator {
                 throw new SyncRuntimeLeasedException();
             // STOPPING is not picked up by the recovery scan. Never infer completion from a missing runner.
             blockFinish(task, new SyncBlockedException("BLOCKED_FINAL_OFFSET_UNCONFIRMED",
-                    "no live runner could confirm the final source offset"));
+                    "no live runner could confirm the last received offset"));
             return;
         }
         try {
@@ -458,20 +476,20 @@ public class NativeSyncCoordinator {
                 blockFinish(current, blocked);
                 return;
             }
-            failIfPossible(current, error, "final offset drain failed");
+            failIfPossible(current, error, "received data drain failed");
             throw error;
         }
         WorkerSyncTask current = service.get(taskId);
         if (current.status() != SyncContractStatus.STOPPING || !sameTarget(task, current))
             return;
         service.engineTransition(taskId, current.version(), SyncContractStatus.FINISHED, current.lastRpoSeconds(),
-                null, null, "final source offset applied", "sync:" + instanceId);
+                null, null, "target checkpoints confirmed through last received offsets", "sync:" + instanceId);
         janitor.purgeIfTerminal(taskId);
     }
 
     private void blockFinish(WorkerSyncTask task, SyncBlockedException error) {
         service.engineTransition(task.id(), task.version(), SyncContractStatus.BLOCKED, null, error.reason(),
-                FailureDetail.lastError("STOPPING", error), FailureDetail.event("final offset drain blocked: ", error),
+                FailureDetail.lastError("STOPPING", error), FailureDetail.event("received data drain blocked: ", error),
                 "sync:" + instanceId);
     }
     public void cancel(long taskId) {

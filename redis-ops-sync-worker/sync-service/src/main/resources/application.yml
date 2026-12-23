@@ -54,19 +54,15 @@ sync:
     idc-code: ${SYNC_ENGINE_IDC_CODE:}
     # Empty detects this process's IP address; containers can explicitly report their deployment node.
     worker-ip: ${SYNC_ENGINE_WORKER_IP:}
-    # Registry heartbeat (platform reads liveness for task assignment) and how long another
-    # worker waits before treating a dead assignee's tasks as claimable. Keep the stale
-    # threshold aligned with the platform's sync.worker.heartbeat-stale-seconds.
+    # Platform uses this heartbeat to dispatch to a specific live process.
     heartbeat-interval-ms: ${SYNC_ENGINE_HEARTBEAT_INTERVAL_MS:15000}
-    assignment-stale-seconds: ${SYNC_ENGINE_ASSIGNMENT_STALE_SECONDS:60}
     poll-interval-ms: ${SYNC_ENGINE_POLL_INTERVAL_MS:500}
     precheck-concurrency: ${SYNC_ENGINE_PRECHECK_CONCURRENCY:1}
     control-lease-seconds: ${SYNC_ENGINE_CONTROL_LEASE_SECONDS:30}
-    lease-seconds: ${SYNC_ENGINE_LEASE_SECONDS:30}
-    lease-renew-interval-ms: ${SYNC_ENGINE_LEASE_RENEW_INTERVAL_MS:5000}
+    lease-seconds: ${SYNC_ENGINE_LEASE_SECONDS:60}
+    lease-renew-interval-ms: ${SYNC_ENGINE_LEASE_RENEW_INTERVAL_MS:10000}
     lease-safety-margin-ms: ${SYNC_ENGINE_LEASE_SAFETY_MARGIN_MS:2000}
     recovery-scan-batch-size: ${SYNC_ENGINE_RECOVERY_SCAN_BATCH_SIZE:10}
-    recovery-affinity-ms: ${SYNC_ENGINE_RECOVERY_AFFINITY_MS:0}
     recovery-scan-interval-ms: ${SYNC_ENGINE_RECOVERY_SCAN_INTERVAL_MS:2000}
     # A resume asks the source to continue every channel before it re-applies anything (ADR-052).
     # A channel whose source can no longer continue it and whose target has no cursor starts its
@@ -116,9 +112,8 @@ sync:
     full-apply-concurrency: ${SYNC_ENGINE_FULL_APPLY_CONCURRENCY:4}
     full-apply-queue-capacity: ${SYNC_ENGINE_FULL_APPLY_QUEUE_CAPACITY:2000}
     full-apply-pipeline-size: ${SYNC_ENGINE_FULL_APPLY_PIPELINE_SIZE:1000}
-    # Worker default for the incremental batch size (commands per target transaction on the
-    # replication stream). A task row's incremental_apply_pipeline_size, set by the platform when the
-    # task is created or its limits are updated, overrides it; the task row is re-read on every batch.
+    # ADR-078: per target Master, shared by all sources of this task. Each RESP reply frees
+    # one send slot. Also the source read size and standalone batch size. Task overrides are live.
     incremental-apply-pipeline-size: ${SYNC_ENGINE_INCREMENTAL_APPLY_PIPELINE_SIZE:1000}
     # Memory phase of a MEMORY task (sync_task.buffer_mode, ADR-055): once the applier has caught up
     # the incremental commands pass through memory alone and nothing is written to the disk. The

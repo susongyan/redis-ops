@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   control:
-    name: Worker control and recovery
+    name: Platform dispatch, Worker control and recovery
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -33,10 +33,16 @@ jobs:
           trap 'docker rm -f "$container" >/dev/null' EXIT
           timeout 120 bash -c 'until docker exec "$1" mysqladmin --protocol=tcp ping --silent; do sleep 2; done' _ "$container"
           export SYNC_POLICY_TEST_MYSQL='jdbc:mysql://127.0.0.1:13306/'
-          mvn -B -ntp -pl sync-service -am -Dtest=WorkerPolicyMysqlTest,WorkerRegistryMysqlTest,WorkerHeartbeatTest,WorkerIdentityTest,WorkerMyBatisControlJobRepositoryTest,WorkerMyBatisSyncRepositoryTest,SyncControlWorkerTest,NativeSyncCoordinatorTest,SyncPrecheckExecutorTest,ClusterTargetRouterTest,TargetCommandSessionChunkingTest,ClusterSharedBatchTest,RunnerFailureBoundaryTest,SourceReplicationSessionTest,ClusterTargetChannelsTest,ClusterWriteWindowTest,TargetResetterTest \
+          mvn -B -ntp -pl sync-service -am -Dtest=WorkerPolicyMysqlTest,WorkerRegistryMysqlTest,WorkerHeartbeatTest,WorkerIdentityTest,WorkerMyBatisControlJobRepositoryTest,WorkerMyBatisSyncRepositoryTest,SyncControlWorkerTest,NativeSyncCoordinatorTest,SyncPrecheckExecutorTest,ClusterTargetRouterTest,TargetCommandSessionChunkingTest,ClusterSharedBatchTest,RunnerFailureBoundaryTest,SourceReplicationSessionTest,ClusterTargetChannelsTest,ClusterWriteWindowTest,TargetCursorPipelineTest,NativeSyncRecoveryWorkerTest,TargetResetterTest \
             -Dsurefire.failIfNoSpecifiedTests=false test
           for suite in WorkerPolicyMysqlTest WorkerRegistryMysqlTest; do
             grep -Eq 'Tests run: [1-9][0-9]*, Failures: 0, Errors: 0, Skipped: 0' sync-service/target/surefire-reports/*"$suite".txt
+          done
+          cd ../redis-ops-platform
+          mvn -B -ntp -pl bootstrap -am -Dtest=SyncDispatchMysqlTest,SyncWorkerLocationMigrationTest,SyncFlushStartedEpochMigrationTest,SyncTargetFlushConflictMysqlTest,SyncDispatchServiceTest,SyncProgressWatchdogTest,SyncServiceTest,RelationFailoverServiceTest \
+            -Dsurefire.failIfNoSpecifiedTests=false test
+          for suite in SyncDispatchMysqlTest SyncWorkerLocationMigrationTest SyncFlushStartedEpochMigrationTest SyncTargetFlushConflictMysqlTest; do
+            grep -Eq 'Tests run: [1-9][0-9]*, Failures: 0, Errors: 0, Skipped: 0' bootstrap/target/surefire-reports/*"$suite".txt
           done
 
   baseline:
@@ -62,7 +68,7 @@ jobs:
         if: env.STORAGE_ONLY != 'true'
         uses: actions/checkout@v7
         with:
-          ref: 4030d3972bfd1e9071f3b1331ce258749a367678
+          ref: c67e705f79fcdb7cf7618cf760321ae381ec51c9
           path: original
           persist-credentials: false
       - name: Compare spool, target writes and cluster precheck against the original Worker
@@ -71,9 +77,6 @@ jobs:
           SYNC_SPOOL_BASELINE: 'true'
         shell: bash
         run: |
-          probes=redis-ops-sync-worker/sync-service/src/test/java/io/github/susongyan/redisops/worker/runtime
-          # Each version wires its own router and precheck constructors to the same loopback fixtures.
-          cp "$probes"/{ActiveSpool,ClusterPipeline,ReplicationAllocation}BaselineTest.java "original/$probes/"
           for version in original candidate; do
             root="$GITHUB_WORKSPACE"
             if [[ "$version" == original ]]; then root="$root/original"; fi
@@ -113,17 +116,18 @@ jobs:
           SYNC_PROBE_FIXED: 'true'
           SYNC_PROBE_SEGMENT_MIB: '256'
           SYNC_PROBE_BANDWIDTH_MIB: '1000'
+          SYNC_PROBE_SECONDS: '8'
         shell: bash
         run: |
-          # Identical payloads and generator on both revisions. The old Worker has no pacer meter.
-          fixture=redis-ops-sync-worker/sync-service/src/test/java/io/github/susongyan/redisops/worker/runtime/ClusterSyncTaskRunnerIntegrationTest.java
-          cp "$fixture" "original/$fixture"
+          # The two revisions share a load generator but observe EXEC and EVAL respectively.
           SYNC_TEST_WORKER_POM="$GITHUB_WORKSPACE/original/redis-ops-sync-worker/pom.xml" \
             ./scripts/sync-cluster-it.sh --spool-baseline | tee "$RUNNER_TEMP/cluster-original.log"
           grep -E '^SYNC_(CLUSTER|RATE|LARGE)_BASELINE ' "$RUNNER_TEMP/cluster-original.log" >> "$RUNNER_TEMP/original.txt"
           test "$(grep -c '^SYNC_RATE_BASELINE ' "$RUNNER_TEMP/original.txt")" -eq 2
           for size in 1024 1280; do
             grep -Eq "^SYNC_LARGE_BASELINE size_KiB=$size limit_Bps=1048576000 .*segment_MiB=256 fixed=true tmpfs=false .*verified_keys=72 final_gap_bytes=0$" "$RUNNER_TEMP/original.txt"
+            grep -E "^SYNC_LOAD_(SAMPLE|RESULT) mode=SPOOL size_KiB=$size " "$RUNNER_TEMP/cluster-original.log" >> "$RUNNER_TEMP/original.txt"
+            grep -Eq "^SYNC_LOAD_RESULT mode=SPOOL size_KiB=$size seconds=8 .*verified_keys=72$" "$RUNNER_TEMP/original.txt"
           done
           SYNC_CLUSTER_OUTAGE_PROBE=true ./scripts/sync-cluster-it.sh --spool-baseline | tee "$RUNNER_TEMP/cluster.log"
           grep '^SYNC_CLUSTER_BASELINE ' "$RUNNER_TEMP/cluster.log" > "$RUNNER_TEMP/cluster.txt"
@@ -133,6 +137,8 @@ jobs:
           test "$(grep -c '^SYNC_RATE_BASELINE ' "$RUNNER_TEMP/candidate.txt")" -eq 2
           for size in 1024 1280; do
             grep -Eq "^SYNC_LARGE_BASELINE size_KiB=$size limit_Bps=1048576000 .*segment_MiB=256 fixed=true tmpfs=false .*pacer_wait_ms=[0-9.]+ .*target_flushes=[1-9][0-9]* .*verified_keys=72 final_gap_bytes=0$" "$RUNNER_TEMP/candidate.txt"
+            grep -E "^SYNC_LOAD_(SAMPLE|RESULT) mode=SPOOL size_KiB=$size " "$RUNNER_TEMP/cluster.log" >> "$RUNNER_TEMP/candidate.txt"
+            grep -Eq "^SYNC_LOAD_RESULT mode=SPOOL size_KiB=$size seconds=8 .*verified_keys=72$" "$RUNNER_TEMP/candidate.txt"
           done
           grep -Eo 'SYNC_FULL_STAGE taskId=901 channel=slot-[0-9]+ stage=[A-Z_]+ elapsedMs=[0-9]+' "$RUNNER_TEMP/cluster.log" >> "$RUNNER_TEMP/cluster.txt"
           for stage in PSYNC_SETUP PSYNC_REPLY RDB_HEADER; do
@@ -145,6 +151,7 @@ jobs:
           grep '^SYNC_OUTAGE ' "$RUNNER_TEMP/cluster.log" >> "$RUNNER_TEMP/cluster.txt"
           test "$(grep -c '^SYNC_OUTAGE ' "$RUNNER_TEMP/cluster.txt")" -eq 1
       - name: Measure the candidate at 2000 MiB per second on fresh clusters
+        if: "!cancelled()"
         env:
           SYNC_CLUSTER_RATE_PROBE: 'true'
           SYNC_PROBE_FIXED: 'true'
@@ -181,7 +188,7 @@ jobs:
               echo "Same runner and Worker at 2000 MiB/s. Fresh clusters for disk (high) and volatile tmpfs. Diagnostic only."
               versions=(high tmpfs)
             else
-              echo "### Sync baseline · 4030d39 vs $GITHUB_SHA"
+              echo "### Sync baseline · c67e705 vs $GITHUB_SHA"
               echo "One hosted runner. Warm spool reads. Loopback delayed replies. Fresh loopback Redis clusters with different slot layouts. Source alone, original and candidate at 1000 MiB/s, candidate at 2000 MiB/s."
               versions=(source original candidate high cluster)
             fi

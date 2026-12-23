@@ -54,6 +54,19 @@ class WorkerRegistryMysqlTest {
                         """);
                 heartbeat.beat();
                 assertLocation(sql, "worker-1", "east", "a", true);
+                sql.execute("""
+                        ALTER TABLE sync_worker_registry ADD runtime_owner VARCHAR(180), ADD max_tasks INT,
+                        ADD max_prechecks INT, ADD dispatch_reported_at DATETIME(3)
+                        """);
+                heartbeat.beat();
+                try (var row = sql.executeQuery(
+                        "SELECT runtime_owner,max_tasks,max_prechecks,dispatch_reported_at=heartbeat_at FROM sync_worker_registry")) {
+                    assertTrue(row.next());
+                    assertTrue(row.getString(1).startsWith("worker-1-"));
+                    assertEquals(2, row.getInt(2));
+                    assertEquals(1, row.getInt(3));
+                    assertTrue(row.getBoolean(4));
+                }
                 Instant started = Instant.now();
                 registry.upsertWithLocation("worker-2", "10.0.0.2", 8081, "new", started, "west", "b");
                 assertLocation(sql, "worker-2", "west", "b", true);

@@ -334,6 +334,9 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
     public void updateLimits(WorkerSyncTask task) {
         limits = task;
         applyPacer.limitsUpdated(task.rateLimitOps(), task.bandwidthLimitBytesPerSecond());
+        var targets = targetChannels;
+        if (targets != null)
+            targets.limitsUpdated();
         logLimits(task, true);
     }
 
@@ -864,7 +867,6 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             source.readTimeout(Duration.ofSeconds(1));
             reader = executor.submit(this::readLoop);
             applyRdb(full.offset());
-            replaySpool();
             applyLive();
         }
 
@@ -924,7 +926,6 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                 restartFullProgress();
                 applyRdb(baseOffset);
             }
-            replaySpool();
             applyLive();
         }
 
@@ -1305,12 +1306,17 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         }
 
         private void applyLive() throws Exception {
+            // The inbox reads (applied, received] via its ReplayCursor, including an inherited
+            // spool or writes received during RESTORE. Keep the initial catch-up on disk.
+            long replayThrough = received.get();
+            live = true;
             while (!cancelled.get() && !stopped.get()) {
                 if (paused.get()) {
                     pausedTurn();
                     continue;
                 }
-                switchToMemoryIfNeeded();
+                if (applied.get() >= replayThrough)
+                    switchToMemoryIfNeeded();
                 List<ReplicationCommand> batch = inbox.next(incrementalBatchSize(),
                         TimeUnit.MILLISECONDS.toNanos(250));
                 if (batch.isEmpty()) {
@@ -1321,7 +1327,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                 } else {
                     do {
                         readAhead = null;
-                        applyBatch(batch, true);
+                        applyBatch(batch);
                         batch = readAhead;
                     } while (batch != null);
                 }
@@ -1484,26 +1490,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             }
         }
 
-        private void replaySpool() throws IOException {
-            // Every path here has the full data and its checkpoint on the target.
-            live = true;
-            var batch = new ArrayList<ReplicationCommand>(incrementalBatchSize());
-            spool.forEachCommandAfter(applied.get(), command -> {
-                batch.add(command);
-                if (batch.size() >= incrementalBatchSize()) {
-                    applyBatch(batch);
-                    batch.clear();
-                }
-            });
-            if (!batch.isEmpty())
-                applyBatch(batch);
-        }
-
         private void applyBatch(List<ReplicationCommand> commands) throws IOException {
-            applyBatch(commands, false);
-        }
-
-        private void applyBatch(List<ReplicationCommand> commands, boolean liveInput) throws IOException {
             // A pause that lands while a batch is in hand, or between taking a batch and asking for
             // the permission, keeps the applier here until the resume: an idle poll can still return
             // a command for a moment after the pause. Pacing runs outside activeApplies (ADR-051) so
@@ -1514,7 +1501,11 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                     && (transactionBatcher == null || !transactionBatcher.hasOpenTransaction())) {
                 var writes = windowInput(commands, null);
                 if (writes != null) {
-                    applyWindow(writes, ApplyPacer.encodedBytes(commands), liveInput);
+                    long bytes = ApplyPacer.encodedBytes(commands);
+                    // Inbox batches are owned by this applier. Do not pin their values while a
+                    // later reply or the source cursor is outstanding.
+                    commands.clear();
+                    applyWindow(writes, bytes);
                     return;
                 }
             }
@@ -1544,7 +1535,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                 var observations = new SyncCommandObservations.Batch();
                 observations.transaction(unit, plan);
                 paceAndCommit(plan.commands(), unit.endOffset(), result.sourceDatabase(), unit.commands().size(),
-                        ApplyPacer.encodedBytes(unit.commands()), observations);
+                        ApplyPacer.encodedBytes(unit.commands()), observations, true);
             }
         }
 
@@ -1598,12 +1589,12 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         }
 
         private List<CommandPlan.PlannedCommand> moreWrites(int room, BooleanSupplier repliesReady,
-                ReplayFamily family) {
+                ReplayFamily family, boolean mayWait) {
             if (readAhead != null || stopReadAhead())
                 return List.of();
             leaseGuard.assertValid();
             try {
-                var commands = inbox.next(room, TimeUnit.MILLISECONDS.toNanos(250),
+                var commands = inbox.next(room, mayWait ? TimeUnit.MILLISECONDS.toNanos(250) : 0,
                         () -> repliesReady.getAsBoolean() || stopReadAhead());
                 if (commands.isEmpty())
                     return List.of();
@@ -1623,30 +1614,32 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                     current.rateLimitOps(), current.bandwidthLimitBytesPerSecond(), () -> {
                         leaseGuard.assertValid();
                         return stopReadAhead() || repliesReady.getAsBoolean();
-                    }))
+                    }, mayWait))
                 return List.of();
             admitted(input);
             readAhead = null;
             return input.writes();
         }
 
-        private void applyWindow(WindowInput input, long bytes, boolean liveInput)
+        private void applyWindow(WindowInput input, long bytes)
                 throws IOException {
-            // replaySpool owns its iterator. Only the live applier may consume the inbox here.
             var family = input.family();
-            ClusterWriteWindow.Feed feed = liveInput
-                    ? (room, ready) -> moreWrites(room, ready, family)
-                    : (room, ready) -> List.of();
-            Thread applierThread = Thread.currentThread();
+            ClusterWriteWindow.Feed feed = new ClusterWriteWindow.Feed() {
+                public List<CommandPlan.PlannedCommand> more(int room, BooleanSupplier ready) {
+                    return moreWrites(room, ready, family, true);
+                }
+                public List<CommandPlan.PlannedCommand> poll(int room) {
+                    return moreWrites(room, () -> false, family, false);
+                }
+            };
             var window = new ClusterWriteWindow(routedTarget, targetChannels,
                     ClusterSyncTaskRunner.this::incrementalBatchSize,
-                    this::checkpoint, feed, () -> {
-                        inbox.wakeApplier();
-                        LockSupport.unpark(applierThread);
-                    }, input.writes(), windowCursorTime);
+                    this::checkpoint, feed, inbox::wakeApplier, input.writes(), windowCursorTime);
             admitted(input);
             var applier = routedTarget.applier();
-            beginPacedApply(input.writes().size(), bytes);
+            int countIn = input.writes().size();
+            input.writes().clear();
+            beginPacedApply(countIn, bytes);
             try {
                 while (!window.drained()) {
                     var confirmed = applier.apply(window, window.firstCheckpoint(), channelFence, leaseGuard,
@@ -1702,7 +1695,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                 List<CommandPlan.PlannedCommand> cmdPlanned = plan.commands();
                 // Commands expanded from one source offset share a single cursor update.
                 if (!planned.isEmpty() && planned.size() + cmdPlanned.size() > maxCommands) {
-                    paceAndCommit(planned, last.endOffset(), db, planned.size(), pacedSourceBytes, observations);
+                    paceAndCommit(planned, last.endOffset(), db, planned.size(), pacedSourceBytes, observations, false);
                     planned = new ArrayList<>();
                     pacedSourceBytes = 0;
                     observations = new SyncCommandObservations.Batch();
@@ -1714,7 +1707,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                     pacedSourceBytes += ApplyPacer.encodedBytes(command);
                 last = command;
                 if (planned.size() >= maxCommands) {
-                    paceAndCommit(planned, last.endOffset(), db, planned.size(), pacedSourceBytes, observations);
+                    paceAndCommit(planned, last.endOffset(), db, planned.size(), pacedSourceBytes, observations, false);
                     planned = new ArrayList<>();
                     pacedSourceBytes = 0;
                     observations = new SyncCommandObservations.Batch();
@@ -1722,15 +1715,16 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                 }
             }
             if (last != null)
-                paceAndCommit(planned, last.endOffset(), db, planned.size(), pacedSourceBytes, observations);
+                paceAndCommit(planned, last.endOffset(), db, planned.size(), pacedSourceBytes, observations, false);
         }
 
         private void paceAndCommit(List<CommandPlan.PlannedCommand> planned, long endOffset, int nextSourceDatabase,
-                long paceOps, long paceBytes, SyncCommandObservations.Batch observations) throws IOException {
+                long paceOps, long paceBytes, SyncCommandObservations.Batch observations, boolean transaction)
+                throws IOException {
             beginPacedApply(paceOps, paceBytes);
             try {
                 sourceDatabase = nextSourceDatabase;
-                boolean deferred = commit(planned, endOffset);
+                boolean deferred = commit(planned, endOffset, transaction);
                 observations.confirmed();
                 caughtUp &= deferred;
                 updateChannelThrottled();
@@ -1873,14 +1867,15 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
          * only advances the in-memory offset and defers the cursor write (ADR-040 §3). Returns
          * whether the write was deferred.
          */
-        private boolean commit(List<CommandPlan.PlannedCommand> planned, long endOffset) throws IOException {
+        private boolean commit(List<CommandPlan.PlannedCommand> planned, long endOffset, boolean transaction)
+                throws IOException {
             if (planned.isEmpty()) {
                 deferredCursor.mark(endOffset, System.nanoTime());
                 applied.set(endOffset);
                 return true;
             }
             TargetCheckpoint checkpoint = checkpoint(endOffset);
-            TargetCheckpoint confirmed = applyIncremental(planned, checkpoint);
+            TargetCheckpoint confirmed = applyIncremental(planned, checkpoint, transaction);
             persisted = confirmed.appliedOffset();
             deferredCursor.written(confirmed.appliedOffset());
             applied.set(confirmed.appliedOffset());
@@ -1888,11 +1883,13 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         }
 
         private TargetCheckpoint applyIncremental(List<CommandPlan.PlannedCommand> commands,
-                TargetCheckpoint next) throws IOException {
+                TargetCheckpoint next, boolean transaction) throws IOException {
             if (!live || memoryPool != null || outage.previous() == null) {
                 var confirmed = routedTarget != null
                         ? routedTarget.apply(commands, next, channelFence, leaseGuard)
-                        : singleTarget.apply(commands, next, channelFence, leaseGuard);
+                        : new TargetBatchApplier(this::reopenTarget, this::targetEvent, 0).apply(
+                                new TargetBatchApplier.SessionBatch(() -> singleTarget, commands, transaction),
+                                next, channelFence, leaseGuard);
                 outage.confirmed(confirmed);
                 return confirmed;
             }
@@ -1902,9 +1899,10 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                 confirmed = routedTarget.apply(commands, next, channelFence, leaseGuard, outage.previous(),
                         this::awaitTarget);
             } else {
-                // Cluster to single used to send once. Keep that bound even on a lost EXEC reply.
+                // Cluster to single used to send once. Keep that bound even on a lost business reply.
                 var applier = new TargetBatchApplier(this::reopenTarget, this::targetEvent, 0);
-                confirmed = applier.apply(new TargetBatchApplier.SessionBatch(() -> singleTarget, commands),
+                confirmed = applier.apply(
+                        new TargetBatchApplier.SessionBatch(() -> singleTarget, commands, transaction),
                         next, channelFence, leaseGuard, outage.previous(), this::awaitTarget);
             }
             outage.confirmed(confirmed);
@@ -1933,8 +1931,8 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         }
 
         /**
-         * The deferred cursor write on the apply thread: read-validate, then the WATCH-protected
-         * write (two round trips, through the same recovery loop as every batch). Counted as an
+         * The deferred cursor write on the apply thread: one conditional update through the
+         * usual recovery loop. Counted as an
          * apply so a pause or drain waits for it.
          */
         private void flushDeferredCursor() throws IOException {
@@ -1943,7 +1941,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             activeApplies.incrementAndGet();
             try {
                 TargetCheckpoint checkpoint = checkpoint(deferredCursor.offset());
-                TargetCheckpoint confirmed = applyIncremental(List.of(), checkpoint);
+                TargetCheckpoint confirmed = applyIncremental(List.of(), checkpoint, false);
                 persisted = confirmed.appliedOffset();
                 deferredCursor.written(confirmed.appliedOffset());
                 spool.pruneCommandsThrough(persisted);

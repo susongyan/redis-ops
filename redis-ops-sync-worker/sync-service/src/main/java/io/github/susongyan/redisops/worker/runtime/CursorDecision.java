@@ -6,8 +6,8 @@ import io.github.susongyan.redisops.worker.runtime.TargetCommandSession.FencingE
 import java.time.Instant;
 
 /**
- * What an incremental batch does given the control state read in its WATCH window (ADR-040 §3
- * step 1). The fence must belong to this runtime and the cursor to this full sync epoch; a cursor
+ * What an incremental batch does given the confirmed state of this session (ADR-076). The fence must belong to this
+ * runtime and the cursor to this full sync epoch; a cursor
  * that already reached the batch offset means the batch was applied by an earlier attempt (a
  * replay after a crash or a lost reply) and is not sent again.
  *

@@ -7,7 +7,13 @@ import org.springframework.boot.WebApplicationType;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.boot.env.YamlPropertySourceLoader;
+import org.springframework.core.io.ClassPathResource;
 import org.springframework.core.env.Environment;
+import org.springframework.core.env.MapPropertySource;
+import org.springframework.core.env.MutablePropertySources;
+import org.springframework.core.env.PropertySourcesPropertyResolver;
+import java.util.Map;
 
 /**
  * The packaged {@code application-dev.yml} is an intentionally empty marker:
@@ -21,6 +27,22 @@ class LocalDevOverlayConfigTest {
     @Configuration(proxyBeanMethods = false)
     static class Bare {
 
+    }
+
+    @Test
+    void runtimeLeaseDefaultsAndOverridesAreIndependentOfControlLease() throws Exception {
+        var sources = new MutablePropertySources();
+        new YamlPropertySourceLoader().load("worker", new ClassPathResource("application.yml"))
+                .forEach(sources::addLast);
+        var settings = new PropertySourcesPropertyResolver(sources);
+        assertThat(settings.getProperty("sync.engine.lease-seconds")).isEqualTo("60");
+        assertThat(settings.getProperty("sync.engine.lease-renew-interval-ms")).isEqualTo("10000");
+        assertThat(settings.getProperty("sync.engine.control-lease-seconds")).isEqualTo("30");
+        sources.addFirst(new MapPropertySource("deployment", Map.of(
+                "SYNC_ENGINE_LEASE_SECONDS", "45", "SYNC_ENGINE_LEASE_RENEW_INTERVAL_MS", "6000")));
+        assertThat(settings.getProperty("sync.engine.lease-seconds")).isEqualTo("45");
+        assertThat(settings.getProperty("sync.engine.lease-renew-interval-ms")).isEqualTo("6000");
+        assertThat(settings.getProperty("sync.engine.control-lease-seconds")).isEqualTo("30");
     }
 
     @Test

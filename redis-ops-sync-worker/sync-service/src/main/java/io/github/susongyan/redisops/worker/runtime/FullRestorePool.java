@@ -195,7 +195,7 @@ final class FullRestorePool implements AutoCloseable {
     }
 
     /**
-     * Sends one batch inside a fenced transaction, up to {@link #ATTEMPTS} times on a fresh session
+     * Checks the owner and pipelines one batch, up to {@link #ATTEMPTS} times on a fresh session
      * each (ADR-041 §2). Every failed attempt is logged with its endpoint and reason. A refusal of
      * the permanent class — a payload the target cannot load — is answered the same way by every
      * retry and fails at once; a transient one and an unreachable target are retried, and a batch

@@ -30,7 +30,7 @@ import static org.mockito.Mockito.verify;
 
 /**
  * ADR-040 §2, fence publication against a real standalone target that refuses it: the target sits
- * behind {@link TargetRejectingProxy}, which answers a chosen number of {@code WATCH} commands with
+ * behind {@link TargetRejectingProxy}, which answers a chosen number of {@code EVAL} commands with
  * a canned error. A refusal of the transient class is waited out on fresh sessions and the resume
  * continues from the cursor; through the whole budget it blocks the task and keeps its keys; a
  * permanent one fails the task as before. Disposable instances only (source 6390, target 6391).
@@ -73,7 +73,7 @@ class FencePublicationRedisTest {
                     first.close();
                 }
 
-                proxy.rejectNextWatches(2, CLUSTER_DOWN);
+                proxy.rejectNextCommits(2, CLUSTER_DOWN);
                 var recovered = runner(task, true, proxy.port(), sync, reporter);
                 try {
                     recovered.prepare();
@@ -85,7 +85,7 @@ class FencePublicationRedisTest {
                             + elapsed);
                     assertTrue(elapsed.compareTo(Duration.ofSeconds(10)) < 0, "no more than the two waits: "
                             + elapsed);
-                    assertEquals(2, proxy.rejectedWatches());
+                    assertEquals(2, proxy.rejectedCommits());
                     assertEquals("TAKEOVER_CLAIMED", recovered.phase());
                     verify(sync).appendTaskEvent(eq(TASK_ID), eq("sync:worker"),
                             contains("TARGET_FENCE_REFUSED attempt=1 error=CLUSTERDOWN"));
@@ -149,7 +149,7 @@ class FencePublicationRedisTest {
                     first.close();
                 }
 
-                proxy.rejectEveryWatch(CLUSTER_DOWN);
+                proxy.rejectEveryCommit(CLUSTER_DOWN);
                 var recovered = runner(task, true, proxy.port(), sync, reporter);
                 try {
                     recovered.prepare();
@@ -161,7 +161,7 @@ class FencePublicationRedisTest {
                     assertTrue(elapsed.compareTo(Duration.ofMillis(14_500)) >= 0,
                             "waits of 1, 2, 4 and 8 s: " + elapsed);
                     assertEquals("BLOCKED", recovered.phase());
-                    assertEquals(FencePublicationRetry.MAX_REFUSED_RETRIES + 1, proxy.rejectedWatches());
+                    assertEquals(FencePublicationRetry.MAX_REFUSED_RETRIES + 1, proxy.rejectedCommits());
                     for (int attempt = 1; attempt <= FencePublicationRetry.MAX_REFUSED_RETRIES; attempt++)
                         verify(sync).appendTaskEvent(eq(TASK_ID), eq("sync:worker"),
                                 contains("TARGET_FENCE_REFUSED attempt=" + attempt + " error=CLUSTERDOWN"));
@@ -189,7 +189,7 @@ class FencePublicationRedisTest {
                     source.sync().incr("counter");
                     await(() -> "2".equals(target.sync().get("counter")), resumed);
                     assertEquals("2", fenceGeneration(target));
-                    assertEquals(FencePublicationRetry.MAX_REFUSED_RETRIES + 1, proxy.rejectedWatches());
+                    assertEquals(FencePublicationRetry.MAX_REFUSED_RETRIES + 1, proxy.rejectedCommits());
                 } finally {
                     resumed.close();
                 }
@@ -225,14 +225,14 @@ class FencePublicationRedisTest {
                     first.close();
                 }
 
-                proxy.rejectEveryWatch("-ERR fence rejected by the test proxy\r\n");
+                proxy.rejectEveryCommit("-ERR fence rejected by the test proxy\r\n");
                 var recovered = runner(task, true, proxy.port(), sync, reporter);
                 try {
                     recovered.prepare();
                     RedisErrorException refused = assertThrows(RedisErrorException.class,
                             () -> recovered.leaseAcquired(runtime(2)));
                     assertTrue(refused.errorText().startsWith("ERR"), refused.errorText());
-                    assertEquals(1, proxy.rejectedWatches());
+                    assertEquals(1, proxy.rejectedCommits());
                     assertEquals("FAILED", recovered.phase());
                     verify(sync, never()).appendTaskEvent(eq(TASK_ID), anyString(),
                             contains("TARGET_FENCE_REFUSED"));

@@ -68,14 +68,22 @@ class SyncServiceTest {
     }
 
     @Test
-    void finishAcceptsMissingFenceNoteButRequiresFenceConfirmation() {
+    void finishDrainsReceivedDataWithoutRequiringSourceFence() {
         Fixture fixture = new Fixture();
         when(fixture.sync.findTask(8)).thenReturn(Optional.of(fixture.task(SyncTaskStatus.INCR_SYNCING)));
         when(fixture.sync.updateTask(any(), anyLong(), anyString(), anyString())).thenReturn(true);
-        fixture.service.requestFinish(8, 2, true, null, "operator", "key");
-        verify(fixture.sync).updateTask(any(), eq(2L), eq("operator"), eq("final offset drain requested"));
-        verify(fixture.jobs).enqueue(eq("SYNC_FINISH"), eq(8L), anyString(), eq("sync:8:FINISH:key"));
+        fixture.service.requestFinish(8, 2, false, null, "operator", "key");
+        verify(fixture.sync).updateTask(argThat(t -> t.status() == SyncTaskStatus.STOPPING), eq(2L),
+                eq("operator"), eq("received data drain requested"));
+        verify(fixture.jobs).enqueue(eq("SYNC_FINISH"), eq(8L), contains("\"sourceWriteFenced\":false"),
+                eq("sync:8:FINISH:key"));
 
+        when(fixture.sync.findTask(8)).thenReturn(Optional.of(fixture.task(SyncTaskStatus.CAUGHT_UP)));
+        fixture.service.requestFinish(8, 2, true, null, "operator", "legacy");
+        verify(fixture.jobs).enqueue(eq("SYNC_FINISH"), eq(8L), contains("\"sourceWriteFenced\":true"),
+                eq("sync:8:FINISH:legacy"));
+
+        when(fixture.sync.findTask(8)).thenReturn(Optional.of(fixture.task(SyncTaskStatus.FULL_SYNCING)));
         BusinessException error = assertThrows(BusinessException.class,
                 () -> fixture.service.requestFinish(8, 2, false, null, "operator", "key2"));
         assertEquals("INVALID_ARGUMENT", error.code());
@@ -193,6 +201,7 @@ class SyncServiceTest {
         assertEquals(SyncTaskStatus.STARTING, saved.getValue().status());
         assertEquals(SyncTask.RESET_MODE_PRESERVE, saved.getValue().resetMode());
         assertEquals("START", saved.getValue().desiredAction());
+        verify(fixture.sync, never()).findWorkers(anyLong());
     }
 
     @Test
@@ -211,6 +220,7 @@ class SyncServiceTest {
         verify(fixture.sync).updateTask(saved.capture(), eq(2L), anyString(), anyString());
         assertEquals("worker-1", saved.getValue().assignedWorker());
         verify(fixture.sync).findWorker(eq("worker-1"), anyLong());
+        verify(fixture.sync, never()).findWorkers(anyLong());
     }
 
     @Test
@@ -222,7 +232,7 @@ class SyncServiceTest {
                 "{}", Instant.now(), Instant.now().plusSeconds(600))));
         when(fixture.sync.findWorker(eq("worker-1"), anyLong())).thenReturn(Optional.of(
                 new SyncWorkerInstance("worker-1", "10.0.0.1", 15295, "0.1.0", Instant.now(),
-                        Instant.now().minusSeconds(600), false)));
+                        Instant.now().minusSeconds(600), false, null, null, null, null)));
 
         BusinessException error = assertThrows(BusinessException.class,
                 () -> fixture.service.requestStart(8, 2, true, "fence-note", "PRESERVE", false, null, false,
@@ -251,7 +261,7 @@ class SyncServiceTest {
     }
 
     @Test
-    void startClearsPrecheckAssignmentWhenExplicitlyRequested() {
+    void startClearsPrecheckAssignmentWhenExplicitlyRequested() throws Exception {
         Fixture fixture = new Fixture();
         when(fixture.sync.findTask(8)).thenReturn(
                 Optional.of(fixture.task(SyncTaskStatus.READY).withAssignedWorker("worker-1")));
@@ -267,6 +277,14 @@ class SyncServiceTest {
         verify(fixture.sync).updateTask(saved.capture(), eq(2L), anyString(), message.capture());
         assertNull(saved.getValue().assignedWorker());
         assertTrue(message.getValue().contains("cleared previous assigned worker worker-1"));
+        var payload = new ObjectMapper().readTree(fixture.enqueuedPayload("SYNC_START", 8));
+        assertEquals(4, payload.size());
+        assertEquals(8, payload.path("taskId").longValue());
+        verify(fixture.sync, never()).findWorkers(anyLong());
+        assertEquals(saved.getValue().fullSyncEpoch(), payload.path("fullSyncEpoch").asText());
+        assertEquals("PRESERVE", payload.path("resetMode").asText());
+        assertTrue(payload.path("allowTargetFlush").isBoolean());
+        assertFalse(payload.path("allowTargetFlush").booleanValue());
         verify(fixture.sync, never()).findWorker(anyString(), anyLong());
     }
 
@@ -306,18 +324,23 @@ class SyncServiceTest {
         assertTrue(message.getValue().contains("reassigned worker from worker-1 to worker-2"));
     }
 
-    @Test
-    void precheckAssignsOnlineWorker() {
+    @ParameterizedTest
+    @CsvSource({"cn-east,sh-idc-01", "cn-west,cd-idc-02", ","})
+    void precheckHonorsManualAssignmentRegardlessOfReportedLocation(String region, String idc) {
         Fixture fixture = new Fixture();
         when(fixture.sync.findTask(8)).thenReturn(Optional.of(fixture.task(SyncTaskStatus.CREATED)));
         when(fixture.sync.updateTask(any(), eq(2L), anyString(), anyString())).thenReturn(true);
-        when(fixture.sync.findWorker(eq("worker-1"), anyLong())).thenReturn(Optional.of(online("worker-1")));
+        when(fixture.sync.findWorker(eq("worker-1"), anyLong())).thenReturn(Optional.of(
+                new SyncWorkerInstance("worker-1", "10.0.0.1", 19090, "0.1.0", Instant.now(), Instant.now(),
+                        true, region, idc, null, null)));
 
         fixture.service.requestPrecheck(8, 2, "worker-1", "operator", "request-1");
 
         ArgumentCaptor<SyncTask> saved = ArgumentCaptor.forClass(SyncTask.class);
         verify(fixture.sync).updateTask(saved.capture(), eq(2L), anyString(), anyString());
         assertEquals("worker-1", saved.getValue().assignedWorker());
+        verify(fixture.sync, never()).findWorkers(anyLong());
+        assertEquals("{\"taskId\":8}", fixture.enqueuedPayload("SYNC_PRECHECK", 8));
     }
 
     @Test
@@ -332,6 +355,10 @@ class SyncServiceTest {
         ArgumentCaptor<SyncTask> saved = ArgumentCaptor.forClass(SyncTask.class);
         verify(fixture.sync).updateTask(saved.capture(), eq(2L), anyString(), anyString());
         assertNull(saved.getValue().assignedWorker());
+        verify(fixture.sync, never()).findWorkers(anyLong());
+        verify(fixture.sync, never()).findWorker(anyString(), anyLong());
+        verifyNoInteractions(fixture.loads);
+        assertEquals("{\"taskId\":8}", fixture.enqueuedPayload("SYNC_PRECHECK", 8));
     }
 
     @Test
@@ -353,13 +380,25 @@ class SyncServiceTest {
         when(fixture.sync.findTask(8)).thenReturn(Optional.of(fixture.task(SyncTaskStatus.CREATED)));
         when(fixture.sync.findWorker(eq("worker-1"), anyLong())).thenReturn(Optional.of(
                 new SyncWorkerInstance("worker-1", "10.0.0.1", 19090, "0.1.0", Instant.now(),
-                        Instant.now().minusSeconds(600), false)));
+                        Instant.now().minusSeconds(600), false, "cn-east", "sh-idc-01", null, null)));
 
         BusinessException error = assertThrows(BusinessException.class,
                 () -> fixture.service.requestPrecheck(8, 2, "worker-1", "operator", "request-1"));
 
         assertEquals("WORKER_UNAVAILABLE", error.code());
         verify(fixture.sync, never()).updateTask(any(), anyLong(), anyString(), anyString());
+    }
+
+    @Test
+    void workerRegistryPreservesReportedLocationWithoutFilteringLegacyWorkers() {
+        Fixture fixture = new Fixture();
+        var located = new SyncWorkerInstance("worker-1", "10.0.0.1", 19090, "0.1.0", Instant.now(),
+                Instant.now(), true, "cn-east", "sh-idc-01", null, null);
+        var legacy = online("worker-2");
+        when(fixture.sync.findWorkers(60)).thenReturn(List.of(located, legacy));
+
+        assertEquals(List.of(located, legacy), fixture.service.workers());
+        verifyNoInteractions(fixture.loads);
     }
 
     @Test
@@ -387,7 +426,8 @@ class SyncServiceTest {
     void workerLoadRejectedWhenAddressUnreported() {
         Fixture fixture = new Fixture();
         when(fixture.sync.findWorker("worker-1", 60)).thenReturn(Optional.of(
-                new SyncWorkerInstance("worker-1", null, null, "0.1.0", Instant.now(), Instant.now(), true)));
+                new SyncWorkerInstance("worker-1", null, null, "0.1.0", Instant.now(), Instant.now(), true, null,
+                        null, null, null)));
 
         assertEquals("WORKER_ADDRESS_UNREPORTED",
                 assertThrows(BusinessException.class, () -> fixture.service.workerLoad("worker-1")).code());
@@ -416,7 +456,8 @@ class SyncServiceTest {
     }
 
     private static SyncWorkerInstance online(String name) {
-        return new SyncWorkerInstance(name, "10.0.0.1", 19090, "0.1.0", Instant.now(), Instant.now(), true);
+        return new SyncWorkerInstance(name, "10.0.0.1", 19090, "0.1.0", Instant.now(), Instant.now(), true, null, null,
+                null, null);
     }
 
     @Test
@@ -431,7 +472,35 @@ class SyncServiceTest {
                         null, "operator", "request-1"));
 
         assertEquals("INVALID_ARGUMENT", error.code());
+        verify(fixture.sync, never()).lockTargetAndFindFlushConflict(anyLong(), anyLong(), anyInt(), anyBoolean());
         verify(fixture.sync, never()).updateTask(any(), anyLong(), anyString(), anyString());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"START,READY,true", "START,READY,false", "RESTART_FULL,BLOCKED,true",
+            "RESTART_FULL,BLOCKED,false", "RESUME,PAUSED,false", "RESUME,BLOCKED,false"})
+    void rejectsTargetFlushConflictBeforeChangingTaskOrQueue(SyncAction action, SyncTaskStatus status, boolean flush) {
+        Fixture fixture = new Fixture();
+        when(fixture.sync.findTask(8)).thenReturn(Optional.of(fixture.task(status).withResetMode("FLUSH")));
+        when(fixture.sync.findLatestPrecheck(8)).thenReturn(Optional.of(new SyncPrecheckReport(1L, 8, "PASSED",
+                "{}", Instant.now(), Instant.now().plusSeconds(600))));
+        when(fixture.sync.lockTargetAndFindFlushConflict(8, 22, 0, flush)).thenReturn(Optional.of(99L));
+        String mode = flush ? "FLUSH" : "PRESERVE";
+
+        BusinessException error = assertThrows(BusinessException.class, () -> {
+            switch (action) {
+                case START -> fixture.service.requestStart(8, 2, true, "fenced", mode, flush, null, "op", "req");
+                case RESTART_FULL -> fixture.service.requestRestartFull(8, 2, mode, flush, null, null, "op", "req");
+                case RESUME -> fixture.service.requestResume(8, 2, "op", "req");
+                default -> fail("unexpected action");
+            }
+        });
+
+        assertEquals("RESOURCE_IN_USE", error.code());
+        assertTrue(error.getMessage().contains("target cluster 22 DB 0"));
+        assertTrue(error.getMessage().contains("sync task 99"));
+        verify(fixture.sync, never()).updateTask(any(), anyLong(), anyString(), anyString());
+        verifyNoInteractions(fixture.jobs);
     }
 
     @Test
@@ -777,6 +846,12 @@ class SyncServiceTest {
             // 单向守卫:无反向活态任务;关系行锁返回任一关系(守卫只做存在性与反向检查)
             lenient().when(sync.findReverseActiveTaskId(anyLong(), anyLong())).thenReturn(Optional.empty());
             lenient().when(relations.lock(3L)).thenReturn(Optional.of(relation(Instant.now())));
+        }
+
+        private String enqueuedPayload(String jobType, long taskId) {
+            var payload = ArgumentCaptor.forClass(String.class);
+            verify(jobs).enqueue(eq(jobType), eq(taskId), payload.capture(), anyString());
+            return payload.getValue();
         }
 
         private ClusterRelation relation(Instant now) {

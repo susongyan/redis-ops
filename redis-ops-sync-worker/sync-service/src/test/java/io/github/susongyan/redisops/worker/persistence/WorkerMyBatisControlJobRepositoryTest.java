@@ -28,17 +28,18 @@ class WorkerMyBatisControlJobRepositoryTest {
     void renewsOnlyTheClaimedControlJobAndReportsLeaseLoss() {
         when(mapper.lockClaim(9, "claim-token")).thenReturn(9L, 9L, null);
         when(mapper.renew(9, "claim-token", 30)).thenReturn(1, 0);
-        assertThat(repository.renew(9, "claim-token", Duration.ofSeconds(30))).isTrue();
-        assertThat(repository.renew(9, "claim-token", Duration.ofSeconds(30))).isFalse();
-        assertThat(repository.renew(9, "claim-token", Duration.ofSeconds(30))).isFalse();
+        assertThat(repository.renew(9, "claim-token", "runtime-a", Duration.ofSeconds(30))).isTrue();
+        assertThat(repository.renew(9, "claim-token", "runtime-a", Duration.ofSeconds(30))).isFalse();
+        assertThat(repository.renew(9, "claim-token", "runtime-a", Duration.ofSeconds(30))).isFalse();
         verify(mapper, times(3)).lockClaim(9, "claim-token");
         verify(mapper, times(2)).renew(9, "claim-token", 30);
+        verify(mapper).extendDispatch(9, "claim-token", "runtime-a");
         verifyNoMoreInteractions(mapper);
     }
 
     @Test
     void invalidRenewalCannotShortenTheExistingLease() {
-        assertThatThrownBy(() -> repository.renew(9, "claim-token", Duration.ZERO))
+        assertThatThrownBy(() -> repository.renew(9, "claim-token", "runtime-a", Duration.ZERO))
                 .isInstanceOf(IllegalArgumentException.class);
         verifyNoInteractions(mapper);
     }
@@ -67,14 +68,14 @@ class WorkerMyBatisControlJobRepositoryTest {
     }
 
     @Test
-    void claimsUnroutedJobPassingAllowUnassignedFlag() {
+    void claimsStartOnlyOnTheAssignedProcess() {
         WorkerControlJob job = new WorkerControlJob(9, "SYNC_START", 7, "worker-a", "epoch", 1, 30000, 120);
-        when(mapper.claim("SYNC_START", "worker-a", 30, "inst-a", 60, false)).thenReturn(1);
+        when(mapper.claimRouted("SYNC_START", "worker-a", "inst-a-process", 30, true)).thenReturn(1);
         when(mapper.findClaimed("worker-a")).thenReturn(job);
 
-        assertThat(repository.claim("SYNC_START", "worker-a", Duration.ofSeconds(30), "inst-a", 60, false))
+        assertThat(repository.claimForRuntime("SYNC_START", "worker-a", "inst-a-process", Duration.ofSeconds(30), true))
                 .contains(job);
-        verify(mapper).claim("SYNC_START", "worker-a", 30, "inst-a", 60, false);
+        verify(mapper).claimRouted("SYNC_START", "worker-a", "inst-a-process", 30, true);
         verify(mapper).findClaimed("worker-a");
         verifyNoMoreInteractions(mapper);
     }
@@ -94,35 +95,32 @@ class WorkerMyBatisControlJobRepositoryTest {
     }
 
     @Test
-    void controlJobSqlCoversRunningReclaimAllowUnassignedAndDefer() {
+    void controlJobSqlRechecksDispatchAndRuntimeAfterLockingAndRetainsRetryPolicy() {
         org.apache.ibatis.session.Configuration configuration = new org.apache.ibatis.session.Configuration();
         configuration.addMapper(WorkerControlJobMapper.class);
 
-        String claimSql = configuration.getMappedStatement(WorkerControlJobMapper.class.getName() + ".claim")
-                .getBoundSql(java.util.Map.of("type", "SYNC_START", "owner", "w", "leaseSeconds", 30L,
-                        "instanceName", "inst", "staleSeconds", 60L, "allowUnassigned", false))
-                .getSql();
-        assertThat(claimSql).contains("capability_task.assigned_worker=?").contains("?=TRUE")
-                .contains("capability_task.assigned_worker IS NULL");
-        assertThat(claimSql).doesNotContain("region_code", "idc_code", "location_reported_at");
+        for (String statement : java.util.List.of("lockCandidate", "claimLocked")) {
+            String sql = configuration.getMappedStatement(WorkerControlJobMapper.class.getName() + "." + statement)
+                    .getBoundSql(java.util.Map.of()).getSql();
+            assertThat(sql).contains("capability_task.dispatch_owner=CAST(? AS BINARY)",
+                    "capability_task.dispatch_job_id=j.id",
+                    "capability_task.dispatch_kind=CAST('CONTROL' AS BINARY)",
+                    "capability_task.dispatch_until>CURRENT_TIMESTAMP(3)",
+                    "r.lease_owner=CAST(? AS BINARY)", "r.lease_until<CURRENT_TIMESTAMP(3)",
+                    "j.status IN ('PENDING','RETRY','RUNNING')", "j.next_run_at<=CURRENT_TIMESTAMP(3)",
+                    "j.lease_until IS NULL OR j.lease_until<CURRENT_TIMESTAMP(3)", WorkerPolicySql.SUPPORTED)
+                    .doesNotContain("assigned_worker", "sync_worker_registry", "region_code", "idc_code");
+            if (statement.equals("lockCandidate"))
+                assertThat(sql).contains("ORDER BY j.id LIMIT 1", "FOR UPDATE");
+            else
+                assertThat(sql).contains("WHERE j.id=?", "capability_task.dispatch_until=GREATEST");
+        }
 
         String claimedSql = configuration.getMappedStatement(WorkerControlJobMapper.class.getName() + ".findClaimed")
                 .getBoundSql(java.util.Map.of("owner", "w")).getSql();
         assertThat(claimedSql).contains("attempts AS attempt",
                 "TIMESTAMPDIFF(MICROSECOND,created_at,CURRENT_TIMESTAMP(3)) DIV 1000",
                 "TIMESTAMPDIFF(MICROSECOND,next_run_at,CURRENT_TIMESTAMP(3)) DIV 1000");
-
-        String routedSql = configuration.getMappedStatement(WorkerControlJobMapper.class.getName() + ".claimRouted")
-                .getBoundSql(java.util.Map.of("type", "SYNC_RESUME", "owner", "w", "runtimeOwner", "r",
-                        "leaseSeconds", 30L, "allowExpiredRuntime", true))
-                .getSql();
-        // S4: routed claims must also reclaim expired RUNNING jobs.
-        assertThat(routedSql).doesNotContain("region_code", "idc_code", "location_reported_at");
-        assertThat(routedSql).contains("j.status IN ('PENDING','RETRY','RUNNING')")
-                .contains("j.lease_until IS NULL OR j.lease_until<CURRENT_TIMESTAMP(3)");
-        assertThat(routedSql.substring(routedSql.indexOf("candidate)"))).contains("job_type=?",
-                "status IN ('PENDING','RETRY','RUNNING')", "next_run_at<=CURRENT_TIMESTAMP(3)",
-                "lease_until IS NULL OR lease_until<CURRENT_TIMESTAMP(3)");
 
         String renewSql = configuration.getMappedStatement(WorkerControlJobMapper.class.getName() + ".renew")
                 .getBoundSql(java.util.Map.of("id", 9L, "owner", "w", "leaseSeconds", 30L))

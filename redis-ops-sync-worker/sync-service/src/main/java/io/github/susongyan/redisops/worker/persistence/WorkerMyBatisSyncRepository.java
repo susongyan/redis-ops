@@ -20,23 +20,9 @@ public class WorkerMyBatisSyncRepository implements WorkerSyncStatePort, WorkerS
     private static final Logger log = LoggerFactory.getLogger(WorkerMyBatisSyncRepository.class);
     private final WorkerSyncMapper mapper;
     private final String workerIp;
-    private final String instanceName;
-    private final long recoveryAffinityMs;
-    private final long staleSeconds;
 
-    public WorkerMyBatisSyncRepository(WorkerSyncMapper mapper, String workerIp) {
-        this(mapper, workerIp, "", 0, 0);
-    }
-
-    @org.springframework.beans.factory.annotation.Autowired
     public WorkerMyBatisSyncRepository(WorkerSyncMapper mapper,
-            @org.springframework.beans.factory.annotation.Value("${sync.engine.worker-ip:}") String workerIp,
-            @org.springframework.beans.factory.annotation.Value("${sync.engine.instance-id:local-sync}") String instanceName,
-            @org.springframework.beans.factory.annotation.Value("${sync.engine.recovery-affinity-ms:0}") long recoveryAffinityMs,
-            @org.springframework.beans.factory.annotation.Value("${sync.engine.assignment-stale-seconds:60}") long staleSeconds) {
-        this.instanceName = instanceName.strip();
-        this.recoveryAffinityMs = recoveryAffinityMs;
-        this.staleSeconds = staleSeconds;
+            @org.springframework.beans.factory.annotation.Value("${sync.engine.worker-ip:}") String workerIp) {
         this.mapper = mapper;
         this.workerIp = resolveIp(workerIp);
     }
@@ -120,9 +106,23 @@ public class WorkerMyBatisSyncRepository implements WorkerSyncStatePort, WorkerS
 
     @Override
     @Transactional
-    public boolean claimRuntime(long taskId, String runtimeId, String owner, long leaseSeconds) {
-        mapper.ensureRuntime(taskId, runtimeId);
-        return mapper.claimRuntime(taskId, runtimeId, owner, leaseSeconds, workerIp) == 1;
+    public void renewRecoveryDispatch(long taskId, String owner, long leaseSeconds) {
+        if (mapper.tryLockRecoveryDispatch(taskId, owner) != null)
+            mapper.extendRecoveryDispatch(taskId, owner, leaseSeconds);
+    }
+
+    @Override
+    @Transactional
+    public boolean claimRuntime(long taskId, String runtimeId, String owner, long leaseSeconds, WorkerControlJob job) {
+        if (mapper.lockRuntimeClaim(taskId, owner, job) == null)
+            return false;
+        if (job != null)
+            mapper.ensureRuntime(taskId, runtimeId);
+        if (mapper.claimRuntime(taskId, runtimeId, owner, leaseSeconds, workerIp, job) != 1)
+            return false;
+        if (job == null && mapper.consumeRecoveryDispatch(taskId, owner) != 1)
+            throw new SyncRuntimeLeasedException();
+        return true;
     }
 
     @Override
@@ -169,12 +169,10 @@ public class WorkerMyBatisSyncRepository implements WorkerSyncStatePort, WorkerS
     }
 
     @Override
-    public List<WorkerSyncTask> findExpiredRecoverableTasks(int limit) {
+    public List<WorkerSyncTask> findExpiredRecoverableTasks(String owner, int limit) {
         if (limit < 1)
             throw new IllegalArgumentException("recovery scan size must be positive");
-        if (recoveryAffinityMs <= 0 || instanceName.isBlank())
-            return mapper.findExpiredRecoverableTasks(limit);
-        return mapper.findRecoverableWithPreference(limit, instanceName, recoveryAffinityMs, staleSeconds);
+        return mapper.findExpiredRecoverableTasks(owner, limit);
     }
 
     @Override
@@ -183,7 +181,7 @@ public class WorkerMyBatisSyncRepository implements WorkerSyncStatePort, WorkerS
     }
 
     private static String startupOperator(String owner, String runtimeId) {
-        // operator_id holds 128 characters, lease_owner up to 160. Retain the unique suffix.
+        // operator_id holds 128 characters, lease_owner up to 180. Retain the unique suffix.
         String operator = "sync:" + owner;
         if (operator.length() <= 128)
             return operator;
@@ -192,9 +190,20 @@ public class WorkerMyBatisSyncRepository implements WorkerSyncStatePort, WorkerS
 
     @Override
     @Transactional
+    public void failPendingStartup(long taskId, long version, String owner, WorkerControlJob job, String error,
+            String message) {
+        if (mapper.lockRuntimeClaim(taskId, owner, job) == null
+                || mapper.pendingStartupVersion(taskId, version, owner, job) == null)
+            throw new SyncRuntimeLeasedException();
+        engineTransition(taskId, version, SyncContractStatus.FAILED, null, null, error, message,
+                startupOperator(owner, null));
+    }
+
+    @Override
+    @Transactional
     public void startupTransition(long taskId, long version, SyncContractStatus status, String runtimeId,
             String owner, String error, String message) {
-        if ((runtimeId == null && status != SyncContractStatus.FAILED)
+        if (runtimeId == null
                 || mapper.lockStartupVersion(taskId, version) == null
                 || !Boolean.TRUE.equals(mapper.ownsStartup(taskId, runtimeId, owner)))
             throw new SyncRuntimeLeasedException();

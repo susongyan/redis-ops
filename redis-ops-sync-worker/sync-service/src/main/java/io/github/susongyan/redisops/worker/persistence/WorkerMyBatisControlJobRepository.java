@@ -16,14 +16,6 @@ public class WorkerMyBatisControlJobRepository implements WorkerControlJobPort {
     }
     @Override
     @Transactional
-    public Optional<WorkerControlJob> claim(String type, String owner, Duration duration, String instanceName,
-            long staleSeconds, boolean allowUnassigned) {
-        return mapper.claim(type, owner, duration.toSeconds(), instanceName, staleSeconds, allowUnassigned) == 1
-                ? Optional.ofNullable(mapper.findClaimed(owner))
-                : Optional.empty();
-    }
-    @Override
-    @Transactional
     public Optional<WorkerControlJob> claimForRuntime(String type, String owner, String runtimeOwner, Duration duration,
             boolean allowExpiredRuntime) {
         return mapper.claimRouted(type, owner, runtimeOwner, duration.toSeconds(), allowExpiredRuntime) == 1
@@ -32,12 +24,15 @@ public class WorkerMyBatisControlJobRepository implements WorkerControlJobPort {
     }
     @Override
     @Transactional
-    public boolean renew(long id, String owner, Duration duration) {
+    public boolean renew(long id, String owner, String runtimeOwner, Duration duration) {
         long seconds = duration.toSeconds();
         if (seconds < 1)
             throw new IllegalArgumentException("control job lease must be at least one second");
         // MySQL fixes CURRENT_TIMESTAMP at statement start. Check it again after a row-lock wait.
-        return mapper.lockClaim(id, owner) != null && mapper.renew(id, owner, seconds) == 1;
+        if (mapper.lockClaim(id, owner) == null || mapper.renew(id, owner, seconds) != 1)
+            return false;
+        mapper.extendDispatch(id, owner, runtimeOwner);
+        return true;
     }
     @Override
     @Transactional

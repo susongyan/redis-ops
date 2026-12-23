@@ -1,5 +1,9 @@
 # Architecture Decision Records
 
+- [ADR-079 普通同步结束与主备切换分开确认](ADR-079-sync-finish-boundary.md)
+- [ADR-078 Cluster 增量 Pipeline 按目标 Master 滑动](ADR-078-sync-target-pipeline.md)
+- [ADR-077 Platform 派单，Worker 定向领取](ADR-077-sync-platform-dispatch.md)
+- [ADR-076 增量确认时原子比较目标元数据](ADR-076-sync-cursor-cas.md)
 - [ADR-075 Cluster 增量共用目标通道，发送与重放分开判断](ADR-075-sync-shared-command-transport.md)
 - [ADR-074 Worker 预检任务并发显式配置](ADR-074-sync-precheck-concurrency.md)
 - [ADR-073 运行租约过期后优先尝试原实例](ADR-073-sync-recovery-affinity.md)

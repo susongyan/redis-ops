@@ -76,18 +76,10 @@ final class TargetFaultProxy implements AutoCloseable {
         return "127.0.0.1:" + listener.getLocalPort();
     }
 
-    /** Policy that cuts the {@code exec}-th EXEC of the connection (1-based), before or after forwarding it. */
-    static Policy cutExec(int exec, boolean before, Hook hook) {
-        return onExec(exec, hook, before ? Action.CUT_BEFORE : Action.CUT_AFTER);
-    }
-
-    /**
-     * Policy that runs {@code hook} when the {@code exec}-th EXEC of the connection (1-based) is
-     * about to be forwarded, then forwards it normally: the reply the target gives afterwards
-     * reaches the client, so a WATCH broken by the hook surfaces as an aborted EXEC.
-     */
-    static Policy hookExec(int exec, Hook hook) {
-        return onExec(exec, hook, Action.FORWARD);
+    static Policy beforeCommand(String verb, Hook hook) {
+        return (ordinal, args) -> verb.equals(new String(args[0], StandardCharsets.US_ASCII))
+                ? act(hook, Action.FORWARD)
+                : Action.FORWARD;
     }
 
     /**
@@ -103,20 +95,9 @@ final class TargetFaultProxy implements AutoCloseable {
                         : Action.FORWARD;
     }
 
-    private static Policy onExec(int exec, Hook hook, Action action) {
-        int[] seen = {0};
-        return (ordinal, args) -> isExec(args) && ++seen[0] == exec
-                ? act(hook, action)
-                : Action.FORWARD;
-    }
-
     private static Action act(Hook hook, Action action) throws Exception {
         hook.run();
         return action;
-    }
-
-    private static boolean isExec(byte[][] args) {
-        return new String(args[0], StandardCharsets.US_ASCII).equals("EXEC");
     }
 
     private static void write(RespValue value, OutputStream out) throws IOException {

@@ -27,6 +27,32 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 class NativeSyncCoordinatorTest {
+    private static WorkerControlJob control(String type, String epoch) {
+        return new WorkerControlJob(41, type, 1, "control-token", epoch);
+    }
+
+    @Test
+    void springCoordinatorUsesTheRegisteredProcessOwner() {
+        var identity = new WorkerIdentity("worker", "10.0.0.1", 8081, -1);
+        var coordinator = new NativeSyncCoordinator(mock(WorkerSyncStatePort.class), mock(SyncPrecheckExecutor.class),
+                mock(TargetResetter.class), mock(NativeSyncRunnerManager.class), mock(SyncReservedKeyJanitor.class),
+                identity, 30, 300);
+        assertEquals(identity.runtimeOwner(), coordinator.instanceId());
+    }
+
+    @Test
+    void lostDispatchBeforeResumeKeepsAnUnfulfilledCommandPending() {
+        var service = mock(WorkerSyncStatePort.class);
+        var runners = mock(NativeSyncRunnerManager.class);
+        when(service.get(1)).thenReturn(task(SyncContractStatus.RESUMING, 0));
+        doThrow(new SyncRuntimeLeasedException()).when(runners).prepareForResume(any(), anyString(), anyLong(),
+                any(WorkerControlJob.class));
+        var coordinator = new NativeSyncCoordinator(service, mock(SyncPrecheckExecutor.class),
+                mock(TargetResetter.class), runners, mock(SyncReservedKeyJanitor.class), "worker", 30);
+        assertThrows(SyncRuntimeLeasedException.class, () -> coordinator.resume(control("SYNC_RESUME", null)));
+        verify(runners, never()).resumePrepared(anyLong());
+    }
+
     @Test
     void precheckOnlyPublishesThroughItsClaimAndSkipsSupersededScans() {
         var service = mock(WorkerSyncStatePort.class);
@@ -94,7 +120,7 @@ class NativeSyncCoordinatorTest {
         doThrow(new IllegalStateException("resume start failed")).when(runners).resumePrepared(1L);
         var coordinator = new NativeSyncCoordinator(service, mock(SyncPrecheckExecutor.class),
                 mock(TargetResetter.class), runners, janitor, "test", 30);
-        assertThrows(IllegalStateException.class, () -> coordinator.resume(1));
+        assertThrows(IllegalStateException.class, () -> coordinator.resume(control("SYNC_RESUME", null)));
         verify(runners).abort(eq(1L), any());
         // The purge follows the FAILED transition, never the runner's own failure: the keys go
         // only once the control tables agree the task is over.
@@ -160,7 +186,7 @@ class NativeSyncCoordinatorTest {
         InOrder order = inOrder(runners, service, janitor);
         order.verify(runners).finish(1, "runtime");
         order.verify(service).engineTransition(eq(1L), eq(4L), eq(SyncContractStatus.FINISHED), isNull(), isNull(),
-                isNull(), anyString(), anyString());
+                isNull(), eq("target checkpoints confirmed through last received offsets"), anyString());
         order.verify(janitor).purgeIfTerminal(1);
     }
 
@@ -290,8 +316,9 @@ class NativeSyncCoordinatorTest {
                 eq(SyncContractStatus.INCR_SYNCING), any(), any(), any(), anyString(), anyString());
         var coordinator = new NativeSyncCoordinator(service, mock(SyncPrecheckExecutor.class),
                 mock(TargetResetter.class), runners, mock(SyncReservedKeyJanitor.class), "test", 30);
-        assertThrows(IllegalStateException.class, () -> coordinator.resume(1));
-        verify(runners).prepareForResume(any(), eq(coordinator.instanceId()), eq(30L));
+        assertThrows(IllegalStateException.class, () -> coordinator.resume(control("SYNC_RESUME", null)));
+        verify(runners).prepareForResume(any(), eq(coordinator.instanceId()), eq(30L),
+                eq(control("SYNC_RESUME", null)));
         verify(runners, never()).resumePrepared(anyLong());
         verify(runners).abort(eq(1L), any());
     }
@@ -307,10 +334,11 @@ class NativeSyncCoordinatorTest {
         var coordinator = new NativeSyncCoordinator(service, prechecks, resetter, runners,
                 mock(SyncReservedKeyJanitor.class), "test", 30);
 
-        coordinator.resume(1);
+        coordinator.resume(control("SYNC_RESUME", null));
 
         InOrder order = inOrder(runners, service);
-        order.verify(runners).prepareForResume(eq(task), eq(coordinator.instanceId()), eq(30L));
+        order.verify(runners).prepareForResume(eq(task), eq(coordinator.instanceId()), eq(30L),
+                eq(control("SYNC_RESUME", null)));
         order.verify(service).engineTransition(eq(1L), eq(0L), eq(SyncContractStatus.INCR_SYNCING), isNull(),
                 isNull(), isNull(), anyString(), anyString());
         order.verify(runners).resumePrepared(1L);
@@ -326,7 +354,7 @@ class NativeSyncCoordinatorTest {
         var coordinator = new NativeSyncCoordinator(service, mock(SyncPrecheckExecutor.class),
                 mock(TargetResetter.class), runners, mock(SyncReservedKeyJanitor.class), "test", 30);
 
-        coordinator.resume(1);
+        coordinator.resume(control("SYNC_RESUME", null));
 
         // INCR_SYNCING never goes back to FULL_SYNCING (ADR-052): the resume says what it is.
         verify(service).engineTransition(eq(1L), eq(0L), eq(SyncContractStatus.FULL_SYNCING), isNull(), isNull(),
@@ -343,13 +371,13 @@ class NativeSyncCoordinatorTest {
                 mock(SyncReservedKeyJanitor.class), "test", 30);
         when(service.get(1)).thenReturn(task());
         for (String epoch : new String[]{null, " ", "previous"})
-            coordinator.start(1, epoch);
+            coordinator.start(control("SYNC_START", epoch));
         when(service.get(1)).thenReturn(task(SyncContractStatus.RESUMING, 0, "FLUSH", "RESTART_FULL"));
         for (String epoch : new String[]{null, " ", "previous"})
-            coordinator.restartFull(1, epoch);
+            coordinator.restartFull(control("SYNC_RESTART_FULL", epoch));
         for (String action : new String[]{"RESUME", "RATE_LIMIT", null}) {
             when(service.get(1)).thenReturn(task(SyncContractStatus.RESUMING, 0, "FLUSH", action));
-            coordinator.restartFull(1, "epoch");
+            coordinator.restartFull(control("SYNC_RESTART_FULL", "epoch"));
         }
 
         verifyNoInteractions(runners, resetter);
@@ -375,9 +403,9 @@ class NativeSyncCoordinatorTest {
                     mock(SyncReservedKeyJanitor.class), "test", 30);
 
             if (restart)
-                coordinator.restartFull(1, "epoch");
+                coordinator.restartFull(control("SYNC_RESTART_FULL", "epoch"));
             else
-                coordinator.start(1, "epoch");
+                coordinator.start(control("SYNC_START", "epoch"));
 
             verifyNoInteractions(resetter);
             verify(runners).abortPrepared(eq(1L), eq("runtime"), any());
@@ -397,7 +425,7 @@ class NativeSyncCoordinatorTest {
         var coordinator = new NativeSyncCoordinator(service, mock(SyncPrecheckExecutor.class), resetter, runners,
                 mock(SyncReservedKeyJanitor.class), "test", 30);
 
-        coordinator.start(1, "epoch");
+        coordinator.start(control("SYNC_START", "epoch"));
 
         verify(service).startupTransition(eq(1L), eq(1L), eq(SyncContractStatus.FULL_SYNCING), eq("runtime"),
                 anyString(), any(), anyString());
@@ -415,7 +443,7 @@ class NativeSyncCoordinatorTest {
         var coordinator = new NativeSyncCoordinator(service, mock(SyncPrecheckExecutor.class), resetter, runners,
                 mock(SyncReservedKeyJanitor.class), "test", 30);
 
-        coordinator.start(1, "epoch");
+        coordinator.start(control("SYNC_START", "epoch"));
 
         verifyNoInteractions(resetter);
         verify(runners).abortPrepared(eq(1L), eq("runtime"), any());
@@ -435,7 +463,7 @@ class NativeSyncCoordinatorTest {
         var coordinator = new NativeSyncCoordinator(service, mock(SyncPrecheckExecutor.class), resetter, runners,
                 mock(SyncReservedKeyJanitor.class), "test", 30);
 
-        coordinator.start(1, "epoch");
+        coordinator.start(control("SYNC_START", "epoch"));
 
         verify(service).appendEngineEvent(eq(1L), contains("TARGET_FLUSH endpoint=target:6379"), anyString());
         verify(service, never()).appendEngineEvent(eq(1L), contains("next:6379"), anyString());
@@ -458,7 +486,7 @@ class NativeSyncCoordinatorTest {
         doThrow(new SyncRuntimeLeasedException()).when(service).startupTransition(eq(1L), eq(0L),
                 eq(SyncContractStatus.FAILED), eq("runtime"), eq(coordinator.instanceId()), anyString(), anyString());
 
-        assertThrows(SyncRuntimeLeasedException.class, () -> coordinator.start(1, "epoch"));
+        assertThrows(SyncRuntimeLeasedException.class, () -> coordinator.start(control("SYNC_START", "epoch")));
         var order = inOrder(service, runners);
         order.verify(service).startupTransition(eq(1L), eq(0L), eq(SyncContractStatus.FAILED), eq("runtime"),
                 eq(coordinator.instanceId()), contains("timeout"), anyString());
@@ -486,7 +514,7 @@ class NativeSyncCoordinatorTest {
         var coordinator = new NativeSyncCoordinator(service, mock(SyncPrecheckExecutor.class), resetter, runners,
                 mock(SyncReservedKeyJanitor.class), "test", 30);
 
-        assertThrows(SyncRuntimeLeasedException.class, () -> coordinator.start(1, "epoch"));
+        assertThrows(SyncRuntimeLeasedException.class, () -> coordinator.start(control("SYNC_START", "epoch")));
 
         verify(service, never()).engineTransition(anyLong(), anyLong(), eq(SyncContractStatus.FAILED),
                 any(), any(), any(), any(), any());
@@ -506,7 +534,7 @@ class NativeSyncCoordinatorTest {
         var coordinator = new NativeSyncCoordinator(service, mock(SyncPrecheckExecutor.class), resetter, runners,
                 mock(SyncReservedKeyJanitor.class), "test", 30);
 
-        assertThrows(SyncRuntimeLeasedException.class, () -> coordinator.start(1, "epoch"));
+        assertThrows(SyncRuntimeLeasedException.class, () -> coordinator.start(control("SYNC_START", "epoch")));
 
         verify(service).appendEngineEvent(eq(1L), contains("TARGET_FLUSH"), anyString());
         verify(runners).abortPrepared(eq(1L), eq("runtime"), any());
@@ -526,7 +554,7 @@ class NativeSyncCoordinatorTest {
         var coordinator = new NativeSyncCoordinator(service, mock(SyncPrecheckExecutor.class), resetter,
                 runners, mock(SyncReservedKeyJanitor.class), "test", 30);
 
-        coordinator.start(1, "epoch");
+        coordinator.start(control("SYNC_START", "epoch"));
 
         verify(service).beginTargetFlush(task, "runtime", coordinator.instanceId());
         verify(service, never()).appendEngineEvent(anyLong(), any(), any());
@@ -556,7 +584,7 @@ class NativeSyncCoordinatorTest {
                 return true;
             });
 
-            assertThrows(SyncRuntimeLeasedException.class, () -> coordinator.start(1, "epoch"));
+            assertThrows(SyncRuntimeLeasedException.class, () -> coordinator.start(control("SYNC_START", "epoch")));
             verify(runners).abortPrepared(eq(1L), eq("runtime"), any());
             verify(runners, never()).start(anyLong(), any());
             verify(service, never()).appendEngineEvent(anyLong(), any(), any());
@@ -606,23 +634,25 @@ class NativeSyncCoordinatorTest {
                     eq("runtime"), anyString(), any(), any());
         assertSame(crash, assertThrows(Error.class, () -> {
             if ("RESTART_FULL".equals(entry))
-                first.restartFull(1, "epoch");
+                first.restartFull(control("SYNC_RESTART_FULL", "epoch"));
             else
-                first.start(1, "epoch");
+                first.start(control("SYNC_START", "epoch"));
         }));
         assertEquals(sent, commands.get());
         verify(service).beginTargetFlush(task, "runtime", first.instanceId());
         clearInvocations(service);
 
         var runners = preparedRunners();
-        when(runners.prepare(any(), anyString(), anyLong(), eq(false))).thenReturn("takeover", "fresh");
+        when(runners.prepareStartingRecovery(any(), anyString(), anyLong())).thenReturn("takeover");
+        when(runners.prepare(any(), anyString(), anyLong(), any(WorkerControlJob.class)))
+                .thenReturn("RECOVER".equals(entry) ? "fresh" : "takeover", "fresh");
         var janitor = mock(SyncReservedKeyJanitor.class);
         var replacement = new NativeSyncCoordinator(service, mock(SyncPrecheckExecutor.class), resetter,
                 runners, janitor, "replacement", 30);
         switch (entry) {
-            case "RESTART_FULL" -> replacement.restartFull(1, "epoch");
+            case "RESTART_FULL" -> replacement.restartFull(control("SYNC_RESTART_FULL", "epoch"));
             case "RECOVER" -> replacement.recover(task);
-            default -> replacement.start(1, "epoch");
+            default -> replacement.start(control("SYNC_START", "epoch"));
         }
         assertEquals(sent, commands.get());
         verify(service).beginTargetFlush(task, "takeover", replacement.instanceId());
@@ -635,7 +665,7 @@ class NativeSyncCoordinatorTest {
 
         var next = task(SyncContractStatus.STARTING, 3, "FLUSH", "START", "new", 22, 0);
         when(service.get(1)).thenReturn(next);
-        replacement.start(1, "new");
+        replacement.start(control("SYNC_START", "new"));
         verify(service).beginTargetFlush(next, "fresh", replacement.instanceId());
         assertEquals(sent + 2, commands.get());
         verify(runners).start(1, "fresh");
@@ -677,10 +707,10 @@ class NativeSyncCoordinatorTest {
         var coordinator = new NativeSyncCoordinator(service, prechecks, resetter, runners,
                 mock(SyncReservedKeyJanitor.class), "test", 30);
 
-        coordinator.start(1, "epoch");
+        coordinator.start(control("SYNC_START", "epoch"));
 
         InOrder order = inOrder(runners, resetter, service);
-        order.verify(runners).prepare(eq(task), anyString(), eq(30L), eq(false));
+        order.verify(runners).prepare(eq(task), anyString(), eq(30L), any(WorkerControlJob.class));
         order.verify(resetter).flush(eq(22L), eq(0), any(), any());
         order.verify(service).startupTransition(eq(1L), eq(0L), eq(SyncContractStatus.FULL_SYNCING), eq("runtime"),
                 anyString(), isNull(), anyString());
@@ -697,15 +727,15 @@ class NativeSyncCoordinatorTest {
         when(service.get(1)).thenReturn(task);
         when(service.canTransitionTo(1, SyncContractStatus.FAILED)).thenReturn(true);
         doThrow(new IllegalStateException("not ready")).when(runners)
-                .prepare(eq(task), anyString(), eq(30L), eq(false));
+                .prepare(eq(task), anyString(), eq(30L), any(WorkerControlJob.class));
         var coordinator = new NativeSyncCoordinator(service, prechecks, resetter, runners,
                 mock(SyncReservedKeyJanitor.class), "test", 30);
 
-        assertThrows(IllegalStateException.class, () -> coordinator.start(1, "epoch"));
+        assertThrows(IllegalStateException.class, () -> coordinator.start(control("SYNC_START", "epoch")));
 
         verifyNoInteractions(resetter);
         verify(runners, never()).abort(anyLong(), any());
-        verify(service).startupTransition(eq(1L), eq(0L), eq(SyncContractStatus.FAILED), isNull(), anyString(),
+        verify(service).failPendingStartup(eq(1L), eq(0L), anyString(), eq(control("SYNC_START", "epoch")),
                 eq("STARTING: IllegalStateException: not ready"),
                 eq("sync runner failed (STARTING): IllegalStateException: not ready"));
     }
@@ -724,7 +754,7 @@ class NativeSyncCoordinatorTest {
         var coordinator = new NativeSyncCoordinator(service, prechecks, resetter, runners,
                 mock(SyncReservedKeyJanitor.class), "test", 30);
 
-        assertThrows(IllegalStateException.class, () -> coordinator.start(1, "epoch"));
+        assertThrows(IllegalStateException.class, () -> coordinator.start(control("SYNC_START", "epoch")));
 
         verify(service, times(2)).appendEngineEvent(eq(1L), contains("TARGET_FLUSH"), anyString());
         verify(runners, never()).start(anyLong(), any());
@@ -743,7 +773,8 @@ class NativeSyncCoordinatorTest {
         var coordinator = new NativeSyncCoordinator(service, prechecks, resetter, runners,
                 mock(SyncReservedKeyJanitor.class), "test", 30);
 
-        IllegalStateException error = assertThrows(IllegalStateException.class, () -> coordinator.start(1, "epoch"));
+        IllegalStateException error = assertThrows(IllegalStateException.class,
+                () -> coordinator.start(control("SYNC_START", "epoch")));
         assertTrue(error.getMessage().contains("produced no node results"), error.getMessage());
         verify(service, never()).beginTargetFlush(any(), anyString(), anyString());
         verify(runners, never()).start(anyLong(), any());
@@ -767,13 +798,13 @@ class NativeSyncCoordinatorTest {
         var coordinator = new NativeSyncCoordinator(service, prechecks, resetter, runners,
                 mock(SyncReservedKeyJanitor.class), "test", 30);
 
-        coordinator.start(1, "epoch");
+        coordinator.start(control("SYNC_START", "epoch"));
 
         // Recovery would be rejected by the target fence of the old attempt: every start carries a
         // new full sync epoch. The zombie goes first, then the fresh full sync restartFull() does.
         InOrder order = inOrder(runners, resetter, service);
         order.verify(runners).discardTornDown(eq(1L), anyString());
-        order.verify(runners).prepare(eq(task), anyString(), eq(30L), eq(false));
+        order.verify(runners).prepare(eq(task), anyString(), eq(30L), any(WorkerControlJob.class));
         order.verify(resetter).flush(eq(22L), eq(0), any(), any());
         order.verify(service).startupTransition(eq(1L), eq(0L), eq(SyncContractStatus.FULL_SYNCING), eq("runtime"),
                 anyString(), isNull(), anyString());
@@ -794,10 +825,10 @@ class NativeSyncCoordinatorTest {
         var coordinator = new NativeSyncCoordinator(service, mock(SyncPrecheckExecutor.class), resetter, runners,
                 mock(SyncReservedKeyJanitor.class), "test", 30);
 
-        coordinator.start(1, "epoch");
+        coordinator.start(control("SYNC_START", "epoch"));
 
         verify(runners, never()).discardTornDown(anyLong(), anyString());
-        verify(runners, never()).prepare(any(), anyString(), anyLong(), anyBoolean());
+        verify(runners, never()).prepare(any(), anyString(), anyLong(), any());
         verify(runners, never()).start(anyLong(), any());
         verifyNoInteractions(resetter);
         verify(service, never()).startupTransition(anyLong(), anyLong(), any(), any(), any(), any(), any());
@@ -817,11 +848,11 @@ class NativeSyncCoordinatorTest {
         var coordinator = new NativeSyncCoordinator(service, prechecks, resetter, runners,
                 mock(SyncReservedKeyJanitor.class), "test", 30);
 
-        coordinator.start(1, "epoch");
+        coordinator.start(control("SYNC_START", "epoch"));
 
         verify(runners, never()).prepareRecovery(any(), anyString(), anyLong());
         InOrder order = inOrder(runners, resetter, service);
-        order.verify(runners).prepare(eq(task), anyString(), eq(30L), eq(false));
+        order.verify(runners).prepare(eq(task), anyString(), eq(30L), any(WorkerControlJob.class));
         order.verify(resetter).flush(eq(22L), eq(0), any(), any());
         order.verify(service).startupTransition(eq(1L), eq(0L), eq(SyncContractStatus.FULL_SYNCING), eq("runtime"),
                 anyString(), isNull(), anyString());
@@ -837,11 +868,12 @@ class NativeSyncCoordinatorTest {
         when(service.get(1)).thenReturn(task);
         // The previous holder parked its lease on shutdown a moment ago (or is still dropping a
         // torn-down runner): the claim fails now and succeeds on a later delivery of the job.
-        doThrow(new SyncRuntimeLeasedException()).when(runners).prepare(eq(task), anyString(), eq(30L), eq(false));
+        doThrow(new SyncRuntimeLeasedException()).when(runners).prepare(eq(task), anyString(), eq(30L),
+                any(WorkerControlJob.class));
         var coordinator = new NativeSyncCoordinator(service, mock(SyncPrecheckExecutor.class), resetter, runners,
                 mock(SyncReservedKeyJanitor.class), "test", 30);
 
-        assertThrows(SyncRuntimeLeasedException.class, () -> coordinator.start(1, "epoch"));
+        assertThrows(SyncRuntimeLeasedException.class, () -> coordinator.start(control("SYNC_START", "epoch")));
 
         // Failing the task here turned a wait of a few seconds into a manual restart.
         verify(service, never()).canTransitionTo(anyLong(), any());
@@ -867,7 +899,7 @@ class NativeSyncCoordinatorTest {
 
         verify(runners, never()).prepareRecovery(any(), anyString(), anyLong());
         InOrder order = inOrder(runners, resetter, service);
-        order.verify(runners).prepare(eq(task), anyString(), eq(30L), eq(false));
+        order.verify(runners).prepareStartingRecovery(eq(task), anyString(), eq(30L));
         order.verify(resetter).flush(eq(22L), eq(0), any(), any());
         order.verify(service).startupTransition(eq(1L), eq(0L), eq(SyncContractStatus.FULL_SYNCING), eq("runtime"),
                 anyString(), isNull(), anyString());
@@ -883,7 +915,7 @@ class NativeSyncCoordinatorTest {
         NativeSyncRunnerManager runners = mock(NativeSyncRunnerManager.class);
         when(service.get(1)).thenReturn(task());
         // Lost race: the START job's own retry re-claimed the lease before this scan did.
-        doThrow(new SyncRuntimeLeasedException()).when(runners).prepare(any(), anyString(), anyLong(), eq(false));
+        doThrow(new SyncRuntimeLeasedException()).when(runners).prepareStartingRecovery(any(), anyString(), anyLong());
         var coordinator = new NativeSyncCoordinator(service, mock(SyncPrecheckExecutor.class),
                 mock(TargetResetter.class), runners, mock(SyncReservedKeyJanitor.class), "test", 30);
 
@@ -900,11 +932,13 @@ class NativeSyncCoordinatorTest {
         WorkerSyncStatePort service = mock(WorkerSyncStatePort.class);
         NativeSyncRunnerManager runners = mock(NativeSyncRunnerManager.class);
         when(service.get(1)).thenReturn(task(SyncContractStatus.RESUMING, 0, "FLUSH", "RESTART_FULL"));
-        doThrow(new SyncRuntimeLeasedException()).when(runners).prepare(any(), anyString(), anyLong(), eq(false));
+        doThrow(new SyncRuntimeLeasedException()).when(runners).prepare(any(), anyString(), anyLong(),
+                any(WorkerControlJob.class));
         var coordinator = new NativeSyncCoordinator(service, mock(SyncPrecheckExecutor.class),
                 mock(TargetResetter.class), runners, mock(SyncReservedKeyJanitor.class), "test", 30);
 
-        assertThrows(SyncRuntimeLeasedException.class, () -> coordinator.restartFull(1, "epoch"));
+        assertThrows(SyncRuntimeLeasedException.class,
+                () -> coordinator.restartFull(control("SYNC_RESTART_FULL", "epoch")));
 
         verify(service, never()).canTransitionTo(anyLong(), any());
         verify(service, never()).startupTransition(anyLong(), anyLong(), any(), any(), any(), any(), any());
@@ -921,13 +955,13 @@ class NativeSyncCoordinatorTest {
         var coordinator = new NativeSyncCoordinator(service, prechecks, resetter, runners,
                 mock(SyncReservedKeyJanitor.class), "test", 30);
 
-        coordinator.start(1, "epoch");
+        coordinator.start(control("SYNC_START", "epoch"));
 
         verifyNoInteractions(resetter);
         verify(service, never()).beginTargetFlush(any(), anyString(), anyString());
         verify(service).appendEngineEvent(eq(1L), contains("TARGET_RESET_SKIPPED"), anyString());
         InOrder order = inOrder(runners, service);
-        order.verify(runners).prepare(eq(task), anyString(), eq(30L), eq(false));
+        order.verify(runners).prepare(eq(task), anyString(), eq(30L), any(WorkerControlJob.class));
         order.verify(service).startupTransition(eq(1L), eq(0L), eq(SyncContractStatus.FULL_SYNCING), eq("runtime"),
                 anyString(), isNull(), anyString());
         order.verify(runners).start(1, "runtime");
@@ -946,11 +980,11 @@ class NativeSyncCoordinatorTest {
         var coordinator = new NativeSyncCoordinator(service, prechecks, resetter, runners,
                 mock(SyncReservedKeyJanitor.class), "test", 30);
 
-        coordinator.restartFull(1, "epoch");
+        coordinator.restartFull(control("SYNC_RESTART_FULL", "epoch"));
 
         InOrder order = inOrder(runners, resetter, service);
         order.verify(runners).abortPrepared(eq(1L), eq("previous"), any());
-        order.verify(runners).prepare(eq(task), anyString(), eq(30L), eq(false));
+        order.verify(runners).prepare(eq(task), anyString(), eq(30L), any(WorkerControlJob.class));
         order.verify(resetter).flush(eq(22L), eq(0), any(), any());
         order.verify(service).startupTransition(eq(1L), eq(0L), eq(SyncContractStatus.FULL_SYNCING), eq("runtime"),
                 anyString(), isNull(), anyString());
@@ -968,12 +1002,12 @@ class NativeSyncCoordinatorTest {
         var coordinator = new NativeSyncCoordinator(service, prechecks, resetter, runners,
                 mock(SyncReservedKeyJanitor.class), "test", 30);
 
-        coordinator.restartFull(1, "epoch");
+        coordinator.restartFull(control("SYNC_RESTART_FULL", "epoch"));
 
         verify(runners, never()).abort(anyLong(), any());
         verifyNoInteractions(resetter);
         verify(service).appendEngineEvent(eq(1L), contains("TARGET_RESET_SKIPPED"), anyString());
-        verify(runners).prepare(eq(task), anyString(), eq(30L), eq(false));
+        verify(runners).prepare(eq(task), anyString(), eq(30L), any(WorkerControlJob.class));
         verify(runners).start(1, "runtime");
     }
 
@@ -985,9 +1019,9 @@ class NativeSyncCoordinatorTest {
         var coordinator = new NativeSyncCoordinator(service, mock(SyncPrecheckExecutor.class),
                 mock(TargetResetter.class), runners, mock(SyncReservedKeyJanitor.class), "test", 30);
 
-        assertThrows(IllegalStateException.class, () -> coordinator.restartFull(1, "epoch"));
+        assertThrows(IllegalStateException.class, () -> coordinator.restartFull(control("SYNC_RESTART_FULL", "epoch")));
 
-        verify(runners, never()).prepare(any(), anyString(), anyLong(), anyBoolean());
+        verify(runners, never()).prepare(any(), anyString(), anyLong(), any());
         verify(runners, never()).start(anyLong(), any());
     }
 
@@ -1004,7 +1038,7 @@ class NativeSyncCoordinatorTest {
         var coordinator = new NativeSyncCoordinator(service, mock(SyncPrecheckExecutor.class), resetter, runners,
                 mock(SyncReservedKeyJanitor.class), "test", 30);
 
-        assertThrows(IllegalStateException.class, () -> coordinator.restartFull(1, "epoch"));
+        assertThrows(IllegalStateException.class, () -> coordinator.restartFull(control("SYNC_RESTART_FULL", "epoch")));
 
         verify(service).appendEngineEvent(eq(1L), contains("TARGET_FLUSH"), anyString());
         verify(runners, never()).start(anyLong(), any());
@@ -1026,15 +1060,15 @@ class NativeSyncCoordinatorTest {
         when(service.get(1)).thenReturn(task);
         when(service.canTransitionTo(1, SyncContractStatus.FAILED)).thenReturn(true);
         doThrow(new IllegalStateException("not ready")).when(runners)
-                .prepare(eq(task), anyString(), eq(30L), eq(false));
+                .prepare(eq(task), anyString(), eq(30L), any(WorkerControlJob.class));
         var coordinator = new NativeSyncCoordinator(service, mock(SyncPrecheckExecutor.class), resetter, runners,
                 mock(SyncReservedKeyJanitor.class), "test", 30);
 
-        assertThrows(IllegalStateException.class, () -> coordinator.restartFull(1, "epoch"));
+        assertThrows(IllegalStateException.class, () -> coordinator.restartFull(control("SYNC_RESTART_FULL", "epoch")));
 
         verifyNoInteractions(resetter);
         verify(runners, never()).start(anyLong(), any());
-        verify(service).startupTransition(eq(1L), eq(0L), eq(SyncContractStatus.FAILED), isNull(), anyString(),
+        verify(service).failPendingStartup(eq(1L), eq(0L), anyString(), eq(control("SYNC_RESTART_FULL", "epoch")),
                 eq("RESUMING: IllegalStateException: not ready"),
                 eq("sync runner failed (RESUMING): IllegalStateException: not ready"));
     }
@@ -1046,23 +1080,27 @@ class NativeSyncCoordinatorTest {
         when(service.get(1)).thenReturn(task(SyncContractStatus.RESUMING, 0));
         when(runners.isManaged(1)).thenReturn(true);
         when(runners.resumableInPlace(1)).thenReturn(false);
-        doThrow(new SyncCapacityException()).when(runners).prepareForResume(any(), anyString(), anyLong());
+        doThrow(new SyncCapacityException()).when(runners).prepareForResume(any(), anyString(), anyLong(),
+                any(WorkerControlJob.class));
         AtomicReference<Instant> now = new AtomicReference<>(Instant.parse("2026-12-14T10:00:00Z"));
         Clock clock = mutableClock(now);
         var coordinator = new NativeSyncCoordinator(service, mock(SyncPrecheckExecutor.class),
                 mock(TargetResetter.class), runners, mock(SyncReservedKeyJanitor.class), "test", 30, 300, clock);
 
         // t=0s and t=299s: keep zombie lease for local spool affinity, defer without failing task.
-        SyncCapacityException first = assertThrows(SyncCapacityException.class, () -> coordinator.resume(1));
+        SyncCapacityException first = assertThrows(SyncCapacityException.class,
+                () -> coordinator.resume(control("SYNC_RESUME", null)));
         assertTrue(first.suggestedDelaySeconds() <= 0);
         now.set(now.get().plusSeconds(299));
-        SyncCapacityException second = assertThrows(SyncCapacityException.class, () -> coordinator.resume(1));
+        SyncCapacityException second = assertThrows(SyncCapacityException.class,
+                () -> coordinator.resume(control("SYNC_RESUME", null)));
         assertTrue(second.suggestedDelaySeconds() <= 0);
         verify(runners, never()).discardTornDown(anyLong(), anyString());
 
         // t=300s: threshold elapsed -> release zombie lease, emit event, suggest 1s handover delay.
         now.set(now.get().plusSeconds(1));
-        SyncCapacityException handedOver = assertThrows(SyncCapacityException.class, () -> coordinator.resume(1));
+        SyncCapacityException handedOver = assertThrows(SyncCapacityException.class,
+                () -> coordinator.resume(control("SYNC_RESUME", null)));
         assertEquals(1L, handedOver.suggestedDelaySeconds());
         verify(runners).discardTornDown(eq(1L), contains("handover"));
         verify(service).appendEngineEvent(eq(1L), contains("SLOT_HANDOVER_RELEASED"), anyString());
@@ -1073,13 +1111,14 @@ class NativeSyncCoordinatorTest {
     void resumeSkipsQuietlyWhenRuntimeIsAlreadyLeasedElsewhere() {
         WorkerSyncStatePort service = mock(WorkerSyncStatePort.class);
         NativeSyncRunnerManager runners = mock(NativeSyncRunnerManager.class);
-        when(service.get(1)).thenReturn(task(SyncContractStatus.RESUMING, 0));
-        doThrow(new SyncRuntimeLeasedException()).when(runners).prepareForResume(any(), anyString(), anyLong());
+        when(service.get(1)).thenReturn(task(SyncContractStatus.RESUMING, 0), task(SyncContractStatus.INCR_SYNCING, 1));
+        doThrow(new SyncRuntimeLeasedException()).when(runners).prepareForResume(any(), anyString(), anyLong(),
+                any(WorkerControlJob.class));
         var coordinator = new NativeSyncCoordinator(service, mock(SyncPrecheckExecutor.class),
                 mock(TargetResetter.class), runners, mock(SyncReservedKeyJanitor.class), "test", 30);
 
         // S2: recovery scan on another worker already resumed this task; ack without failing it.
-        coordinator.resume(1);
+        coordinator.resume(control("SYNC_RESUME", null));
 
         verify(runners, never()).abort(anyLong(), any());
         verify(runners, never()).resumePrepared(anyLong());
@@ -1095,9 +1134,9 @@ class NativeSyncCoordinatorTest {
                 mock(TargetResetter.class), runners, mock(SyncReservedKeyJanitor.class), "test", 30);
 
         // S6: stale SYNC_RESUME queued ahead of SYNC_RESTART_FULL must ack quietly.
-        coordinator.resume(1);
+        coordinator.resume(control("SYNC_RESUME", null));
 
-        verify(runners, never()).prepareForResume(any(), anyString(), anyLong());
+        verify(runners, never()).prepareForResume(any(), anyString(), anyLong(), any(WorkerControlJob.class));
         verify(service, never()).startupTransition(anyLong(), anyLong(), any(), any(), any(), any(), any());
     }
 
@@ -1113,13 +1152,13 @@ class NativeSyncCoordinatorTest {
                 mock(TargetResetter.class), runners, mock(SyncReservedKeyJanitor.class), "test", 30);
 
         SyncCapacityException handedOver = assertThrows(SyncCapacityException.class,
-                () -> coordinator.restartFull(1, "epoch"));
+                () -> coordinator.restartFull(control("SYNC_RESTART_FULL", "epoch")));
 
         assertEquals(1L, handedOver.suggestedDelaySeconds());
         verify(runners).discardTornDown(eq(1L), contains("restart-full"));
         verify(service).appendEngineEvent(eq(1L), contains("SLOT_HANDOVER_RELEASED"), anyString());
         verify(runners, never()).abort(anyLong(), any());
-        verify(runners, never()).prepare(any(), anyString(), anyLong(), anyBoolean());
+        verify(runners, never()).prepare(any(), anyString(), anyLong(), any());
         verify(service, never()).startupTransition(anyLong(), anyLong(), any(), any(), any(), any(), any());
     }
 
@@ -1137,11 +1176,11 @@ class NativeSyncCoordinatorTest {
         var coordinator = new NativeSyncCoordinator(service, mock(SyncPrecheckExecutor.class), resetter, runners,
                 mock(SyncReservedKeyJanitor.class), "test", 30);
 
-        coordinator.restartFull(1, "epoch");
+        coordinator.restartFull(control("SYNC_RESTART_FULL", "epoch"));
 
         InOrder order = inOrder(runners, resetter, service);
         order.verify(runners).abortPrepared(eq(1L), eq("previous"), any());
-        order.verify(runners).prepare(eq(task), anyString(), eq(30L), eq(false));
+        order.verify(runners).prepare(eq(task), anyString(), eq(30L), any(WorkerControlJob.class));
         order.verify(resetter).flush(eq(22L), eq(0), any(), any());
         order.verify(service).startupTransition(eq(1L), eq(0L), eq(SyncContractStatus.FULL_SYNCING), eq("runtime"),
                 anyString(), isNull(), anyString());
@@ -1161,11 +1200,11 @@ class NativeSyncCoordinatorTest {
                 janitor, "test", 30);
 
         // S12: ack cleanly after transitioning to FAILED; never prepare or FLUSH target.
-        coordinator.start(1, "epoch");
+        coordinator.start(control("SYNC_START", "epoch"));
 
-        verify(runners, never()).prepare(any(), anyString(), anyLong(), anyBoolean());
+        verify(runners, never()).prepare(any(), anyString(), anyLong(), any());
         verifyNoInteractions(resetter);
-        verify(service).startupTransition(eq(1L), eq(0L), eq(SyncContractStatus.FAILED), isNull(), anyString(),
+        verify(service).failPendingStartup(eq(1L), eq(0L), anyString(), eq(control("SYNC_START", "epoch")),
                 contains("precheck report expired"), contains("precheck expired"));
         verify(janitor).purgeIfTerminal(1);
     }
@@ -1176,11 +1215,12 @@ class NativeSyncCoordinatorTest {
         TargetResetter resetter = mock(TargetResetter.class);
         NativeSyncRunnerManager runners = mock(NativeSyncRunnerManager.class);
         when(service.get(1)).thenReturn(task());
-        doThrow(new SyncCapacityException()).when(runners).prepare(any(), anyString(), anyLong(), eq(false));
+        doThrow(new SyncCapacityException()).when(runners).prepare(any(), anyString(), anyLong(),
+                any(WorkerControlJob.class));
         var coordinator = new NativeSyncCoordinator(service, mock(SyncPrecheckExecutor.class), resetter, runners,
                 mock(SyncReservedKeyJanitor.class), "test", 30);
 
-        assertThrows(SyncCapacityException.class, () -> coordinator.start(1, "epoch"));
+        assertThrows(SyncCapacityException.class, () -> coordinator.start(control("SYNC_START", "epoch")));
 
         verify(runners, never()).abort(anyLong(), any());
         verifyNoInteractions(resetter);
@@ -1257,7 +1297,8 @@ class NativeSyncCoordinatorTest {
 
     private static NativeSyncRunnerManager preparedRunners() {
         NativeSyncRunnerManager runners = mock(NativeSyncRunnerManager.class);
-        when(runners.prepare(any(), anyString(), anyLong(), eq(false))).thenReturn("runtime");
+        when(runners.prepare(any(), anyString(), anyLong(), any(WorkerControlJob.class))).thenReturn("runtime");
+        when(runners.prepareStartingRecovery(any(), anyString(), anyLong())).thenReturn("runtime");
         when(runners.prepareRecovery(any(), anyString(), anyLong())).thenReturn("runtime");
         return runners;
     }

@@ -47,7 +47,13 @@ public interface SyncMapper {
     @Select("SELECT " + TASK_COLUMNS + " FROM sync_task WHERE relation_id=#{relationId} ORDER BY id DESC LIMIT 1")
     SyncTask findLatestTask(long relationId);
     @Update("""
-            UPDATE sync_task SET status=#{row.status},desired_action=#{row.desiredAction},write_fenced=#{row.writeFenced},
+            UPDATE sync_task SET
+              dispatch_owner=IF((assigned_worker <=> #{row.assignedWorker}) AND (full_sync_epoch <=> #{row.fullSyncEpoch})
+                AND (desired_action <=> #{row.desiredAction}),dispatch_owner,NULL),
+              dispatch_kind=IF(dispatch_owner IS NULL,NULL,dispatch_kind),
+              dispatch_job_id=IF(dispatch_owner IS NULL,NULL,dispatch_job_id),
+              dispatch_until=IF(dispatch_owner IS NULL,NULL,dispatch_until),
+              status=#{row.status},desired_action=#{row.desiredAction},write_fenced=#{row.writeFenced},
               write_fence_note=#{row.writeFenceNote},blocked_reason=#{row.blockedReason},assigned_worker=#{row.assignedWorker},full_sync_epoch=#{row.fullSyncEpoch},
               rate_limit_ops=#{row.rateLimitOps},bandwidth_limit_bytes_per_second=#{row.bandwidthLimitBytesPerSecond},
               spool_limit_bytes=#{row.spoolLimitBytes},full_apply_concurrency=#{row.fullApplyConcurrency},
@@ -110,10 +116,36 @@ public interface SyncMapper {
                   t.updated_at),
                 CURRENT_TIMESTAMP(3))) AS stuck_seconds
             FROM sync_task t
-            WHERE t.status IN ('STARTING','RESUMING','PAUSING','STOPPING')
+            WHERE t.status IN ('CHECKING','STARTING','RESUMING','PAUSING','STOPPING')
             ORDER BY t.id
             """)
     List<SyncIntermediateTask> findIntermediateTasksWithEntryTime();
+    // One query per scan. Full rows are already aggregated per channel. A quiet incremental
+    // channel emits metrics even when its offset row is unchanged. Bound the history lookup.
+    @Select("""
+            SELECT t.id,t.status,r.fencing_generation,t.full_sync_epoch,
+              COALESCE(c.channel_id,p.channel_id),c.replication_id,
+              COALESCE(c.received_offset,p.received_bytes,0),COALESCE(c.applied_offset,p.applied_bytes,0),
+              m.id metric_id,COALESCE(m.offset_gap_bytes,0),COALESCE(m.backlog_bytes,0),r.spool_bytes,
+              p.stage,p.status full_status,COALESCE(p.parsed_bytes,0),COALESCE(p.applied_keys,0),CURRENT_TIMESTAMP(3)
+            FROM sync_task t JOIN sync_runtime r ON r.task_id=t.id
+            LEFT JOIN sync_full_progress p ON t.status='FULL_SYNCING' AND p.task_id=t.id
+              AND p.full_sync_epoch=t.full_sync_epoch AND p.lane=-1
+            LEFT JOIN sync_channel_checkpoint c ON t.status<>'FULL_SYNCING' AND c.task_id=t.id
+              AND c.updated_at>=COALESCE((SELECT MAX(e.created_at) FROM sync_task_event e
+                  WHERE e.task_id=t.id AND e.to_status='STARTING'
+                    AND (e.from_status IS NULL OR e.from_status<>e.to_status)),t.created_at)
+            LEFT JOIN sync_metric_snapshot m ON m.id=(
+              SELECT recent.id FROM sync_metric_snapshot recent
+              WHERE recent.task_id=t.id AND recent.channel_id=c.channel_id
+                AND recent.collected_at>=DATE_SUB(CURRENT_TIMESTAMP(3), INTERVAL #{lookbackSeconds} SECOND)
+              ORDER BY recent.collected_at DESC,recent.id DESC LIMIT 1)
+            WHERE r.lease_owner IS NOT NULL AND r.lease_until>=CURRENT_TIMESTAMP(3)
+              AND t.status IN ('FULL_SYNCING','INCR_SYNCING','CAUGHT_UP')
+            ORDER BY t.id,COALESCE(c.channel_id,p.channel_id)
+            """)
+    List<SyncProgressSample> findRunningProgress(@Param("lookbackSeconds") long lookbackSeconds);
+
     @Select("""
             SELECT EXISTS(
               SELECT 1 FROM sync_task_event
@@ -134,6 +166,28 @@ public interface SyncMapper {
     @Select("SELECT id FROM sync_task WHERE source_cluster_id=#{target} AND target_cluster_id=#{source} "
             + "AND status NOT IN ('FINISHED','CANCELLED') ORDER BY id LIMIT 1")
     Long findReverseActiveTaskId(@Param("source") long source, @Param("target") long target);
+    @Select("SELECT id FROM redis_cluster WHERE id=#{targetClusterId} AND deleted_at IS NULL FOR UPDATE")
+    Long lockTargetCluster(@Param("targetClusterId") long targetClusterId);
+    // FOR SHARE reads the current intent after waiting on the asset, even under REPEATABLE READ.
+    // An old FLUSH setting alone does not authorize another reset during ordinary resume.
+    @Select("""
+            SELECT t.id FROM sync_task t
+            LEFT JOIN sync_runtime r ON r.task_id=t.id
+              AND t.status IN ('CHECKING','READY','FAILED','FINISHED','CANCELLED')
+            WHERE t.target_cluster_id=#{targetClusterId} AND t.target_db=#{targetDb} AND t.id<>#{taskId}
+              AND (
+                (#{flush} AND t.status IN ('STARTING','FULL_SYNCING','INCR_SYNCING','CAUGHT_UP',
+                                          'PAUSING','PAUSED','RESUMING','STOPPING','BLOCKED'))
+                OR (t.reset_mode='FLUSH' AND (t.status='STARTING'
+                    OR (t.status='RESUMING' AND t.desired_action='RESTART_FULL')))
+                OR ((#{flush} OR t.reset_mode='FLUSH') AND r.lease_owner IS NOT NULL
+                    AND r.lease_until>=CURRENT_TIMESTAMP(3)
+                    AND r.phase NOT IN ('BLOCKED','FAILED','SHUTDOWN','LEASE_LOST','FINISHED','CANCELLED'))
+              )
+            LIMIT 1 FOR SHARE
+            """)
+    Long findFlushConflict(@Param("taskId") long taskId, @Param("targetClusterId") long targetClusterId,
+            @Param("targetDb") int targetDb, @Param("flush") boolean flush);
     @Insert("INSERT INTO switchover(relation_id,old_primary_cluster_id,old_standby_cluster_id,stopped_task_id,reverse_task_id,status,operator_id,source_write_fenced,source_fence_note,last_error,confirmed_at,operator_snapshot) VALUES(#{relationId},#{oldPrimaryClusterId},#{oldStandbyClusterId},#{stoppedTaskId},#{reverseTaskId},#{status},#{operator},#{sourceWriteFenced},#{sourceFenceNote},#{lastError},#{confirmedAt},#{operatorSnapshot})")
     @Options(useGeneratedKeys = true, keyProperty = "id")
     void insertSwitchover(SwitchoverRow row);
@@ -233,13 +287,20 @@ public interface SyncMapper {
     List<SyncWorkerAssignment> findWorkerAssignments(@Param("taskIds") List<Long> taskIds);
     // Column order must match the SyncWorkerInstance constructor: MyBatis maps this record by
     // constructor argument types in column order (no arg-name-based mapping configured).
-    @Select("SELECT instance_name,worker_ip,worker_port,version,started_at,heartbeat_at,"
-            + "heartbeat_at>=DATE_SUB(CURRENT_TIMESTAMP(3),INTERVAL #{staleSeconds} SECOND) online "
-            + "FROM sync_worker_registry ORDER BY instance_name")
+    // A downgraded worker with the same instance name updates only heartbeat_at (ADR-065).
+    String WORKER_SELECT = """
+            SELECT instance_name,worker_ip,worker_port,version,started_at,heartbeat_at,
+              heartbeat_at>=DATE_SUB(CURRENT_TIMESTAMP(3),INTERVAL #{staleSeconds} SECOND) online,
+              CASE WHEN location_reported_at=heartbeat_at THEN region_code END region_code,
+              CASE WHEN location_reported_at=heartbeat_at THEN idc_code END idc_code,
+            """;
+    @Select(WORKER_SELECT + "CASE WHEN " + SyncDispatchMapper.ONLINE
+            + " THEN COALESCE(active.running,0) END running_tasks, CASE WHEN " + SyncDispatchMapper.ONLINE
+            + " THEN w.max_tasks END max_tasks " + SyncDispatchMapper.WORKERS_WITH_RUNNING + " ORDER BY instance_name")
     List<SyncWorkerInstance> findWorkers(@Param("staleSeconds") long staleSeconds);
-    @Select("SELECT instance_name,worker_ip,worker_port,version,started_at,heartbeat_at,"
-            + "heartbeat_at>=DATE_SUB(CURRENT_TIMESTAMP(3),INTERVAL #{staleSeconds} SECOND) online "
-            + "FROM sync_worker_registry WHERE instance_name=#{instanceName}")
+    // Single-instance validation needs liveness only. Avoid scanning leases on the submission path.
+    @Select(WORKER_SELECT
+            + "NULL running_tasks,NULL max_tasks FROM sync_worker_registry WHERE instance_name=#{instanceName}")
     SyncWorkerInstance findWorker(@Param("instanceName") String instanceName,
             @Param("staleSeconds") long staleSeconds);
     // Column order matches the SyncWorkerRuntimeRow constructor (positional MyBatis mapping).

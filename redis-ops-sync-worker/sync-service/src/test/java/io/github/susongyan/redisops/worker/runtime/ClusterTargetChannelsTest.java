@@ -33,6 +33,28 @@ class ClusterTargetChannelsTest {
     private final LeaseGuard lease = new LeaseGuard(Duration.ZERO);
 
     @Test
+    void idlePeerCloseIsDetectedBeforeAnotherNonRepeatableWrite() throws Exception {
+        try (var server = listen(); var channels = channels(() -> 10)) {
+            var endpoint = endpoint(server);
+            var first = channels.submit(endpoint, 1, List.of(command(1, "INCR", "counter")));
+            try (var peer = accept(server)) {
+                expectCommand(input(peer), "INCR", "counter");
+                reply(peer, ":1\r\n");
+                first.get(5, TimeUnit.SECONDS);
+                peer.shutdownOutput();
+                // EOF proves the worker retired the socket without another request or PING.
+                assertEquals(-1, peer.getInputStream().read());
+            }
+            var next = channels.submit(endpoint, 1, List.of(command(1, "INCR", "counter")));
+            try (var peer = accept(server)) {
+                expectCommand(input(peer), "INCR", "counter");
+                reply(peer, ":2\r\n");
+                next.get(5, TimeUnit.SECONDS);
+            }
+        }
+    }
+
+    @Test
     void sendsLaterGroupsOnTheSameSocketBeforeRepliesAndLeavesOtherMastersIndependent() throws Exception {
         try (var slow = listen(); var fast = listen(); var channels = channels(() -> 10)) {
             var first = channels.submit(endpoint(slow), 1, List.of(set("shared", 1)));
@@ -68,9 +90,7 @@ class ClusterTargetChannelsTest {
     void coalescesOnlyQueuedGroupsThatFitAndIsolatesTheRejectedGroup() throws Exception {
         var ready = new CountDownLatch(1);
         var release = new CountDownLatch(1);
-        var flushes = new AtomicInteger();
         try (var server = listen(); var channels = channels(() -> {
-            flushes.incrementAndGet();
             ready.countDown();
             try {
                 assertTrue(release.await(5, TimeUnit.SECONDS));
@@ -92,10 +112,10 @@ class ClusterTargetChannelsTest {
                 expect(input, "b", 2);
                 expectCommand(input, "HSET", "c", "f", "3");
                 expect(input, "d", 4);
-                expectCommand(input, "INCR", "counter");
-                assertEquals(2, flushes.get());
+                assertNoCommand(peer, input);
                 reply(peer, "+OK\r\n");
                 first.get(5, TimeUnit.SECONDS);
+                expectCommand(input, "INCR", "counter");
                 reply(peer, "-MOVED 1 127.0.0.1:6379\r\n-WRONGTYPE invalid type\r\n+OK\r\n:1\r\n");
                 var error = assertInstanceOf(TargetCommandRejectedException.class, failure(rejected));
                 assertEquals(1, error.index());
@@ -103,12 +123,89 @@ class ClusterTargetChannelsTest {
                 assertEquals("WRONGTYPE", error.errorWord());
                 assertEquals("c", error.key());
                 later.get(5, TimeUnit.SECONDS);
+                assertEquals(2, meters.get("sync_cluster_target_flush_commands").summary().count());
                 // A Redis error leaves this connection aligned. Never replay the other source's INCR.
                 var next = channels.submit(endpoint, 1, List.of(set("fresh", 6)));
                 expect(input, "fresh", 6);
                 reply(peer, "+OK\r\n");
                 next.get(5, TimeUnit.SECONDS);
             }
+        }
+    }
+
+    @Test
+    void oneReplyOpensOneSlotAcrossSourcesEvenBeforeTheGroupCompletes() throws Exception {
+        try (var slow = listen(); var fast = listen(); var channels = channels(() -> 2)) {
+            var node = endpoint(slow);
+            var first = channels.submit(node, 1, List.of(set("a", 1), set("b", 2)));
+            var second = channels.submit(node, 2, List.of(set("c", 3), set("d", 4)));
+            try (var peer = accept(slow)) {
+                var input = input(peer);
+                expect(input, "a", 1);
+                expect(input, "b", 2);
+                assertNoCommand(peer, input);
+                var independent = channels.submit(endpoint(fast), 3, List.of(set("fast", 5)));
+                try (var other = accept(fast)) {
+                    expect(input(other), "fast", 5);
+                    reply(other, "+OK\r\n");
+                    independent.get(5, TimeUnit.SECONDS);
+                }
+                reply(peer, "-WRONGTYPE rejected\r\n");
+                expect(input, "c", 3);
+                assertFalse(first.isDone());
+                assertNoCommand(peer, input);
+                reply(peer, "+OK\r\n");
+                expect(input, "d", 4);
+                var rejected = assertInstanceOf(TargetCommandRejectedException.class, failure(first));
+                assertEquals(0, rejected.index());
+                assertFalse(second.isDone());
+                reply(peer, "+OK\r\n+OK\r\n");
+                second.get(5, TimeUnit.SECONDS);
+                assertEquals(2, meters.get("sync_cluster_target_pipeline_outstanding").summary().max());
+                assertTrue(meters.get("sync_cluster_target_pipeline_wait").timer().count() > 0);
+            }
+        }
+    }
+
+    @Test
+    void growingWakesTheWriterAndShrinkingDrainsExistingCommands() throws Exception {
+        var limit = new AtomicInteger(1);
+        try (var server = listen(); var channels = channels(limit::get)) {
+            var result = channels.submit(endpoint(server), 1,
+                    List.of(set("a", 1), set("b", 2), set("c", 3), set("d", 4)));
+            try (var peer = accept(server)) {
+                var input = input(peer);
+                expect(input, "a", 1);
+                assertNoCommand(peer, input);
+                limit.set(3);
+                channels.limitsUpdated();
+                expect(input, "b", 2);
+                expect(input, "c", 3);
+                limit.set(1);
+                channels.limitsUpdated();
+                reply(peer, "+OK\r\n+OK\r\n");
+                assertNoCommand(peer, input);
+                reply(peer, "+OK\r\n");
+                expect(input, "d", 4);
+                reply(peer, "+OK\r\n");
+                result.get(5, TimeUnit.SECONDS);
+            }
+        }
+    }
+
+    @Test
+    void disconnectInTheMiddleOfAGroupOnlyMarksTheFollowingGroupAsUnsent() throws Exception {
+        try (var server = listen(); var channels = channels(() -> 1)) {
+            var first = channels.submit(endpoint(server), 1, List.of(set("a", 1), set("b", 2)));
+            var next = channels.submit(endpoint(server), 2, List.of(set("c", 3)));
+            try (var peer = accept(server)) {
+                var input = input(peer);
+                expect(input, "a", 1);
+                assertNoCommand(peer, input);
+            }
+            assertFalse(assertInstanceOf(IOException.class,
+                    failure(first)) instanceof ClusterTargetChannels.NotSentException);
+            assertInstanceOf(ClusterTargetChannels.NotSentException.class, failure(next));
         }
     }
 
@@ -154,19 +251,24 @@ class ClusterTargetChannelsTest {
             try (var peer = accept(server)) {
                 var input = input(peer);
                 expect(input, "k", 1);
+                assertNoCommand(peer, input);
+                reply(peer, "+OK\r\n");
                 expectCommand(input, "INCR", "k");
+                assertFalse(group.isDone());
+                assertNoCommand(peer, input);
+                reply(peer, ":2\r\n");
                 expect(input, "other", 3);
-                reply(peer, "+OK\r\n:2\r\n+OK\r\n");
+                reply(peer, "+OK\r\n");
                 group.get(5, TimeUnit.SECONDS);
                 later.get(5, TimeUnit.SECONDS);
-                assertEquals(2, meters.get("sync_cluster_target_flush_commands").summary().count());
+                assertEquals(3, meters.get("sync_cluster_target_flush_commands").summary().count());
             }
         }
     }
 
     @Test
     void lostReplyFailsAllUnconfirmedGroupsWithoutAutomaticResend() throws Exception {
-        try (var server = listen(); var channels = channels(() -> 1)) {
+        try (var server = listen(); var channels = channels(() -> 2)) {
             var endpoint = endpoint(server);
             var first = channels.submit(endpoint, 1, List.of(set("a", 1)));
             var second = channels.submit(endpoint, 1, List.of(set("b", 2)));
@@ -304,6 +406,16 @@ class ClusterTargetChannelsTest {
 
     private static RespCodec input(Socket peer) throws IOException {
         return new RespCodec(new BufferedInputStream(peer.getInputStream()), peer.getOutputStream());
+    }
+
+    private static void assertNoCommand(Socket peer, RespCodec input) throws IOException {
+        int timeout = peer.getSoTimeout();
+        try {
+            peer.setSoTimeout(150);
+            assertThrows(java.net.SocketTimeoutException.class, () -> input.readCommandArguments(1024, 10));
+        } finally {
+            peer.setSoTimeout(timeout);
+        }
     }
 
     private static void expect(RespCodec input, String key, int value) throws IOException {

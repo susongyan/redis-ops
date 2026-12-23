@@ -16,7 +16,7 @@ import org.slf4j.LoggerFactory;
 /**
  * Target-side protocol of one Cluster channel under the two-key layout (ADR-040). The fence and
  * the cursor live on the channel's anchor slot; the business commands are grouped per target
- * master and sent as one pipeline each, in between one read and one write on the anchor. The
+ * master and sent as one pipeline each, before a conditional cursor update on the anchor. The
  * recovery of a lost connection or a refused command ({@link TargetBatchApplier}) rebuilds every
  * node connection and re-pulls the topology, and a resend only repeats the nodes whose replies
  * were not read back.
@@ -89,7 +89,7 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
 
     /**
      * Publishes the fence on the channel's anchor slot once per runtime and returns the cursor
-     * read in the same WATCH window (ADR-040 §2). No retry: a second attempt could only tell the
+     * matched by the same metadata update (ADR-076). No retry: a second attempt could only tell the
      * first one's outcome apart by reading the anchor, which the caller does when it starts.
      */
     TargetCommandSession.FencePublication publishFences(BitSet ownedSlots, TargetFence fence, LeaseGuard leaseGuard)
@@ -238,7 +238,7 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
 
     /**
      * Every node connection is dropped and the topology re-pulled; the next attempt re-groups
-     * against it. The anchor's WATCH window is gone with its session, and the applier reads the
+     * against it. The anchor's cached state is gone with its session, and the applier reads the
      * control state again before anything is written.
      */
     @Override
@@ -570,7 +570,7 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
 
         /**
          * One pipeline per node batch; no internal retry, the applier decides what a failure means.
-         * A lost connection costs this master's sessions (the anchor's WATCH window with them),
+         * A lost connection costs this master's sessions (the anchor's cached state with them),
          * which is what the reopen that follows does to every master anyway.
          */
         // Incremental apply has one writer per node, after full restore has drained. Keep only

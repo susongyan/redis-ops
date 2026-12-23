@@ -13,8 +13,7 @@ import java.util.function.Consumer;
  * a reopened target; a refusal that clears by itself ({@link TargetErrorClass#TRANSIENT}, the
  * table of ADR-040 §6: a Cluster answering CLUSTERDOWN while a node rejoins, LOADING after a
  * restart, OOM) is waited out with backoff. Nothing is written before the publication succeeds:
- * the refused command did not run, and a SET fence refused inside MULTI leaves the whole
- * transaction undone, so a retry repeats no data and touches no reserved key. A permanent
+ * a refused metadata EVAL does not install a new fence, so a retry repeats no data. A permanent
  * refusal is not retried; the caller fails the task as before.
  */
 final class FencePublicationRetry {

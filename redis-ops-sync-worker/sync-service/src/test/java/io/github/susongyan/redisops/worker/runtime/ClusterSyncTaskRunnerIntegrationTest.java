@@ -539,7 +539,9 @@ class ClusterSyncTaskRunnerIntegrationTest {
         var cumulative = new java.util.StringJoiner(",");
         var gaps = new java.util.StringJoiner(",");
         var elapsed = new java.util.StringJoiner(",");
-        long initialExecs = targetExecs(target);
+        var pipelineWait = probeMeters.get("sync_cluster_target_pipeline_wait").timer();
+        double initialWait = pipelineWait.totalTime(TimeUnit.MILLISECONDS);
+        long initialCommits = targetCommits(target);
         var flushes = probeMeters.find("sync_cluster_target_flush_commands").summary();
         long initialFlushes = flushes == null ? 0 : flushes.count();
         double initialSent = flushes == null ? 0 : flushes.totalAmount();
@@ -591,37 +593,40 @@ class ClusterSyncTaskRunnerIntegrationTest {
         int frames = writes.frames;
         long held = writes.held;
         long bytes = (long) frames * sizeKiB * 1024;
-        long execs = targetExecs(target) - initialExecs;
-        assertTrue(execs > 0, "no target cursor transactions observed");
+        long commits = targetCommits(target) - initialCommits;
+        assertTrue(commits > 0, "no target cursor commits observed");
         if (flushes != null) {
             long sent = Math.round(flushes.totalAmount() - initialSent);
             long flushCount = flushes.count() - initialFlushes;
             assertEquals(frames, sent, "each synthetic SET must traverse the shared target channel once");
             assertTrue(flushCount > 0);
             pacing += String.format(Locale.ROOT,
-                    " target_flushes=%d frames_per_flush=%.2f window_reads=%d window_checkpoints=%d",
+                    " target_flushes=%d frames_per_flush=%.2f window_reads=%d window_checkpoints=%d"
+                            + " pipeline_wait_ms=%.3f pipeline_peak_since_start=%.0f",
                     flushCount, (double) sent / flushCount, count("sync_cluster_window_source_commands") - initialReads,
-                    count("sync_cluster_window_checkpoint_commands") - initialWindows);
+                    count("sync_cluster_window_checkpoint_commands") - initialWindows,
+                    pipelineWait.totalTime(TimeUnit.MILLISECONDS) - initialWait,
+                    probeMeters.get("sync_cluster_target_pipeline_outstanding").summary().max());
         }
         System.out.printf(Locale.ROOT,
                 "SYNC_LARGE_BASELINE size_KiB=%d limit_Bps=%d spool_limit_bytes=%d offered_ops=1000 "
                         + "actual_ops=%.2f frames=%d payload_bytes=%d source_write_ms=%.3f replica_guard_ms=%.3f "
                         + "sample_ms=%s completed_total=%s cursor_gap_bytes=%s catchup_ms=%.3f "
                         + "segment_MiB=%d fixed=%b tmpfs=%b confirmed_ops=%.2f confirmed_MiB_s=%.2f%s "
-                        + "pipeline=%d target_execs=%d frames_per_exec=%.2f verified_keys=%d final_gap_bytes=0%n",
+                        + "pipeline=%d target_commits=%d frames_per_commit=%.2f verified_keys=%d final_gap_bytes=0%n",
                 sizeKiB, limits.bandwidthLimitBytesPerSecond(), limits.spoolLimitBytes(),
                 frames * 1e9 / (written - start),
                 frames, bytes, (written - start) / 1e6, held / 1e6, elapsed, cumulative, gaps,
                 (confirmed - written) / 1e6, segmentMiB, FIXED, TMPFS, frames * 1e9 / (confirmed - start),
                 bytes * 1e9 / (confirmed - start) / (1024 * 1024), forces + writes.timings() + pacing,
-                limits.incrementalApplyPipelineSize(), execs, frames / (double) execs, keys.length);
+                limits.incrementalApplyPipelineSize(), commits, frames / (double) commits, keys.length);
     }
 
-    // During the isolated SET workload only the cursor uses EXEC. A master need not host any anchor.
-    private static long targetExecs(StatefulRedisClusterConnection<byte[], byte[]> target) {
+    // During the isolated SET workload only the cursor uses EVAL. A master need not host any anchor.
+    private static long targetCommits(StatefulRedisClusterConnection<byte[], byte[]> target) {
         long calls = 0;
         for (int port : TARGET_PORTS) {
-            var matcher = java.util.regex.Pattern.compile("cmdstat_exec:calls=(\\d+)")
+            var matcher = java.util.regex.Pattern.compile("cmdstat_eval:calls=(\\d+)")
                     .matcher(target.getConnection("127.0.0.1", port).sync().info("commandstats"));
             if (matcher.find())
                 calls += Long.parseLong(matcher.group(1));
@@ -727,7 +732,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
                 runner.leaseRenewed(Duration.ofMinutes(2));
                 runner.resume();
                 awaitPhase(runner, "CAUGHT_UP");
-                // Settle a non-idempotent write on this generation before the first failed WATCH.
+                // Settle a non-idempotent write on this generation before the first failed EVAL.
                 assertTrue(source.sync().incr(counter) == 1);
                 long warm = masterOffset(node);
                 await(() -> channelCursor(anchor, task.id(), channel, first.slotStart()).appliedOffset() >= warm,
@@ -1409,7 +1414,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
      * channel to the worker default (100) from the next batch on. Forty INCRs on one hash tag - one source
      * master, one channel - queued while the channels are paused are at least eight batches of five and
      * then one batch of forty. Every batch with target commands starts with the anchor read-check, so
-     * WATCH calls on the anchor node count batches; the upper bound of each count leaves room for a
+     * EVAL calls on the anchor node count batches; the upper bound of each count leaves room for a
      * cursor write that is not the burst's (the idle flush of a deferred cursor).
      */
     @Test
@@ -1667,7 +1672,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
      * ADR-040 §2 on a Cluster target: a recovery whose fence publication the target answers with
      * CLUSTERDOWN — the two seconds a master needs after rejoining — is waited out on reopened
      * sessions and the channels continue from their cursors. The proxy sits in front of the master
-     * serving the first channel's anchor slot and refuses its first two WATCH calls; nothing else
+     * serving the first channel's anchor slot and refuses its first two EVAL calls; nothing else
      * is refused, so the other channels never notice.
      */
     @Test
@@ -1687,7 +1692,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
             SyncRunnerStateReporter reporter = mock(SyncRunnerStateReporter.class);
             int anchorSlot = firstAnchorSlot(direct, profiles.get(1));
             RedisEndpoint anchorNode = masterOf(direct, profiles.get(2), anchorSlot);
-            try (TargetRejectingProxy proxy = new TargetRejectingProxy(anchorNode.port())) {
+            try (TargetRejectingProxy proxy = new TargetRejectingProxy(anchorNode.port(), anchorSlot)) {
                 ClusterSyncTaskRunner runner = runner(task, false, profiles, keyRing(), sync, reporter, direct);
                 try {
                     runner.prepare();
@@ -1703,7 +1708,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
                     runner.close();
                 }
 
-                proxy.rejectNextWatches(2, "-CLUSTERDOWN The cluster is down\r\n");
+                proxy.rejectNextCommits(2, "-CLUSTERDOWN The cluster is down\r\n");
                 ClusterSyncTaskRunner recovered = runner(task, true, profiles, keyRing(), sync, reporter,
                         throughProxy(direct, proxy::port, task.targetClusterId(), anchorSlot));
                 try {
@@ -1711,7 +1716,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
                     recovered.leaseAcquired(runtime(task.id(), 2));
                     recovered.resume();
                     await(() -> "CAUGHT_UP".equals(recovered.phase()), recovered);
-                    assertEquals(2, proxy.rejectedWatches());
+                    assertEquals(2, proxy.rejectedCommits());
                     verify(sync).appendTaskEvent(eq(task.id()), eq("sync:worker"),
                             contains("TARGET_FENCE_REFUSED attempt=1 error=CLUSTERDOWN"));
                     verify(sync).appendTaskEvent(eq(task.id()), eq("sync:worker"),
@@ -1759,7 +1764,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
             SyncRunnerStateReporter reporter = mock(SyncRunnerStateReporter.class);
             int anchorSlot = firstAnchorSlot(direct, profiles.get(1));
             RedisEndpoint anchorNode = masterOf(direct, profiles.get(2), anchorSlot);
-            try (TargetRejectingProxy proxy = new TargetRejectingProxy(anchorNode.port())) {
+            try (TargetRejectingProxy proxy = new TargetRejectingProxy(anchorNode.port(), anchorSlot)) {
                 RedisDataEndpointResolver throughProxy = throughProxy(direct, proxy::port, task.targetClusterId(),
                         anchorSlot);
                 ClusterSyncTaskRunner runner = runner(task, false, profiles, keyRing(), sync, reporter, direct);
@@ -1777,7 +1782,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
                     runner.close();
                 }
 
-                proxy.rejectEveryWatch("-CLUSTERDOWN The cluster is down\r\n");
+                proxy.rejectEveryCommit("-CLUSTERDOWN The cluster is down\r\n");
                 ClusterSyncTaskRunner recovered = runner(task, true, profiles, keyRing(), sync, reporter,
                         throughProxy);
                 try {
@@ -1785,7 +1790,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
                     recovered.leaseAcquired(runtime(task.id(), 2));
                     recovered.resume();
                     awaitPhase(recovered, "BLOCKED");
-                    assertEquals(FencePublicationRetry.MAX_REFUSED_RETRIES + 1, proxy.rejectedWatches());
+                    assertEquals(FencePublicationRetry.MAX_REFUSED_RETRIES + 1, proxy.rejectedCommits());
                     for (int attempt = 1; attempt <= FencePublicationRetry.MAX_REFUSED_RETRIES; attempt++)
                         verify(sync).appendTaskEvent(eq(task.id()), eq("sync:worker"),
                                 contains("TARGET_FENCE_REFUSED attempt=" + attempt + " error=CLUSTERDOWN"));
@@ -1814,7 +1819,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
                     assertEquals("1", targetCommands.get("{fence}:counter"), "resume replays from the cursor");
                     sourceCommands.incr("{fence}:counter");
                     await(() -> "2".equals(targetCommands.get("{fence}:counter")), resumed);
-                    assertEquals(FencePublicationRetry.MAX_REFUSED_RETRIES + 1, proxy.rejectedWatches());
+                    assertEquals(FencePublicationRetry.MAX_REFUSED_RETRIES + 1, proxy.rejectedCommits());
                 } finally {
                     resumed.close();
                 }
@@ -2137,7 +2142,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
 
     /**
      * Pauses the channels, queues forty INCRs on the hash tag's source master, waits until that channel
-     * has received them, resumes and returns the WATCH calls the anchor node counted in between: the
+     * has received them, resumes and returns the EVAL calls the anchor node counted in between: the
      * read-check of every batch the applier needed for the burst.
      */
     private static long queuedBatches(ClusterSyncTaskRunner runner, WorkerSyncExecutionPort sync,
@@ -2149,7 +2154,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
         for (int i = 0; i < 40; i++)
             sourceCommands.incr("{batch}:" + prefix + ":" + i);
         awaitChannelReceived(sync, channel, masterOffset(sourceNode));
-        long before = watches(anchor);
+        long before = commits(anchor);
         runner.resume();
         await(() -> {
             for (int i = 0; i < 40; i++)
@@ -2157,7 +2162,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
                     return false;
             return true;
         }, runner);
-        return watches(anchor) - before;
+        return commits(anchor) - before;
     }
 
     /** Waits until the channel reported having received everything its master had replicated at {@code offset}. */
@@ -2191,11 +2196,11 @@ class ClusterSyncTaskRunnerIntegrationTest {
         return latest;
     }
 
-    /** WATCH calls the node counted so far: the anchor read-check opens every batch with target commands. */
-    private static long watches(StatefulRedisConnection<String, String> node) {
-        var matcher = java.util.regex.Pattern.compile("cmdstat_watch:calls=(\\d+)")
+    /** EVAL calls the node counted so far: one confirmation per committed prefix. */
+    private static long commits(StatefulRedisConnection<String, String> node) {
+        var matcher = java.util.regex.Pattern.compile("cmdstat_eval:calls=(\\d+)")
                 .matcher(node.sync().info("commandstats"));
-        assertTrue(matcher.find(), "cmdstat_watch missing from INFO commandstats");
+        assertTrue(matcher.find(), "cmdstat_eval missing from INFO commandstats");
         return Long.parseLong(matcher.group(1));
     }
 

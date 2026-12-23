@@ -16,8 +16,9 @@ public interface SyncRepository {
     enum StuckEventAppendResult {
         APPENDED, COOLDOWN_ACTIVE, STATUS_CHANGED
     }
-    /** Tasks in intermediate states (STARTING/RESUMING/PAUSING/STOPPING) with DB-clock dwell time. */
+    /** Tasks in intermediate states (CHECKING/STARTING/RESUMING/PAUSING/STOPPING) with DB-clock dwell time. */
     List<SyncIntermediateTask> findIntermediateTasksWithEntryTime();
+    List<SyncProgressSample> findRunningProgress(long lookbackSeconds);
     /** Whether a SYNC_TASK_STUCK diagnostic event already exists for this episode within cooldown. */
     boolean existsStuckEventSince(long taskId, java.time.Instant enteredAt, long cooldownSeconds);
     /**
@@ -33,6 +34,8 @@ public interface SyncRepository {
      * 活态=非终态(FAILED 可经 precheck 复活,计入);返回任务 id 用于友好报错。
      */
     Optional<Long> findReverseActiveTaskId(long source, long target);
+    /** Serialize admission on the target asset until the caller commits the new task intent (ADR-068). */
+    Optional<Long> lockTargetAndFindFlushConflict(long taskId, long targetClusterId, int targetDb, boolean flush);
     Switchover saveSwitchover(Switchover switchover);
     Optional<Switchover> findSwitchover(long id);
     List<Switchover> findSwitchovers(long relationId);

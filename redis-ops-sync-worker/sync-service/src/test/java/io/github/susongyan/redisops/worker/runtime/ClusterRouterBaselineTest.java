@@ -172,18 +172,17 @@ class ClusterRouterBaselineTest {
             var codec = codec(peer);
             var state = new HashMap<String, String>();
             while (true) {
-                var frame = codec.readCommandArguments(4096, 3);
+                var frame = codec.readCommandArguments(4096, 9);
                 String reply = switch (new String(frame.getFirst(), US_ASCII)) {
-                    case "WATCH", "MULTI" -> "+OK\r\n";
                     case "GET" -> {
                         var value = state.get(new String(frame.get(1), US_ASCII));
                         yield value == null ? "$-1\r\n" : "$" + value.length() + "\r\n" + value + "\r\n";
                     }
-                    case "SET" -> {
-                        state.put(new String(frame.get(1), US_ASCII), new String(frame.get(2), US_ASCII));
-                        yield "+QUEUED\r\n";
+                    case "EVAL" -> {
+                        int key = Integer.parseInt(new String(frame.get(7), US_ASCII));
+                        state.put(new String(frame.get(2 + key), US_ASCII), new String(frame.get(8), US_ASCII));
+                        yield ":1\r\n";
                     }
-                    case "EXEC" -> "*1\r\n+OK\r\n";
                     default -> throw new AssertionError("unexpected anchor command");
                 };
                 peer.getOutputStream().write(reply.getBytes(US_ASCII));

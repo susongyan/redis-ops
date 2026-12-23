@@ -18,7 +18,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * A target Redis seen through a test proxy. Every connection is relayed command by command (the
- * worker only sends RESP arrays of bulk strings), so a chosen number of {@code WATCH} commands
+ * worker only sends RESP arrays of bulk strings), so a chosen number of {@code EVAL} commands
  * can be answered by the proxy itself with a canned RESP error — the way a Cluster answers
  * {@code CLUSTERDOWN} while it regroups — without reaching the target. Everything else passes
  * untouched, replies included, so a refused session sees exactly one error and stays in step.
@@ -26,13 +26,19 @@ import java.util.concurrent.atomic.AtomicInteger;
 final class TargetRejectingProxy implements AutoCloseable {
     private final ServerSocket server = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
     private final int upstreamPort;
+    private final int anchorSlot;
     private final Set<Socket> sockets = ConcurrentHashMap.newKeySet();
-    private final AtomicInteger watchesToReject = new AtomicInteger();
-    private final AtomicInteger rejectedWatches = new AtomicInteger();
-    private volatile byte[] watchError = "-CLUSTERDOWN The cluster is down\r\n"
+    private final AtomicInteger commitsToReject = new AtomicInteger();
+    private final AtomicInteger rejectedCommits = new AtomicInteger();
+    private volatile byte[] commitError = "-CLUSTERDOWN The cluster is down\r\n"
             .getBytes(StandardCharsets.US_ASCII);
 
     TargetRejectingProxy(int upstreamPort) throws IOException {
+        this(upstreamPort, -1);
+    }
+
+    TargetRejectingProxy(int upstreamPort, int anchorSlot) throws IOException {
+        this.anchorSlot = anchorSlot;
         this.upstreamPort = upstreamPort;
         Thread acceptor = new Thread(this::acceptLoop, "target-proxy-accept");
         acceptor.setDaemon(true);
@@ -43,23 +49,23 @@ final class TargetRejectingProxy implements AutoCloseable {
         return server.getLocalPort();
     }
 
-    int rejectedWatches() {
-        return rejectedWatches.get();
+    int rejectedCommits() {
+        return rejectedCommits.get();
     }
 
-    /** The next {@code count} WATCH commands are answered with {@code error}, a RESP error line. */
-    void rejectNextWatches(int count, String error) {
-        watchError = error.getBytes(StandardCharsets.US_ASCII);
-        watchesToReject.set(count);
+    /** The next {@code count} EVAL commands are answered with {@code error}, a RESP error line. */
+    void rejectNextCommits(int count, String error) {
+        commitError = error.getBytes(StandardCharsets.US_ASCII);
+        commitsToReject.set(count);
     }
 
-    void rejectEveryWatch(String error) {
-        watchError = error.getBytes(StandardCharsets.US_ASCII);
-        watchesToReject.set(Integer.MAX_VALUE);
+    void rejectEveryCommit(String error) {
+        commitError = error.getBytes(StandardCharsets.US_ASCII);
+        commitsToReject.set(Integer.MAX_VALUE);
     }
 
     void stopRejecting() {
-        watchesToReject.set(0);
+        commitsToReject.set(0);
     }
 
     private void acceptLoop() {
@@ -106,10 +112,13 @@ final class TargetRejectingProxy implements AutoCloseable {
                 List<byte[]> command = readArray(fromClient, raw);
                 if (command == null)
                     return;
-                if ("WATCH".equalsIgnoreCase(word(command.get(0)))
-                        && watchesToReject.getAndUpdate(remaining -> Math.max(0, remaining - 1)) > 0) {
-                    rejectedWatches.incrementAndGet();
-                    toClient.write(watchError);
+                if ("EVAL".equalsIgnoreCase(word(command.get(0)))
+                        && command.size() == 9
+                        && (anchorSlot < 0 || io.github.susongyan.redisops.worker.protocol.RedisSlot
+                                .of(command.get(3)) == anchorSlot)
+                        && commitsToReject.getAndUpdate(remaining -> Math.max(0, remaining - 1)) > 0) {
+                    rejectedCommits.incrementAndGet();
+                    toClient.write(commitError);
                     toClient.flush();
                     continue;
                 }
