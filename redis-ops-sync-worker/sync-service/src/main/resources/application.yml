@@ -112,16 +112,6 @@ sync:
     # ADR-078: per target Master, shared by all sources of this task. Each RESP reply frees
     # one send slot. Also the source read size and standalone batch size. Task overrides are live.
     incremental-apply-pipeline-size: ${SYNC_ENGINE_INCREMENTAL_APPLY_PIPELINE_SIZE:1000}
-    # Memory phase of a MEMORY task (sync_task.buffer_mode, ADR-055): once the applier has caught up
-    # the incremental commands pass through memory alone and nothing is written to the disk. The
-    # budget is per task, shared by its channels; 0 = a quarter of the maximum heap (1.5 GiB with
-    # -Xmx6g). At the budget the reader stops reading, and after memory-inbox-park-ms it drops the
-    # source link, to be made again from what was received once the pool is half empty; what the
-    # source cannot resend from its backlog blocks the task with BLOCKED_REQUIRES_FULL_RESYNC.
-    memory-inbox-bytes: ${SYNC_ENGINE_MEMORY_INBOX_BYTES:0}
-    # Backlog (bytes) below which a channel leaves the spool for the pool, outside a transaction.
-    memory-inbox-switch-bytes: ${SYNC_ENGINE_MEMORY_INBOX_SWITCH_BYTES:33554432}
-    memory-inbox-park-ms: ${SYNC_ENGINE_MEMORY_INBOX_PARK_MS:30000}
     # Per-command incremental RESP frame ceilings, enforced uniformly across v1/v2/v3 policies and
     # spool replay (ADR-051). The spool per-record read limit is derived automatically as
     # replication-max-frame-bytes + 56 bytes so read and replay never drift. When raising above

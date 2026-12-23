@@ -237,7 +237,7 @@ public class SyncController {
     public record SyncTaskRequest(Long relationId, Long sourceClusterId, Long targetClusterId, SyncPurpose purpose,
             SyncMode syncMode, Integer sourceDb, Integer targetDb,
             @Size(max = 100) List<String> includePatterns, @Size(max = 100) List<String> excludePatterns,
-            @Positive Long rateLimitOps, @Positive Long bandwidthLimitBytesPerSecond,
+            @PositiveOrZero Long rateLimitOps, @PositiveOrZero Long bandwidthLimitBytesPerSecond,
             @Positive Long spoolLimitBytes,
             @Min(1) @Max(64) Integer fullApplyConcurrency,
             @Min(1) @Max(10000) Integer fullApplyPipelineSize,
@@ -278,7 +278,8 @@ public class SyncController {
     }
     public record SourceFenceRequest(@NotBlank String note) {
     }
-    public record LimitRequest(@Positive long rateLimitOps, @Positive long bandwidthLimitBytesPerSecond,
+    public record LimitRequest(@NotNull @PositiveOrZero Long rateLimitOps,
+            @NotNull @PositiveOrZero Long bandwidthLimitBytesPerSecond,
             @Positive long spoolLimitBytes,
             @Min(1) @Max(64) Integer fullApplyConcurrency,
             @Min(1) @Max(10000) Integer fullApplyPipelineSize,

@@ -6,10 +6,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Condition;
@@ -52,16 +50,7 @@ import java.util.function.LongSupplier;
  * the previous owner's last append instead — a late bound of one flush, where the source's clock now
  * used to be, a late bound of the whole downtime.
  * <p>
- * A MEMORY task leaves the disk behind once its applier has caught up (ADR-055): the applier switches
- * the inbox at a moment the stream stands outside a transaction, and the switch point is the offset
- * received up to then. Everything up to it was put on disk and is read from the spool as before;
- * everything after it is queued in memory, against the bytes the task's {@link MemoryInboxPool}
- * budgets, and handed out from there. The two sources meet at the switch point without a gap or a
- * repeat, and the inbox never goes back to the spool: when the pool is at its budget the reader stops
- * reading (the runner's side of it), it does not write to the disk again. The index keeps noting — a
- * command's time is looked up by offset whatever carried the command — but its sidecar is written
- * from the spool phase only, at {@link #close()} from either: what is on disk behind the switch
- * point and not applied yet is dated by it at the next start.
+ * MEMORY keeps only transaction and TTL metadata here. Its applier reads PSYNC directly (ADR-081).
  */
 final class IncrementalInbox {
     /**
@@ -141,24 +130,6 @@ final class IncrementalInbox {
     private volatile boolean insideTransaction;
     /** The applier's place in the spool; moved by the applier only, without the lock. */
     private final EncryptedSpool.ReplayCursor cursor = new EncryptedSpool.ReplayCursor();
-    /** Which side of the switch point commands are delivered from (ADR-055). */
-    enum Phase {
-        SPOOL, MEMORY
-    }
-    /** Read by the reader without the lock, to decide whether a command goes to disk. */
-    private volatile Phase phase = Phase.SPOOL;
-    /** The bytes of the queued commands, against the task's budget; null until {@link #enableMemoryPhase}. */
-    private MemoryInboxPool pool;
-    /** Below what backlog of bytes the applier may switch (ADR-055); set with the pool. */
-    private long switchBytes;
-    /**
-     * End offset of the last command put on disk: the stream is read from the spool up to it and from
-     * {@link #memory} behind it. -1 until the switch. Guarded by {@link #lock}.
-     */
-    private long splitOffset = -1;
-    /** Received and not yet handed out commands of the memory phase, in stream order. Guarded by {@link #lock}. */
-    private final ArrayDeque<ReplicationCommand> memory = new ArrayDeque<>();
-
     /** With the receive-time index off: a command's time is never known, and relative TTLs stay relative. */
     IncrementalInbox(EncryptedSpool spool, AtomicLong received, LongSupplier applied) {
         this(spool, received, applied, () -> false, () -> SourceOffsetWatermark.NO_READING,
@@ -191,49 +162,35 @@ final class IncrementalInbox {
         this.journalFailed = journalFailed;
         // Behind each flush of the spool's timer the index is written if notes are new: as fresh as
         // the records the flush made durable, and kept for an idle tail that no publish follows.
-        spool.onTimerFlush(this::snapshotOnTimer);
+        if (spool != null)
+            spool.onTimerFlush(this::snapshotOnTimer);
     }
 
-    /**
-     * Lets the applier move this inbox from the spool to memory (ADR-055): {@code pool} is the task's,
-     * shared by every channel of it, and the switch is made once the backlog behind the applier is
-     * {@code switchBytes} or less. Before the first publish.
-     */
-    void enableMemoryPhase(MemoryInboxPool pool, long switchBytes) {
-        if (switchBytes < 1)
-            throw new IllegalArgumentException("invalid incremental inbox limits");
-        this.pool = Objects.requireNonNull(pool, "memory inbox pool is required");
-        this.switchBytes = switchBytes;
-    }
-
-    /**
-     * The reader's side. Puts the command on disk while the spool phase lasts, then counts it
-     * received; in the memory phase it is queued against the pool instead, under the lock. Never waits
-     * for the applier.
-     */
-    void publish(ReplicationCommand command) throws IOException {
-        // Before the lock: a failed append leaves nothing to take back, and the applier's turns with the
-        // lock stay short. Every command is on disk by the time received names it - or, in the memory
-        // phase, queued: the lock-time phase decides, so a switch between the two puts the command on
-        // disk behind the switch point, where the spool is not read, and in the queue as well.
-        if (phase == Phase.SPOOL) {
-            try {
-                spool.append(command);
-            } catch (IOException failure) {
-                throw spoolWriteFailure(failure);
-            }
+    /** MEMORY uses only the transaction boundary and TTL clock. No payload or sidecar is stored. */
+    void handedDirectly(ReplicationCommand command) {
+        lock.lock();
+        try {
+            trackTransaction(command);
+            received.set(command.endOffset());
+            handedThrough = command.endOffset();
+            if (!closed && clocked.getAsBoolean())
+                sampleLocked(command, RelativeExpiryRewriter.carriesRelativeTtl(command));
+        } finally {
+            lock.unlock();
         }
-        // The index's predicate reads the command's own arrays and allocates nothing (ADR-053); whether
-        // to note at all is read here, as the switch may be turned while the task runs.
+    }
+
+    /** The SPOOL reader publishes only after a successful append. */
+    void publish(ReplicationCommand command) throws IOException {
+        try {
+            spool.append(command);
+        } catch (IOException failure) {
+            throw spoolWriteFailure(failure);
+        }
         boolean noting = clocked.getAsBoolean();
         boolean exact = noting && RelativeExpiryRewriter.carriesRelativeTtl(command);
         lock.lock();
         try {
-            if (phase == Phase.MEMORY) {
-                // What the record keeps on the heap (ADR-055): released when the applier is handed it.
-                pool.add(MemoryInboxPool.retainedBytes(command));
-                memory.addLast(command);
-            }
             trackTransaction(command);
             received.set(command.endOffset());
             if (noting && !closed)
@@ -259,59 +216,6 @@ final class IncrementalInbox {
     private static SyncBlockedException spoolWriteFailure(IOException failure) {
         return new SyncBlockedException("BLOCKED_SOURCE_READER_EXITED",
                 "source reader stopped because the incremental spool could not be written", failure);
-    }
-
-    /**
-     * The applier's switch to the memory phase (ADR-055), made once the backlog behind it is
-     * {@code switchBytes} or less and the stream stands outside a transaction: the switch point is
-     * where received stands, so a MULTI is never split between the spool and the queue. Returns the
-     * switch point, or -1 when nothing was switched: the inbox has no pool, or is in the memory phase
-     * already, or the backlog is too large. Applier's thread.
-     */
-    long switchToMemory() {
-        lock.lock();
-        try {
-            if (pool == null || phase != Phase.SPOOL || insideTransaction || lagBytesLocked() > switchBytes)
-                return -1;
-            splitOffset = received.get();
-            phase = Phase.MEMORY;
-            return splitOffset;
-        } finally {
-            lock.unlock();
-        }
-    }
-
-    /**
-     * The bytes received and not yet handed out or applied: the backlog the switch is decided on. A
-     * command the applier was handed and has not applied, a MULTI in the making, counts as backlog
-     * until it is.
-     */
-    long lagBytes() {
-        lock.lock();
-        try {
-            return lagBytesLocked();
-        } finally {
-            lock.unlock();
-        }
-    }
-
-    private long lagBytesLocked() {
-        return received.get() - Math.max(applied.getAsLong(), handedThrough);
-    }
-
-    /** Whether the commands behind the switch point go to memory (ADR-055), read by either thread. */
-    boolean inMemoryPhase() {
-        return phase == Phase.MEMORY;
-    }
-
-    /** The split point of the memory phase (ADR-055), -1 while commands still go to the spool. */
-    long splitOffset() {
-        lock.lock();
-        try {
-            return splitOffset;
-        } finally {
-            lock.unlock();
-        }
     }
 
     /**
@@ -489,8 +393,6 @@ final class IncrementalInbox {
      * page cache — the last moments before a power loss are cut from the spool as well, and what a
      * kill -9 loses of it is dated by the previous owner's last append at the next start. A failure
      * leaves the notes unwritten for the next turn, and costs the index of a restart if none comes.
-     * Not in the memory phase (ADR-055): nothing new reaches the disk there, so there is nothing for
-     * the timer's flushes or a publish to date.
      */
     private void snapshot(long intervalNanos) {
         if (closed)
@@ -502,7 +404,7 @@ final class IncrementalInbox {
         byte[] bytes;
         lock.lock();
         try {
-            if (closed || phase != Phase.SPOOL || notedVersion == writtenVersion
+            if (closed || spool == null || notedVersion == writtenVersion
                     || now - lastSnapshotNanos < intervalNanos)
                 return;
             version = notedVersion;
@@ -528,9 +430,7 @@ final class IncrementalInbox {
      * Idempotent, from any thread, never throws; a publish after it notes nothing and writes nothing.
      * Waits for a write that began earlier to end, then writes what is still unwritten: the sidecar
      * is never left with an older index behind a newer one. Called before the spool is closed, which
-     * zeroes the key the sidecar is sealed with. From the memory phase as well (ADR-055): what is on
-     * disk behind the switch point and not applied yet is replayed by the next start, and dated by
-     * this. The queue is dropped with it: its commands are the source's to send again.
+     * zeroes the key the sidecar is sealed with.
      */
     void close() {
         synchronized (sidecarWrite) {
@@ -541,8 +441,7 @@ final class IncrementalInbox {
                 if (closed)
                     return;
                 closed = true;
-                dropMemoryLocked();
-                if (notedVersion != writtenVersion) {
+                if (spool != null && notedVersion != writtenVersion) {
                     version = notedVersion;
                     bytes = ReceiveTimeJournal.encode(sampleOffsets, sampleMillis, clockHead, clockCount);
                 }
@@ -657,23 +556,7 @@ final class IncrementalInbox {
         }
     }
 
-    /** The queue's commands back to the pool's budget: nobody will hand them out (ADR-055). */
-    private void dropMemoryLocked() {
-        ReplicationCommand queued;
-        while ((queued = memory.pollFirst()) != null)
-            pool.release(MemoryInboxPool.retainedBytes(queued));
-    }
-
-    /**
-     * The applier's side: the next commands of the stream in order, at most {@code maxCommands}. An empty
-     * list when {@code timeoutNanos} passed without anything to hand out. From the spool up to the
-     * switch point, from the queue behind it (ADR-055); the batch that crosses the point is the spool's
-     * alone, the queue's is taken up from the next turn.
-     *
-     * @throws SyncBlockedException
-     *             the spool lacks a command the reader published, or the memory phase's queue does: what
-     *             lies in that hole cannot be applied after what follows it
-     */
+    /** Return the next published commands from disk. Fail on a hole in the log. */
     List<ReplicationCommand> next(int maxCommands, long timeoutNanos) throws InterruptedException, IOException {
         return next(maxCommands, timeoutNanos, () -> false);
     }
@@ -702,33 +585,22 @@ final class IncrementalInbox {
                 long after = Math.max(applied.getAsLong(), handedThrough);
                 long through = received.get();
                 if (after < through) {
-                    long split = splitOffset;
-                    if (split < 0 || after < split) {
-                        // Read without the lock: the reader goes on publishing meanwhile.
-                        lock.unlock();
-                        List<ReplicationCommand> batch;
-                        try {
-                            batch = replay(after, split < 0 ? through : split, maxCommands);
-                        } finally {
-                            lock.lock();
-                        }
-                        if (!batch.isEmpty()) {
-                            handedThrough = batch.get(batch.size() - 1).endOffset();
-                            return batch;
-                        }
-                        // Every published command was on disk before it counted as received: a range the
-                        // reader did publish and the spool does not hold is a hole, not a quiet moment.
-                        throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC",
-                                "the sync spool is missing the commands between offsets " + after + " and "
-                                        + through);
+                    // Read without the lock: the reader goes on publishing meanwhile.
+                    lock.unlock();
+                    List<ReplicationCommand> batch;
+                    try {
+                        batch = replay(after, through, maxCommands);
+                    } finally {
+                        lock.lock();
                     }
-                    List<ReplicationCommand> batch = takeMemoryLocked(through, maxCommands);
-                    if (!batch.isEmpty())
+                    if (!batch.isEmpty()) {
+                        handedThrough = batch.get(batch.size() - 1).endOffset();
                         return batch;
-                    // Every command behind the switch point was queued under the lock before it counted as
-                    // received: a range the reader did publish and the queue does not hold is a hole too.
+                    }
+                    // Every published command was on disk before it counted as received: a range the
+                    // reader did publish and the spool does not hold is a hole, not a quiet moment.
                     throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC",
-                            "the memory buffer is missing the commands between offsets " + after + " and "
+                            "the sync spool is missing the commands between offsets " + after + " and "
                                     + through);
                 }
                 // Caught up as far as received. Looked at under the lock the reader signals under: a
@@ -744,25 +616,6 @@ final class IncrementalInbox {
         }
     }
 
-    /**
-     * Like spool replay, hand out up to {@code maxCommands} in order through the published offset.
-     * The pool counts only queued bytes, so release each command as it leaves the queue.
-     */
-    private List<ReplicationCommand> takeMemoryLocked(long through, int maxCommands) {
-        List<ReplicationCommand> batch = new ArrayList<>();
-        while (!memory.isEmpty() && batch.size() < maxCommands) {
-            ReplicationCommand head = memory.peekFirst();
-            if (head.endOffset() > through)
-                break;
-            memory.pollFirst();
-            pool.release(MemoryInboxPool.retainedBytes(head));
-            batch.add(head);
-        }
-        if (!batch.isEmpty())
-            handedThrough = batch.get(batch.size() - 1).endOffset();
-        return batch;
-    }
-
     private List<ReplicationCommand> replay(long after, long through, int maxCommands) throws IOException {
         List<ReplicationCommand> batch = new ArrayList<>(Math.min(maxCommands, 1024));
         spool.replayCommands(cursor, after, through, maxCommands, batch::add);
@@ -771,7 +624,7 @@ final class IncrementalInbox {
 
     /**
      * Everything received was handed out, whether or not applied yet. The applier's finishing check
-     * goes by this: what the spool or the queue holds and the applier has not read has to be read
+     * goes by this: what the spool holds and the applier has not read has to be read
      * before the stream may be declared at its end.
      */
     boolean drained() {

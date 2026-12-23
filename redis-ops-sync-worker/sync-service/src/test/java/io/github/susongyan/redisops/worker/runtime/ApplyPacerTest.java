@@ -16,6 +16,24 @@ import org.junit.jupiter.api.Test;
 
 /** Unit tests for {@link ApplyPacer}: the schedule is measured on a fake clock, nothing sleeps but the interrupt. */
 class ApplyPacerTest {
+    @Test
+    void aMasterChargesTheSlowerDimensionOnceAndCountsSocketTime() throws Exception {
+        var clock = new java.util.concurrent.atomic.AtomicLong();
+        var guard = new LeaseGuard(java.time.Duration.ZERO);
+        guard.grant(java.time.Duration.ofMinutes(1));
+        var pacer = new ApplyPacer(clock::get, clock::addAndGet);
+        pacer.sent(0, 100, 2000, 100, 1000);
+        clock.set(500_000_000L);
+        pacer.awaitSend(guard);
+        assertEquals(2_000_000_000L, clock.get());
+        pacer.sent(clock.get(), 100, 2000, 100, 0);
+        pacer.awaitSend(guard);
+        assertEquals(3_000_000_000L, clock.get());
+        pacer.sent(clock.get(), 100, 2000, 0, 0);
+        pacer.awaitSend(guard);
+        assertEquals(3_000_000_000L, clock.get());
+    }
+
     private static final long MILLI = 1_000_000L;
     private static final long MIB = 1024L * 1024;
     private static final long OFF = 0;

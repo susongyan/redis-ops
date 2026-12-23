@@ -56,3 +56,8 @@ test('formatRate renders MiB/s with one decimal', () => {
   assert.equal(formatRate(104857600), '100.0 MiB/s')
   assert.equal(formatRate(0), '0.0 MiB/s')
 })
+
+test('a source total cannot show whether a target master is rate limited', () => {
+  assert.equal(bandwidthLimitState(task, [metric(150, 100)], 'CLUSTER'), null)
+  assert.ok(bandwidthLimitState(task, [metric(150, 100)], 'SENTINEL'))
+})

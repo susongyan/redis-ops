@@ -71,7 +71,8 @@ final class FullSyncProgressTracker {
         receivedBytes.accumulateAndGet(bytes, Math::max);
         if (totalBytes == null)
             totalBytes = bytes;
-        stage = "PARSING_RDB";
+        if ("RECEIVING_RDB".equals(stage))
+            stage = "PARSING_RDB";
         reportAggregate(true);
     }
 

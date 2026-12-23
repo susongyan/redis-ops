@@ -28,9 +28,16 @@ final class ClusterWriteWindow implements TargetBatchApplier.ProgressiveBatch {
         }
     }
 
+    record Submission(RedisEndpoint endpoint, int slot, List<PlannedCommand> commands) {
+    }
+
     @FunctionalInterface
     interface Sender {
         CompletableFuture<Void> submit(RedisEndpoint endpoint, int slot, List<PlannedCommand> commands);
+
+        default List<CompletableFuture<Void>> submitAll(List<Submission> groups) {
+            return groups.stream().map(g -> submit(g.endpoint(), g.slot(), g.commands())).toList();
+        }
 
         default void prepare(RedisEndpoint endpoint, int slot) throws IOException {
         }
@@ -271,11 +278,16 @@ final class ClusterWriteWindow implements TargetBatchApplier.ProgressiveBatch {
                 groups.computeIfAbsent(router.targetForSlot(entry.command.slot()), ignored -> new ArrayList<>())
                         .add(entry);
         }
-        for (var group : groups.entrySet()) {
+        var submissions = groups.entrySet().stream().map(group -> {
             var commands = group.getValue().stream().map(e -> e.command).toList();
-            var reply = sender.submit(group.getKey(), commands.getFirst().slot(), commands);
+            return new Submission(group.getKey(), commands.getFirst().slot(), commands);
+        }).toList();
+        var results = sender.submitAll(submissions);
+        int next = 0;
+        for (var group : groups.entrySet()) {
+            var reply = results.get(next++);
             var delivery = new Delivery(group.getKey(), reply);
-            retain(group.getKey(), commands.size());
+            retain(group.getKey(), group.getValue().size());
             int index = 0;
             for (var entry : group.getValue()) {
                 entry.delivery = delivery;

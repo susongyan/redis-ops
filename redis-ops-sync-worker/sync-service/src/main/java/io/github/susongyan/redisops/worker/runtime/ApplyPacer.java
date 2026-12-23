@@ -10,7 +10,8 @@ import java.util.function.LongConsumer;
 import java.util.function.LongSupplier;
 
 /**
- * Target-write pacing for one task, by command count and by encoded bytes. A batch reserves a slice of a schedule and
+ * Target-write pacing for one standalone destination or one target master, by command count and by encoded bytes. A
+ * batch reserves a slice of a schedule and
  * sleeps once for it: the applier parks at most once per batch, so the configured rate is the rate the target sees.
  * Limiting each command on its own cost a park per command - about 57us of timer slack on the benchmark host, whatever
  * the allowance - which held a 50,000 ops/s task near 12,000 ops/s (ADR-049).
@@ -141,6 +142,31 @@ final class ApplyPacer {
             if (revisedFree < nextFreeNanos)
                 nextFreeNanos = revisedFree;
         }
+    }
+
+    // A target channel has one writer. Wait before gathering a flush so commands arriving
+    // during the wait can share it. Charge from its start, counting socket time only once.
+    void awaitSend(LeaseGuard guard) throws InterruptedException {
+        while (true) {
+            guard.assertValid();
+            if (Thread.interrupted())
+                throw new InterruptedException();
+            long wait;
+            synchronized (this) {
+                long now = nanoTime.getAsLong();
+                if (nextFreeNanos <= now)
+                    return;
+                wait = nextFreeNanos - now;
+            }
+            park(Math.min(wait, MAX_PARK_SLICE_NANOS));
+        }
+    }
+
+    synchronized void sent(long start, long commands, long bytes, long opsLimit, long byteLimit) {
+        lastSliceStartNanos = start;
+        lastOperations = commands;
+        lastBytes = bytes;
+        nextFreeNanos = start + Math.max(nanosFor(commands, opsLimit), nanosFor(bytes, byteLimit));
     }
 
     /** Nanoseconds a batch of {@code units} takes at {@code perSecond}, rounded up; zero when the limit is off. */

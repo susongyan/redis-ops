@@ -112,14 +112,13 @@ const statusMeta = {
 }
 const mib = 1024 * 1024
 const gib = 1024 * 1024 * 1024
-// 限速与存储: both limits pace the incremental applier of the whole task (one ApplyPacer per task
-// in the worker, shared by every channel of a cluster task); the stricter of ops/s and bytes/s binds.
-const LIMIT_SECTION_NOTE = '两项限速只约束增量阶段的写入（全量 RESTORE 不受限速影响），谁严谁生效；都是任务级，集群任务的所有通道共用一个额度'
+const LIMIT_SECTION_NOTE = '仅限制增量写入。Cluster 每个目标 Master 独立使用以下额度，同一 Master 的多个源共享额度。单机和 Sentinel 按一个目标计。'
 const LIMIT_FIELD_HELP = {
-  ops: '增量阶段整个任务每秒写入目标的命令数上限',
-  bandwidth: '增量阶段整个任务每秒写入目标的字节数上限（按源端复制流的字节计）。值大的任务会先撞带宽而不是 ops/s；默认 1024（1 GiB/s），按源端吞吐调整',
-  spool: '增量落后时本地缓冲（spool）的磁盘上限，达到 90% 暂停从源端读取；持续落后会先撑满它',
+  ops: '每秒命令数，填 0 不限',
+  bandwidth: '每秒 MiB，填 0 不限。Cluster 按发往目标的命令字节计',
+  spool: '仅落盘模式使用，达到上限的 90% 时暂停接收',
 }
+const PIPELINE_HELP = 'Cluster 每个目标 Master 的排队和已发未回命令共用此额度。收到一条回复就释放一个位置，无需攒满再发。'
 const capabilityMeta = {
   SUPPORTED: ['直接同步', 'success'],
   TRANSFORMABLE: ['转换后同步', 'warning'],
@@ -995,14 +994,14 @@ export default function SyncTasksPage() {
               <Form.Item
                 name="incrementalApplyPipelineSize"
                 label="增量 Pipeline"
-                extra="每批写入目标的增量命令数；调大提高吞吐，但故障重放的范围也随之变大"
+                extra={PIPELINE_HELP}
                 rules={[{ required: true }]}
               >
                 <InputNumber min={1} max={10000} style={{ width: '100%' }} />
               </Form.Item>
             </Col>
           </Row>
-          <Form.Item name="bufferMode" label="增量缓冲" extra={BUFFER_MODE_HELP[bufferMode]} rules={[{ required: true }]}>
+          <Form.Item name="bufferMode" label="同步缓冲" extra={BUFFER_MODE_HELP[bufferMode]} rules={[{ required: true }]}>
             <Radio.Group options={BUFFER_MODE_OPTIONS} />
           </Form.Item>
           {bufferMode === BUFFER_MODE_MEMORY && (
@@ -1014,17 +1013,17 @@ export default function SyncTasksPage() {
           <h3>限速与存储</h3>
           <div className="muted" style={{ marginBottom: 16 }}>{LIMIT_SECTION_NOTE}</div>
           <Row gutter={16}>
-            <Col span={8}>
+            <Col xs={24} md={8}>
               <Form.Item name="rateLimitOps" label="最大 ops/s" extra={LIMIT_FIELD_HELP.ops} rules={[{ required: true }]}>
-                <InputNumber min={1} style={{ width: '100%' }} />
+                <InputNumber min={0} precision={0} style={{ width: '100%' }} />
               </Form.Item>
             </Col>
-            <Col span={8}>
+            <Col xs={24} md={8}>
               <Form.Item name="bandwidthLimitMiB" label="带宽 MiB/s" extra={LIMIT_FIELD_HELP.bandwidth} rules={[{ required: true }]}>
-                <InputNumber min={1} style={{ width: '100%' }} />
+                <InputNumber min={0} precision={0} style={{ width: '100%' }} />
               </Form.Item>
             </Col>
-            <Col span={8}>
+            <Col xs={24} md={8}>
               <Form.Item name="spoolLimitGiB" label="Spool 上限 GiB" extra={LIMIT_FIELD_HELP.spool} rules={[{ required: true }]}>
                 <InputNumber min={1} style={{ width: '100%' }} />
               </Form.Item>
@@ -1145,7 +1144,7 @@ export default function SyncTasksPage() {
           </Row>
           <Row gutter={16}>
             <Col span={12}>
-              <Form.Item name="incrementalApplyPipelineSize" label="增量 Pipeline" extra="每批写入目标的增量命令数，保存后下一批生效"
+              <Form.Item name="incrementalApplyPipelineSize" label="增量 Pipeline" extra={PIPELINE_HELP}
                 rules={[{ required: true }]}>
                 <InputNumber min={1} max={10000} style={{ width: '100%' }} />
               </Form.Item>
@@ -1153,7 +1152,7 @@ export default function SyncTasksPage() {
           </Row>
           <Form.Item
             name="bufferMode"
-            label="增量缓冲"
+            label="同步缓冲"
             extra={!modeEditable ? BUFFER_MODE_LOCKED_NOTE : BUFFER_MODE_HELP[tuningBufferMode]}
             rules={[{ required: true }]}
           >
@@ -1166,17 +1165,17 @@ export default function SyncTasksPage() {
           )}
           <div className="muted" style={{ marginBottom: 16 }}>{LIMIT_SECTION_NOTE}</div>
           <Row gutter={16}>
-            <Col span={8}>
+            <Col xs={24} md={8}>
               <Form.Item name="rateLimitOps" label="最大 ops/s" extra={LIMIT_FIELD_HELP.ops} rules={[{ required: true }]}>
-                <InputNumber min={1} style={{ width: '100%' }} />
+                <InputNumber min={0} precision={0} style={{ width: '100%' }} />
               </Form.Item>
             </Col>
-            <Col span={8}>
+            <Col xs={24} md={8}>
               <Form.Item name="bandwidthLimitMiB" label="带宽 MiB/s" extra={LIMIT_FIELD_HELP.bandwidth} rules={[{ required: true }]}>
-                <InputNumber min={1} style={{ width: '100%' }} />
+                <InputNumber min={0} precision={0} style={{ width: '100%' }} />
               </Form.Item>
             </Col>
-            <Col span={8}>
+            <Col xs={24} md={8}>
               <Form.Item name="spoolLimitGiB" label="Spool GiB" extra={LIMIT_FIELD_HELP.spool} rules={[{ required: true }]}>
                 <InputNumber min={1} style={{ width: '100%' }} />
               </Form.Item>
@@ -1429,8 +1428,8 @@ export default function SyncTasksPage() {
                 { key: 'incrementalPipeline', label: '增量 Pipeline', children: detail.task.incrementalApplyPipelineSize ?? DEFAULT_APPLY_PIPELINE_SIZE },
                 {
                   key: 'bufferMode',
-                  label: <TipLabel label="增量缓冲" tip={isMemoryBuffer(detail.task)
-                    ? '追平后增量命令只在内存里转接，进程内不回落 Spool；重启、长暂停或停读断开后的续传全靠源端 repl-backlog。预算是 worker 级的（默认 JVM 最大堆的 25%）。'
+                  label: <TipLabel label="同步缓冲" tip={isMemoryBuffer(detail.task)
+                    ? BUFFER_MODE_HELP[BUFFER_MODE_MEMORY]
                     : '增量命令先写本地 Spool 再回放到目标，重启后从 Spool 末尾续传。'} />,
                   children: (
                     <Space wrap>
@@ -1441,8 +1440,8 @@ export default function SyncTasksPage() {
                     </Space>
                   ),
                 },
-                { key: 'rate', label: '最大 ops/s', children: detail.task.rateLimitOps },
-                { key: 'bandwidth', label: '带宽', children: `${detail.task.bandwidthLimitBytesPerSecond / mib} MiB/s` },
+                { key: 'rate', label: mode(detail.task.targetClusterId) === 'CLUSTER' ? '每个 Master 最大 ops/s' : '最大 ops/s', children: detail.task.rateLimitOps === 0 ? '不限' : detail.task.rateLimitOps },
+                { key: 'bandwidth', label: mode(detail.task.targetClusterId) === 'CLUSTER' ? '每个 Master 带宽' : '带宽', children: detail.task.bandwidthLimitBytesPerSecond === 0 ? '不限' : `${detail.task.bandwidthLimitBytesPerSecond / mib} MiB/s` },
                 {
                   key: 'commandPolicy',
                   label: '命令策略',
@@ -1810,7 +1809,7 @@ export default function SyncTasksPage() {
           className={`sync-live-panel ${metricFlash > 0 ? 'sync-live-panel-updated' : ''}`}
         >
           {(() => {
-            const pinned = detail && bandwidthLimitState(detail.task, detail.metrics)
+            const pinned = detail && bandwidthLimitState(detail.task, detail.metrics, mode(detail.task.targetClusterId))
             if (!pinned) return null
             return (
               <Alert
@@ -1847,7 +1846,7 @@ export default function SyncTasksPage() {
                 },
                 {
                   key: 'target',
-                  label: <TipLabel label="目标应用" tip="Worker 当前向目标 Redis 成功应用数据的速度。顶在带宽限值附近且低于源吞吐时，说明正被带宽限速。" />,
+                  label: <TipLabel label="目标应用" tip="Worker 向目标 Redis 成功应用数据的速度。Cluster 的总吞吐可能超过单个 Master 的限值。" />,
                   children: `${(detail.metrics[0].targetApplyBytesPerSecond / mib).toFixed(1)} MiB/s`,
                 },
                 {

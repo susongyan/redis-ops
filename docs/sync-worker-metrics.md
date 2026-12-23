@@ -26,7 +26,7 @@ scrape_configs:
 | `sync_source_ack_failures_total` | 后台 ACK 失败次数，含租约失效导致的退出 |
 | `sync_received_ack_gap_bytes` | Worker 已接收位点减本机最近发出的复制 ACK 位点，不代表源端已收到 ACK |
 | `sync_received_apply_gap_bytes` | Worker 已接收位点减本机记录的已应用位点。两个 gap 均按源通道算非负差再汇总，未知位点不计入，不含尚未读入 Worker 的积压 |
-| `sync_apply_pacer_wait_seconds`、`sync_cluster_target_pipeline_wait_seconds` | 应用限速等待、目标 Pipeline 额度等待 |
+| `sync_apply_pacer_wait_seconds`、`sync_cluster_target_pipeline_wait_seconds` | 每个目标 Master 的限速等待和 Pipeline 容量等待，按各线程累计。两项均为 0 时不做速率限制 |
 | `sync_cluster_target_queue_time_seconds` | 目标命令组从提交到开始写入 |
 | `sync_cluster_target_send_time_seconds` | 每轮发送含编码、写 socket 及 flush |
 | `sync_cluster_target_reply_time_seconds` | 每组从开始写到收到最后一条回复，包含发送和同一连接前序命令的影响，不能当成 Redis 执行时间 |
@@ -51,7 +51,7 @@ sum by (instance) (rate(sync_source_received_bytes_sum[2m])) / 1048576
 
 ## 临时双集群对照
 
-仅在隔离的 Docker 测试机执行。每次调用脚本都会创建和移除临时 Redis 容器。五组依次执行，各用 72 个合成 Key，源与目标的槽分布不同。DIRECT 直写目标，CHANNEL 走实际目标通道，MEMORY 等所有源通道切入内存后再计时，SPOOL 和 TMPFS 仅改变日志存储介质。TMPFS 依赖 Linux 的 /dev/shm，仅用于定位开销。
+仅在隔离的 Docker 测试机执行。每次调用脚本都会创建和移除临时 Redis 容器。五组依次执行，各用 72 个合成 Key，源与目标的槽分布不同。DIRECT 直写目标，CHANNEL 走实际目标通道，MEMORY 校验流式 RDB 和预热增量的结果，并确认任务没有创建日志文件，SPOOL 和 TMPFS 仅改变日志存储介质。TMPFS 依赖 Linux 的 /dev/shm，仅用于定位开销。
 
 ```bash
 for mode in DIRECT CHANNEL MEMORY SPOOL TMPFS; do
@@ -63,4 +63,9 @@ done
 
 每种大小以每秒 1000 条为目标，发送端最多同时等待 12 个请求。完整链路每发 48 条检查各源 Master 的复制进度，单个源与其复制 ACK 相差达到 128 MiB 时暂停施压，guard_ms 单独报告这部分睡眠时间。它只用于保护测试集群的复制输出缓冲区。actual_ops 为窗口内客户端收到的成功回复速率，前两组直接统计目标回复，后三组统计源回复。confirmed_ops 按全部提交数除以含排空和游标追平的时间。每轮核对 72 个 Key 的最终值。节点 SET 统计可能包含游标脚本内部调用。jvm_cores 含压测客户端和 Worker 的 CPU，不能直接归因于 Worker。
 
-补充对照可将上述 mode 改为 PSYNC 或 MEMORY_FAST。PSYNC 仅对新建的临时源集群启动三个复制会话，读取、解析并确认复制流，丢弃解析结果，等待源端观察到最终 ACK，校验的是源端合成值。它不写目标，不提供持久化保证，不能用作生产 ACK 策略。MEMORY_FAST 仅将 MEMORY 的任务带宽提高到 16,000 MiB/s。Linux 上 SYNC_CPU 行记录同机测试期间整台 runner 的空闲和 I/O 等待比例。
+补充对照可将上述 mode 改为 PSYNC 或 MEMORY_FAST。PSYNC 仅对新建的临时源集群启动三个复制会话，读取、解析并确认复制流，丢弃解析结果，等待源端观察到最终 ACK，校验的是源端合成值。它不写目标，不提供持久化保证，不能用作生产 ACK 策略。MEMORY_FAST 仅将 MEMORY 的单个目标 Master 带宽提高到 16,000 MiB/s。Linux 上 SYNC_CPU 行记录同机测试期间整台 runner 的空闲和 I/O 等待比例。
+
+
+按 ADR-081、ADR-082，Cluster 增量每个目标 Master 共用一份 Pipeline 容量。监控中 `sync_cluster_target_pipeline_reserved` 采样入队后的排队加已发未回条数，`sync_cluster_target_pipeline_outstanding` 采样写出时的在途条数。两者的峰值可能发生在不同时刻。源端指标不能单独证明某个目标节点触发限速。
+
+独立分支用 `[sync-stream]` 触发短测。前两组使用提交版本，后两组只在临时工作目录将准入容量扩大到两倍，网络在途上限不变。堆占用为测试 JVM 每秒采样，含压测客户端、Worker 和尚未回收的对象。若两组都未碰到 Pipeline 上限，吞吐差异不能归因于队列深度。

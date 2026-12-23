@@ -162,6 +162,15 @@ public final class SourceReplicationSession implements AutoCloseable {
                 && full.offset() > offset;
     }
 
+    RdbTransferInput streamRdb(ReplicationReply.FullResync full, LongConsumer progress) {
+        behindDisklessRdb = full.transfer().diskless();
+        return new RdbTransferInput(input, full.transfer(), progress);
+    }
+
+    int availableBytes() throws IOException {
+        return input.available();
+    }
+
     public long spoolRdb(ReplicationReply.FullResync reply, EncryptedSpool spool) throws IOException {
         return spoolRdb(reply, spool, ignored -> {
         });

@@ -51,13 +51,19 @@ record SyncApplyLimits(int workerFullConcurrency, int workerFullBatch, int worke
                 + " ioChunking=NONE"
                 + " pipelineWait=" + (cluster ? "SOURCE_PREFIX_OR_BATCH" : "SINGLE_TARGET_PIPELINE")
                 + " targetConcurrency=" + (cluster ? "SHARED_TARGET_MASTERS" : "SINGLE_TARGET")
-                + (cluster ? " pipelineScope=TARGET_MASTER pipelineRelease=REPLY" : "")
+                + (cluster
+                        ? " pipelineScope=TARGET_MASTER pipelineRelease=REPLY pipelineCapacity=QUEUED_AND_INFLIGHT rateScope=TARGET_MASTER bandwidthBasis=TARGET_RESP"
+                        : "")
                 + " fullConcurrencyPerChannel=" + fullConcurrency(concurrencyTask)
                 + " fullConcurrencySource=" + source(concurrencyTask.fullApplyConcurrency())
                 + " fullBatchCommands=" + fullBatch(task) + " fullBatchSource=" + source(task.fullApplyPipelineSize())
-                + " fullBatchBytes=" + fullBatchBytes + " spoolBytesPerChannel=" + spoolPerChannel
-                + " segmentBytes=" + segmentBytes + " fsyncIntervalMs=" + fsyncIntervalMs
-                + " fsyncBatchBytes=" + fsyncBatchBytes + " spoolHighWaterBytes=" + highWaterBytes(readerLimit)
+                + " fullBatchBytes=" + fullBatchBytes
+                + (memory
+                        ? " sourceInput=PSYNC_DIRECT spoolBytesPerChannel=0 spoolHighWaterBytes=0"
+                        : " spoolBytesPerChannel=" + spoolPerChannel
+                                + " segmentBytes=" + segmentBytes + " fsyncIntervalMs=" + fsyncIntervalMs
+                                + " fsyncBatchBytes=" + fsyncBatchBytes + " spoolHighWaterBytes="
+                                + highWaterBytes(readerLimit))
                 + " connectTimeoutMs=" + connectTimeoutMs + " targetSocketTimeoutMs=" + targetSocketTimeoutMs;
     }
 }

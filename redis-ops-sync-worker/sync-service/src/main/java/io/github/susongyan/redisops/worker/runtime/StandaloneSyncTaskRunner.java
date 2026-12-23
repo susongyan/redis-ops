@@ -38,14 +38,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     // warm so the resume finds it; these phases can only continue through a fresh recovery runner.
     private static final Set<String> TORN_DOWN_PHASES = Set.of("BLOCKED", "FAILED", "CANCELLED", "FINISHED",
             "LEASE_LOST");
-    /** The least time between two task events of the same kind of the memory phase (ADR-055). */
-    private static final long MEMORY_EVENT_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(60);
-
-    /** The memory phase's back-pressure as the reader sees it (ADR-055), each a task event, throttled. */
-    private enum MemoryEvent {
-        STALLED, DISCONNECTED, RECONNECTED
-    }
-
+    private final boolean streaming;
     private final WorkerSyncTask originalTask;
     private final boolean recovery;
     private final WorkerRedisConnectionProfilePort profiles;
@@ -148,19 +141,6 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     private volatile RelativeExpiryRewriter absoluteExpiry = RelativeExpiryRewriter.DISABLED;
     /** Whether relative TTLs are rewritten as absolute ones (ADR-053); set before prepare(), on by default. */
     private volatile boolean absoluteExpiryEnabled = true;
-    /**
-     * The memory phase of a MEMORY task (ADR-055): null for a SPOOL task, whose commands all go to
-     * the disk. The pool is the task's; the settings are set before prepare().
-     */
-    private volatile MemoryInboxPool memoryPool;
-    private volatile long memorySwitchBytes;
-    private volatile long memoryParkNanos;
-    /** Reader's thread only: the source link was dropped by the memory phase's back-pressure (ADR-055). */
-    private boolean sourceParked;
-    /** Reader's thread only: the memory phase's back-pressure before each read (ADR-055). */
-    private final MemoryBackpressure backpressure = new MemoryBackpressure();
-    /** Reader's thread only: when each kind of the memory phase's events was last written (ADR-055). */
-    private final long[] memoryEventNanos = new long[MemoryEvent.values().length];
     private final io.micrometer.core.instrument.Counter expiryRewritten;
     private final io.micrometer.core.instrument.Counter expiryUnavailable;
 
@@ -174,6 +154,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             long fullApplyQueueMaxBytes, Duration leaseSafetyMargin, Duration metricInterval,
             SplitKeySettings splitSettings, io.micrometer.core.instrument.MeterRegistry meters) {
         this.originalTask = task;
+        this.streaming = WorkerSyncTask.BUFFER_MODE_MEMORY.equals(task.bufferMode());
         this.recovery = recovery;
         this.profiles = profiles;
         this.sync = sync;
@@ -194,8 +175,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         this.meters = meters;
         this.flowMetrics = new SyncFlowMetrics(meters);
         this.applyPacer = new ApplyPacer(meters.timer("sync_apply_pacer_wait"));
-        // No memory phase event as yet: the first of each kind is written whenever it comes.
-        java.util.Arrays.fill(memoryEventNanos, System.nanoTime() - MEMORY_EVENT_INTERVAL_NANOS);
+
         this.splitFallback = meters.counter("sync_split_fallback_total", "channel", CHANNEL);
         this.expiryRewritten = meters.counter("sync_absolute_expiry_rewritten_total", "channel", CHANNEL);
         this.expiryUnavailable = meters.counter("sync_absolute_expiry_unavailable_total", "channel", CHANNEL);
@@ -452,7 +432,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     private void logLimits(WorkerSyncTask current, boolean update) {
         if (targetProfile != null)
             log.info(applyLimits.logLine(update, current, current, targetProfile.mode(), 1,
-                    originalTask.spoolLimitBytes(), current.spoolLimitBytes(), memoryPool != null, replicationLimits,
+                    originalTask.spoolLimitBytes(), current.spoolLimitBytes(), streaming, replicationLimits,
                     fsyncIntervalMillis, fsyncBatchBytes));
     }
 
@@ -480,19 +460,6 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
      */
     public void configureAbsoluteExpiry(boolean enabled) {
         this.absoluteExpiryEnabled = enabled;
-    }
-
-    /**
-     * That the task's incremental commands, once the applier has caught up, pass through memory
-     * alone (ADR-055): the pool's budget per task, the backlog to switch below and the time a
-     * stalled reader waits before it drops the link. To be called before {@link #prepare()}; without
-     * it every command goes to the spool.
-     */
-    public void configureMemoryInbox(MemoryInboxSettings settings) {
-        Objects.requireNonNull(settings, "memory inbox settings are required");
-        this.memoryPool = new MemoryInboxPool(settings.budgetBytes());
-        this.memorySwitchBytes = settings.switchBytes();
-        this.memoryParkNanos = TimeUnit.MILLISECONDS.toNanos(settings.parkMillis());
     }
 
     /**
@@ -582,14 +549,14 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                 receivedOffset.accumulateAndGet(adopted.appliedOffset(), Math::max);
                 continuation = continuationOffset(adopted.appliedOffset());
             } else {
-                EncryptedSpool.FullMetadata metadata = spool.fullMetadata().orElse(null);
+                EncryptedSpool.FullMetadata metadata = streaming ? null : spool.fullMetadata().orElse(null);
                 if (metadata == null) {
                     // Nothing of this full sync is on this disk (a takeover on another worker), and
                     // the target has no cursor: the full sync is all there is to do.
                     if (!freshFullOnResume)
                         throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC",
                                 "full sync spool metadata is missing");
-                    freshFullOnResume("SPOOL_METADATA_MISSING", -1);
+                    freshFullOnResume(streaming ? "CHECKPOINT_MISSING" : "SPOOL_METADATA_MISSING", -1);
                     return;
                 }
                 replicationId = metadata.replicationId();
@@ -612,10 +579,12 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             }
             if (existing.isEmpty()) {
                 restartFullProgress();
-                applyRdb(baseOffset);
+                applyRdb(baseOffset, null);
             }
-            reportRecovery("RECOVERING_SPOOL", "RECOVERY_FROM_SPOOL");
-            replaySpool();
+            if (!streaming) {
+                reportRecovery("RECOVERING_SPOOL", "RECOVERY_FROM_SPOOL");
+                replaySpool();
+            }
             applyLive();
         } catch (Exception error) {
             fail(error);
@@ -629,7 +598,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
      * cursor then, as from a record.
      */
     private long continuationOffset(long fallback) {
-        long durableEnd = spool.durableEndOffset();
+        long durableEnd = streaming ? -1 : spool.durableEndOffset();
         return durableEnd >= 0 ? Math.max(durableEnd, fallback) : fallback;
     }
 
@@ -697,6 +666,16 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                 restoreConcurrency, sync);
         fullProgress.startReceiving(full.transfer().length());
         long receiveStarted = System.nanoTime();
+        if (streaming) {
+            applyRdb(full.offset(), session.streamRdb(full, fullProgress::received));
+            logFullStage("RDB_STREAM_AND_CHECKPOINT", receiveStarted);
+            session.continueCommands(full.offset());
+            session.acknowledge(full.offset());
+            session.startAckSender(flowMetrics);
+            session.readTimeout(Duration.ofSeconds(1));
+            applyLive();
+            return;
+        }
         long rdbBytes = session.spoolRdb(full, spool, fullProgress::received);
         fullProgress.rdbReceived(rdbBytes);
         leaseGuard.assertValid();
@@ -707,12 +686,12 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         session.startAckSender(flowMetrics);
         session.readTimeout(Duration.ofSeconds(1));
         reader = workers.submit(this::readLoop);
-        applyRdb(full.offset());
+        applyRdb(full.offset(), null);
         replaySpool();
         applyLive();
     }
 
-    private void applyRdb(long baseOffset) throws IOException {
+    private void applyRdb(long baseOffset, RdbTransferInput transfer) throws IOException {
         long applyStarted = System.nanoTime();
         phase = "FULL_SYNCING";
         int restoreConcurrency = applyLimits.fullConcurrency(limits);
@@ -720,7 +699,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             fullProgress = new FullSyncProgressTracker(originalTask.id(), originalTask.fullSyncEpoch(), CHANNEL,
                     restoreConcurrency, sync);
         int restoreQueueCapacity = Math.max(fullApplyQueueCapacity, restoreConcurrency);
-        try (var input = spool.openRdb()) {
+        try (var input = transfer == null ? spool.openRdb() : transfer) {
             try (var restores = new FullRestorePool(targetProfile, endpoints, originalTask.targetDb(),
                     originalTask.id(), connectTimeout, fullApplySocketTimeout, restoreConcurrency,
                     restoreQueueCapacity, fullApplyQueueMaxBytes, applyLimits.fullBatch(limits),
@@ -743,6 +722,8 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                         parser.parse(event -> fullProgress.parsed(parser.position(),
                                 applyRdbEvent(event, restores, splitWriter)), options,
                                 new TargetEncodingResolver(targetProfile, endpoints, originalTask.id(), CHANNEL));
+                        if (transfer != null)
+                            fullProgress.rdbReceived(transfer.finish(parser.position()));
                         fullProgress.parsingComplete(parser.position());
                         splitFallback.increment(parser.decodeFallbacks());
                         restores.awaitCompletion();
@@ -763,7 +744,8 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         persistedOffset = checkpoint.appliedOffset();
         logFullStage("RDB_APPLY_AND_CHECKPOINT", applyStarted);
         fullProgress.completed();
-        spool.discardFullRdb();
+        if (!streaming)
+            spool.discardFullRdb();
         updateChannel("INCR_SYNCING");
         phase = "INCR_SYNCING";
         reporter.transition(originalTask.id(), SyncContractStatus.INCR_SYNCING, null, null, null,
@@ -815,10 +797,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         while (!cancelled.get() && !stoppedByFailure.get()) {
             try {
                 SourceReplicationSession currentSource = source;
-                // Null is the end of the reader - the task is finishing, closing or cancelled - unless
-                // the memory phase's back-pressure dropped the link (ADR-055): then it is made again
-                // once the pool is half empty, never while finishing.
-                if (currentSource == null && !sourceParked)
+                if (currentSource == null)
                     return;
                 leaseGuard.assertValid();
                 // Finishing exits at the first boundary outside any transaction, rather than
@@ -829,13 +808,6 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                 if (finishing && !inbox.insideTransaction()
                         && (transactionBatcher == null || !transactionBatcher.hasOpenTransaction()))
                     return;
-                // The memory phase's budget stands before each read (ADR-055); it also makes the parked link again.
-                if (sourceParked || inbox.inMemoryPhase()) {
-                    currentSource = awaitMemoryRoom();
-                    if (currentSource == null)
-                        return;
-                    leaseGuard.assertValid();
-                }
                 // Checked here, the last wait being over: the inbox never waits for the applier.
                 ReplicationCommand command = currentSource.readCommand();
                 leaseGuard.assertValid();
@@ -891,8 +863,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                 lastFailure = "source read interrupted: " + safe(error);
                 try {
                     reconnect("source backlog cannot continue after disconnect");
-                    // A link the memory phase dropped may be the one that could not be made again.
-                    linkRestored();
+
                 } catch (Exception reconnectFailure) {
                     fail(reconnectFailure);
                     return;
@@ -918,22 +889,32 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     }
 
     private void applyLive() throws Exception {
+        live = true;
+        if (streaming)
+            readerStarted = true;
         while (!cancelled.get() && !stoppedByFailure.get()) {
             if (paused.get()) {
                 pausedTurn();
                 continue;
             }
-            switchToMemoryIfNeeded();
-            List<ReplicationCommand> batch = inbox.next(incrementalBatchSize(),
-                    TimeUnit.MILLISECONDS.toNanos(250));
+            List<ReplicationCommand> batch = streaming
+                    ? StreamingCommands.read(source, incrementalBatchSize(), true,
+                            () -> stoppedByFailure.get() || cancelled.get() || paused.get()
+                                    || (finishing && !inbox.insideTransaction()),
+                            inbox, flowMetrics, leaseGuard, watermark,
+                            () -> reconnect("source backlog cannot continue after disconnect"),
+                            this::refreshSourceMasterIfNeeded)
+                    : inbox.next(incrementalBatchSize(), TimeUnit.MILLISECONDS.toNanos(250));
             if (batch.isEmpty()) {
                 flushDeferredCursorIfDue();
                 // The prune behind the last batch may have been throttled, and a reader waiting on the
                 // spool limit for the space of what it sealed has nothing else to wait for.
-                spool.pruneCommandsThrough(persistedOffset);
+                if (!streaming)
+                    spool.pruneCommandsThrough(persistedOffset);
             } else
                 applyBatchWhenAllowed(batch);
-            if (finishing && (reader == null || reader.isDone()) && inbox.drained()) {
+            if (finishing && (reader == null || reader.isDone()) && inbox.drained()
+                    && (!streaming || !inbox.insideTransaction())) {
                 assertCompleteTransactionInput();
                 flushDeferredCursor();
                 if (appliedOffset.get() >= receivedOffset.get())
@@ -942,25 +923,6 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             markCaughtUpIfNeeded();
             saveMetricThrottled();
         }
-    }
-
-    /**
-     * The applier's switch to the memory phase (ADR-055), once the backlog behind it is below the
-     * switch bytes and the stream stands outside a transaction: from here the reader queues what it
-     * receives against the pool instead of writing it to the disk. Not while finishing - the rest of
-     * the stream is the spool's - and once only: the inbox never goes back. The switch point is
-     * {@code at}; what is on disk up to it is replayed as before and pruned as it is applied.
-     */
-    private void switchToMemoryIfNeeded() throws IOException {
-        if (memoryPool == null || finishing || inbox.inMemoryPhase())
-            return;
-        long split = inbox.switchToMemory();
-        if (split < 0)
-            return;
-        targetEvent("INCREMENTAL_BUFFER_SWITCHED channel=" + CHANNEL + " at=" + split + " lagBytes="
-                + inbox.lagBytes() + " budgetBytes=" + memoryPool.budgetBytes());
-        // The disk of what was applied so far goes now: the spool takes nothing more.
-        spool.pruneCommandsThrough(persistedOffset);
     }
 
     /**
@@ -1162,7 +1124,8 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         }
         updateChannelThrottled("RUNNING");
         saveMetricThrottled();
-        spool.pruneCommandsThrough(persistedOffset);
+        if (!streaming)
+            spool.pruneCommandsThrough(persistedOffset);
     }
 
     /**
@@ -1174,7 +1137,8 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         closeSource();
         source = openSource();
         continueFrom(source, continuation, "source backlog no longer contains the requested offset");
-        reader = workers.submit(this::readLoop);
+        if (!streaming)
+            reader = workers.submit(this::readLoop);
     }
 
     private void reconnect(String refusal) throws IOException {
@@ -1183,86 +1147,6 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         closeSource();
         source = openSource();
         continueFrom(source, offset, refusal);
-    }
-
-    /**
-     * The memory phase's back-pressure, before each read (ADR-055), by {@link MemoryBackpressure}: at
-     * the budget, outside a transaction, the reader stops reading; after {@link #memoryParkNanos} of
-     * that - counted until the pool is back at half, a read above half does not end it - it drops
-     * the link, and makes it again, from what was received, once the pool is half
-     * empty - a source whose backlog no longer reaches that far blocks with
-     * {@code BLOCKED_REQUIRES_FULL_RESYNC}. While finishing it goes on waiting and never drops the
-     * link. Reader's thread.
-     *
-     * @return the session to read from, or null when the reader ends here: cancelled, stopped by a
-     *         failure, or finishing with the link down
-     */
-    private SourceReplicationSession awaitMemoryRoom() throws IOException, InterruptedException {
-        while (!cancelled.get() && !stoppedByFailure.get()) {
-            switch (backpressure.step(sourceParked, finishing, inbox.insideTransaction(), memoryPool.full(),
-                    memoryPool.hasRoomToResume(), System.nanoTime(), memoryParkNanos)) {
-                case READ -> {
-                    return source;
-                }
-                case STALLED -> memoryEvent(MemoryEvent.STALLED, "the memory buffer is at its budget ("
-                        + MemoryInboxSettings.mib(memoryPool.budgetBytes())
-                        + "), the reader stops reading until the applier has made room");
-                case DROP_LINK -> {
-                    closeSource();
-                    sourceParked = true;
-                    memoryEvent(MemoryEvent.DISCONNECTED, "the memory buffer stayed at its budget for "
-                            + TimeUnit.NANOSECONDS.toMillis(memoryParkNanos)
-                            + " ms without falling to half, the source link is dropped at offset "
-                            + receivedOffset.get() + " until the buffer falls to half");
-                }
-                case MAKE_LINK -> {
-                    // Dated as of now: the gap in the refusal is what the source has beyond what was received.
-                    watermark.read();
-                    reconnect(memoryRefusal());
-                    linkRestored();
-                    return source;
-                }
-                case END -> {
-                    return null;
-                }
-                case WAIT -> {
-                }
-            }
-            Thread.sleep(100);
-        }
-        return null;
-    }
-
-    /** The link is made again after the memory phase dropped it (ADR-055): the reads go on from what was received. */
-    private void linkRestored() {
-        if (!sourceParked)
-            return;
-        sourceParked = false;
-        memoryEvent(MemoryEvent.RECONNECTED, "the source link is made again from offset "
-                + receivedOffset.get() + " as the memory buffer fell to half its budget");
-    }
-
-    /** The refusal of a link the memory phase makes again (ADR-055): what the source would have to resend. */
-    private String memoryRefusal() {
-        SourceOffsetWatermark current = watermark;
-        SourceOffsetWatermark.Watermark reading = current == null ? null : current.watermark();
-        long received = receivedOffset.get();
-        String gap = "unknown";
-        if (reading != null && reading.offset().replicationId().equals(replicationId)) {
-            long gapBytes = Math.max(0, reading.offset().offset() - received);
-            gap = gapBytes + " (source offset " + reading.offset().offset() + ")";
-        }
-        return "the source backlog cannot continue a memory buffer: bufferMode=MEMORY received=" + received
-                + " gapBytes=" + gap;
-    }
-
-    /** One line per kind per minute: a stalled reader polls a hundred times a second. */
-    private void memoryEvent(MemoryEvent kind, String line) {
-        long now = System.nanoTime();
-        if (now - memoryEventNanos[kind.ordinal()] < MEMORY_EVENT_INTERVAL_NANOS)
-            return;
-        memoryEventNanos[kind.ordinal()] = now;
-        targetEvent("MEMORY_BUFFER_" + kind.name() + " channel=" + CHANNEL + " " + line);
     }
 
     /**
@@ -1290,7 +1174,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
 
     private void markCaughtUpIfNeeded() {
         if (!stoppedByFailure.get() && !caughtUp && appliedOffset.get() == receivedOffset.get()
-                && inbox.drained()) {
+                && inbox.drained() && (!streaming || !inbox.insideTransaction())) {
             caughtUp = true;
             phase = "CAUGHT_UP";
             reporter.transition(originalTask.id(), SyncContractStatus.CAUGHT_UP, 0L, null, null,
@@ -1338,7 +1222,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         // applied, which are more than the reader has taken in so far.
         long gap = Math.max(0, currentReceived - currentApplied);
         SourceOffsetWatermark.Watermark reading = watermark == null ? null : watermark.watermark();
-        if (live && !inbox.inMemoryPhase())
+        if (live && !streaming)
             spoolPressure.observe(originalTask.id(), CHANNEL, spoolHighWaterBytes(), new SpoolPressure.Sample(
                     System.nanoTime(), now, spool.usage(), currentReceived, currentApplied, persistedOffset,
                     replicationId, reading));
@@ -1446,7 +1330,8 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                     sourceDatabase, Instant.now()));
             persistedOffset = committed.appliedOffset();
             deferredCursor.written(committed.appliedOffset());
-            spool.pruneCommandsThrough(persistedOffset);
+            if (!streaming)
+                spool.pruneCommandsThrough(persistedOffset);
         } finally {
             targetApplyFinished();
         }
@@ -1459,7 +1344,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
 
     private TargetCheckpoint applyTarget(List<CommandPlan.PlannedCommand> commands, TargetCheckpoint checkpoint,
             boolean transaction) throws IOException {
-        TargetCheckpoint previous = live && memoryPool == null ? outage.previous() : null;
+        TargetCheckpoint previous = live && !streaming ? outage.previous() : null;
         TargetCheckpoint confirmed = targetBatches.apply(
                 new TargetBatchApplier.SessionBatch(() -> target, commands, transaction),
                 checkpoint, targetFence, leaseGuard, previous, this::awaitTarget);
@@ -1554,7 +1439,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     }
 
     private void requirePrepared() {
-        if (spool == null || target == null || generation < 1)
+        if ((!streaming && spool == null) || target == null || generation < 1)
             throw new IllegalStateException("sync runner is not prepared and leased");
     }
 
@@ -1753,6 +1638,10 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
      * under its lock, and whatever is in it belongs to the attempt that is left behind.
      */
     private void openSpool(boolean continuing) throws IOException {
+        if (streaming) {
+            inbox = newInbox();
+            return;
+        }
         EncryptedSpool primary = newSpool(dataDirectory, continuing);
         try {
             primary.prepare();
@@ -1799,10 +1688,6 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                     return current == null ? SourceOffsetWatermark.NO_READING : current.clockOffsetMillis();
                 },
                 count -> journalFailed.increment(count));
-        // A MEMORY task may leave the disk behind once its applier has caught up (ADR-055); every
-        // inbox of the task starts on the disk, whatever a resume finds.
-        if (memoryPool != null)
-            inbox.enableMemoryPhase(memoryPool, memorySwitchBytes);
         return inbox;
     }
 

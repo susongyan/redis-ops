@@ -140,8 +140,8 @@ public class SyncService {
         int actualSourceDb = validateDb("sourceDb", sourceCluster.mode(), sourceDb);
         int actualTargetDb = validateDb("targetDb", targetCluster.mode(), targetDb);
         List<String> actualIncludes = patterns(includes, true), actualExcludes = patterns(excludes, false);
-        long ops = positiveOrDefault(rateLimitOps, SyncTask.DEFAULT_RATE_LIMIT_OPS, "rateLimitOps");
-        long bandwidth = positiveOrDefault(bandwidthLimit, SyncTask.DEFAULT_BANDWIDTH_LIMIT,
+        long ops = rateOrDefault(rateLimitOps, SyncTask.DEFAULT_RATE_LIMIT_OPS, "rateLimitOps");
+        long bandwidth = rateOrDefault(bandwidthLimit, SyncTask.DEFAULT_BANDWIDTH_LIMIT,
                 "bandwidthLimitBytesPerSecond");
         long spool = positiveOrDefault(spoolLimit, SyncTask.DEFAULT_SPOOL_LIMIT, "spoolLimitBytes");
         int concurrency = boundedOrDefault(fullApplyConcurrency, SyncTask.DEFAULT_FULL_APPLY_CONCURRENCY,
@@ -460,8 +460,8 @@ public class SyncService {
 
     /**
      * {@code bufferMode} null leaves the buffer as it is (ADR-055). A change is allowed only before
-     * the precheck: the precheck of a MEMORY task reads the source's replication backlog against the
-     * memory budget, so a report made for the other mode says nothing of the new one, and a READY
+     * the precheck: the precheck of a MEMORY task reports the source backlog for checkpoint recovery, so a report made
+     * for the other mode says nothing of the new one, and a READY
      * task cannot be prechecked again. Once a task has started, its epoch is set and the mode is fixed:
      * the worker reads it when it builds the runner, at a resume as at a start.
      */
@@ -470,8 +470,8 @@ public class SyncService {
             Integer fullApplyConcurrency, Integer fullApplyPipelineSize, Integer incrementalApplyPipelineSize,
             String bufferMode, String operator, String requestKey) {
         var old = get(id);
-        long ops = positiveOrDefault(rateLimit, 0, "rateLimitOps");
-        long bytes = positiveOrDefault(bandwidth, 0, "bandwidthLimitBytesPerSecond");
+        long ops = rateOrDefault(rateLimit, 0, "rateLimitOps");
+        long bytes = rateOrDefault(bandwidth, 0, "bandwidthLimitBytesPerSecond");
         long spool = positiveOrDefault(spoolLimit, 0, "spoolLimitBytes");
         int concurrency = boundedOrDefault(fullApplyConcurrency, old.fullApplyConcurrency(),
                 1, 64, "fullApplyConcurrency");
@@ -802,6 +802,13 @@ public class SyncService {
         } catch (IllegalArgumentException unknown) {
             throw invalid("bufferMode must be SPOOL or MEMORY");
         }
+    }
+    private static long rateOrDefault(Long value, long fallback, String field) {
+        if (value == null)
+            return fallback;
+        if (value < 0)
+            throw invalid(field + " must be nonnegative");
+        return value;
     }
     private static long positiveOrDefault(Long value, long fallback, String field) {
         if (value == null)

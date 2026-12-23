@@ -32,7 +32,7 @@ class ClusterSyncTaskRunnerReadAheadTest {
 
         boolean coalesces() {
             return switch (this) {
-                case HASH, MEMBERS, ZSET, ABSOLUTE_SET, DELETE -> true;
+                case PACED, HASH, MEMBERS, ZSET, ABSOLUTE_SET, DELETE -> true;
                 default -> false;
             };
         }
@@ -110,6 +110,9 @@ class ClusterSyncTaskRunnerReadAheadTest {
             });
 
             var sender = mock(ClusterTargetChannels.class, withSettings().mockMaker("mock-maker-inline"));
+            when(sender.submitAll(anyList()))
+                    .thenAnswer(call -> call.<List<ClusterWriteWindow.Submission>>getArgument(0)
+                            .stream().map(g -> sender.submit(g.endpoint(), g.slot(), g.commands())).toList());
             setField(runner, "targetChannels", sender);
             var firstReply = new CompletableFuture<Void>() {
                 @Override
@@ -121,18 +124,15 @@ class ClusterSyncTaskRunnerReadAheadTest {
                     }
                     // The ordinary path must retain the read even when the target is now ready.
                     assertNotNull(getField(channel, "readAhead"));
-                    assertEquals(boundary == Boundary.TRANSACTION ? 1 : 0, inbox.lagBytes());
+                    assertEquals(boundary != Boundary.TRANSACTION, inbox.drained());
                     assertEquals(0, clock.get());
-                    assertEquals(boundary == Boundary.PACED, isDone());
+                    assertFalse(isDone());
                     complete(null);
                     return null;
                 }
             };
             setField(runner, "applyPacer", new ApplyPacer(clock::get, nanos -> {
-                // A reply wins the race against the second SET's reservation. The ordinary
-                // paced apply must still wait out the first SET's one-second slice afterwards.
-                if (boundary != Boundary.PACED || !firstReply.complete(null))
-                    clock.addAndGet(nanos);
+                fail("source must not pace a cluster write");
             }));
             when(sender.submit(eq(node), anyInt(), anyList())).thenAnswer(call -> {
                 var commands = call.<List<PlannedCommand>>getArgument(2);
@@ -162,10 +162,10 @@ class ClusterSyncTaskRunnerReadAheadTest {
             assertEquals(switch (boundary) {
                 case MIXED -> List.of("shared 1", "cursor 1", "ordinary [SET, INCR] through 3");
                 case TRANSACTION -> List.of("shared 1", "cursor 1", "ordinary [SET] through 4");
-                case PACED, FAMILY_CHANGE -> List.of("shared 1", "cursor 1", "shared 2", "cursor 2");
-                case HASH, MEMBERS, ZSET, ABSOLUTE_SET, DELETE -> List.of("shared 1", "shared 2", "cursor 2");
+                case FAMILY_CHANGE -> List.of("shared 1", "cursor 1", "shared 2", "cursor 2");
+                case PACED, HASH, MEMBERS, ZSET, ABSOLUTE_SET, DELETE -> List.of("shared 1", "shared 2", "cursor 2");
             }, events);
-            assertEquals(Duration.ofSeconds(1).toNanos(), clock.get());
+            assertEquals(0, clock.get());
             assertEquals(getField(channel, "persisted"), outage.previous().appliedOffset());
             assertNull(getField(channel, "readAhead"));
             assertTrue(inbox.drained());

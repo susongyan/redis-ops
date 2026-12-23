@@ -13,12 +13,12 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.LinkedBlockingQueue;
+
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.LockSupport;
@@ -44,6 +44,12 @@ final class ClusterTargetChannels implements ClusterWriteWindow.Sender, AutoClos
     private final IntSupplier pipelineSize;
     private final Map<RedisEndpoint, Channel> channels = new HashMap<>();
     private boolean closed;
+    // Preserve a master's pacing across reconnects. A new socket gets fresh pipeline credit.
+    private final Map<RedisEndpoint, ApplyPacer> pacers = new HashMap<>();
+    private final Timer pacingWait;
+    private long opsLimit;
+    private long byteLimit;
+
     private final DistributionSummary flushCommands;
     private final DistributionSummary flushBytes;
     private final Timer groupTime;
@@ -54,9 +60,11 @@ final class ClusterTargetChannels implements ClusterWriteWindow.Sender, AutoClos
     private final Counter ioFailures;
     private final Timer windowWait;
     private final DistributionSummary outstanding;
+    private final DistributionSummary reservedCommands;
 
     ClusterTargetChannels(WorkerRedisConnectionProfile profile, long taskId, Duration connectTimeout,
             Duration socketTimeout, LeaseGuard lease, IntSupplier pipelineSize, MeterRegistry meters) {
+        this.pacingWait = meters.timer("sync_apply_pacer_wait");
         this.profile = profile;
         this.taskId = taskId;
         this.connectTimeout = connectTimeout;
@@ -72,10 +80,20 @@ final class ClusterTargetChannels implements ClusterWriteWindow.Sender, AutoClos
         this.rejectedGroups = meters.counter("sync_cluster_target_rejected_groups");
         this.ioFailures = meters.counter("sync_cluster_target_io_failures");
         this.windowWait = meters.timer("sync_cluster_target_pipeline_wait");
+        this.reservedCommands = meters.summary("sync_cluster_target_pipeline_reserved");
         this.outstanding = meters.summary("sync_cluster_target_pipeline_outstanding");
     }
 
+    synchronized void limitsUpdated(long ops, long bytes) {
+        opsLimit = ops;
+        byteLimit = bytes;
+        for (var pacer : pacers.values())
+            pacer.limitsUpdated(ops, bytes);
+        limitsUpdated();
+    }
+
     synchronized void limitsUpdated() {
+        notifyAll();
         for (Channel channel : channels.values())
             LockSupport.unpark(channel.writer);
     }
@@ -118,27 +136,69 @@ final class ClusterTargetChannels implements ClusterWriteWindow.Sender, AutoClos
     @Override
     public CompletableFuture<Void> submit(RedisEndpoint endpoint, int bootstrapSlot,
             List<CommandPlan.PlannedCommand> commands) {
-        var group = new Group(List.copyOf(commands));
-        if (group.commands.isEmpty())
-            return CompletableFuture.failedFuture(new IllegalArgumentException("expected a target command group"));
-        try {
-            TargetCommandSession.rejectDestructive(group.commands);
-        } catch (SyncBlockedException blocked) {
-            return CompletableFuture.failedFuture(blocked);
-        }
-        synchronized (this) {
-            if (closed || Thread.currentThread().isInterrupted())
-                return CompletableFuture.failedFuture(new CancellationException("Cluster target channels stopped"));
+        return submitAll(List.of(new ClusterWriteWindow.Submission(endpoint, bootstrapSlot, commands))).getFirst();
+    }
+
+    private record Admission(Channel channel, Group group) {
+    }
+    private int waiters;
+
+    // The source owns its unadmitted commands. Offer to every ready master before waiting for
+    // any one of them. No background producer or overflow queue is created for blocked sources.
+    @Override
+    public List<CompletableFuture<Void>> submitAll(List<ClusterWriteWindow.Submission> submissions) {
+        var results = new ArrayList<CompletableFuture<Void>>(submissions.size());
+        var waiting = new ArrayList<Admission>();
+        for (var request : submissions) {
+            var group = new Group(List.copyOf(request.commands()));
+            results.add(group.result);
             try {
-                lease.assertValid();
-            } catch (LeaseGuard.LeaseLostException lost) {
-                return CompletableFuture.failedFuture(lost);
+                if (group.commands.isEmpty())
+                    throw new IllegalArgumentException("expected a target command group");
+                TargetCommandSession.rejectDestructive(group.commands);
+                synchronized (this) {
+                    checkActive();
+                    waiting.add(new Admission(channel(request.endpoint(), request.slot()), group));
+                }
+            } catch (RuntimeException failure) {
+                group.result.completeExceptionally(failure);
             }
-            Channel channel = channel(endpoint, bootstrapSlot);
-            channel.pending.addLast(group);
-            channel.writes.add(group);
         }
-        return group.result;
+        try {
+            synchronized (this) {
+                while (!waiting.isEmpty()) {
+                    checkActive();
+                    int limit = pipelineSize.getAsInt();
+                    waiting.removeIf(a -> a.channel.admit(a.group, limit));
+                    if (!waiting.isEmpty()) {
+                        long start = System.nanoTime();
+                        waiters++;
+                        try {
+                            wait();
+                        } finally {
+                            waiters--;
+                            windowWait.record(System.nanoTime() - start, TimeUnit.NANOSECONDS);
+                        }
+                    }
+                }
+            }
+        } catch (InterruptedException | RuntimeException failure) {
+            if (failure instanceof InterruptedException)
+                Thread.currentThread().interrupt();
+            for (var a : waiting) {
+                if (a.group.admitted != 0)
+                    a.channel.stop(failure);
+                else
+                    a.group.result.completeExceptionally(failure);
+            }
+        }
+        return results;
+    }
+
+    private void checkActive() {
+        if (closed || Thread.currentThread().isInterrupted())
+            throw new CancellationException("Cluster target channels stopped");
+        lease.assertValid();
     }
 
     @Override
@@ -146,6 +206,7 @@ final class ClusterTargetChannels implements ClusterWriteWindow.Sender, AutoClos
         List<Channel> snapshot;
         synchronized (this) {
             closed = true;
+            notifyAll();
             snapshot = List.copyOf(channels.values());
         }
         for (Channel channel : snapshot)
@@ -156,6 +217,7 @@ final class ClusterTargetChannels implements ClusterWriteWindow.Sender, AutoClos
         final List<CommandPlan.PlannedCommand> commands;
         final CompletableFuture<Void> result = new CompletableFuture<>();
         final long submitted = System.nanoTime();
+        volatile int admitted;
         long firstWrite;
         boolean started;
         boolean flushed;
@@ -169,8 +231,13 @@ final class ClusterTargetChannels implements ClusterWriteWindow.Sender, AutoClos
 
     private final class Channel {
         final RedisEndpoint endpoint;
-        final BlockingQueue<Group> writes = new LinkedBlockingQueue<>();
-        final BlockingQueue<Group> replies = new LinkedBlockingQueue<>();
+        final ApplyPacer pacer;
+        // Guarded by the registry lock. A partial group cannot be interleaved with another source.
+        int reserved;
+        Group partial;
+        Throwable stopCause;
+        final ArrayDeque<Group> writes = new ArrayDeque<>();
+        final ConcurrentLinkedQueue<Group> replies = new ConcurrentLinkedQueue<>();
         final ArrayDeque<Group> pending = new ArrayDeque<>();
         final CompletableFuture<Void> connected = new CompletableFuture<>();
         final CountDownLatch retired = new CountDownLatch(1);
@@ -185,7 +252,38 @@ final class ClusterTargetChannels implements ClusterWriteWindow.Sender, AutoClos
 
         Channel(RedisEndpoint endpoint, int slot, CountDownLatch predecessor) {
             this.endpoint = endpoint;
+            pacer = pacers.computeIfAbsent(endpoint, ignored -> new ApplyPacer(pacingWait));
             writer = Thread.startVirtualThread(() -> write(slot, predecessor));
+        }
+
+        private boolean admit(Group group, int limit) {
+            if (stopped) {
+                if (group.admitted == 0)
+                    group.result.completeExceptionally(
+                            stopCause instanceof IOException io ? new NotSentException(io) : stopCause);
+                return true;
+            }
+            if (reserved >= limit || (partial != null && partial != group))
+                return false;
+            int take = Math.min(limit - reserved, group.commands.size() - group.admitted);
+            if (group.admitted == 0) {
+                pending.addLast(group);
+                writes.addLast(group);
+            }
+            reserved += take;
+            reservedCommands.record(reserved);
+            group.admitted += take;
+            partial = group.admitted == group.commands.size() ? null : group;
+            LockSupport.unpark(writer);
+            return partial == null;
+        }
+
+        private Group pollWrite() throws InterruptedException {
+            synchronized (ClusterTargetChannels.this) {
+                if (closed || stopped)
+                    throw new InterruptedException();
+                return writes.pollFirst();
+            }
         }
 
         private void write(int slot, CountDownLatch predecessor) {
@@ -212,7 +310,14 @@ final class ClusterTargetChannels implements ClusterWriteWindow.Sender, AutoClos
                 int offset = 0;
                 while (true) {
                     if (group == null)
-                        group = writes.take();
+                        group = pollWrite();
+                    if (group == null || group.admitted == offset) {
+                        if (Thread.interrupted())
+                            throw new InterruptedException();
+                        LockSupport.park(this);
+                        continue;
+                    }
+                    pacer.awaitSend(lease);
                     int available = awaitCredit();
                     long sending = System.nanoTime();
                     var finished = new ArrayList<Group>();
@@ -230,7 +335,9 @@ final class ClusterTargetChannels implements ClusterWriteWindow.Sender, AutoClos
                             queueTime.record(group.firstWrite - group.submitted, TimeUnit.NANOSECONDS);
                             replies.add(group);
                         }
-                        int size = Math.min(available - count, group.commands.size() - offset);
+                        int size = Math.min(available - count, group.admitted - offset);
+                        if (size == 0)
+                            break;
                         var part = group.commands.subList(offset, offset + size);
                         outstanding.record(inFlight.addAndGet(size));
                         session.writePipelineBuffered(part, lease);
@@ -241,8 +348,11 @@ final class ClusterTargetChannels implements ClusterWriteWindow.Sender, AutoClos
                         if (offset == group.commands.size()) {
                             finished.add(group);
                             offset = 0;
-                            group = count < available ? writes.poll() : null;
+                            group = count < available ? pollWrite() : null;
                         }
+                    }
+                    synchronized (ClusterTargetChannels.this) {
+                        pacer.sent(sending, count, bytes, opsLimit, byteLimit);
                     }
                     session.flushPipeline(lease);
                     sendTime.record(System.nanoTime() - sending, TimeUnit.NANOSECONDS);
@@ -279,6 +389,11 @@ final class ClusterTargetChannels implements ClusterWriteWindow.Sender, AutoClos
 
         private void consumed() {
             inFlight.decrementAndGet();
+            synchronized (ClusterTargetChannels.this) {
+                reserved--;
+                if (waiters > 0)
+                    ClusterTargetChannels.this.notifyAll();
+            }
             if (waitingForCredit)
                 LockSupport.unpark(writer);
         }
@@ -346,6 +461,8 @@ final class ClusterTargetChannels implements ClusterWriteWindow.Sender, AutoClos
                 if (stopped)
                     return;
                 stopped = true;
+                stopCause = failure;
+                ClusterTargetChannels.this.notifyAll();
             }
             try {
                 if (failure instanceof IOException)

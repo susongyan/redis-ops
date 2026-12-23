@@ -50,7 +50,8 @@ class SyncApplyLimitsTest {
                         "pipelineWait=SOURCE_PREFIX_OR_BATCH targetConcurrency=SHARED_TARGET_MASTERS",
                         "pipelineScope=TARGET_MASTER pipelineRelease=REPLY",
                         "fullConcurrencyPerChannel=8 fullConcurrencySource=TASK fullBatchCommands=60 fullBatchSource=TASK",
-                        "spoolBytesPerChannel=262144", "spoolHighWaterBytes=235929")
+                        "sourceInput=PSYNC_DIRECT spoolBytesPerChannel=0", "spoolHighWaterBytes=0",
+                        "pipelineCapacity=QUEUED_AND_INFLIGHT")
                 .doesNotContain("private", "ioChunkCommands=", "ioChunkBytes=", "overlapWindowBytes=",
                         "batchBytes=", "batchClamp=");
     }

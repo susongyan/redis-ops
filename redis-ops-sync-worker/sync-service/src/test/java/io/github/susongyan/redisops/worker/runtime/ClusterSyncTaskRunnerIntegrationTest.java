@@ -375,7 +375,9 @@ class ClusterSyncTaskRunnerIntegrationTest {
                                 mock(SyncRunnerStateReporter.class), resolver, SPLIT, 256L << 20, spoolDirectory)) {
             if (runner != null) {
                 if (memory)
-                    runner.configureMemoryInbox(MemoryInboxSettings.defaults());
+                    for (var master : masters)
+                        source.sync().set(keyOn(master, "stream-rdb").getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                                new byte[]{42});
                 runner.prepare();
                 runner.leaseAcquired(runtime(limits.id(), 1));
                 runner.leaseRenewed(Duration.ofMinutes(5));
@@ -387,19 +389,23 @@ class ClusterSyncTaskRunnerIntegrationTest {
                 var writes = new LargeWrites(source, masters, size);
                 if (targetOnly)
                     writes.targetOnly(target, channels, destinations);
-                // Fill every key before timing and let all source channels leave the initial disk phase.
+                // Fill every key before timing.
                 writes.send(System.nanoTime(), System.nanoTime() + TimeUnit.SECONDS.toNanos(30), writes.keys.length,
                         targetOnly, null);
                 if (runner != null) {
                     var cursors = masters.stream().map(m -> ClusterSlotKeyspace.cursor(limits.id(),
                             channelId(m), m.slotStart())).toList();
                     awaitLargeCursors(runner, target, cursors, offsets(writes));
-                    if (memory)
-                        await(() -> mockingDetails(state).getInvocations().stream()
-                                .filter(i -> i.getMethod().getName().equals("appendTaskEvent"))
-                                .map(i -> (String) i.getArgument(2))
-                                .filter(line -> line.startsWith("INCREMENTAL_BUFFER_SWITCHED channel="))
-                                .map(line -> line.split(" ")[1]).distinct().count() == masters.size(), runner);
+                    if (memory) {
+                        for (var master : masters)
+                            org.junit.jupiter.api.Assertions.assertArrayEquals(new byte[]{42}, target.sync().get(
+                                    keyOn(master, "stream-rdb").getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+                        assertEquals(0, runner.spoolBytes());
+                        try (var files = java.nio.file.Files.walk(spoolDirectory)) {
+                            assertTrue(files.noneMatch(java.nio.file.Files::isRegularFile));
+                        }
+                        System.out.println("SYNC_MEMORY_STREAM rdb=verified spoolFiles=0");
+                    }
                 }
                 writes.verify(target);
                 var before = targetSetStats(target);
@@ -706,6 +712,8 @@ class ClusterSyncTaskRunnerIntegrationTest {
         if (!sourceOnly)
             awaitLargeCursors(runner, target, cursors, offsets(writes));
         var acknowledged = new AtomicInteger();
+        var heap = java.lang.management.ManagementFactory.getMemoryMXBean();
+        var peak = new java.util.concurrent.atomic.AtomicLong();
         int offered = Math.multiplyExact(PROBE_SECONDS, 1000);
         var cpuBefore = cpuTicks();
         long start = System.nanoTime();
@@ -721,6 +729,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
                     long wait;
                     while ((wait = due - System.nanoTime()) > 0)
                         TimeUnit.NANOSECONDS.sleep(wait);
+                    peak.accumulateAndGet(heap.getHeapMemoryUsage().getUsed(), Math::max);
                     int replies = acknowledged.get();
                     long gap = sourceOnly ? 0 : cursorGapBytes(target, cursors, offsets(writes));
                     long now = System.nanoTime();
@@ -768,6 +777,14 @@ class ClusterSyncTaskRunnerIntegrationTest {
                     "SYNC_LOAD_SAMPLE mode=%s size_KiB=%d elapsed_ms=%.3f source_acks=%d gap_bytes=%d spool_bytes=%d unflushed=%d ack_gap=%d apply_gap=%d%n",
                     mode, sizeKiB, point.nanos() / 1e6, point.replies(), point.gap(),
                     point.spool(), point.unflushed(), point.ackGap(), point.applyGap());
+        if (!sourceOnly) {
+            var reserved = probeMeters.find("sync_cluster_target_pipeline_reserved").summary();
+            var outstanding = probeMeters.find("sync_cluster_target_pipeline_outstanding").summary();
+            System.out.printf(Locale.ROOT,
+                    "SYNC_QUEUE mode=%s size_KiB=%d heap_sample_max_MiB=%.1f reserved_peak=%.0f in_flight_peak=%.0f%n",
+                    mode, sizeKiB, peak.get() / 1048576.0, reserved == null ? 0 : reserved.max(),
+                    outstanding == null ? 0 : outstanding.max());
+        }
         System.out.printf(Locale.ROOT,
                 "SYNC_LOAD_RESULT mode=%s size_KiB=%d seconds=%d limit_Bps=%d offered_ops=1000 submitted=%d "
                         + "source_acks=%d actual_ops=%.2f input=%s guard_ms=%.3f%s "

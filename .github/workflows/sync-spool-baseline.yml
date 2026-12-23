@@ -220,7 +220,7 @@ jobs:
 
   split:
     name: Isolate target, channel, memory and spool
-    if: contains(github.event.head_commit.message, '[sync-split]') || contains(github.event.head_commit.message, '[sync-receive]')
+    if: contains(github.event.head_commit.message, '[sync-stream]') || contains(github.event.head_commit.message, '[sync-split]') || contains(github.event.head_commit.message, '[sync-receive]')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -238,6 +238,7 @@ jobs:
       - name: Compare paths on the same runner with fresh clusters
         shell: bash
         env:
+          STREAM_ONLY: ${{ contains(github.event.head_commit.message, '[sync-stream]') }}
           RECEIVE_ONLY: ${{ contains(github.event.head_commit.message, '[sync-receive]') }}
           SYNC_PROBE_SECONDS: '8'
           JAVA_TOOL_OPTIONS: -Xmx4g
@@ -247,14 +248,23 @@ jobs:
           df -h /dev/shm "$RUNNER_TEMP"
           failed=0
           modes=(DIRECT CHANNEL MEMORY SPOOL TMPFS)
+          if [[ "$STREAM_ONLY" == true ]]; then modes=(MEMORY SPOOL MEMORY-2x SPOOL-2x); fi
           if [[ "$RECEIVE_ONLY" == true ]]; then modes=(PSYNC MEMORY MEMORY_FAST SPOOL); fi
-          for mode in "${modes[@]}"; do
+          for variant in "${modes[@]}"; do
+            mode=${variant%-2x}
+            # Isolated comparison build only. Never change the socket credit or production default.
+            if [[ "$variant" == MEMORY-2x ]]; then
+              channel=$(find redis-ops-sync-worker/sync-service/src/main -name ClusterTargetChannels.java)
+              test "$(grep -Fc 'int limit = pipelineSize.getAsInt();' "$channel")" -eq 1
+              sed -i 's/int limit = pipelineSize.getAsInt();/int limit = 2 * pipelineSize.getAsInt();/' "$channel"
+            fi
+            echo "SYNC_VARIANT $variant" | tee -a "$RUNNER_TEMP/split.txt"
             tmpfs=false
             if [[ "$mode" == TMPFS ]]; then tmpfs=true; fi
             if ! SYNC_SPLIT_PROBE="$mode" SYNC_PROBE_TMPFS="$tmpfs" ./scripts/sync-cluster-it.sh --split-baseline 2>&1 | tee "$RUNNER_TEMP/$mode.log"; then
               failed=1
             fi
-            grep -E '^SYNC_(LOAD_RESULT|LOAD_SAMPLE|PATH|NODE|CPU) ' "$RUNNER_TEMP/$mode.log" >> "$RUNNER_TEMP/split.txt" || failed=1
+            grep -E '^SYNC_(LOAD_RESULT|LOAD_SAMPLE|PATH|NODE|CPU|MEMORY_STREAM|QUEUE) ' "$RUNNER_TEMP/$mode.log" >> "$RUNNER_TEMP/split.txt" || failed=1
             for size in 1024 1280; do
               grep -q "^SYNC_LOAD_RESULT mode=$mode size_KiB=$size .*verified_keys=72" "$RUNNER_TEMP/$mode.log" || failed=1
               grep -q "^SYNC_PATH mode=$mode size_KiB=$size " "$RUNNER_TEMP/$mode.log" || failed=1
@@ -263,7 +273,7 @@ jobs:
           {
             echo '### Synthetic split results'
             echo '```'
-            grep -E '^SYNC_(LOAD_RESULT|PATH) ' "$RUNNER_TEMP/split.txt" || echo 'Incomplete'
+            grep -E '^SYNC_(VARIANT|LOAD_RESULT|PATH|QUEUE) ' "$RUNNER_TEMP/split.txt" || echo 'Incomplete'
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           exit "$failed"

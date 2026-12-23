@@ -58,9 +58,7 @@ class SyncPrecheckBaselineTest {
                     id -> new WorkerRedisConnectionProfile(id, WorkerClusterMode.CLUSTER,
                             List.of(id == 1 ? source : target), null, null, "NONE", null),
                     cluster -> List.of(), null, new ObjectMapper(), new RedisDataEndpointResolver(2000),
-                    new SplitKeySettingsConfig(0, 0, 128, 4194304, 0, 0, "FAIL", 0), data, 1024, 2000, false,
-                    new MemoryInboxConfig(0, MemoryInboxSettings.DEFAULT_SWITCH_BYTES,
-                            MemoryInboxSettings.DEFAULT_PARK_MILLIS));
+                    new SplitKeySettingsConfig(0, 0, 128, 4194304, 0, 0, "FAIL", 0), data, 1024, 2000, false);
             var task = new WorkerSyncTask(1L, "SYNC", null, 1, 2, "MIGRATION", "FULL_AND_INCREMENTAL",
                     SyncContractStatus.CHECKING, "NATIVE_JAVA", 0, 0, "[\"*\"]", "[]", "{\"policyVersion\":\"v3\"}",
                     "PRESERVE", 50000, 100000000, 1048576, 4, 8, 8, "SPOOL", "PRECHECK", true, "test", null,

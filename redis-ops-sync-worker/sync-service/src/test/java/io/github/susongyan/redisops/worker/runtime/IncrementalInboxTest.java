@@ -255,21 +255,16 @@ class IncrementalInboxTest {
     }
 
     @Test
-    void aCompletedWriteTakesPriorityWithoutConsumingDiskOrMemoryCommands(@TempDir Path directory)
+    void aCompletedWriteTakesPriorityWithoutConsumingSpooledCommands(@TempDir Path directory)
             throws Exception {
         try (Rig rig = new Rig(directory, SpoolEncryption.NONE)) {
-            MemoryInboxPool pool = rig.enableMemory(MIB, 1024);
             rig.publish(1);
-            assertEquals(1, rig.inbox.switchToMemory());
             rig.publish(2);
-            long queued = pool.usedBytes();
             rig.inbox.wakeApplier(); // Completion preceded the wait.
             assertTrue(rig.inbox.next(1, FIVE_SECONDS, () -> true).isEmpty());
             assertEquals(List.of(1L), ends(rig.inbox.next(1, NO_WAIT, () -> false)));
             assertTrue(rig.inbox.next(1, NO_WAIT, () -> true).isEmpty());
-            assertEquals(queued, pool.usedBytes());
             assertEquals(List.of(2L), ends(rig.inbox.next(1, NO_WAIT)));
-            assertEquals(0, pool.usedBytes());
             assertTrue(rig.inbox.drained());
         }
     }
@@ -887,252 +882,19 @@ class IncrementalInboxTest {
         }
     }
 
-    // ---- ADR-055: the memory phase ----
-
     @Test
-    void leavesTheDiskForThePoolOnceTheApplierHasCaughtUpAndNeverGoesBack(@TempDir Path directory)
-            throws Exception {
-        try (Rig rig = new Rig(directory, SpoolEncryption.NONE)) {
-            MemoryInboxPool pool = rig.enableMemory(4L * MIB, 4);
-            for (int end = 1; end <= 5; end++)
-                rig.publish(end);
-            long onDisk = rig.spool.bytes();
-            assertTrue(onDisk > 0);
-            // Not yet: five bytes of stream stand behind the applier, more than the switch allows.
-            assertEquals(-1, rig.inbox.switchToMemory());
-            assertFalse(rig.inbox.inMemoryPhase());
-            assertEquals(-1, rig.inbox.splitOffset());
-            assertEquals(List.of(1L, 2L, 3L, 4L, 5L), ends(rig.inbox.next(16, NO_WAIT)));
-            assertEquals(0, rig.inbox.lagBytes(), "handed out counts as caught up");
-
-            long split = rig.inbox.switchToMemory();
-            assertEquals(5, split);
-            assertTrue(rig.inbox.inMemoryPhase());
-            assertEquals(5, rig.inbox.splitOffset());
-
-            // Behind the switch point nothing reaches the disk, and everything is handed out all the
-            // same, in order: the two sources meet at the point without a gap or a repeat.
-            for (int end = 6; end <= 10; end++)
-                rig.publish(end);
-            assertEquals(onDisk, rig.spool.bytes(), "the spool takes nothing more");
-            assertEquals(5, rig.inbox.lagBytes());
-            assertEquals(List.of(6L, 7L, 8L), ends(rig.inbox.next(3, NO_WAIT)));
-            assertEquals(List.of(9L, 10L), ends(rig.inbox.next(3, NO_WAIT)));
-            assertTrue(rig.inbox.drained());
-            assertEquals(0, pool.usedBytes(), "handed out is released");
-            // Once only.
-            assertEquals(-1, rig.inbox.switchToMemory());
-            assertTrue(rig.inbox.inMemoryPhase());
-            assertEquals(5, rig.inbox.splitOffset());
-        }
-    }
-
-    @Test
-    void withoutAPoolTheInboxStaysOnTheDisk(@TempDir Path directory) throws Exception {
-        try (Rig rig = new Rig(directory, SpoolEncryption.NONE)) {
-            rig.publish(1);
-            long onDisk = rig.spool.bytes();
-            assertEquals(-1, rig.inbox.switchToMemory(), "a SPOOL task never leaves the disk");
-            assertFalse(rig.inbox.inMemoryPhase());
-            rig.publish(2);
-            assertTrue(rig.spool.bytes() > onDisk, "a SPOOL task writes on");
-            assertEquals(List.of(1L, 2L), ends(rig.inbox.next(16, NO_WAIT)));
-        }
-    }
-
-    @Test
-    void neverSwitchesWhileTheStreamStandsInsideATransaction(@TempDir Path directory) throws Exception {
-        try (Rig rig = new Rig(directory, SpoolEncryption.NONE)) {
-            rig.enableMemory(4L * MIB, 1024);
-            rig.publish("MULTI", 1);
-            rig.publish("SET", 2);
-            assertTrue(rig.inbox.insideTransaction());
-            assertEquals(-1, rig.inbox.switchToMemory(), "a MULTI is never split between the disk and the queue");
-            // The applier was handed the MULTI and its command, and applied nothing: no switch either.
-            assertEquals(List.of(1L, 2L), ends(rig.inbox.next(16, NO_WAIT)));
-            assertEquals(0, rig.inbox.lagBytes());
-            assertEquals(-1, rig.inbox.switchToMemory());
-
-            rig.publish("EXEC", 3);
-            assertFalse(rig.inbox.insideTransaction());
-            assertEquals(3, rig.inbox.switchToMemory());
-            // The EXEC closes the transaction on the disk; what follows it is queued.
-            rig.publish("SET", 4);
-            assertEquals(List.of(3L), ends(rig.inbox.next(16, NO_WAIT)));
-            assertEquals(List.of(4L), ends(rig.inbox.next(16, NO_WAIT)));
-        }
-    }
-
-    @Test
-    void theBatchThatCrossesTheSwitchPointIsTheSpoolsAlone(@TempDir Path directory) throws Exception {
-        try (Rig rig = new Rig(directory, SpoolEncryption.NONE)) {
-            rig.enableMemory(4L * MIB, 1024);
-            for (int end = 1; end <= 5; end++)
-                rig.publish(end);
-            assertEquals(5, rig.inbox.switchToMemory());
-            for (int end = 6; end <= 10; end++)
-                rig.publish(end);
-            assertEquals(List.of(1L, 2L, 3L, 4L, 5L), ends(rig.inbox.next(16, NO_WAIT)));
-            List<ReplicationCommand> fromMemory = rig.inbox.next(16, NO_WAIT);
-            assertEquals(List.of(6L, 7L, 8L, 9L, 10L), ends(fromMemory));
-            assertEquals(List.of("k6", "k7", "k8", "k9", "k10"), labels(fromMemory), "round trip from the queue");
-            assertTrue(rig.inbox.drained());
-        }
-    }
-
-    @Test
-    void theQueuedCommandsFollowTheSpoolsBatchRules(@TempDir Path directory) throws Exception {
-        try (Rig rig = new Rig(directory, SpoolEncryption.NONE)) {
-            MemoryInboxPool pool = rig.enableMemory(8L * MIB, 1024);
-            rig.publish(1);
-            assertEquals(1, rig.inbox.switchToMemory());
-            assertEquals(List.of(1L), ends(rig.inbox.next(16, NO_WAIT)), "the spool's, ahead of the queue");
-            rig.publishLargeSets(2, 5);
-            rig.publish(6);
-            assertTrue(pool.usedBytes() > 5 * MIB);
-            assertEquals(List.of(2L, 3L, 4L, 5L), ends(rig.inbox.next(4, NO_WAIT)));
-            assertTrue(pool.usedBytes() > 0, "the queued tail still counts against the pool");
-            assertEquals(List.of(6L), ends(rig.inbox.next(4, NO_WAIT)));
-            assertEquals(0, pool.usedBytes());
-            assertTrue(rig.inbox.next(4, NO_WAIT).isEmpty(), "the tail is no hole");
-        }
-    }
-
-    @Test
-    void theQueuedCommandsAreCountedAgainstThePoolAndReleasedWhenHandedOut(@TempDir Path directory)
-            throws Exception {
-        try (Rig rig = new Rig(directory, SpoolEncryption.NONE)) {
-            MemoryInboxPool pool = rig.enableMemory(4L * MIB, 1024);
-            rig.publish(1);
-            assertEquals(1, rig.inbox.switchToMemory());
-            assertEquals(List.of(1L), ends(rig.inbox.next(16, NO_WAIT)));
-            long each = MemoryInboxPool.retainedBytes(command(ascii("v")));
-            for (int end = 2; end <= 4; end++)
-                rig.publish("SET", List.of(ascii("SET"), ascii("k"), ascii("v")), end - 1, end);
-            assertEquals(3 * each, pool.usedBytes());
-            assertFalse(pool.full());
-            assertEquals(List.of(2L, 3L, 4L), ends(rig.inbox.next(16, NO_WAIT)));
-            assertEquals(0, pool.usedBytes());
-        }
-    }
-
-    @Test
-    void onePoolForEveryChannelOfTheTask(@TempDir Path directory) throws Exception {
-        long each = MemoryInboxPool.retainedBytes(command(ascii("v")));
-        // Six commands' worth: both channels' queues together fill it, one channel's is half.
-        MemoryInboxPool pool = new MemoryInboxPool(6 * each);
-        try (Rig hot = new Rig(Files.createDirectories(directory.resolve("hot")), SpoolEncryption.NONE);
-                Rig cold = new Rig(Files.createDirectories(directory.resolve("cold")), SpoolEncryption.NONE)) {
-            hot.useMemory(pool, 1024);
-            cold.useMemory(pool, 1024);
-            hot.publish(1);
-            cold.publish(1);
-            assertEquals(1, hot.inbox.switchToMemory());
-            assertEquals(1, cold.inbox.switchToMemory());
-            assertEquals(List.of(1L), ends(hot.inbox.next(16, NO_WAIT)));
-            assertEquals(List.of(1L), ends(cold.inbox.next(16, NO_WAIT)));
-            for (int end = 2; end <= 4; end++) {
-                hot.publish("SET", List.of(ascii("SET"), ascii("k"), ascii("v")), end - 1, end);
-                cold.publish("SET", List.of(ascii("SET"), ascii("k"), ascii("v")), end - 1, end);
-            }
-            assertEquals(6 * each, pool.usedBytes(), "the channels' queues are counted together");
-            assertTrue(pool.full());
-            assertFalse(pool.hasRoomToResume());
-            // What one channel's applier takes out is room for the other channel's reader.
-            hot.inbox.next(16, NO_WAIT);
-            assertEquals(3 * each, pool.usedBytes());
-            assertFalse(pool.full());
-            assertTrue(pool.hasRoomToResume());
-        }
-    }
-
-    @Test
-    void drainedIsAboutTheHandoverInTheMemoryPhaseToo(@TempDir Path directory) throws Exception {
-        try (Rig rig = new Rig(directory, SpoolEncryption.NONE)) {
-            rig.enableMemory(4L * MIB, 1024);
-            rig.publish(1);
-            assertEquals(1, rig.inbox.switchToMemory());
-            assertEquals(List.of(1L), ends(rig.inbox.next(16, NO_WAIT)));
-            assertTrue(rig.inbox.drained(), "nothing received behind the switch point");
-            for (int end = 2; end <= 4; end++)
-                rig.publish(end);
-            assertFalse(rig.inbox.drained());
-            assertEquals(List.of(2L, 3L, 4L), ends(rig.inbox.next(16, NO_WAIT)));
-            assertTrue(rig.inbox.drained(), "handed out is not applied: drained is about the handover");
-        }
-    }
-
-    @Test
-    void aPublishedCommandTheQueueDoesNotHoldIsAHoleNotAQuietMoment(@TempDir Path directory) throws Exception {
-        try (Rig rig = new Rig(directory, SpoolEncryption.NONE)) {
-            rig.enableMemory(4L * MIB, 1024);
-            rig.publish(1);
-            assertEquals(1, rig.inbox.switchToMemory());
-            assertEquals(List.of(1L), ends(rig.inbox.next(16, NO_WAIT)));
-            rig.publish(2);
-            rig.publish(3);
-            // What no reader does: the queue loses what was published behind the switch point.
-            ((java.util.ArrayDeque<ReplicationCommand>) org.springframework.test.util.ReflectionTestUtils
-                    .getField(rig.inbox, "memory")).clear();
-            SyncBlockedException hole = assertThrows(SyncBlockedException.class,
-                    () -> rig.inbox.next(16, NO_WAIT));
-            assertEquals("BLOCKED_REQUIRES_FULL_RESYNC", hole.reason());
-            assertTrue(hole.getMessage().contains("the memory buffer is missing the commands between offsets 1 and 3"),
-                    hole.getMessage());
-        }
-    }
-
-    @Test
-    void closingDropsTheQueueBackToThePool(@TempDir Path directory) throws Exception {
-        try (Rig rig = new Rig(directory, SpoolEncryption.NONE)) {
-            MemoryInboxPool pool = rig.enableMemory(4L * MIB, 1024);
-            rig.publish(1);
-            assertEquals(1, rig.inbox.switchToMemory());
-            for (int end = 2; end <= 4; end++)
-                rig.publish(end);
-            assertTrue(pool.usedBytes() > 0);
-            rig.inbox.close();
-            assertEquals(0, pool.usedBytes(), "the queue's commands are the source's to send again");
-            assertTrue(rig.inbox.inMemoryPhase());
-        }
-    }
-
-    @Test
-    void theIndexIsWrittenFromTheSpoolPhaseOnlyAndPinnedAtCloseFromEither(@TempDir Path directory)
-            throws Exception {
-        try (Clocked clocked = new Clocked(directory)) {
-            clocked.reading.set(0);
-            clocked.inbox.enableMemoryPhase(new MemoryInboxPool(4L * MIB), 1024);
-            clocked.nanos.set(TimeUnit.SECONDS.toNanos(6));
-            clocked.publishExpiring(0, 1);
-            byte[] written = clocked.spool.readSidecar(IncrementalInbox.RECEIVE_TIMES_FILE);
-            assertNotNull(written, "noted at 6 s, written: the interval is over");
-            clocked.nanos.set(TimeUnit.SECONDS.toNanos(7));
-            clocked.epoch.set(Clocked.T0 + 7_000);
-            clocked.publishExpiring(1, 2); // noted; not due yet
-
-            // Behind the switch point nothing new reaches the disk: the timer's flushes and a publish
-            // have nothing to date.
-            assertEquals(2, clocked.inbox.switchToMemory());
-            clocked.nanos.set(TimeUnit.SECONDS.toNanos(20));
-            clocked.epoch.set(Clocked.T0 + 20_000);
-            clocked.publishExpiring(2, 3);
-            assertEquals(Clocked.T0 + 20_000, clocked.inbox.sourceTimeMillis(3),
-                    "noted all the same: a command's time is looked up by offset");
-            assertArrayEquals(written, clocked.spool.readSidecar(IncrementalInbox.RECEIVE_TIMES_FILE),
-                    "not written behind a publish of the memory phase");
-            clocked.spool.flushOnTimer();
-            assertArrayEquals(written, clocked.spool.readSidecar(IncrementalInbox.RECEIVE_TIMES_FILE),
-                    "nor behind the timer's flush");
-
-            // Pinned at close, from the memory phase too: the spool's tail behind the switch point,
-            // not applied, is dated by it at the next start; the queue's commands are the source's to
-            // send again, and noted anew.
-            clocked.inbox.close();
-            clocked.reopen();
-            assertEquals(Clocked.T0 + 7_000, clocked.inbox.sourceTimeMillis(2));
-            assertEquals(2, clocked.spool.durableEndOffset(), "two commands on the disk; the third never");
-        }
+    void directHandoffTracksOnlyTimeAndTransactionState() {
+        var received = new AtomicLong();
+        var inbox = new IncrementalInbox(null, received, () -> 0, () -> true, () -> 0, n -> fail(), () -> 1,
+                () -> 1234);
+        inbox.handedDirectly(new ReplicationCommand("MULTI", List.of(ascii("MULTI")), 0, 1));
+        assertTrue(inbox.insideTransaction());
+        assertEquals(1234, inbox.sourceTimeMillis(1));
+        inbox.handedDirectly(new ReplicationCommand("EXEC", List.of(ascii("EXEC")), 2, 3));
+        assertFalse(inbox.insideTransaction());
+        assertTrue(inbox.drained());
+        assertEquals(3, received.get());
+        inbox.close();
     }
 
     private static ReplicationCommand command(byte[] value) {
@@ -1412,21 +1174,6 @@ class IncrementalInboxTest {
             byte[] value = new byte[1280 * 1024];
             for (int end = first; end <= last; end++)
                 publish("SET", List.of(ascii("SET"), ascii("k" + end), value), end - 1, end);
-        }
-
-        /**
-         * A MEMORY task's inbox (ADR-055): a pool of its own of {@code budgetBytes}, switched below
-         * {@code switchBytes}.
-         */
-        MemoryInboxPool enableMemory(long budgetBytes, long switchBytes) {
-            MemoryInboxPool pool = new MemoryInboxPool(budgetBytes);
-            useMemory(pool, switchBytes);
-            return pool;
-        }
-
-        /** As {@link #enableMemory}, over a pool the task's channels share. */
-        void useMemory(MemoryInboxPool pool, long switchBytes) {
-            inbox.enableMemoryPhase(pool, switchBytes);
         }
 
         @Override

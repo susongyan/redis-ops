@@ -50,7 +50,6 @@ public class SyncPrecheckExecutor {
     private final java.time.Duration socketTimeout;
     private final boolean downgradeMigration;
     /** What a MEMORY task may hold in memory (ADR-055): the source's backlog is held against its budget. */
-    private final MemoryInboxSettings memoryInbox;
 
     public SyncPrecheckExecutor(WorkerAssetReadPort clusters, WorkerRedisConnectionProfilePort profiles,
             WorkerTopologyPort topology, WorkerSyncStatePort state,
@@ -58,8 +57,7 @@ public class SyncPrecheckExecutor {
             @Value("${sync.engine.data-dir:./data/sync}") Path dataDirectory,
             @Value("${sync.engine.segment-bytes:268435456}") long segmentBytes,
             @Value("${sync.engine.precheck-socket-timeout-ms:30000}") long socketTimeoutMillis,
-            @Value("${sync.engine.precheck-downgrade-migration:false}") boolean downgradeMigration,
-            MemoryInboxConfig memoryInboxConfig) {
+            @Value("${sync.engine.precheck-downgrade-migration:false}") boolean downgradeMigration) {
         this.clusters = clusters;
         this.profiles = profiles;
         this.topology = topology;
@@ -71,7 +69,6 @@ public class SyncPrecheckExecutor {
         this.segmentBytes = segmentBytes;
         this.socketTimeout = java.time.Duration.ofMillis(socketTimeoutMillis);
         this.downgradeMigration = downgradeMigration;
-        this.memoryInbox = Objects.requireNonNull(memoryInboxConfig, "memory inbox config is required").settings();
     }
 
     /** A probe without a control job can inspect the target but cannot clean it. */
@@ -104,7 +101,8 @@ public class SyncPrecheckExecutor {
         int namespacePosition = checks.size();
         run.durations.put("RESERVED_NAMESPACE", 0L);
         passed &= run.check("TARGET_RESET_MODE", () -> targetResetMode(task, masters));
-        passed &= run.check("WORKER_SPOOL_STORAGE", this::spoolStorage);
+        if (!WorkerSyncTask.BUFFER_MODE_MEMORY.equals(task.bufferMode()))
+            passed &= run.check("WORKER_SPOOL_STORAGE", this::spoolStorage);
         SourceCommands source = sourceCommands(task, masters);
         commandHistoryRisk(checks, task, source, masters);
         run.completed("SOURCE_COMMAND_HISTORY");
@@ -605,13 +603,7 @@ public class SyncPrecheckExecutor {
                 + " (functionally equivalent, memory footprint may differ)";
     }
 
-    /**
-     * ADR-055: a MEMORY task resumes from what was applied, not from the disk, so what a crash loses
-     * of the pool and what the source writes until the restart must be in the source's replication
-     * backlog. Read on every source master; one below the memory budget can never cover a full pool,
-     * which is a WARNING: the backlog is the source's configuration, not the task's, and the task is
-     * right as long as it keeps up. Nothing is added for a SPOOL task, whose backlog is on the disk.
-     */
+    // Streaming recovery depends on source history since the target checkpoint.
     void sourceReplicationBufferRisk(List<Map<String, Object>> checks, WorkerSyncTask task) {
         sourceReplicationBufferRisk(checks, task, new Masters());
     }
@@ -619,10 +611,9 @@ public class SyncPrecheckExecutor {
     private void sourceReplicationBufferRisk(List<Map<String, Object>> checks, WorkerSyncTask task, Masters masters) {
         if (!WorkerSyncTask.BUFFER_MODE_MEMORY.equals(task.bufferMode()))
             return;
-        long budget = memoryInbox.budgetBytes();
         long minBacklog = Long.MAX_VALUE;
         int nodes = 0;
-        int defaulted = 0;
+        int unknown = 0;
         boolean unreadable = false;
         try (WorkerRedisConnectionProfile profile = profiles.get(task.sourceClusterId())) {
             var backlogs = readMasters(masters.get(profile), node -> {
@@ -634,28 +625,21 @@ public class SyncPrecheckExecutor {
             });
             nodes = backlogs.size();
             for (var backlog : backlogs) {
-                // An unreachable node counts with the Redis default, as does an unreadable CONFIG.
                 if (backlog.isEmpty())
-                    defaulted++;
-                minBacklog = Math.min(minBacklog, backlog.orElse(1048576L));
+                    unknown++;
+                else
+                    minBacklog = Math.min(minBacklog, backlog.getAsLong());
             }
         } catch (Exception failure) {
             // SOURCE_CONNECTION reports it; here it only leaves the backlog unknown.
             unreadable = true;
         }
-        String sizes = "repl-backlog-size min=" + (nodes == 0 ? "unknown" : minBacklog) + " over " + nodes
-                + " source node(s)"
-                + (defaulted > 0 ? "; " + defaulted + " node(s) unreadable, assumed the Redis default 1MB" : "")
-                + (unreadable ? "; the source nodes could not be listed" : "");
-        if (unreadable || minBacklog < budget)
-            checks.add(Map.of("name", "SOURCE_REPLICATION_BUFFER", "status", "WARNING", "message",
-                    sizes + " < memory budget " + budget + ": a MEMORY task resumes from the applied offset, the"
-                            + " source backlog must cover the pool lost at a crash and the writes until the"
-                            + " restart; raise repl-backlog-size on the source or keep the task on SPOOL"));
-        else
-            checks.add(Map.of("name", "SOURCE_REPLICATION_BUFFER", "status", "PASSED", "message",
-                    sizes + " >= memory budget " + budget + "; it still has to cover the writes of a restart"
-                            + " or a long pause on top"));
+        String sizes = "repl-backlog-size min=" + (nodes == unknown ? "unknown" : minBacklog) + " over " + nodes
+                + " source node(s)" + (unknown > 0 ? ", " + unknown + " unreadable" : "")
+                + (unreadable ? ", the source nodes could not be listed" : "");
+        checks.add(Map.of("name", "SOURCE_REPLICATION_BUFFER", "status",
+                nodes == 0 || unknown > 0 || unreadable ? "WARNING" : "PASSED", "message",
+                sizes + ". MEMORY resumes from the target checkpoint. Missing source history can require a fresh full sync."));
     }
 
     /**

@@ -56,8 +56,7 @@ class SyncPrecheckDowngradeRiskTest {
                 WorkerClusterMode.STANDALONE, List.of("127.0.0.1:" + (1 + id)), null, null, "NONE", null), topology,
                 null, new ObjectMapper(), endpoints,
                 new SplitKeySettingsConfig(0, 0, 128, 4 * 1024 * 1024L, 0, 0, "FAIL", 5000), data, 1024, 30000,
-                true, new MemoryInboxConfig(0, MemoryInboxSettings.DEFAULT_SWITCH_BYTES,
-                        MemoryInboxSettings.DEFAULT_PARK_MILLIS)) {
+                true) {
             @Override
             SourceCommands readSourceCommands(WorkerSyncTask task, Masters masters) throws Exception {
                 if (failure != null)

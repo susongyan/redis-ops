@@ -44,9 +44,7 @@ class StandaloneSyncTaskRunnerFactoryTest {
         var precheck = new SyncPrecheckExecutor(assets, profiles, null, null,
                 new com.fasterxml.jackson.databind.ObjectMapper(), endpoints,
                 new SplitKeySettingsConfig(0, 0, 128, 4 * 1024 * 1024L, 0, 0, "FAIL", 5000),
-                Path.of("data"), 1024, 30000, false,
-                new MemoryInboxConfig(0, MemoryInboxSettings.DEFAULT_SWITCH_BYTES,
-                        MemoryInboxSettings.DEFAULT_PARK_MILLIS));
+                Path.of("data"), 1024, 30000, false);
         org.junit.jupiter.api.Assertions.assertEquals("INFO server: source=[5.0.14] -> target=[5.0.14]",
                 precheck.compatibleVersions(task("{\"policyVersion\":\"v3\"}")).message());
         org.junit.jupiter.api.Assertions.assertTrue(assertThrows(IllegalStateException.class,
@@ -161,7 +159,7 @@ class StandaloneSyncTaskRunnerFactoryTest {
                     new io.micrometer.core.instrument.simple.SimpleMeterRegistry(), Path.of("data"), 1024, 200,
                     1048576L, 1000, 300000, 4, 10, 1, 100, 4 * 1024 * 1024L, 64 * 1024 * 1024L,
                     new SplitKeySettingsConfig(0, 0, 128, 4 * 1024 * 1024L, 0, 0, "FAIL", 5000), config.limits(),
-                    2000, 1000, true, true, MemoryInboxSettings.defaults());
+                    2000, 1000, true, true);
             SyncTaskRunner runner = factory.create(task(), false);
             assertEquals(custom,
                     org.springframework.test.util.ReflectionTestUtils.getField(runner, "replicationLimits"));
@@ -200,56 +198,27 @@ class StandaloneSyncTaskRunnerFactoryTest {
         }
     }
 
-    /**
-     * ADR-055: a MEMORY task's runner gets the pool, the switch bytes and the park time; a SPOOL task's
-     * runner gets none whatever the worker's settings; the legacy constructor gives a MEMORY task the
-     * defaults.
-     */
     @Test
-    void memoryInboxReachesBothRunnersForMemoryTasksOnly() {
-        MemoryInboxSettings settings = new MemoryInboxSettings(256L * 1024 * 1024, 4096, 5000);
+    void onlyMemoryTasksStreamDirectlyOnBothRunners() {
         for (WorkerClusterMode mode : List.of(WorkerClusterMode.CLUSTER, WorkerClusterMode.STANDALONE)) {
-            SyncTaskRunner memory = factory(mode, true, true, settings).create(task("{}", "MEMORY"), false);
-            assertEquals(settings.budgetBytes(),
-                    ((MemoryInboxPool) org.springframework.test.util.ReflectionTestUtils.getField(memory,
-                            "memoryPool")).budgetBytes());
-            assertEquals(settings.switchBytes(),
-                    org.springframework.test.util.ReflectionTestUtils.getField(memory, "memorySwitchBytes"));
-            assertEquals(java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(settings.parkMillis()),
-                    org.springframework.test.util.ReflectionTestUtils.getField(memory, "memoryParkNanos"));
-            org.junit.jupiter.api.Assertions.assertNull(org.springframework.test.util.ReflectionTestUtils.getField(
-                    factory(mode, true, true, settings).create(task(), false), "memoryPool"));
-            SyncTaskRunner legacy = factory(profiles(mode, WorkerClusterMode.STANDALONE), 4, 10, 1)
-                    .create(task("{}", "MEMORY"), false);
-            assertEquals(MemoryInboxSettings.defaults().budgetBytes(),
-                    ((MemoryInboxPool) org.springframework.test.util.ReflectionTestUtils.getField(legacy,
-                            "memoryPool")).budgetBytes());
-            org.junit.jupiter.api.Assertions.assertNull(
-                    org.springframework.test.util.ReflectionTestUtils.getField(factory(profiles(mode,
-                            WorkerClusterMode.STANDALONE), 4, 10, 1).create(task(), false), "memoryPool"));
+            var factory = factory(mode, true, true);
+            for (String buffer : List.of("MEMORY", "SPOOL")) {
+                var runner = factory.create(task("{}", buffer), false);
+                assertEquals(buffer.equals("MEMORY"),
+                        org.springframework.test.util.ReflectionTestUtils.getField(runner, "streaming"));
+            }
         }
-        assertEquals(MemoryInboxSettings.defaults().parkMillis(), MemoryInboxSettings.DEFAULT_PARK_MILLIS);
-        assertEquals(Runtime.getRuntime().maxMemory() / MemoryInboxSettings.AUTO_BUDGET_SHARE,
-                MemoryInboxSettings.defaults().budgetBytes());
-        assertThrows(IllegalArgumentException.class, () -> new MemoryInboxSettings(1024, 32, 1000));
-        assertThrows(IllegalArgumentException.class, () -> new MemoryInboxSettings(1024 * 1024, 0, 1000));
-        assertThrows(IllegalArgumentException.class, () -> new MemoryInboxSettings(1024 * 1024, 32, 999));
     }
 
     private static StandaloneSyncTaskRunnerFactory factory(WorkerClusterMode mode, boolean freshFullOnResume,
             boolean absoluteExpiry) {
-        return factory(mode, freshFullOnResume, absoluteExpiry, MemoryInboxSettings.defaults());
-    }
-
-    private static StandaloneSyncTaskRunnerFactory factory(WorkerClusterMode mode, boolean freshFullOnResume,
-            boolean absoluteExpiry, MemoryInboxSettings memoryInbox) {
         return new StandaloneSyncTaskRunnerFactory(profiles(mode, WorkerClusterMode.STANDALONE), null, null, null,
                 new RedisDataEndpointResolver(1000), new com.fasterxml.jackson.databind.ObjectMapper(),
                 new io.micrometer.core.instrument.simple.SimpleMeterRegistry(), Path.of("data"), 1024, 200,
                 1048576L, 1000, 300000, 4, 10, 1, 100, 4 * 1024 * 1024L, 64 * 1024 * 1024L,
                 new SplitKeySettingsConfig(0, 0, 128, 4 * 1024 * 1024L, 0, 0, "FAIL", 5000),
                 new ReplicationLimitsConfig(1024, 100, 100, 1024, 1024).limits(), 2000, 1000,
-                freshFullOnResume, absoluteExpiry, memoryInbox);
+                freshFullOnResume, absoluteExpiry);
     }
 
     private static StandaloneSyncTaskRunnerFactory factory(int concurrency, int queueCapacity,

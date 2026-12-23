@@ -1,5 +1,7 @@
 # Architecture Decision Records
 
+- [ADR-082 增量限速按目标 Master 生效](ADR-082-sync-target-rate.md)
+- [ADR-081 MEMORY 流式同步与目标通道容量](ADR-081-sync-memory-stream.md)
 - [ADR-080 源通道后台刷盘与复制 ACK](ADR-080-sync-async-flush-ack.md)
 - [ADR-079 普通同步结束与主备切换分开确认](ADR-079-sync-finish-boundary.md)
 - [ADR-078 Cluster 增量 Pipeline 按目标 Master 滑动](ADR-078-sync-target-pipeline.md)

@@ -45,9 +45,7 @@ class SyncPrecheckSamplingRedisTest {
             return new RedisEndpoint("127.0.0.1", (int) (profile.clusterId() == 1 ? 6390 : 6391));
         });
         return new SyncPrecheckExecutor(assets, profiles, null, null, new ObjectMapper(), endpoints,
-                split, Path.of("data"), 1024, 30000, false,
-                new MemoryInboxConfig(0, MemoryInboxSettings.DEFAULT_SWITCH_BYTES,
-                        MemoryInboxSettings.DEFAULT_PARK_MILLIS));
+                split, Path.of("data"), 1024, 30000, false);
     }
 
     private static WorkerSyncTask task() {

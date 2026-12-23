@@ -36,9 +36,7 @@ class SyncPrecheckSampleTest {
         WorkerRedisConnectionProfilePort profiles = id -> new WorkerRedisConnectionProfile(id,
                 WorkerClusterMode.STANDALONE, List.of("127.0.0.1:1"), null, null, "NONE", null);
         return new SyncPrecheckExecutor(assets, profiles, null, null, new ObjectMapper(), endpoints,
-                split, Path.of("data"), 1024, 30000, false,
-                new MemoryInboxConfig(0, MemoryInboxSettings.DEFAULT_SWITCH_BYTES,
-                        MemoryInboxSettings.DEFAULT_PARK_MILLIS));
+                split, Path.of("data"), 1024, 30000, false);
     }
 
     private static WorkerSyncTask task(String policyJson) {

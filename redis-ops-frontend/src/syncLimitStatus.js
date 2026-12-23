@@ -1,8 +1,4 @@
-// The worker's ApplyPacer paces the incremental applier per task: every channel of a cluster task
-// shares one ops/s and one bytes/s budget, and the stricter of the two binds (ADR-049). Only byte
-// rates are reported per channel (sourceBytesPerSecond / targetApplyBytesPerSecond), so the bandwidth
-// limit is the one this can see: the summed target rate sits at the limit while the source streams
-// faster, which means the offset gap can only grow until the limit is raised.
+// Per-source totals cannot identify a saturated target master (ADR-082).
 export const BANDWIDTH_PINNED_RATIO = 0.9
 export const SOURCE_FASTER_RATIO = 1.05
 
@@ -12,7 +8,8 @@ export function formatRate(bytesPerSecond) {
   return `${(bytesPerSecond / MIB).toFixed(1)} MiB/s`
 }
 
-export function bandwidthLimitState(task, metrics = []) {
+export function bandwidthLimitState(task, metrics = [], targetMode) {
+  if (targetMode === 'CLUSTER') return null
   if (!task || task.status !== 'INCR_SYNCING') return null
   const limit = Number(task.bandwidthLimitBytesPerSecond) || 0
   if (limit <= 0 || !metrics?.length) return null

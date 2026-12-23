@@ -62,9 +62,7 @@ class SyncPrecheckClusterLabelTest {
                     null);
         }, topology,
                 null, new ObjectMapper(), endpoints,
-                new SplitKeySettingsConfig(0, 0, 128, 4 * 1024 * 1024L, 0, 0, "FAIL", 0), data, 1024, 30000, true,
-                new MemoryInboxConfig(0, MemoryInboxSettings.DEFAULT_SWITCH_BYTES,
-                        MemoryInboxSettings.DEFAULT_PARK_MILLIS));
+                new SplitKeySettingsConfig(0, 0, 128, 4 * 1024 * 1024L, 0, 0, "FAIL", 0), data, 1024, 30000, true);
     }
 
     @Test

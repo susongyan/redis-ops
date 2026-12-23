@@ -569,6 +569,34 @@ class SyncServiceTest {
         verify(fixture.sync, never()).updateTask(any(), anyLong(), anyString(), anyString());
     }
 
+    @ParameterizedTest
+    @CsvSource({"0,0", "0,1048576", "50000,0"})
+    void explicitZeroDisablesOnlyTheRequestedRate(long ops, long bytes) {
+        var fixture = new Fixture();
+        when(fixture.clusters.findById(11)).thenReturn(Optional.of(cluster(11, ClusterMode.STANDALONE)));
+        when(fixture.clusters.findById(22)).thenReturn(Optional.of(cluster(22, ClusterMode.STANDALONE)));
+        var task = fixture.task(SyncTaskStatus.CAUGHT_UP);
+        when(fixture.sync.saveTask(any(), anyString(), anyString())).thenReturn(task);
+        fixture.service.create(null, 11L, 22L, SyncPurpose.ADHOC, SyncMode.FULL_AND_INCREMENTAL, 0, 0,
+                List.of("biz:*"), List.of(), ops, bytes, null, null, null, null, false, true, java.util.Set.of(), "v3",
+                "operator");
+        var saved = ArgumentCaptor.forClass(SyncTask.class);
+        verify(fixture.sync).saveTask(saved.capture(), eq("operator"), anyString());
+        assertEquals(ops, saved.getValue().rateLimitOps());
+        assertEquals(bytes, saved.getValue().bandwidthLimitBytesPerSecond());
+        when(fixture.sync.findTask(8)).thenReturn(Optional.of(task));
+        when(fixture.sync.updateTask(any(), eq(2L), eq("operator"), anyString())).thenReturn(true);
+        fixture.service.updateLimits(8, 2, ops, bytes, task.spoolLimitBytes(), null, null, null, null, "operator",
+                "update");
+        verify(fixture.sync).updateTask(saved.capture(), eq(2L), eq("operator"), anyString());
+        assertEquals(ops, saved.getValue().rateLimitOps());
+        assertEquals(bytes, saved.getValue().bandwidthLimitBytesPerSecond());
+        assertThrows(BusinessException.class, () -> fixture.service.updateLimits(8, 2, -1, bytes,
+                task.spoolLimitBytes(), null, null, null, null, "operator", "negative"));
+        assertThrows(BusinessException.class, () -> fixture.service.updateLimits(8, 2, ops, -1, task.spoolLimitBytes(),
+                null, null, null, null, "operator", "negative"));
+    }
+
     @Test
     void applyPipelineSizesDefaultTo1000AndRejectValuesOutOfRange() {
         Fixture fixture = new Fixture();

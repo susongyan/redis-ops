@@ -124,9 +124,7 @@ class SyncPrecheckExecutorTest {
                     id -> new WorkerRedisConnectionProfile(id, WorkerClusterMode.CLUSTER,
                             List.of(node.address()), null, null, "NONE", null),
                     cluster -> List.of(), state, new ObjectMapper(), endpoints,
-                    new SplitKeySettingsConfig(0, 0, 128, 4194304, 0, 0, "FAIL", 0), data, segment, 2000, false,
-                    new MemoryInboxConfig(0, MemoryInboxSettings.DEFAULT_SWITCH_BYTES,
-                            MemoryInboxSettings.DEFAULT_PARK_MILLIS));
+                    new SplitKeySettingsConfig(0, 0, 128, 4194304, 0, 0, "FAIL", 0), data, segment, 2000, false);
             var server = pool.submit(() -> {
                 serve(listener, keys);
                 return null;

@@ -50,6 +50,7 @@ class ClusterSharedBatchTest {
         doReturn(state(0)).when(router).readWindowState(lease);
         doNothing().when(router).writeWindowCursor(any(), any());
         when(resolver.resolveClusterMasters(profile)).thenReturn(masters(B));
+        when(sender.submitAll(anyList())).thenCallRealMethod();
         when(sender.submit(any(), anyInt(), anyList())).thenReturn(CompletableFuture.completedFuture(null));
     }
 
@@ -80,6 +81,7 @@ class ClusterSharedBatchTest {
         order.verify(sender).submit(A, 0, List.of(count, load, tail));
         order.verify(sender).submit(B, 8192, List.of(hash, load));
         order.verify(router).writeWindowCursor(NEXT, lease);
+        verify(sender, atLeastOnce()).submitAll(anyList());
         verifyNoMoreInteractions(sender);
     }
 
@@ -119,6 +121,7 @@ class ClusterSharedBatchTest {
 
         assertEquals("BLOCKED_RESERVED_NAMESPACE", blocked.reason());
         verify(sender).submit(B, 8192, List.of(count));
+        verify(sender, atLeastOnce()).submitAll(anyList());
         verifyNoMoreInteractions(sender);
         verify(router, never()).writeWindowCursor(any(), any());
         assertEquals(0, resends());

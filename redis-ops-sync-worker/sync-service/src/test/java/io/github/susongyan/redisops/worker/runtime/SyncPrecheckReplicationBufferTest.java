@@ -49,49 +49,37 @@ class SyncPrecheckReplicationBufferTest {
         executor(id -> {
             throw new IllegalStateException("the source is not even asked");
         },
-                new MemoryInboxConfig(64L * MIB, MemoryInboxSettings.DEFAULT_SWITCH_BYTES,
-                        MemoryInboxSettings.DEFAULT_PARK_MILLIS),
                 endpoints)
                 .sourceReplicationBufferRisk(checks, task("SPOOL"));
         assertTrue(checks.isEmpty());
     }
 
     @Test
-    void aBacklogOfTheBudgetPassesAndASmallerOneWarnsWithoutFailing() throws Exception {
+    void reportsBacklogIndependentlyOfTheLegacyPool() throws Exception {
         try (SourceRedis source = new SourceRedis(16L * MIB)) {
             RedisDataEndpointResolver resolver = standalone(source.endpoint());
             List<Map<String, Object>> checks = new ArrayList<>();
-            executor(id -> profile(id, source.port()), budget(16L * MIB), resolver)
+            executor(id -> profile(id, source.port()), resolver)
                     .sourceReplicationBufferRisk(checks, task("MEMORY"));
-            assertEquals(Map.of("name", "SOURCE_REPLICATION_BUFFER", "status", "PASSED", "message",
-                    "repl-backlog-size min=16777216 over 1 source node(s) >= memory budget 16777216; it"
-                            + " still has to cover the writes of a restart or a long pause on top"),
-                    checks.get(0));
-
-            checks = new ArrayList<>();
-            executor(id -> profile(id, source.port()), budget(64L * MIB), resolver)
+            var measured = checks.getFirst();
+            assertEquals("PASSED", measured.get("status"));
+            assertTrue(measured.get("message").toString().contains("min=16777216"));
+            checks.clear();
+            executor(id -> profile(id, source.port()), resolver)
                     .sourceReplicationBufferRisk(checks, task("MEMORY"));
-            assertEquals("SOURCE_REPLICATION_BUFFER", checks.get(0).get("name"));
-            assertEquals("WARNING", checks.get(0).get("status"), "the backlog is the source's to raise");
-            assertEquals("repl-backlog-size min=16777216 over 1 source node(s) < memory budget 67108864: a"
-                    + " MEMORY task resumes from the applied offset, the source backlog must cover the pool"
-                    + " lost at a crash and the writes until the restart; raise repl-backlog-size on the"
-                    + " source or keep the task on SPOOL", checks.get(0).get("message"));
+            assertEquals(measured, checks.getFirst());
             assertEquals(2, source.configGets.get(), "read per precheck, never written to");
         }
     }
 
     @Test
-    void anUnreadableSourceNodeCountsAsTheRedisDefaultAndIsSaidSo() throws Exception {
+    void unknownBacklogIsNeverGuessed() throws Exception {
         List<Map<String, Object>> checks = new ArrayList<>();
-        executor(id -> profile(id, closed.port()), budget(64L * MIB), standalone(closed))
+        executor(id -> profile(id, closed.port()), standalone(closed))
                 .sourceReplicationBufferRisk(checks, task("MEMORY"));
         assertEquals("WARNING", checks.get(0).get("status"));
-        assertEquals("repl-backlog-size min=1048576 over 1 source node(s); 1 node(s) unreadable, assumed the"
-                + " Redis default 1MB < memory budget 67108864: a MEMORY task resumes from the applied"
-                + " offset, the source backlog must cover the pool lost at a crash and the writes until the"
-                + " restart; raise repl-backlog-size on the source or keep the task on SPOOL",
-                checks.get(0).get("message"));
+        assertTrue(checks.getFirst().get("message").toString()
+                .contains("min=unknown over 1 source node(s), 1 unreadable"));
     }
 
     @Test
@@ -100,31 +88,28 @@ class SyncPrecheckReplicationBufferTest {
             throw new IllegalStateException("credentials");
         };
         List<Map<String, Object>> checks = new ArrayList<>();
-        executor(failing, budget(64L * MIB), standalone(closed))
+        executor(failing, standalone(closed))
                 .sourceReplicationBufferRisk(checks, task("MEMORY"));
         assertEquals("WARNING", checks.get(0).get("status"));
         String message = checks.get(0).get("message").toString();
-        assertTrue(message.startsWith("repl-backlog-size min=unknown over 0 source node(s); the source nodes"
-                + " could not be listed < memory budget 67108864:"), message);
+        assertTrue(message.startsWith("repl-backlog-size min=unknown over 0 source node(s), the source nodes"
+                + " could not be listed"), message);
     }
 
     @Test
     void aClusterSourceIsReadOnEveryMasterAndTheSmallestCounts() throws Exception {
         try (SourceRedis source = new SourceRedis(16L * MIB)) {
-            // Two masters: one answers, one is closed - the default 1 MB of it is the smallest.
+            // Two masters: one answers, one is closed - report only measured sizes.
             when(endpoints.resolveClusterMasters(any())).thenReturn(List.of(
                     new RedisDataEndpointResolver.ClusterMaster(source.endpoint(), "m1", 0, 8191),
                     new RedisDataEndpointResolver.ClusterMaster(closed, "m2", 8192, 16383)));
             List<Map<String, Object>> checks = new ArrayList<>();
             executor(id -> new WorkerRedisConnectionProfile(id, WorkerClusterMode.CLUSTER,
-                    List.of("127.0.0.1:" + source.port()), null, null, "NONE", null), budget(64L * MIB),
+                    List.of("127.0.0.1:" + source.port()), null, null, "NONE", null),
                     endpoints).sourceReplicationBufferRisk(checks, task("MEMORY"));
             assertEquals("WARNING", checks.get(0).get("status"));
-            assertEquals("repl-backlog-size min=1048576 over 2 source node(s); 1 node(s) unreadable, assumed the"
-                    + " Redis default 1MB < memory budget 67108864: a MEMORY task resumes from the applied"
-                    + " offset, the source backlog must cover the pool lost at a crash and the writes until the"
-                    + " restart; raise repl-backlog-size on the source or keep the task on SPOOL",
-                    checks.get(0).get("message"));
+            assertTrue(checks.getFirst().get("message").toString()
+                    .contains("min=16777216 over 2 source node(s), 1 unreadable"));
             assertEquals(1, source.configGets.get());
         }
     }
@@ -134,21 +119,16 @@ class SyncPrecheckReplicationBufferTest {
         return endpoints;
     }
 
-    private static MemoryInboxConfig budget(long bytes) {
-        return new MemoryInboxConfig(bytes, MemoryInboxSettings.DEFAULT_SWITCH_BYTES,
-                MemoryInboxSettings.DEFAULT_PARK_MILLIS);
-    }
-
     private static WorkerRedisConnectionProfile profile(long id, int port) {
         return new WorkerRedisConnectionProfile(id, WorkerClusterMode.STANDALONE,
                 List.of("127.0.0.1:" + port), null, null, "NONE", null);
     }
 
-    private SyncPrecheckExecutor executor(WorkerRedisConnectionProfilePort profiles, MemoryInboxConfig memoryInbox,
+    private SyncPrecheckExecutor executor(WorkerRedisConnectionProfilePort profiles,
             RedisDataEndpointResolver resolver) {
         return new SyncPrecheckExecutor(clusters, profiles, null, null, new ObjectMapper(), resolver,
                 new SplitKeySettingsConfig(0, 0, 128, 4 * 1024 * 1024L, 0, 0, "FAIL", 5000), data, 1024,
-                30000, false, memoryInbox);
+                30000, false);
     }
 
     private static WorkerSyncTask task(String bufferMode) {

@@ -38,6 +38,7 @@ class ClusterWriteWindowTest {
         when(router.targetForSlot(1)).thenReturn(A);
         when(router.targetForSlot(2)).thenReturn(B);
         when(router.readWindowState(lease)).thenReturn(state(0));
+        when(sender.submitAll(anyList())).thenCallRealMethod();
         when(sender.submit(any(), anyInt(), anyList())).thenReturn(CompletableFuture.completedFuture(null));
     }
 
@@ -188,6 +189,7 @@ class ClusterWriteWindowTest {
         verify(router).writeWindowCursor(checkpoint(40), lease);
         verify(sender).submit(A, 1, List.of(first, second, last));
         verify(sender).submit(B, 2, List.of(slow));
+        verify(sender, atLeastOnce()).submitAll(anyList());
         verifyNoMoreInteractions(sender);
     }
 
@@ -217,6 +219,7 @@ class ClusterWriteWindowTest {
         verify(sender).submit(B, 2, List.of(unaffected));
         verify(sender).submit(A, 1, List.of(newer));
         verify(sender).submit(replacement, 1, List.of(first, newer));
+        verify(sender, atLeastOnce()).submitAll(anyList());
         verifyNoMoreInteractions(sender);
         verify(router).writeWindowCursor(checkpoint(30), lease);
     }

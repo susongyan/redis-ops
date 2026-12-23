@@ -458,12 +458,9 @@ class ClusterTargetRouter implements AutoCloseable, TargetBatchApplier.Reconnect
         private void sendShared(List<Map.Entry<MasterConnection, List<Indexed>>> groups, LeaseGuard guard)
                 throws IOException {
             guard.assertValid();
-            var results = new ArrayList<CompletableFuture<Void>>(groups.size());
-            for (var group : groups) {
-                var master = group.getKey();
-                results.add(shared.submit(master.endpoint, master.bootstrapSlot,
-                        group.getValue().stream().map(Indexed::command).toList()));
-            }
+            var results = shared.submitAll(groups.stream().map(group -> new ClusterWriteWindow.Submission(
+                    group.getKey().endpoint, group.getKey().bootstrapSlot,
+                    group.getValue().stream().map(Indexed::command).toList())).toList());
             try {
                 collect(groups, results);
                 guard.assertValid();
