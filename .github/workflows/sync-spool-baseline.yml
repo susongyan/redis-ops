@@ -220,7 +220,7 @@ jobs:
 
   split:
     name: Isolate target, channel, memory and spool
-    if: contains(github.event.head_commit.message, '[sync-split]')
+    if: contains(github.event.head_commit.message, '[sync-split]') || contains(github.event.head_commit.message, '[sync-receive]')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -238,6 +238,7 @@ jobs:
       - name: Compare paths on the same runner with fresh clusters
         shell: bash
         env:
+          RECEIVE_ONLY: ${{ contains(github.event.head_commit.message, '[sync-receive]') }}
           SYNC_PROBE_SECONDS: '8'
           JAVA_TOOL_OPTIONS: -Xmx4g
         run: |
@@ -245,13 +246,15 @@ jobs:
           nproc
           df -h /dev/shm "$RUNNER_TEMP"
           failed=0
-          for mode in DIRECT CHANNEL MEMORY SPOOL TMPFS; do
+          modes=(DIRECT CHANNEL MEMORY SPOOL TMPFS)
+          if [[ "$RECEIVE_ONLY" == true ]]; then modes=(PSYNC MEMORY MEMORY_FAST SPOOL); fi
+          for mode in "${modes[@]}"; do
             tmpfs=false
             if [[ "$mode" == TMPFS ]]; then tmpfs=true; fi
             if ! SYNC_SPLIT_PROBE="$mode" SYNC_PROBE_TMPFS="$tmpfs" ./scripts/sync-cluster-it.sh --split-baseline 2>&1 | tee "$RUNNER_TEMP/$mode.log"; then
               failed=1
             fi
-            grep -E '^SYNC_(LOAD_RESULT|LOAD_SAMPLE|PATH|NODE) ' "$RUNNER_TEMP/$mode.log" >> "$RUNNER_TEMP/split.txt" || failed=1
+            grep -E '^SYNC_(LOAD_RESULT|LOAD_SAMPLE|PATH|NODE|CPU) ' "$RUNNER_TEMP/$mode.log" >> "$RUNNER_TEMP/split.txt" || failed=1
             for size in 1024 1280; do
               grep -q "^SYNC_LOAD_RESULT mode=$mode size_KiB=$size .*verified_keys=72" "$RUNNER_TEMP/$mode.log" || failed=1
               grep -q "^SYNC_PATH mode=$mode size_KiB=$size " "$RUNNER_TEMP/$mode.log" || failed=1

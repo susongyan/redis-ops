@@ -66,6 +66,7 @@ import java.util.concurrent.locks.LockSupport;
 import java.util.function.IntSupplier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -336,20 +337,26 @@ class ClusterSyncTaskRunnerIntegrationTest {
 
     /** Disposable clusters only, freshly created for each path. All paths use the same source-slot key ring. */
     @Test
-    @EnabledIfEnvironmentVariable(named = "SYNC_SPLIT_PROBE", matches = "DIRECT|CHANNEL|MEMORY|SPOOL|TMPFS")
+    @EnabledIfEnvironmentVariable(named = "SYNC_SPLIT_PROBE", matches = "DIRECT|CHANNEL|MEMORY|SPOOL|TMPFS|PSYNC|MEMORY_FAST")
     void splitTargetAndSpool(@TempDir(factory = ProbeDirectory.class) Path spoolDirectory) throws Exception {
         assertEquals("7101,7102,7103", System.getenv("SYNC_IT_CLUSTER_SOURCE_PORTS"));
         assertEquals("7201,7202,7203", System.getenv("SYNC_IT_CLUSTER_TARGET_PORTS"));
         String mode = System.getenv("SYNC_SPLIT_PROBE");
         assertEquals("TMPFS".equals(mode), TMPFS);
+        boolean memory = mode.startsWith("MEMORY");
         boolean targetOnly = "DIRECT".equals(mode) || "CHANNEL".equals(mode);
         var profiles = clusterProfiles();
         var resolver = new RedisDataEndpointResolver(5000);
         var masters = emptyLocalMasters(resolver, profiles.get(1), SOURCE_PORTS);
         var destinations = emptyLocalMasters(resolver, profiles.get(2), TARGET_PORTS);
+        if ("PSYNC".equals(mode)) {
+            measureReceiver(profiles, masters);
+            return;
+        }
         var base = task(901, 1, 2, "split-baseline");
         var limits = task(901, 1, 2, base.fullSyncEpoch(), base.commandPolicyJson(), base.includePatternsJson(),
-                1000, 50000, 4096L << 20, 2000L << 20, "MEMORY".equals(mode) ? "MEMORY" : "SPOOL");
+                1000, 50000, 4096L << 20, ("MEMORY_FAST".equals(mode) ? 16000L : 2000L) << 20,
+                memory ? "MEMORY" : "SPOOL");
         var state = mock(WorkerSyncExecutionPort.class);
         var lease = new LeaseGuard(Duration.ZERO);
         lease.grant(Duration.ofMinutes(5));
@@ -367,7 +374,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
                         : runner(limits, false, profiles, keyRing(), state,
                                 mock(SyncRunnerStateReporter.class), resolver, SPLIT, 256L << 20, spoolDirectory)) {
             if (runner != null) {
-                if ("MEMORY".equals(mode))
+                if (memory)
                     runner.configureMemoryInbox(MemoryInboxSettings.defaults());
                 runner.prepare();
                 runner.leaseAcquired(runtime(limits.id(), 1));
@@ -387,7 +394,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
                     var cursors = masters.stream().map(m -> ClusterSlotKeyspace.cursor(limits.id(),
                             channelId(m), m.slotStart())).toList();
                     awaitLargeCursors(runner, target, cursors, offsets(writes));
-                    if ("MEMORY".equals(mode))
+                    if (memory)
                         await(() -> mockingDetails(state).getInvocations().stream()
                                 .filter(i -> i.getMethod().getName().equals("appendTaskEvent"))
                                 .map(i -> (String) i.getArgument(2))
@@ -434,6 +441,67 @@ class ClusterSyncTaskRunnerIntegrationTest {
         } finally {
             sourceClient.shutdown();
             targetClient.shutdown();
+        }
+    }
+
+    /** Disposable local sources only. Consume the actual PSYNC stream without a queue or a target. */
+    private void measureReceiver(WorkerRedisConnectionProfilePort profiles, List<ClusterMaster> masters)
+            throws Exception {
+        var client = clusterClient(SOURCE_PORTS);
+        var sessions = new ArrayList<SourceReplicationSession>();
+        var readers = new ArrayList<java.util.concurrent.Future<Void>>();
+        try (var source = client.connect(ByteArrayCodec.INSTANCE);
+                var profile = profiles.get(1);
+                var executor = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            try {
+                for (var master : masters) {
+                    var session = new SourceReplicationSession(profile, master.endpoint(), Duration.ofSeconds(5));
+                    sessions.add(session);
+                    readers.add(executor.submit(() -> {
+                        var full = assertInstanceOf(
+                                io.github.susongyan.redisops.worker.protocol.ReplicationReply.FullResync.class,
+                                session.startFull(901, channelId(master)));
+                        session.drainRdb(full);
+                        session.continueCommands(full.offset());
+                        session.acknowledge(full.offset());
+                        session.readTimeout(Duration.ofSeconds(1));
+                        while (!Thread.currentThread().isInterrupted()) {
+                            try {
+                                session.acknowledge(session.readCommand().endOffset());
+                            } catch (java.net.SocketTimeoutException idle) {
+                                // SourceReplicationSession already sent the idle ACK.
+                            }
+                        }
+                        return null;
+                    }));
+                }
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(45);
+                while (sessions.stream().anyMatch(session -> session.lastAckOffset() < 0)) {
+                    for (var reader : readers)
+                        if (reader.isDone())
+                            reader.get();
+                    assertTrue(System.nanoTime() < deadline, "PSYNC readers failed to start");
+                    Thread.sleep(10);
+                }
+                for (int size : new int[]{1024, 1280}) {
+                    var warm = new LargeWrites(source, masters, size);
+                    warm.send(System.nanoTime(), System.nanoTime() + TimeUnit.SECONDS.toNanos(30),
+                            warm.keys.length, false, null);
+                    warm.awaitReceived();
+                    sustainedBurst(null, null, source, null, masters, size, new LargeWrites(source, masters, size),
+                            "PSYNC");
+                    System.out.printf(Locale.ROOT, "SYNC_PATH mode=PSYNC size_KiB=%d readers=%d%n", size,
+                            readers.size());
+                    for (var reader : readers)
+                        if (reader.isDone())
+                            reader.get();
+                }
+            } finally {
+                readers.forEach(reader -> reader.cancel(true));
+                sessions.forEach(SourceReplicationSession::close);
+            }
+        } finally {
+            client.shutdown();
         }
     }
 
@@ -593,6 +661,17 @@ class ClusterSyncTaskRunnerIntegrationTest {
             }
         }
 
+        void awaitReceived() throws InterruptedException {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+            for (var node : nodes) {
+                long end = masterOffset(node);
+                while (replicaAck(node.sync().info("replication")) < end) {
+                    assertTrue(System.nanoTime() < deadline, "PSYNC reader did not acknowledge the stream");
+                    Thread.sleep(1);
+                }
+            }
+        }
+
         void verify(StatefulRedisClusterConnection<byte[], byte[]> connection) {
             assertTrue(frames >= keys.length, "large probe did not fill the key ring");
             for (int i = 0; i < keys.length; i++)
@@ -628,6 +707,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
             awaitLargeCursors(runner, target, cursors, offsets(writes));
         var acknowledged = new AtomicInteger();
         int offered = Math.multiplyExact(PROBE_SECONDS, 1000);
+        var cpuBefore = cpuTicks();
         long start = System.nanoTime();
         long until = start + TimeUnit.SECONDS.toNanos(PROBE_SECONDS);
         long written;
@@ -655,8 +735,11 @@ class ClusterSyncTaskRunnerIntegrationTest {
                 return points;
             });
             try {
-                writes.send(start, until, offered, sourceOnly, acknowledged);
+                boolean receiving = "PSYNC".equals(mode);
+                writes.send(start, until, offered, sourceOnly && !receiving, acknowledged);
                 written = System.nanoTime();
+                if (receiving)
+                    writes.awaitReceived();
                 if (!sourceOnly)
                     awaitLargeCursors(runner, target, cursors, offsets(writes));
                 confirmed = System.nanoTime();
@@ -664,6 +747,16 @@ class ClusterSyncTaskRunnerIntegrationTest {
             } finally {
                 observations.cancel(true);
             }
+        }
+        var cpuAfter = cpuTicks();
+        if (cpuBefore.length > 0 && cpuAfter.length > 0) {
+            long total = 0;
+            for (int i = 0; i < 8; i++)
+                total += cpuAfter[i] - cpuBefore[i];
+            double idle = (cpuAfter[3] - cpuBefore[3]) * 100.0 / Math.max(1, total);
+            double io = (cpuAfter[4] - cpuBefore[4]) * 100.0 / Math.max(1, total);
+            System.out.printf(Locale.ROOT, "SYNC_CPU mode=%s size_KiB=%d host_idle_pct=%.2f host_iowait_pct=%.2f%n",
+                    mode, sizeKiB, idle, io);
         }
         writes.verify(target == null ? source : target);
         assertTrue(samples.size() >= 2, "insufficient in-load samples");
@@ -686,6 +779,15 @@ class ClusterSyncTaskRunnerIntegrationTest {
                 sourceOnly ? "NA" : String.format(Locale.ROOT, "%.1f", slope),
                 samples.stream().mapToLong(LoadSample::gap).max().orElseThrow(), (confirmed - written) / 1e6,
                 writes.frames * 1e9 / (confirmed - start), writes.keys.length);
+    }
+
+    private static long[] cpuTicks() throws IOException {
+        var stat = Path.of("/proc/stat");
+        if (!Files.isReadable(stat))
+            return new long[0];
+        try (var reader = Files.newBufferedReader(stat)) {
+            return Arrays.stream(reader.readLine().trim().split(" +")).skip(1).mapToLong(Long::parseLong).toArray();
+        }
     }
 
     private record LoadSample(long nanos, int replies, long gap, long spool, long unflushed, long ackGap,
