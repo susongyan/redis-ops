@@ -220,7 +220,7 @@ jobs:
 
   split:
     name: Isolate target, channel, memory and spool
-    if: contains(github.event.head_commit.message, '[sync-path]') || contains(github.event.head_commit.message, '[sync-stream]') || contains(github.event.head_commit.message, '[sync-split]') || contains(github.event.head_commit.message, '[sync-receive]')
+    if: contains(github.event.head_commit.message, '[sync-rtt]') || contains(github.event.head_commit.message, '[sync-path]') || contains(github.event.head_commit.message, '[sync-stream]') || contains(github.event.head_commit.message, '[sync-split]') || contains(github.event.head_commit.message, '[sync-receive]')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -238,6 +238,7 @@ jobs:
       - name: Compare paths on the same runner with fresh clusters
         shell: bash
         env:
+          RTT_ONLY: ${{ contains(github.event.head_commit.message, '[sync-rtt]') }}
           PATH_ONLY: ${{ contains(github.event.head_commit.message, '[sync-path]') }}
           STREAM_ONLY: ${{ contains(github.event.head_commit.message, '[sync-stream]') }}
           RECEIVE_ONLY: ${{ contains(github.event.head_commit.message, '[sync-receive]') }}
@@ -254,19 +255,28 @@ jobs:
           if [[ "$PATH_ONLY" == true ]]; then
             modes=(DIRECT CHANNEL PSYNC MEMORY MEMORY_CAP MEMORY-10ms MEMORY)
           fi
+          if [[ "$RTT_ONLY" == true ]]; then
+            modes=(MEMORY MEMORY-2ms SPOOL SPOOL-2ms MEMORY-2ms MEMORY)
+          fi
           for variant in "${modes[@]}"; do
             mode=${variant%-2x}
             unset SYNC_TEST_WORKER_POM
-            if [[ "$variant" == MEMORY-10ms ]]; then
+            if [[ "$variant" == *-2ms || "$variant" == MEMORY-10ms ]]; then
               # Extra time between a real cursor CAS reply and the applier observing it.
               # Only this temporary build uses the delay. Business sockets are unchanged.
-              mode=MEMORY
+              mode=${variant%-*}
               mkdir -p "$RUNNER_TEMP/cursor-delay"
               git archive HEAD redis-ops-sync-worker | tar -x -C "$RUNNER_TEMP/cursor-delay"
               export SYNC_TEST_WORKER_POM="$RUNNER_TEMP/cursor-delay/redis-ops-sync-worker/pom.xml"
               window=$(find "$RUNNER_TEMP/cursor-delay" -name ClusterWriteWindow.java)
               test "$(grep -Fc 'router.writeWindowCursor(next, lease);' "$window")" -eq 1
-              sed -i '/router.writeWindowCursor(next, lease);/a\            try { Thread.sleep(10); } catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new java.io.InterruptedIOException(); }' "$window"
+              if [[ "$variant" == *-2ms ]]; then
+                # The two-ms floor includes the actual command time. Do not add it twice.
+                delay='TimeUnit.NANOSECONDS.sleep(2000000L - (System.nanoTime() - started));'
+              else
+                delay='Thread.sleep(10);'
+              fi
+              sed -i "/router.writeWindowCursor(next, lease);/a\            try { $delay } catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new java.io.InterruptedIOException(); }" "$window"
             fi
             # Isolated comparison build only. Never change the socket credit or production default.
             if [[ "$variant" == MEMORY-2x ]]; then
