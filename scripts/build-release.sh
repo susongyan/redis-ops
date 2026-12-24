@@ -45,8 +45,8 @@ for command in java mvn node npm tar; do
 done
 
 java_major="$(java -version 2>&1 | sed -n '1{s/.*version "\([0-9][0-9]*\).*/\1/p;}')"
-[[ "${java_major:-}" =~ ^[0-9]+$ ]] && ((java_major >= 17)) \
-  || { printf 'JDK 17+ is required\n' >&2; exit 1; }
+[[ "${java_major:-}" =~ ^[0-9]+$ ]] && ((java_major == 21)) \
+  || { printf 'JDK 21 is required\n' >&2; exit 1; }
 
 node_major="$(node --version | sed 's/^v//' | cut -d. -f1)"
 [[ "${node_major}" =~ ^[0-9]+$ ]] && ((node_major >= 20)) \

@@ -27,7 +27,7 @@ cp conf/redis-ops.env.example conf/redis-ops.env
 chmod 600 conf/redis-ops.env
 ```
 
-部署机需要 Linux、Bash、JDK 17+ 和 curl。仅部署 Worker 时不需要 Node.js、Maven 或 Nginx。
+部署机需要 Linux、Bash、JDK 21 和 curl。仅部署 Worker 时不需要 Node.js、Maven 或 Nginx。
 
 ## 2. Worker 配置
 

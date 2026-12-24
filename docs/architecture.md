@@ -236,7 +236,7 @@ API 可多实例无状态部署；Worker 水平扩展并依赖租约避免重复
 
 ## 11. 技术架构与工程映射
 
-技术栈：JDK 17、Spring Boot、MyBatis、MySQL、React、Ant Design、Prometheus、Grafana。调度可从数据库租约起步，达到集中调度需求后接 Quartz 或 XXL-JOB。
+技术栈：JDK 21、Spring Boot、MyBatis、MySQL、React、Ant Design、Prometheus、Grafana。调度可从数据库租约起步，达到集中调度需求后接 Quartz 或 XXL-JOB。
 
 当前代码采用模块化单体：
 

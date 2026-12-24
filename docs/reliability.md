@@ -121,3 +121,27 @@ mvn -o -s .mvn/settings.xml -pl sync-service -am \
 - **D4 部分成功**。对同名重建、结果未知和累计影响数量，确认人工复核、重新审批、补偿及预算的跨运行口径。不能仅按成功计数补写或删除。
 - **D5 数据保留**。确认风险样本明文名称的保留期、可见角色、导出范围与历史处理。未经决策不删除历史记录，不扩大展示和通知范围。
 - **D6 旧版权限与授权路径**。确定旧版拒绝脚本时可用的版本升级或受控授权方案，以及生产是否保留 ADR-027 的显式跳过入口。实验未修改任何生产策略。
+
+## Codex Cloud 和 GitHub Actions 使用入口
+
+[Redis Ops Reliability](https://github.com/susongyan/redis-ops/actions/workflows/reliability.yml) 的手动入口使用 main 上的工作流。运行时保持工作流分支为 main，lab_ref 填含有实验代码的分支或完整 SHA，默认 codex/redis-ops-reliability。结果以摘要的 Tested commit 为准。推送到默认实验分支会自动运行 clusters。仓库公开，禁止在参数、日志或附件中填写敏感数据。
+
+| suite | 范围 |
+| --- | --- |
+| architecture | 只检查架构 |
+| redis | 单机 Redis 适配器测试 |
+| ttl | 增加 MySQL 治理实验 |
+| clusters | 增加双集群切换后路由和隔离验证 |
+| worker | 7 个 Worker 定向测试套件 |
+| all | clusters 和 worker |
+
+所有套件先做架构检查。Redis 版本选择适用于前四个涉及 Redis 夹具的套件（redis、ttl、clusters、all）。MySQL 版本取 GitHub 托管的 Ubuntu 24.04 runner 上的服务端二进制并记录在摘要。每次用新数据目录，不连接系统服务。首次云端实测 [51508998342](https://github.com/susongyan/redis-ops/actions/runs/51508998342) 使用 Redis 7.0.15、MySQL 8.0.46，11 项实验全部通过。
+
+Codex Cloud 选择 susongyan/redis-ops 和 codex/redis-ops-reliability，预备 JDK 21、Maven、Python 3 和 Node.js 20.19+ 或 22.12+。启用初始化时的依赖下载，任务阶段无需外网。不要配置任何生产连接或密钥。在检出该分支的仓库根运行以下命令。
+
+```bash
+bash scripts/setup-agent-environment.sh cloud
+python3 scripts/check-architecture.py
+```
+
+初始化只安装合约、预热 Maven 依赖、执行基础冒烟和安装前端依赖，不启动 Redis、MySQL 或应用。如果环境先用 main 建缓存，必须在包含脚本的分支重新预热，不能把旧版合约当成当前版本。Cloud 的初始化脚本和云端账户保存的环境是两个独立配置。通过 Dot 派任务时写明仓库、分支、验收套件和允许改动的范围，报告包含提交 SHA、运行链接、跳过项与未验证边界。

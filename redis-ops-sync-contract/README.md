@@ -1,6 +1,6 @@
 # redis-ops-sync-contract
 
-Platform 与 Sync Worker 之间的最小 Java 17 契约。该仓库只发布 Maven artifact，不运行服务，
+Platform 与 Sync Worker 之间的最小 Java 21 契约。该仓库只发布 Maven artifact，不运行服务，
 也不允许引入 Spring、MyBatis 或 Redis 客户端运行时依赖。
 
 ```bash

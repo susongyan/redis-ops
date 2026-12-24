@@ -82,7 +82,7 @@ npm ci
 npm run build
 ```
 
-后端编译目标 Java 17，可使用 JDK 17 或 JDK 21、Maven 3.9+；当前前端 Vite 要求 Node.js `^20.19.0 || >=22.12.0`。运行前端只需 Nginx，不需要 Node。
+后端编译目标 Java 21，使用 JDK 21、Maven 3.9+；当前前端 Vite 要求 Node.js `^20.19.0 || >=22.12.0`。运行前端只需 Nginx，不需要 Node。
 记录 commit、JAR/静态包校验和、migration 清单及测试证据。不得把真实配置和密钥装进发布包。
 
 ## 4. 首次部署顺序

@@ -10,7 +10,7 @@ Platform API 与 Nginx 前端。生产 MySQL 和被管理 Redis 均为外部依�
 ## 1. 环境要求
 
 - Linux、Bash、基础命令行工具和 `curl`
-- JDK 17 或更高版本
+- JDK 21
 - Maven 3.9 或更高版本
 - Node.js 20 或更高版本、npm
 - Nginx
