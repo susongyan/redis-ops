@@ -1,5 +1,6 @@
 # Architecture Decision Records
 
+- [ADR-083 TTL 治理在写入时检查过期条件](ADR-083-ttl-conditional-write.md)
 - [ADR-082 增量限速按目标 Master 生效](ADR-082-sync-target-rate.md)
 - [ADR-081 MEMORY 流式同步与目标通道容量](ADR-081-sync-memory-stream.md)
 - [ADR-080 源通道后台刷盘与复制 ACK](ADR-080-sync-async-flush-ack.md)

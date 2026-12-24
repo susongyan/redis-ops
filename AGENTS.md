@@ -57,6 +57,10 @@ frontend → REST API
 
 ## 4. 实现与验证
 
+工程不变量、领域决策和故障矩阵见[可靠性实验](docs/reliability.md)。
+架构检查运行 `python3 scripts/check-architecture.py`，TTL 隔离实验运行 `python3 scripts/reliability.py --clusters`。
+仅使用脚本创建的临时资源和合成数据，禁止连接任何生产资源。区分已运行、条件跳过和待验证场景。
+
 - Java 使用 Spotless：`mvn spotless:apply`，提交前至少运行 `mvn verify`（或说明受限模块）。
 - 前端至少运行：`cd redis-ops-frontend && npm ci && npm run build`。
 - 修改 Flyway、Mapper、状态机、租约、fence、密码处理或命令策略时，必须增加/更新相应测试。

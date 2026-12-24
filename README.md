@@ -19,6 +19,8 @@
 
 监控页面通过[受登录保护的业务指标接口](docs/collector-metrics-api.md)读取快照。管理端点默认访问边界见[用户说明](docs/user-access.md)，不能假设 Prometheus 匿名可用。
 
+[工程不变量、隔离实验与故障回归](docs/reliability.md)
+
 ## 工程结构
 
 ```text

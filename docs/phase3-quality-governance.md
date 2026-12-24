@@ -28,8 +28,8 @@ CREATED → DRY_RUN → AWAITING_APPROVAL → APPROVED → RUNNING → COMPLETED
 ## 安全约束
 
 - 不使用 `KEYS`，不读取完整 Value。
-- 不允许绕过 Dry Run 和人工审批直接写 Redis。
-- 写入仅执行 `EXPIRE`，不删除数据，不修改 Value。
+- 常规路径要求预检和审批。显式跳过路径的授权与审计条件见 ADR-027。
+- 按 [ADR-083](adr/ADR-083-ttl-conditional-write.md) 使用 `EXPIRE NX`，旧版通过固定单 Key 脚本检查 TTL 再执行 `EXPIRE`。不修改 Value。
 - 目标集群不可用、数据库不合法、TTL 超出 1 秒至 365 天范围时拒绝创建。
 - Key 仅用于 Redis 操作，不进入日志、审计和异步任务 payload。
 

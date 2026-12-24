@@ -484,17 +484,8 @@ public class LettuceRedisValidationAdapter implements RedisValidationPort {
     @Override
     public TtlApplyResult applyTtlIfUnchanged(long clusterId, int database, byte[] key, long expectedTtlSeconds,
             long targetTtlSeconds) {
-        return withCommands(clusterId, database, commands -> {
-            // raw Redis TTL semantics: -2 key missing, -1 no expiry. expectedTtlSeconds compares verbatim,
-            // so governance's "apply when the key has no expiry" passes expectedTtlSeconds=-1 — normalizing
-            // away the sign would make that CAS unsatisfiable.
-            Long observed = commands.ttl(key);
-            long ttl = observed == null ? -2 : observed;
-            if (ttl == -2 || ttl != expectedTtlSeconds)
-                return new TtlApplyResult(ttl, false, true);
-            boolean applied = Boolean.TRUE.equals(commands.expire(key, targetTtlSeconds));
-            return new TtlApplyResult(ttl, applied, !applied);
-        });
+        return applyTtlIfUnchangedBatch(clusterId, database, List.of(key), expectedTtlSeconds,
+                targetTtlSeconds).getFirst();
     }
 
     @Override
@@ -535,10 +526,21 @@ public class LettuceRedisValidationAdapter implements RedisValidationPort {
         }
     }
 
-    /**
-     * Two pipelined rounds: TTL for the whole page, then EXPIRE only where the raw TTL still matches the
-     * expected precondition — the same read-then-write CAS as the per-key form, batched.
-     */
+    // Redis before 7 lacks EXPIRE NX. Never retry a permission or transport error as a script.
+    private static final String CONDITIONAL_EXPIRE = """
+            if redis.call('TTL', KEYS[1]) ~= tonumber(ARGV[1]) then return 0 end
+            return redis.call('EXPIRE', KEYS[1], ARGV[2])
+            """;
+
+    private RedisFuture<Boolean> conditionalExpire(RedisAsyncCommands<byte[], byte[]> async, byte[] key,
+            long expected, long target) {
+        return async.eval(CONDITIONAL_EXPIRE, ScriptOutputType.BOOLEAN, new byte[][]{key},
+                Long.toString(expected).getBytes(StandardCharsets.US_ASCII),
+                Long.toString(target).getBytes(StandardCharsets.US_ASCII));
+    }
+
+    // The TTL round is advisory. The write itself must check the condition, even for duplicates
+    // within a single SCAN page (ADR-083).
     private void endpointApplyBatch(RedisConnectionProfile profile, String endpoint, int database,
             List<byte[]> keys, List<Integer> positions, long expectedTtlSeconds, long targetTtlSeconds,
             TtlApplyResult[] out) {
@@ -562,13 +564,37 @@ public class LettuceRedisValidationAdapter implements RedisValidationPort {
                     continue;
                 }
                 applyPositions.add(position);
-                expires.add(async.expire(keys.get(position), targetTtlSeconds));
+            }
+            if (applyPositions.isEmpty())
+                return;
+            // Use the first actual candidate to select the command for this connection. A legacy
+            // node should reject at most one NX per page, not one per key. Do not cache across failover.
+            boolean useNx = false;
+            if (expectedTtlSeconds == -1) {
+                int first = applyPositions.getFirst();
+                var attempt = async.expire(keys.get(first), targetTtlSeconds, ExpireArgs.Builder.nx());
+                connection.flushCommands();
+                try {
+                    boolean applied = Boolean.TRUE.equals(await(attempt));
+                    out[first] = new TtlApplyResult(-1, applied, !applied);
+                    useNx = true;
+                } catch (RedisCommandExecutionException error) {
+                    if (!("ERR syntax error".equals(error.getMessage())
+                            || "ERR wrong number of arguments for 'expire' command".equals(error.getMessage())))
+                        throw error;
+                }
+            }
+            int start = useNx ? 1 : 0;
+            for (int index = start; index < applyPositions.size(); index++) {
+                byte[] key = keys.get(applyPositions.get(index));
+                expires.add(useNx
+                        ? async.expire(key, targetTtlSeconds, ExpireArgs.Builder.nx())
+                        : conditionalExpire(async, key, expectedTtlSeconds, targetTtlSeconds));
             }
             connection.flushCommands();
-            for (int index = 0; index < applyPositions.size(); index++) {
-                int position = applyPositions.get(index);
-                boolean applied = Boolean.TRUE.equals((Boolean) await(expires.get(index)));
-                out[position] = new TtlApplyResult(expectedTtlSeconds, applied, !applied);
+            for (int i = 0; i < expires.size(); i++) {
+                boolean applied = Boolean.TRUE.equals(await(expires.get(i)));
+                out[applyPositions.get(start + i)] = new TtlApplyResult(expectedTtlSeconds, applied, !applied);
             }
         }
     }
