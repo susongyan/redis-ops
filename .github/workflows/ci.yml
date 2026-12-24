@@ -16,7 +16,7 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: "21"
           cache: maven
       - name: Verify Platform modules
         run: mvn -B -f redis-ops-sync-contract/pom.xml install && ./scripts/build-platform.sh
@@ -28,7 +28,7 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: "21"
           cache: maven
       - name: Verify Sync Worker modules
         run: mvn -B -f redis-ops-sync-contract/pom.xml install && ./scripts/build-sync-worker.sh
