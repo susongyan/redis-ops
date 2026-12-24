@@ -1,0 +1,126 @@
+name: Redis Ops Reliability
+run-name: Reliability · ${{ inputs.suite || 'clusters' }} · ${{ inputs.lab_ref || github.ref_name }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      lab_ref:
+        description: 'Test code branch or commit SHA (must include the reliability scripts)'
+        required: true
+        default: codex/redis-ops-reliability
+        type: string
+      suite:
+        description: 'architecture / redis (standalone) / ttl (+ MySQL) / clusters (+ two clusters) / worker / all'
+        required: true
+        default: clusters
+        type: choice
+        options: [architecture, redis, ttl, clusters, worker, all]
+      redis:
+        description: 'Redis version for the TTL lab'
+        type: choice
+        default: '7.0.15'
+        options: ['7.0.15', '6.2.14']
+  push:
+    branches: [codex/redis-ops-reliability]
+
+permissions:
+  contents: read
+
+jobs:
+  reliability:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      SUITE: ${{ inputs.suite || 'clusters' }}
+      REDIS_VERSION: ${{ inputs.redis || '7.0.15' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.lab_ref || github.sha }}
+          persist-credentials: false
+      - name: Record tested revision and check architecture
+        run: |
+          printf '### Redis Ops · %s\n\nTested commit `%s`\n\n' "$SUITE" "$(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          python3 scripts/check-architecture.py | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash
+      - uses: actions/setup-java@v4
+        if: env.SUITE != 'architecture'
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Prepare local test binaries without starting services
+        if: env.SUITE != 'worker' && env.SUITE != 'architecture'
+        shell: bash
+        run: |
+          case "$REDIS_VERSION" in
+            7.0.15) digest=98066f5363504b26c34dd20fbcc3c957990d764cdf42576c836fc021073f4341 ;;
+            6.2.14) digest=34e74856cbd66fdb3a684fb349d93961d8c7aa668b06f81fd93ff267d09bc277 ;;
+            *) exit 2 ;;
+          esac
+          if [[ "$SUITE" != redis ]]; then
+            if [[ ! -x /usr/sbin/mysqld ]]; then
+              sudo apt-get update -qq
+              sudo apt-get install --no-install-recommends -y mysql-server-core-8.0
+            fi
+            /usr/sbin/mysqld --no-defaults --version | tee -a "$GITHUB_STEP_SUMMARY"
+            echo /usr/sbin >> "$GITHUB_PATH"
+          fi
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 --max-time 120 "https://download.redis.io/releases/redis-$REDIS_VERSION.tar.gz" -o redis.tgz
+          echo "$digest  redis.tgz" | sha256sum -c -
+          tar -xzf redis.tgz
+          make -C "redis-$REDIS_VERSION" -j2 MALLOC=libc redis-server redis-cli > redis-build.log
+          echo "$RUNNER_TEMP/redis-$REDIS_VERSION/src" >> "$GITHUB_PATH"
+      - name: Prepare Maven dependencies
+        if: env.SUITE != 'architecture'
+        shell: bash
+        run: |
+          if [[ "$SUITE" == worker ]]; then
+            bash scripts/setup-agent-environment.sh worker
+          else
+            bash scripts/setup-agent-environment.sh ttl
+          fi
+      - name: TTL lab on disposable loopback processes
+        if: env.SUITE != 'worker' && env.SUITE != 'architecture'
+        shell: bash
+        run: |
+          case "$SUITE" in
+            redis) args=(--redis-only) ;;
+            ttl) args=() ;;
+            clusters|all) args=(--clusters) ;;
+            *) exit 2 ;;
+          esac
+          python3 scripts/reliability.py "${args[@]}" | tee "$RUNNER_TEMP/lab.log"
+      - name: Worker lease, recovery, spool, checkpoint and channel tests
+        if: env.SUITE == 'worker' || env.SUITE == 'all'
+        working-directory: redis-ops-sync-worker
+        shell: bash
+        run: |
+          mvn -B -ntp -pl sync-service -am \
+            -Dtest=LeaseGuardTest,TargetCheckpointTest,CursorDecisionTest,ClusterTargetChannelsTest,ClusterWriteWindowTest,EncryptedSpoolTest,NativeSyncRecoveryWorkerTest \
+            -Dsurefire.failIfNoSpecifiedTests=false test
+          for suite in LeaseGuardTest TargetCheckpointTest CursorDecisionTest ClusterTargetChannelsTest ClusterWriteWindowTest EncryptedSpoolTest NativeSyncRecoveryWorkerTest; do
+            grep -Eq 'Tests run: [1-9][0-9]*, Failures: 0, Errors: 0, Skipped: 0' sync-service/target/surefire-reports/*"$suite".txt
+          done
+      - name: Publish numeric results only
+        if: always()
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re, xml.etree.ElementTree as ET
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+              lab = pathlib.Path(os.environ["RUNNER_TEMP"]) / "lab.log"
+              if lab.exists():
+                  for line in lab.read_text().splitlines():
+                      if re.fullmatch(r"lab [a-z_]+=[0-9.]+", line):
+                          print("- " + line, file=out)
+              for module, mask in [("redis-ops-platform/bootstrap", "TEST-*.Ttl*LabTest.xml"),
+                                   ("redis-ops-sync-worker/sync-service", "TEST-*.xml")]:
+                  reports = list((pathlib.Path(module)/"target/surefire-reports").glob(mask))
+                  if reports:
+                      roots = [ET.parse(f).getroot() for f in reports]
+                      totals = {k:sum(int(x.get(k,0)) for x in roots) for k in ("tests","failures","errors","skipped")}
+                      print("- " + module + " " + str(totals), file=out)
+                      if not totals["tests"] or totals["skipped"]:
+                          raise SystemExit("Incomplete suite")
+          PY
