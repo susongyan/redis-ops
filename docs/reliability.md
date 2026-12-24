@@ -4,6 +4,8 @@
 
 ## 复现实验
 
+新增的[TTL 与清理并发实验](governance-concurrency-lab.md)记录同键并发、扫描后业务变更、重复请求、清理重放和第二次真实切换。下方历史记录保留当时的版本与执行数。
+
 从仓库根执行。使用非 root 的隔离开发机或一次性 runner，准备 Python 3.9+、JDK 21、Maven、配套的 `redis-server` 和 `redis-cli`，完整模式还需要 MySQL 8.4 的 `mysqld` 及其配套库和 share 目录。只需要二进制文件，无需启动任何已有服务。实验运行期 Maven 离线，预先在构建环境准备依赖和当前仓库的 contract。
 
 ```bash
@@ -18,12 +20,12 @@ python3 scripts/reliability.py --clusters
 | 模式 | 本次启动的资源 | 通过条件 |
 | --- | --- | --- |
 | `--redis-only` | 1 个 Standalone | 3 个适配器测试执行且无跳过 |
-| 默认 | Standalone 和新 MySQL | 另加 7 个治理服务测试 |
-| `--clusters` | 默认环境，另加 A 的 3 主 3 从、B 的 3 主 | 另加 1 个双集群路由测试，先提升 A 的一个副本并停止原主 |
+| 默认 | Standalone 和新 MySQL | 另加 16 个治理服务和控制器测试 |
+| `--clusters` | 默认环境，另加 A 的 3 主 3 从、B 的 3 主 | 另加 2 个双集群测试，先提升 A 的一个副本并停止原主，再在另一个分片的扫描与写入之间切换 |
 | `--redis-only --clusters` | 以上 Redis 进程，无 MySQL | 只测适配器和集群 |
 
 - 用 PATH 选择 Redis 6.2 或 7 的二进制，每次重新创建数据。两个版本顺序执行。同一 checkout 不并跑 Maven，避免覆盖同名 Surefire 报告。
-- [启动器](../scripts/reliability.py) 不接受连接地址，不启动 Spring Boot、配置中心、调度巡检、通知或生产资产发现。子进程只继承基础构建环境。Redis 只监听回环地址，使用临时认证、独立目录、内存限制和 noeviction，写前比对进程 ID。MySQL 使用 `--no-defaults`、空 datadir、临时库和只授权该库的账号，锁定初始化 root。夹具从仓库加载 V1、V21、V22、V33、V42 及 V32 的审计列，拒绝非空库。未验证全部 Flyway 升级链。
+- [启动器](../scripts/reliability.py) 不接受连接地址，不启动 Spring Boot、配置中心、调度巡检、通知或生产资产发现。子进程只继承基础构建环境。Redis 只监听回环地址，使用临时认证、独立目录、内存限制和 noeviction，写前比对进程 ID。MySQL 使用 `--no-defaults`、空 datadir、临时库和只授权该库的账号，锁定初始化 root。夹具从仓库加载 V1、V2、V21、V22、V33、V42 及 V32 的审计列，拒绝非空库。未验证全部 Flyway 升级链。
 - 输入是固定的合成数据。无外部目标、无全库清空、无系统级网络修改。只在夹具内触发 SQL 错误、回环 TCP 重置、节点切换。进程退出、超时、常规中断由上下文管理器逆序回收。宿主强杀或掉电后不能依赖 finally，销毁专用 runner，禁止按名称批量杀进程或清理其他实例。
 - 用例报告在 `redis-ops-platform/bootstrap/target/surefire-reports/`，后续 Maven 运行会覆盖。启动器要求本轮实际产生报告且没有跳过。只保存非敏感摘要。Standalone 的 INFO 峰值内存、累计命令、CPU、淘汰与拒连计数用于检查实验条件，包含夹具命令，不代表集群吞吐或 Worker 性能。
 - 架构检查已接入 [.github/workflows/ci.yml](../.github/workflows/ci.yml)。检查生产 Java import 和 POM 直接非测试依赖，覆盖 Platform 六层、协议、服务和共享契约。能拦截 Domain 引入框架、Application 引入 Redis/SQL 客户端、Worker 依赖 Platform、协议依赖 Spring 等。反射、全限定内联引用、传递依赖、拼接 SQL 和运行时语义仍需审查。隔离故障实验需显式启动，常规 verify 的条件跳过不能代替实验。
