@@ -38,6 +38,7 @@ public class LettuceRedisValidationAdapter implements RedisValidationPort {
     private final ConcurrentMap<String, Pooled> pool = new ConcurrentHashMap<>();
     /** Pipelined batch connections share one client (and its event loops) for the adapter's lifetime. */
     private volatile RedisClient pipelineClient;
+    private volatile RedisClient cleanupClient;
     public LettuceRedisValidationAdapter(RedisConnectionProfileProvider profiles) {
         this.profiles = profiles;
     }
@@ -48,6 +49,8 @@ public class LettuceRedisValidationAdapter implements RedisValidationPort {
         pool.clear();
         if (pipelineClient != null)
             pipelineClient.shutdown();
+        if (cleanupClient != null)
+            cleanupClient.shutdown();
     }
 
     @Override
@@ -490,7 +493,7 @@ public class LettuceRedisValidationAdapter implements RedisValidationPort {
 
     @Override
     public boolean unlinkIfPresent(long clusterId, int database, byte[] key) {
-        return withCommands(clusterId, database, commands -> commands.unlink(key) > 0);
+        return unlinkIfPresentBatch(clusterId, database, List.of(key)).getFirst();
     }
 
     @Override
@@ -607,28 +610,27 @@ public class LettuceRedisValidationAdapter implements RedisValidationPort {
             Boolean[] out = new Boolean[keys.size()];
             if (profile.mode() == ClusterMode.CLUSTER)
                 for (Map.Entry<String, List<Integer>> group : slotsByEndpoint(profile, database, keys).entrySet())
-                    unlinkEndpointBatch(profile, group.getKey(), database, keys, group.getValue(), out);
+                    endpointUnlinkBatch(profile, group.getKey(), database, keys, group.getValue(), out);
             else
-                unlinkEndpointBatch(profile, profile.seedEndpoints().get(0), database, keys,
+                endpointUnlinkBatch(profile, profile.seedEndpoints().get(0), database, keys,
                         IntStream.range(0, keys.size()).boxed().toList(), out);
             return Arrays.asList(out);
         }
     }
 
-    private void unlinkEndpointBatch(RedisConnectionProfile profile, String endpoint, int database,
-            List<byte[]> keys, List<Integer> positions, Boolean[] out) {
-        try {
-            endpointUnlinkBatch(profile, endpoint, database, keys, positions, out);
-        } catch (RuntimeException error) {
-            if (!transientError(error))
-                throw error;
-            endpointUnlinkBatch(profile, endpoint, database, keys, positions, out);
+    // A partial reply cannot prove which UNLINKs ran. A replay could delete newly created keys.
+    private synchronized RedisClient cleanupClient() {
+        if (cleanupClient == null) {
+            var client = RedisClient.create();
+            client.setOptions(ClientOptions.builder().autoReconnect(false).build());
+            cleanupClient = client;
         }
+        return cleanupClient;
     }
 
     private void endpointUnlinkBatch(RedisConnectionProfile profile, String endpoint, int database,
             List<byte[]> keys, List<Integer> positions, Boolean[] out) {
-        try (StatefulRedisConnection<byte[], byte[]> connection = pipelineClient()
+        try (StatefulRedisConnection<byte[], byte[]> connection = cleanupClient()
                 .connect(ByteArrayCodec.INSTANCE, uri(endpoint, database, profile))) {
             connection.setTimeout(Duration.ofSeconds(120));
             connection.setAutoFlushCommands(false);
@@ -669,11 +671,6 @@ public class LettuceRedisValidationAdapter implements RedisValidationPort {
         return Optional.of(new ValidationValue(type, size, ttl, digest, "SEMANTIC_DIGEST", null));
     }
 
-    private <T> T withCommands(long clusterId, int database, CommandCallback<T> callback) {
-        try (RedisConnectionProfile profile = profiles.get(clusterId)) {
-            return withSyncCommands(profile, database, commands -> callback.execute(commands.keys()));
-        }
-    }
     /**
      * Runs the action inside the pool wrapper so a dropped connection is retried once on a fresh pool entry —
      * the I/O must happen within {@link #withPooledBytes}, handing out the pooled object alone would leave
@@ -702,11 +699,18 @@ public class LettuceRedisValidationAdapter implements RedisValidationPort {
                 () -> text(profile, profile.seedEndpoints().get(0), database),
                 commands -> masterEndpoints(commands.clusterNodes()));
     }
-    private static List<String[]> masterEndpoints(String clusterNodes) {
-        return Arrays.stream(clusterNodes.split("\\R")).map(String::trim).filter(line -> !line.isBlank())
+    static List<String[]> masterEndpoints(String clusterNodes) {
+        // During promotion a seed can still flag the former owner as master after losing all slots.
+        // A slotless node must not keep a previously bound SCAN cursor alive.
+        var owners = Arrays.stream(clusterNodes.split("\\R")).map(String::trim).filter(line -> !line.isBlank())
                 .map(line -> line.split("\\s+"))
                 .filter(fields -> fields.length >= 3 && fields[2].contains("master") && !fields[2].contains("fail"))
+                .filter(fields -> fields.length > 8 && Arrays.stream(fields, 8, fields.length)
+                        .anyMatch(token -> token.matches("[0-9]+(-[0-9]+)?")))
                 .map(fields -> new String[]{fields[0], fields[1].split("@", 2)[0]}).toList();
+        if (owners.isEmpty())
+            throw new IllegalStateException("cluster scan has no slot owners");
+        return owners;
     }
     private <T> T withPooledBytes(String key, Supplier<Pooled> factory,
             Function<SyncCommands, T> action) {
@@ -845,9 +849,5 @@ public class LettuceRedisValidationAdapter implements RedisValidationPort {
      */
     private record SyncCommands(RedisKeyCommands<byte[], byte[]> keys,
             RedisServerCommands<byte[], byte[]> server, RedisStringCommands<byte[], byte[]> strings) {
-    }
-    @FunctionalInterface
-    private interface CommandCallback<T> {
-        T execute(RedisKeyCommands<byte[], byte[]> commands);
     }
 }

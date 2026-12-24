@@ -1,12 +1,17 @@
 package io.github.susongyan.redisops.platform.bootstrap;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.github.susongyan.redisops.platform.api.governance.CleanupGovernanceController;
+import io.github.susongyan.redisops.platform.api.governance.TtlGovernanceController;
+import io.github.susongyan.redisops.platform.application.IdempotencyService;
 import io.github.susongyan.redisops.platform.application.LocalJobRunner;
 import io.github.susongyan.redisops.platform.application.alert.AlertService;
+import io.github.susongyan.redisops.platform.application.governance.CleanupGovernanceService;
 import io.github.susongyan.redisops.platform.application.governance.TtlGovernanceService;
 import io.github.susongyan.redisops.platform.common.BusinessException;
 import io.github.susongyan.redisops.platform.domain.asset.*;
 import io.github.susongyan.redisops.platform.domain.governance.*;
+import io.github.susongyan.redisops.platform.domain.validation.RedisValidationPort;
 import io.github.susongyan.redisops.platform.infrastructure.distribution.BoundedDistributionRedis;
 import io.github.susongyan.redisops.platform.infrastructure.persistence.*;
 import java.time.Instant;
@@ -18,6 +23,9 @@ import org.apache.ibatis.session.Configuration;
 import org.apache.ibatis.session.SqlSessionFactoryBuilder;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mybatis.spring.SqlSessionTemplate;
 import org.mybatis.spring.transaction.SpringManagedTransactionFactory;
 import org.springframework.core.io.ClassPathResource;
@@ -25,14 +33,17 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.transaction.support.TransactionTemplate;
 import static io.github.susongyan.redisops.platform.domain.governance.TtlGovernanceStatus.*;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
  * Real request transactions, after-commit executor, MyBatis, audit, preflight and Redis writes.
- * Only the asset lookup and alert delivery are test doubles. No Spring Boot, discovery or shared DB.
+ * Asset lookup and alerts are doubles. Write barriers delegate to real Redis. No Spring Boot, discovery or shared DB.
  */
 @EnabledIfEnvironmentVariable(named = "LAB_DB", matches = "lab[a-f0-9]{20}")
 @EnabledIfEnvironmentVariable(named = "LAB_REDIS_AUTH", matches = "[a-f0-9]{48}")
@@ -44,6 +55,8 @@ class TtlGovernanceLabTest extends TtlLabFixture {
     private static TransactionTemplate tx;
     private LocalJobRunner runner;
     private TtlGovernanceService service;
+    private CleanupGovernanceService cleanup;
+    private RedisValidationPort writes;
 
     @BeforeAll
     static void schema() {
@@ -56,7 +69,8 @@ class TtlGovernanceLabTest extends TtlLabFixture {
         assertEquals(0, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE()", Integer.class));
         var migrations = new ResourceDatabasePopulator();
-        for (String file : List.of("V1__asset_management", "V21__ttl_governance", "V22__cleanup_governance",
+        for (String file : List.of("V1__asset_management", "V2__complete_asset_management", "V21__ttl_governance",
+                "V22__cleanup_governance",
                 "V33__audit_change_details", "V42__governance_run_heartbeat"))
             migrations.addScript(new ClassPathResource("db/migration/" + file + ".sql"));
         migrations.execute(ds);
@@ -65,6 +79,8 @@ class TtlGovernanceLabTest extends TtlLabFixture {
         var cfg = new Configuration(new Environment("lab", new SpringManagedTransactionFactory(), ds));
         cfg.addMapper(TtlGovernanceMapper.class);
         cfg.addMapper(AssetMapper.class);
+        cfg.addMapper(IdempotencyMapper.class);
+        cfg.addMapper(CleanupGovernanceMapper.class);
         sql = new SqlSessionTemplate(new SqlSessionFactoryBuilder().build(cfg));
         tx = new TransactionTemplate(new DataSourceTransactionManager(ds));
     }
@@ -72,6 +88,7 @@ class TtlGovernanceLabTest extends TtlLabFixture {
     @BeforeEach
     void setup() {
         runner = new LocalJobRunner(1, 4);
+        writes = mock(RedisValidationPort.class, org.mockito.AdditionalAnswers.delegatesTo(adapter));
         service = instance();
     }
 
@@ -80,10 +97,13 @@ class TtlGovernanceLabTest extends TtlLabFixture {
         when(clusters.findById(1L)).thenReturn(Optional.of(new RedisCluster(1L, "lab", "lab", null, ACTOR,
                 null, null, ClusterMode.STANDALONE, null, "127.0.0.1:" + System.getenv("LAB_REDIS_PORT"), null,
                 ClusterStatus.ACTIVE, 0, Instant.now(), Instant.now())));
+        var audits = new MyBatisAuditRepository(sql.getMapper(AssetMapper.class),
+                new ActorSnapshots(jdbc, new ObjectMapper()));
+        cleanup = new CleanupGovernanceService(new MyBatisCleanupGovernanceRepository(
+                sql.getMapper(CleanupGovernanceMapper.class)), clusters, audits, runner, writes,
+                new BoundedDistributionRedis(profiles), mock(AlertService.class), tx.getTransactionManager());
         return new TtlGovernanceService(new MyBatisTtlGovernanceRepository(sql.getMapper(TtlGovernanceMapper.class)),
-                clusters, new MyBatisAuditRepository(sql.getMapper(AssetMapper.class),
-                        new ActorSnapshots(jdbc, new ObjectMapper())),
-                runner, adapter, new BoundedDistributionRedis(profiles), mock(AlertService.class),
+                clusters, audits, runner, writes, new BoundedDistributionRedis(profiles), mock(AlertService.class),
                 tx.getTransactionManager());
     }
 
@@ -330,5 +350,239 @@ class TtlGovernanceLabTest extends TtlLabFixture {
         assertEquals(FAILED, service.checkpoints(task.id()).getFirst().status());
         assertEquals(1, service.runs(task.id()).size());
         assertEquals(-1L, commands.ttl("stale:one"));
+    }
+
+    private CleanupGovernanceTask approvedCleanup(String pattern) throws InterruptedException {
+        var task = request(() -> cleanup.create(1, db, pattern, 10, 10000, ACTOR));
+        request(() -> cleanup.dryRun(task.id(), task.version(), ACTOR, UUID.randomUUID().toString()));
+        drain();
+        var ready = cleanup.get(task.id());
+        assertEquals(AWAITING_APPROVAL, ready.status());
+        return request(() -> cleanup.approve(task.id(), ready.version(), ACTOR, "lab approval"));
+    }
+
+    private static void meet(CyclicBarrier barrier) {
+        try {
+            barrier.await(10, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(e);
+        } catch (BrokenBarrierException | TimeoutException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private record Attempt(long version, Supplier<Long> start, Supplier<Long> affected) {
+    }
+
+    private Attempt prepare(boolean delete, String pattern) throws InterruptedException {
+        if (delete) {
+            var task = approvedCleanup(pattern);
+            return new Attempt(task.version(),
+                    () -> cleanup.start(task.id(), task.version(), ACTOR, UUID.randomUUID().toString()).version(),
+                    () -> {
+                        assertEquals(COMPLETED, cleanup.get(task.id()).status());
+                        assertEquals(2, cleanup.runs(task.id()).size());
+                        return cleanup.latest(task.id()).orElseThrow().deletedKeys();
+                    });
+        }
+        var task = approve(create(pattern, 10, 10000));
+        return new Attempt(task.version(),
+                () -> service.start(task.id(), task.version(), ACTOR, UUID.randomUUID().toString()).version(),
+                () -> {
+                    assertEquals(COMPLETED, service.get(task.id()).status());
+                    assertEquals(2, service.runs(task.id()).size());
+                    return service.latest(task.id()).orElseThrow().appliedKeys();
+                });
+    }
+
+    private void beforeWrite(CyclicBarrier... barriers) {
+        var delegate = org.mockito.AdditionalAnswers.delegatesTo(adapter);
+        org.mockito.stubbing.Answer<Object> gated = call -> {
+            for (var barrier : barriers)
+                meet(barrier);
+            return delegate.answer(call);
+        };
+        doAnswer(gated).when(writes).applyTtlIfUnchangedBatch(eq(1L), eq(db), anyList(), eq(-1L), eq(600L));
+        doAnswer(gated).when(writes).unlinkIfPresentBatch(eq(1L), eq(db), anyList());
+    }
+
+    private int starts() {
+        return jdbc.queryForObject("SELECT COUNT(*) FROM audit_log WHERE action IN "
+                + "('CLEANUP_GOVERNANCE_START','TTL_GOVERNANCE_START')", Integer.class);
+    }
+
+    // D1 characterization. Force both transactions past the idle check before either commits.
+    @ParameterizedTest
+    @CsvSource({"false,false", "true,true", "false,true"})
+    void concurrentRequestsShareOneCandidate(boolean leftDelete, boolean rightDelete) throws Exception {
+        String key = "race:" + leftDelete + rightDelete;
+        commands.set(key, "fixture");
+        var attempts = List.of(prepare(leftDelete, key), prepare(rightDelete, key));
+        int before = starts();
+        runner.destroy();
+        runner = new LocalJobRunner(2, 4);
+        service = instance();
+        var commit = new CyclicBarrier(2);
+        var write = new CyclicBarrier(2);
+        beforeWrite(write);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var futures = attempts.stream().map(attempt -> pool.submit(() -> request(() -> {
+                long version = attempt.start().get();
+                meet(commit);
+                return version;
+            }))).toList();
+            for (int i = 0; i < 2; i++)
+                assertEquals(attempts.get(i).version() + 1, futures.get(i).get(15, TimeUnit.SECONDS));
+        }
+        var finished = new CyclicBarrier(3);
+        runner.submit("lab-barrier", () -> meet(finished));
+        runner.submit("lab-barrier", () -> meet(finished));
+        meet(finished);
+        assertEquals(2, starts() - before);
+        long left = attempts.getFirst().affected().get();
+        long right = attempts.getLast().affected().get();
+        System.out.printf("lab cleanup=%b/%b approved=%d/%d starts=2 affected=%d/%d%n",
+                leftDelete, rightDelete, attempts.getFirst().version(), attempts.getLast().version(), left, right);
+        if (leftDelete == rightDelete)
+            assertEquals(1, left + right);
+        else {
+            assertEquals(1, right);
+            assertTrue(left == 0 || left == 1);
+        }
+        if (rightDelete)
+            assertEquals(-2L, commands.ttl(key));
+        else
+            assertTrue(commands.ttl(key) > 550);
+    }
+
+    @Test
+    void cleanupCheckpointFailureAndStaleDeliveryCannotDeleteReplacement() throws Exception {
+        commands.set("partial:one", "fixture");
+        var task = approvedCleanup("partial:*");
+        jdbc.execute("CREATE TRIGGER lab_cleanup BEFORE INSERT ON cleanup_governance_checkpoint "
+                + "FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='injected checkpoint failure'");
+        CleanupGovernanceTask running;
+        try {
+            running = request(() -> cleanup.start(task.id(), task.version(), ACTOR, "lab"));
+            drain();
+        } finally {
+            jdbc.execute("DROP TRIGGER lab_cleanup");
+        }
+        assertEquals(FAILED, cleanup.get(task.id()).status());
+        assertEquals(0, cleanup.latest(task.id()).orElseThrow().deletedKeys());
+        assertEquals(-2L, commands.ttl("partial:one"));
+        commands.setex("partial:one", 3600, "replacement");
+        service = instance();
+        cleanup.recoverInterrupted();
+        cleanup.execute(task.id(), running.version(), RUNNING, false);
+        assertThrows(BusinessException.class, () -> request(() -> cleanup.start(task.id(),
+                cleanup.get(task.id()).version(), ACTOR, "repeat")));
+        assertEquals(2, cleanup.runs(task.id()).size());
+        assertTrue(commands.ttl("partial:one") > 3500);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void businessChangesAfterScan(boolean delete) throws Exception {
+        db = delete ? 5 : 4;
+        commands.select(db);
+        var keys = List.of("edit:value", "edit:ttl", "edit:reborn", "edit:missing");
+        for (String key : keys)
+            commands.set(key, "fixture");
+        commands.set("outside", "fixture");
+        var attempt = prepare(delete, "edit:*");
+        var scanned = new CyclicBarrier(2);
+        var modified = new CyclicBarrier(2);
+        beforeWrite(scanned, modified);
+        request(attempt.start());
+        meet(scanned);
+        commands.set("edit:value", "changed");
+        assertTrue(commands.expire("edit:ttl", 3600));
+        assertEquals(2L, commands.del("edit:reborn", "edit:missing"));
+        commands.set("edit:reborn", "replacement");
+        meet(modified);
+        drain();
+        long affected = attempt.affected().get();
+        assertEquals(-2L, commands.ttl("edit:missing"));
+        assertEquals(-1L, commands.ttl("outside"));
+        if (delete) {
+            assertEquals(affected, keys.stream().filter(k -> commands.ttl(k) == -2).count() - 1);
+        } else {
+            assertTrue(commands.ttl("edit:ttl") > 3500);
+            assertTrue("changed".equals(commands.get("edit:value")));
+            assertTrue("replacement".equals(commands.get("edit:reborn")));
+            assertEquals(affected, keys.stream().filter(k -> commands.ttl(k) > 0).count() - 1);
+        }
+        // Report D4 behavior without treating deletion of a new generation as required.
+        System.out.printf("lab cleanup=%b affected=%d changedTTL=%d businessTTL=%d rebuiltTTL=%d%n",
+                delete, affected, commands.ttl("edit:value"), commands.ttl("edit:ttl"), commands.ttl("edit:reborn"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void repeatedStartAtControllerCannotTouchRebuiltKey(boolean delete) throws Exception {
+        String key = "api:" + delete;
+        commands.set(key, "fixture");
+        var idempotency = new IdempotencyService(
+                new MyBatisIdempotencyRepository(sql.getMapper(IdempotencyMapper.class)));
+        var mvc = MockMvcBuilders.standaloneSetup(new TtlGovernanceController(service, idempotency),
+                new CleanupGovernanceController(cleanup, idempotency)).build();
+        long id;
+        long version;
+        if (delete) {
+            var task = approvedCleanup(key);
+            id = task.id();
+            version = task.version();
+        } else {
+            var task = approve(create(key, 1, 10000));
+            id = task.id();
+            version = task.version();
+        }
+        String url = "/api/v1/" + (delete ? "cleanup" : "ttl") + "-governance-tasks/" + id + "/start";
+        String token = UUID.randomUUID().toString();
+        int before = starts();
+        for (int n = 0; n < 2; n++) {
+            tx.executeWithoutResult(status -> {
+                try {
+                    mvc.perform(post(url).principal(() -> ACTOR).header("If-Match", version)
+                            .header("Idempotency-Key", token)).andExpect(status().isOk());
+                } catch (Exception e) {
+                    throw new IllegalStateException(e);
+                }
+            });
+            drain();
+            assertEquals(1, starts() - before);
+            assertEquals(2, delete ? cleanup.runs(id).size() : service.runs(id).size());
+            if (n == 0) {
+                if (delete)
+                    assertEquals(-2L, commands.ttl(key));
+                else
+                    assertTrue(commands.ttl(key) > 550);
+                commands.set(key, "replacement");
+            } else
+                assertEquals(-1L, commands.ttl(key));
+        }
+    }
+
+    @Test
+    void cleanupPausedBeforeDispatchCanResumeOnce() throws Exception {
+        commands.set("hold:one", "fixture");
+        var task = approvedCleanup("hold:*");
+        var release = new CyclicBarrier(2);
+        runner.submit("lab-block", () -> meet(release));
+        var running = request(() -> cleanup.start(task.id(), task.version(), ACTOR, "initial"));
+        var paused = request(() -> cleanup.pause(task.id(), running.version(), ACTOR));
+        meet(release);
+        drain();
+        assertEquals(PAUSED, cleanup.get(task.id()).status());
+        assertEquals(1, cleanup.runs(task.id()).size());
+        assertEquals(-1L, commands.ttl("hold:one"));
+        request(() -> cleanup.start(task.id(), paused.version(), ACTOR, "resume"));
+        drain();
+        assertEquals(COMPLETED, cleanup.get(task.id()).status());
+        assertEquals(2, cleanup.runs(task.id()).size());
+        assertEquals(1, cleanup.latest(task.id()).orElseThrow().deletedKeys());
+        assertEquals(-2L, commands.ttl("hold:one"));
     }
 }

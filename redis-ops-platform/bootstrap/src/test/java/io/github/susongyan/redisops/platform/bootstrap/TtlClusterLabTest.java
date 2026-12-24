@@ -30,6 +30,14 @@ class TtlClusterLabTest {
         return uri;
     }
 
+    private LettuceRedisValidationAdapter adapter(RedisURI a) {
+        return new LettuceRedisValidationAdapter(id -> {
+            assertEquals(1, id);
+            return new RedisConnectionProfile(id, ClusterMode.CLUSTER, List.of("127.0.0.1:" + a.getPort()),
+                    null, null, "PASSWORD", System.getenv("LAB_REDIS_AUTH").toCharArray());
+        });
+    }
+
     @Test
     @Timeout(45)
     void routesAcrossThreePrimariesAfterPromotionAndDoesNotTouchOtherCluster() {
@@ -37,11 +45,7 @@ class TtlClusterLabTest {
         var b = child("LAB_B");
         var first = RedisClusterClient.create(a);
         var second = RedisClusterClient.create(b);
-        var adapter = new LettuceRedisValidationAdapter(id -> {
-            assertEquals(1, id);
-            return new RedisConnectionProfile(id, ClusterMode.CLUSTER, List.of("127.0.0.1:" + a.getPort()),
-                    null, null, "PASSWORD", System.getenv("LAB_REDIS_AUTH").toCharArray());
-        });
+        var adapter = adapter(a);
         try (var primary = first.connect(); var isolated = second.connect()) {
             assertEquals(3, adapter.scanShards(1, 0).size());
             List<String> keys = new ArrayList<>();
@@ -65,6 +69,70 @@ class TtlClusterLabTest {
             adapter.shutdown();
             first.shutdown();
             second.shutdown();
+        }
+    }
+
+    @Test
+    @Timeout(45)
+    void promotionBetweenScanAndApplyInvalidatesCursorAndPreservesBusinessExpiry() throws Exception {
+        var a = child("LAB_A");
+        var b = child("LAB_B");
+        var primary = child("LAB_PRIMARY");
+        var standby = child("LAB_STANDBY");
+        var adapter = adapter(a);
+        var client = RedisClient.create();
+        var first = RedisClusterClient.create(a);
+        var second = RedisClusterClient.create(b);
+        try (var seed = client.connect(a);
+                var old = client.connect(primary);
+                var next = client.connect(standby);
+                var cluster = first.connect();
+                var control = second.connect()) {
+            String id = old.sync().clusterMyId();
+            var keys = java.util.stream.IntStream.range(0, 1000).mapToObj(i -> "promotion:" + i)
+                    .filter(k -> first.getPartitions().getPartitionBySlot(SlotHash.getSlot(k)).getNodeId().equals(id))
+                    .limit(32).toList();
+            assertEquals(32, keys.size());
+            for (String key : keys) {
+                old.sync().set(key, "fixture");
+                control.sync().set(key, "fixture");
+            }
+            var page = adapter.scan(1, 0, id, "0", 1);
+            assertNotEquals("0", page.nextCursor());
+            var scan = adapter.scan(1, 0, id, "0", 10000);
+            assertEquals("0", scan.nextCursor());
+            var observed = scan.keys().stream().map(k -> new String(k.bytes(), java.nio.charset.StandardCharsets.UTF_8))
+                    .toList();
+            assertTrue(observed.containsAll(keys));
+            assertTrue(old.sync().expire(keys.getFirst(), 3600));
+            assertEquals("OK", next.sync().clusterFailover(false));
+            String promoted = next.sync().clusterMyId();
+            long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(15);
+            while (adapter.scanShards(1, 0).stream().noneMatch(shard -> shard.id().equals(promoted))) {
+                assertTrue(System.nanoTime() < deadline, "promotion not visible to seed");
+                Thread.sleep(50);
+            }
+            var former = seed.sync().clusterNodes().lines().filter(line -> line.startsWith(id + " "))
+                    .findFirst().orElseThrow().split("\\s+");
+            System.out.printf("lab formerMaster=%b slotFields=%d scanOwners=%d%n", former[2].contains("master"),
+                    former.length - 8, adapter.scanShards(1, 0).size());
+            assertEquals(3, adapter.scanShards(1, 0).size());
+            assertThrows(IllegalStateException.class, () -> adapter.scan(1, 0, id, page.nextCursor(), 1));
+            var batch = keys.stream().map(TtlLabFixture::bytes).toList();
+            var results = adapter.applyTtlIfUnchangedBatch(1, 0, batch.subList(0, 2), -1, 600);
+            assertTrue(results.getFirst().skipped());
+            assertTrue(results.getLast().applied());
+            assertEquals(List.of(true), adapter.unlinkIfPresentBatch(1, 0, List.of(batch.get(2))));
+            assertTrue(next.sync().ttl(keys.getFirst()) > 3500);
+            assertTrue(next.sync().ttl(keys.get(1)) > 550);
+            assertEquals(-2L, next.sync().ttl(keys.get(2)));
+            for (String key : keys)
+                assertEquals(-1L, control.sync().ttl(key));
+        } finally {
+            adapter.shutdown();
+            first.shutdown();
+            second.shutdown();
+            client.shutdown();
         }
     }
 }

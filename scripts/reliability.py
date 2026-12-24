@@ -132,7 +132,15 @@ def clusters(stack, root, env, auth):
     a[old].wait(timeout=10)
     ready(a[replica], lambda: "cluster_state:ok" in cli(replica, "CLUSTER", "INFO"))
     print("lab cluster promotion and old-node stop verified", flush=True)
-    return {"LAB_A": str(replica), "LAB_B": str(next(iter(b))),
+    # A different shard is promoted by the test between SCAN and apply.
+    standby = next(p for p in a if p != old and cli(p, "ROLE").startswith("slave"))
+    ready(a[standby], lambda: "master_link_status:up" in cli(standby, "INFO", "replication"))
+    primary = int(cli(standby, "ROLE").splitlines()[2])
+    if primary not in a or primary in (replica, old):
+        raise RuntimeError("unexpected lab replication pair")
+    return {"LAB_PRIMARY": str(primary), "LAB_PRIMARY_PID": str(a[primary].pid),
+            "LAB_STANDBY": str(standby), "LAB_STANDBY_PID": str(a[standby].pid),
+            "LAB_A": str(replica), "LAB_B": str(next(iter(b))),
             "LAB_A_PID": str(a[replica].pid), "LAB_B_PID": str(next(iter(b.values())).pid)}
 
 
