@@ -41,7 +41,8 @@ class GovernanceExecutionTest {
     CleanupGovernanceTask cleanup(TtlGovernanceStatus status, long version) {
         return new CleanupGovernanceTask(1L, "CLEAN-1", 10, 0, "*", 1000, 100000, status,
                 status == TtlGovernanceStatus.RUNNING ? TtlApprovalStatus.APPROVED : TtlApprovalStatus.PENDING,
-                null, version, Instant.EPOCH, Instant.EPOCH);
+                null, version, Instant.EPOCH, Instant.EPOCH, CleanupGovernanceTask.KEY_NAME,
+                status == TtlGovernanceStatus.RUNNING ? CleanupGovernanceTask.NAME_RISK : null);
     }
     @BeforeEach
     void setup() {

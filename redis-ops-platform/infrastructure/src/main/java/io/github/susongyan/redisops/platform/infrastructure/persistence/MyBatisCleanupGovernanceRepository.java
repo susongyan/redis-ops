@@ -21,6 +21,7 @@ public class MyBatisCleanupGovernanceRepository implements CleanupGovernanceRepo
         r.status = x.status().name();
         r.approvalStatus = x.approvalStatus().name();
         r.approvalNote = x.approvalNote();
+        r.mode = x.mode();
         mapper.insertTask(r);
         return mapper.task(r.id);
     }
@@ -39,6 +40,8 @@ public class MyBatisCleanupGovernanceRepository implements CleanupGovernanceRepo
         r.status = x.status().name();
         r.approvalStatus = x.approvalStatus().name();
         r.approvalNote = x.approvalNote();
+        r.mode = x.mode();
+        r.acceptedRisk = x.acceptedRisk();
         r.version = version;
         return mapper.updateTask(r) == 1;
     }

@@ -37,7 +37,8 @@ class GovernancePreflightTest {
     }
     CleanupGovernanceTask cleanupTask(TtlGovernanceStatus state, TtlApprovalStatus approval, long version) {
         return new CleanupGovernanceTask(2L, "CLEAN-2", 10, 0, "private-pattern:*", 1000, 100, state, approval, null,
-                version, Instant.EPOCH, Instant.EPOCH);
+                version, Instant.EPOCH, Instant.EPOCH, CleanupGovernanceTask.KEY_NAME,
+                approval == TtlApprovalStatus.APPROVED ? CleanupGovernanceTask.NAME_RISK : null);
     }
     @BeforeEach
     void setup() {
@@ -66,7 +67,8 @@ class GovernancePreflightTest {
     @Test
     void bothSkipAuthorizeAndStartApplyWithoutReusingPreflight() {
         ttlService.skipDryRunAndStart(1, 0, "user:1", "CHG-123 business confirmed", "ttl");
-        cleanupService.skipDryRunAndStart(2, 0, "user:1", "CHG-123 business confirmed", "cleanup");
+        cleanupService.skipDryRunAndStart(2, 0, "user:1", "CHG-123 business confirmed", "cleanup",
+                CleanupGovernanceTask.KEY_NAME, CleanupGovernanceTask.NAME_RISK);
         assertEquals(TtlGovernanceStatus.RUNNING, ttl.get().status());
         assertEquals(TtlGovernanceStatus.RUNNING, cleanup.get().status());
         assertEquals(TtlApprovalStatus.APPROVED, ttl.get().approvalStatus());
@@ -88,7 +90,8 @@ class GovernancePreflightTest {
         assertEquals(TtlGovernanceStatus.DRY_RUN_PAUSED, ttl.get().status());
         assertEquals(TtlGovernanceStatus.DRY_RUN_PAUSED, cleanup.get().status());
         assertThrows(BusinessException.class, () -> ttlService.start(1, 2, "user:1", "k"));
-        assertThrows(BusinessException.class, () -> cleanupService.start(2, 2, "user:1", "k"));
+        assertThrows(BusinessException.class, () -> cleanupService.start(2, 2, "user:1", "k",
+                CleanupGovernanceTask.KEY_NAME, CleanupGovernanceTask.NAME_RISK));
         ttlService.dryRun(1, 2, "user:1", "ttl");
         cleanupService.dryRun(2, 2, "user:1", "cleanup");
         verify(runner).submitAfterCommit(eq("TTL_GOVERNANCE"), any(Runnable.class));
@@ -112,7 +115,8 @@ class GovernancePreflightTest {
         when(ttlRepo.findRecentlyActiveRun(eq(1L), anyInt())).thenReturn(Optional.empty());
         when(cleanupRepo.findRecentlyActiveRun(eq(2L), anyInt())).thenReturn(Optional.empty());
         ttlService.skipDryRunAndStart(1, 2, "user:1", "approved scope", "job-key");
-        cleanupService.skipDryRunAndStart(2, 2, "user:1", "approved scope", "job-key");
+        cleanupService.skipDryRunAndStart(2, 2, "user:1", "approved scope", "job-key", CleanupGovernanceTask.KEY_NAME,
+                CleanupGovernanceTask.NAME_RISK);
         assertEquals(TtlGovernanceStatus.RUNNING, cleanup.get().status());
     }
     @Test
@@ -128,13 +132,15 @@ class GovernancePreflightTest {
         assertThrows(IllegalArgumentException.class,
                 () -> ttlService.skipDryRunAndStart(1, 0, "user:1", " ", "job-key"));
         assertThrows(IllegalArgumentException.class,
-                () -> cleanupService.skipDryRunAndStart(2, 0, "user:1", "x".repeat(501), "job-key"));
+                () -> cleanupService.skipDryRunAndStart(2, 0, "user:1", "x".repeat(501), "job-key",
+                        CleanupGovernanceTask.KEY_NAME, CleanupGovernanceTask.NAME_RISK));
         assertThrows(BusinessException.class, () -> ttlService.skipDryRunAndStart(1, 9, "user:1", "reason", "job-key"));
         ttl.set(ttlTask(TtlGovernanceStatus.DRY_RUN, TtlApprovalStatus.PENDING, 1));
         cleanup.set(cleanupTask(TtlGovernanceStatus.PAUSED, TtlApprovalStatus.APPROVED, 1));
         assertThrows(BusinessException.class, () -> ttlService.skipDryRunAndStart(1, 1, "user:1", "reason", "job-key"));
         assertThrows(BusinessException.class,
-                () -> cleanupService.skipDryRunAndStart(2, 1, "user:1", "reason", "job-key"));
+                () -> cleanupService.skipDryRunAndStart(2, 1, "user:1", "reason", "job-key",
+                        CleanupGovernanceTask.KEY_NAME, CleanupGovernanceTask.NAME_RISK));
     }
     @Test
     void bothRejectConflictingWrites() {
@@ -145,7 +151,9 @@ class GovernancePreflightTest {
         assertEquals("GOVERNANCE_CLUSTER_BUSY", assertThrows(BusinessException.class,
                 () -> ttlService.skipDryRunAndStart(1, 0, "user:1", "r", "k")).code());
         assertEquals("CLEANUP_CLUSTER_BUSY", assertThrows(BusinessException.class,
-                () -> cleanupService.skipDryRunAndStart(2, 0, "user:1", "r", "k")).code());
+                () -> cleanupService.skipDryRunAndStart(2, 0, "user:1", "r", "k", CleanupGovernanceTask.KEY_NAME,
+                        CleanupGovernanceTask.NAME_RISK))
+                .code());
         verify(runner, never()).submitAfterCommit(anyString(), any());
     }
 

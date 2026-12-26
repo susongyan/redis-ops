@@ -20,11 +20,12 @@ public class CleanupGovernanceController {
     }
     @PostMapping("/api/v1/cleanup-governance-tasks")
     @ResponseStatus(HttpStatus.CREATED)
-    ApiResponse<CleanupGovernanceTask> create(@RequestHeader("Idempotency-Key") String key, @RequestBody Create body,
+    ApiResponse<CleanupGovernanceTask> create(@RequestHeader("Idempotency-Key") String key,
+            @jakarta.validation.Valid @RequestBody Create body,
             HttpServletRequest request) {
         return response(idempotency.execute(operator(request), key, "CLEANUP_GOVERNANCE_CREATE", body,
                 () -> service.create(body.clusterId, body.databaseNo, body.includePattern, body.impactLimit,
-                        body.scanRatePerSecond == null ? 200 : body.scanRatePerSecond, operator(request)),
+                        body.scanRatePerSecond == null ? 200 : body.scanRatePerSecond, operator(request), body.mode),
                 x -> x.id().toString(), x -> service.get(Long.parseLong(x))), request);
     }
     @GetMapping("/api/v1/cleanup-governance-tasks")
@@ -50,23 +51,29 @@ public class CleanupGovernanceController {
             @RequestHeader("If-Match") long version, @jakarta.validation.Valid @RequestBody Skip body,
             HttpServletRequest request) {
         return response(idempotency.execute(operator(request), key, "CLEANUP_GOVERNANCE_SKIP_DRY_RUN_AND_START",
-                Map.of("id", id, "version", version, "reason", body.reason(), "confirmed", body.confirmed()),
-                () -> service.skipDryRunAndStart(id, version, operator(request), body.reason(), key),
+                new Command(id, version, body),
+                () -> service.skipDryRunAndStart(id, version, operator(request), body.reason(), key, body.mode,
+                        body.acceptedRisk),
                 x -> x.id().toString(), x -> service.get(Long.parseLong(x))), request);
     }
-    record Skip(@NotBlank @Size(max = 500) String reason, @NotNull @AssertTrue Boolean confirmed) {
+    record Skip(@NotBlank @Size(max = 500) String reason, @NotNull @AssertTrue Boolean confirmed,
+            @NotNull @Pattern(regexp = CleanupGovernanceTask.KEY_NAME) String mode,
+            @NotNull @Pattern(regexp = CleanupGovernanceTask.NAME_RISK) String acceptedRisk) {
     }
     @PostMapping("/api/v1/cleanup-governance-tasks/{id}/approve")
     ApiResponse<CleanupGovernanceTask> approve(@PathVariable long id, @RequestHeader("Idempotency-Key") String key,
-            @RequestHeader("If-Match") long version, @RequestBody Approval body, HttpServletRequest request) {
-        return command(id, key, version, "CLEANUP_GOVERNANCE_APPROVE",
-                () -> service.approve(id, version, operator(request), body.note), request);
+            @RequestHeader("If-Match") long version, @jakarta.validation.Valid @RequestBody Approval body,
+            HttpServletRequest request) {
+        return command(id, key, version, "CLEANUP_GOVERNANCE_APPROVE", body,
+                () -> service.approve(id, version, operator(request), body.note, body.mode, body.acceptedRisk),
+                request);
     }
     @PostMapping("/api/v1/cleanup-governance-tasks/{id}/start")
     ApiResponse<CleanupGovernanceTask> start(@PathVariable long id, @RequestHeader("Idempotency-Key") String key,
-            @RequestHeader("If-Match") long version, HttpServletRequest request) {
-        return command(id, key, version, "CLEANUP_GOVERNANCE_START",
-                () -> service.start(id, version, operator(request), key), request);
+            @RequestHeader("If-Match") long version, @jakarta.validation.Valid @RequestBody Start body,
+            HttpServletRequest request) {
+        return command(id, key, version, "CLEANUP_GOVERNANCE_START", body,
+                () -> service.start(id, version, operator(request), key, body.mode, body.acceptedRisk), request);
     }
     @PostMapping("/api/v1/cleanup-governance-tasks/{id}/pause")
     ApiResponse<CleanupGovernanceTask> pause(@PathVariable long id, @RequestHeader("Idempotency-Key") String key,
@@ -82,13 +89,25 @@ public class CleanupGovernanceController {
     }
     private ApiResponse<CleanupGovernanceTask> command(long id, String key, long version, String op,
             java.util.function.Supplier<CleanupGovernanceTask> action, HttpServletRequest request) {
-        return response(idempotency.execute(operator(request), key, op, Map.of("id", id, "version", version), action,
+        return command(id, key, version, op, null, action, request);
+    }
+    private ApiResponse<CleanupGovernanceTask> command(long id, String key, long version, String op, Object body,
+            java.util.function.Supplier<CleanupGovernanceTask> action, HttpServletRequest request) {
+        return response(idempotency.execute(operator(request), key, op, new Command(id, version, body), action,
                 x -> x.id().toString(), x -> service.get(Long.parseLong(x))), request);
     }
     record Create(@Positive long clusterId, @Min(0) Integer databaseNo, String includePattern,
-            @Min(1) @Max(10000000) long impactLimit, @Min(1) @Max(100000) Integer scanRatePerSecond) {
+            @Min(1) @Max(10000000) long impactLimit, @Min(1) @Max(100000) Integer scanRatePerSecond,
+            @Pattern(regexp = "STRICT|KEY_NAME") String mode) {
     }
-    record Approval(@NotBlank String note) {
+    record Command(long id, long version, Object body) {
+    }
+    record Start(@NotNull @Pattern(regexp = CleanupGovernanceTask.KEY_NAME) String mode,
+            @NotNull @Pattern(regexp = CleanupGovernanceTask.NAME_RISK) String acceptedRisk) {
+    }
+    record Approval(@NotBlank @Size(max = 512) String note,
+            @NotNull @Pattern(regexp = CleanupGovernanceTask.KEY_NAME) String mode,
+            @NotNull @Pattern(regexp = CleanupGovernanceTask.NAME_RISK) String acceptedRisk) {
     }
     record RunDetail(CleanupGovernanceRun run, List<CleanupGovernanceCheckpoint> checkpoints) {
     }

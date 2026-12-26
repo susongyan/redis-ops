@@ -28,11 +28,9 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mybatis.spring.SqlSessionTemplate;
 import org.mybatis.spring.transaction.SpringManagedTransactionFactory;
-import org.springframework.core.io.ClassPathResource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
-import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.transaction.support.TransactionTemplate;
 import static io.github.susongyan.redisops.platform.domain.governance.TtlGovernanceStatus.*;
@@ -74,14 +72,10 @@ class TtlGovernanceLabTest extends TtlLabFixture {
         if (initialize) {
             assertEquals(0, jdbc.queryForObject(
                     "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE()", Integer.class));
-            var migrations = new ResourceDatabasePopulator();
-            for (String file : List.of("V1__asset_management", "V2__complete_asset_management", "V21__ttl_governance",
-                    "V22__cleanup_governance",
-                    "V33__audit_change_details", "V42__governance_run_heartbeat", "V55__governance_writer"))
-                migrations.addScript(new ClassPathResource("db/migration/" + file + ".sql"));
-            migrations.execute(ds);
-            // Only the audit column of V32; unrelated sync and failover tables are not loaded here.
-            jdbc.execute("ALTER TABLE audit_log ADD COLUMN operator_snapshot JSON NULL");
+            var flyway = org.flywaydb.core.Flyway.configure().dataSource(ds).load();
+            flyway.migrate();
+            flyway.validate();
+            assertEquals("56", flyway.info().current().getVersion().toString());
         }
         var cfg = new Configuration(new Environment("lab", new SpringManagedTransactionFactory(), ds));
         cfg.addMapper(TtlGovernanceMapper.class);
@@ -149,6 +143,126 @@ class TtlGovernanceLabTest extends TtlLabFixture {
         return request(() -> service.start(task.id(), task.version(), ACTOR, UUID.randomUUID().toString()));
     }
 
+    private static final String NAME = CleanupGovernanceTask.KEY_NAME;
+    private static final String RISK = CleanupGovernanceTask.NAME_RISK;
+    private static final String CONSENT = "\"mode\":\"KEY_NAME\",\"acceptedRisk\":\"DELETE_CHANGED_OR_RECREATED_V1\"";
+
+    private com.fasterxml.jackson.databind.JsonNode postCleanup(String path, long version, String token, String body,
+            int expected) {
+        var mvc = MockMvcBuilders.standaloneSetup(new CleanupGovernanceController(cleanup,
+                new IdempotencyService(new MyBatisIdempotencyRepository(sql.getMapper(IdempotencyMapper.class)))))
+                .setControllerAdvice(new io.github.susongyan.redisops.platform.api.GlobalExceptionHandler()).build();
+        return tx.execute(transaction -> {
+            try {
+                var response = mvc.perform(post("/api/v1/cleanup-governance-tasks" + path).principal(() -> ACTOR)
+                        .header("If-Match", version).header("Idempotency-Key", token)
+                        .contentType("application/json").content(body)).andExpect(status().is(expected)).andReturn()
+                        .getResponse();
+                if (expected >= 400)
+                    transaction.setRollbackOnly();
+                return new ObjectMapper().readTree(response.getContentAsByteArray());
+            } catch (Exception e) {
+                throw new IllegalStateException(e);
+            }
+        });
+    }
+
+    @Test
+    void defaultStrictAndHistoricalGrantsNeverAuthorizeNameDeletion() throws Exception {
+        db = 15;
+        commands.select(db);
+        commands.set("identity:same", "old");
+        commands.set("identity:different", "old");
+        String body = "{\"clusterId\":1,\"databaseNo\":15,\"includePattern\":\"identity:*\",\"impactLimit\":2}";
+        var created = postCleanup("", 0, "create-default", body, 201).required("data");
+        assertEquals("STRICT", created.required("mode").asText());
+        long id = created.required("id").asLong();
+        assertEquals("IDEMPOTENCY_CONFLICT",
+                postCleanup("", 0, "create-default", body.replace("{", "{\"mode\":\"KEY_NAME\","), 409).required("code")
+                        .asText());
+        String path = "/" + id + "/";
+        String skip = "{" + CONSENT + ",\"confirmed\":true,\"reason\":\"lab\"}";
+        assertEquals("CLEANUP_IDENTITY_UNAVAILABLE",
+                postCleanup(path + "skip-dry-run-and-start", 0, "strict-skip", skip, 400).required("code").asText());
+        postCleanup(path + "dry-run", 0, "strict-read", "{}", 200);
+        drain();
+        var ready = cleanup.get(id);
+        assertEquals(AWAITING_APPROVAL, ready.status());
+        assertEquals(2, cleanup.latest(id).orElseThrow().candidateKeys());
+        commands.del("identity:same", "identity:different");
+        commands.set("identity:same", "old");
+        commands.set("identity:different", "new");
+        postCleanup(path + "approve", ready.version(), "strict-approve", "{" + CONSENT + ",\"note\":\"lab\"}", 400);
+        for (String state : List.of("APPROVED", "PAUSED")) {
+            jdbc.update("UPDATE cleanup_governance_task SET status=?,approval_status='APPROVED' WHERE id=?", state, id);
+            assertEquals("CLEANUP_IDENTITY_UNAVAILABLE",
+                    postCleanup(path + "start", ready.version(), "strict-" + state, "{" + CONSENT + "}", 400)
+                            .required("code").asText());
+        }
+        jdbc.update("UPDATE cleanup_governance_task SET status='RUNNING' WHERE id=?", id);
+        jdbc.update(
+                "INSERT INTO governance_writer(cluster_id,database_no,kind,task_id,task_version,phase) VALUES(1,15,'CLEANUP',?,?,'QUEUED')",
+                id, ready.version());
+        assertThrows(IllegalStateException.class, () -> cleanup.execute(id, ready.version(), RUNNING, false));
+        cleanup.recoverInterrupted();
+        assertEquals(FAILED, cleanup.get(id).status());
+        assertLedger(id, 0, 0, 0);
+        assertEquals("old", commands.get("identity:same"));
+        assertEquals("new", commands.get("identity:different"));
+        verify(writes, never()).unlinkIfPresentBatch(anyLong(), anyInt(), anyList());
+    }
+
+    @Test
+    void nameApprovalIsBoundToTaskVersionRiskAndRequest() throws Exception {
+        db = 15;
+        commands.select(db);
+        commands.set("approved-only", "old");
+        var task = postCleanup("", 0, "create-name",
+                "{\"clusterId\":1,\"databaseNo\":15,\"includePattern\":\"approved-only\",\"impactLimit\":1,\"mode\":\"KEY_NAME\"}",
+                201).required("data");
+        long id = task.required("id").asLong();
+        String path = "/" + id + "/";
+        postCleanup(path + "dry-run", 0, "name-read", "{}", 200);
+        drain();
+        long version = cleanup.get(id).version();
+        String approval = "{" + CONSENT + ",\"note\":\"lab\"}";
+        postCleanup(path + "approve", version, "no-risk", "{\"mode\":\"KEY_NAME\",\"note\":\"lab\"}", 400);
+        postCleanup(path + "approve", version, "bad-risk", approval.replace("_V1", "_V0"), 400);
+        postCleanup(path + "approve", version, "approve-name", approval, 200);
+        postCleanup(path + "approve", version, "approve-name", approval.replace("lab", "other"), 409);
+        var approved = cleanup.get(id);
+        assertTrue(approved.allowsNameDeletion());
+        assertEquals(1, jdbc.queryForObject(
+                "SELECT COUNT(*) FROM audit_log WHERE resource_id=? AND action='CLEANUP_GOVERNANCE_APPROVE' AND CAST(details_json AS CHAR) LIKE '%KEY_NAME%' AND CAST(details_json AS CHAR) LIKE '%DELETE_CHANGED_OR_RECREATED_V1%'",
+                Integer.class, Long.toString(id)));
+        assertThrows(org.springframework.dao.DataAccessException.class,
+                () -> jdbc.update("UPDATE cleanup_governance_task SET cleanup_mode='STRICT' WHERE id=?", id));
+        postCleanup(path + "start", approved.version(), "bad-mode", "{" + CONSENT.replace("KEY_NAME", "STRICT") + "}",
+                400);
+        postCleanup(path + "start", version, "stale", "{" + CONSENT + "}", 400);
+        postCleanup(path + "start", approved.version(), "old-client", "{}", 400);
+        assertEquals("old", commands.get("approved-only"));
+        commands.del("approved-only");
+        commands.set("approved-only", "old");
+        var barrier = new CyclicBarrier(2);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            Callable<Long> start = () -> {
+                meet(barrier);
+                return postCleanup(path + "start", approved.version(), "concurrent-name", "{" + CONSENT + "}", 200)
+                        .at("/data/id").asLong();
+            };
+            var first = pool.submit(start);
+            var second = pool.submit(start);
+            assertEquals(id, first.get(15, TimeUnit.SECONDS));
+            assertEquals(id, second.get(15, TimeUnit.SECONDS));
+        }
+        drain();
+        assertEquals(0L, commands.exists("approved-only"));
+        assertLedger(id, 1, 0, 0);
+        assertEquals(2, cleanup.runs(id).size());
+        verify(writes, times(1)).unlinkIfPresentBatch(eq(1L), eq(db), anyList());
+    }
+
     @Test
     void approvalIsRequiredAndOnlyPersistentKeysInScopeChange() throws Exception {
         commands.set("eligible:one", "fixture");
@@ -179,7 +293,8 @@ class TtlGovernanceLabTest extends TtlLabFixture {
         assertEquals(-1L, commands.ttl("excluded"));
         commands.select(0);
         assertEquals(-1L, commands.ttl("eligible:one"));
-        var audit = jdbc.queryForList("SELECT action FROM audit_log WHERE resource_id=? AND operator_id=? ORDER BY id",
+        var audit = jdbc.queryForList(
+                "SELECT action FROM audit_log WHERE resource_type='TTL_GOVERNANCE' AND resource_id=? AND operator_id=? ORDER BY id",
                 String.class, task.id().toString(), ACTOR);
         assertEquals(List.of("TTL_GOVERNANCE_CREATE", "TTL_GOVERNANCE_DRY_RUN", "TTL_GOVERNANCE_APPROVE",
                 "TTL_GOVERNANCE_START"), audit);
@@ -364,12 +479,13 @@ class TtlGovernanceLabTest extends TtlLabFixture {
         return approvedCleanup(pattern, 10);
     }
     private CleanupGovernanceTask approvedCleanup(String pattern, long limit) throws InterruptedException {
-        var task = request(() -> cleanup.create(1, db, pattern, limit, 10000, ACTOR));
+        var task = request(() -> cleanup.create(1, db, pattern, limit, 10000, ACTOR, CleanupGovernanceTask.KEY_NAME));
         request(() -> cleanup.dryRun(task.id(), task.version(), ACTOR, UUID.randomUUID().toString()));
         drain();
         var ready = cleanup.get(task.id());
         assertEquals(AWAITING_APPROVAL, ready.status());
-        return request(() -> cleanup.approve(task.id(), ready.version(), ACTOR, "lab approval"));
+        return request(() -> cleanup.approve(task.id(), ready.version(), ACTOR, "lab approval",
+                CleanupGovernanceTask.KEY_NAME, CleanupGovernanceTask.NAME_RISK));
     }
 
     private static void meet(CyclicBarrier barrier) {
@@ -390,7 +506,8 @@ class TtlGovernanceLabTest extends TtlLabFixture {
         if (delete) {
             var task = approvedCleanup(pattern);
             return new Attempt(task.version(),
-                    () -> cleanup.start(task.id(), task.version(), ACTOR, UUID.randomUUID().toString()).version(),
+                    () -> cleanup.start(task.id(), task.version(), ACTOR, UUID.randomUUID().toString(),
+                            CleanupGovernanceTask.KEY_NAME, CleanupGovernanceTask.NAME_RISK).version(),
                     () -> {
                         assertEquals(COMPLETED, cleanup.get(task.id()).status());
                         assertEquals(2, cleanup.runs(task.id()).size());
@@ -475,7 +592,8 @@ class TtlGovernanceLabTest extends TtlLabFixture {
                 + "FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='injected checkpoint failure'");
         CleanupGovernanceTask running;
         try {
-            running = request(() -> cleanup.start(task.id(), task.version(), ACTOR, "lab"));
+            running = request(() -> cleanup.start(task.id(), task.version(), ACTOR, "lab",
+                    CleanupGovernanceTask.KEY_NAME, CleanupGovernanceTask.NAME_RISK));
             drain();
         } finally {
             jdbc.execute("DROP TRIGGER lab_cleanup");
@@ -488,7 +606,8 @@ class TtlGovernanceLabTest extends TtlLabFixture {
         cleanup.recoverInterrupted();
         cleanup.execute(task.id(), running.version(), RUNNING, false);
         assertThrows(BusinessException.class, () -> request(() -> cleanup.start(task.id(),
-                cleanup.get(task.id()).version(), ACTOR, "repeat")));
+                cleanup.get(task.id()).version(), ACTOR, "repeat", CleanupGovernanceTask.KEY_NAME,
+                CleanupGovernanceTask.NAME_RISK)));
         assertEquals(2, cleanup.runs(task.id()).size());
         assertTrue(commands.ttl("partial:one") > 3500);
         assertLedger(task.id(), 1, 0, 0);
@@ -496,9 +615,12 @@ class TtlGovernanceLabTest extends TtlLabFixture {
         request(() -> cleanup.dryRun(failed.id(), failed.version(), ACTOR, "repeat-preflight"));
         drain();
         var ready = cleanup.get(task.id());
-        var approved = request(() -> cleanup.approve(ready.id(), ready.version(), ACTOR, "review"));
+        var approved = request(() -> cleanup.approve(ready.id(), ready.version(), ACTOR, "review",
+                CleanupGovernanceTask.KEY_NAME, CleanupGovernanceTask.NAME_RISK));
         assertEquals("CLEANUP_REVIEW_REQUIRED", assertThrows(BusinessException.class,
-                () -> request(() -> cleanup.start(task.id(), approved.version(), ACTOR, "retry"))).code());
+                () -> request(() -> cleanup.start(task.id(), approved.version(), ACTOR, "retry",
+                        CleanupGovernanceTask.KEY_NAME, CleanupGovernanceTask.NAME_RISK)))
+                .code());
         assertEquals(APPROVED, cleanup.get(task.id()).status());
         assertTrue(commands.ttl("partial:one") > 3500);
         assertLedger(task.id(), 1, 0, 0);
@@ -529,6 +651,7 @@ class TtlGovernanceLabTest extends TtlLabFixture {
         assertEquals(-2L, commands.ttl("edit:missing"));
         assertEquals(-1L, commands.ttl("outside"));
         if (delete) {
+            assertEquals(3, affected);
             assertEquals(affected, keys.stream().filter(k -> commands.ttl(k) == -2).count() - 1);
         } else {
             assertTrue(commands.ttl("edit:ttl") > 3500);
@@ -539,7 +662,6 @@ class TtlGovernanceLabTest extends TtlLabFixture {
             assertTrue("replacement".equals(commands.get("edit:reborn")));
             assertEquals(affected, keys.stream().filter(k -> commands.ttl(k) > 0).count() - 1);
         }
-        // Report D4 behavior without treating deletion of a new generation as required.
         System.out.printf("lab cleanup=%b affected=%d changedTTL=%d businessTTL=%d rebuiltTTL=%d%n",
                 delete, affected, commands.ttl("edit:value"), commands.ttl("edit:ttl"), commands.ttl("edit:reborn"));
     }
@@ -556,7 +678,9 @@ class TtlGovernanceLabTest extends TtlLabFixture {
         long id;
         long version;
         if (delete) {
-            var task = skip ? request(() -> cleanup.create(1, db, key, 1, 10000, ACTOR)) : approvedCleanup(key);
+            var task = skip
+                    ? request(() -> cleanup.create(1, db, key, 1, 10000, ACTOR, CleanupGovernanceTask.KEY_NAME))
+                    : approvedCleanup(key);
             id = task.id();
             version = task.version();
         } else {
@@ -573,7 +697,11 @@ class TtlGovernanceLabTest extends TtlLabFixture {
                 try {
                     var postRequest = post(url).principal(() -> ACTOR).header("If-Match", version)
                             .header("Idempotency-Key", token);
-                    if (skip)
+                    if (delete)
+                        postRequest.contentType("application/json")
+                                .content("{\"mode\":\"KEY_NAME\",\"acceptedRisk\":\"DELETE_CHANGED_OR_RECREATED_V1\""
+                                        + (skip ? ",\"reason\":\"lab confirmed\",\"confirmed\":true" : "") + "}");
+                    else if (skip)
                         postRequest.contentType("application/json")
                                 .content("{\"reason\":\"lab confirmed\",\"confirmed\":true}");
                     mvc.perform(postRequest).andExpect(status().isOk());
@@ -601,14 +729,16 @@ class TtlGovernanceLabTest extends TtlLabFixture {
         var task = approvedCleanup("hold:*");
         var release = new CyclicBarrier(2);
         runner.submit("lab-block", () -> meet(release));
-        var running = request(() -> cleanup.start(task.id(), task.version(), ACTOR, "initial"));
+        var running = request(() -> cleanup.start(task.id(), task.version(), ACTOR, "initial",
+                CleanupGovernanceTask.KEY_NAME, CleanupGovernanceTask.NAME_RISK));
         var paused = request(() -> cleanup.pause(task.id(), running.version(), ACTOR));
         meet(release);
         drain();
         assertEquals(PAUSED, cleanup.get(task.id()).status());
         assertEquals(1, cleanup.runs(task.id()).size());
         assertEquals(-1L, commands.ttl("hold:one"));
-        request(() -> cleanup.start(task.id(), paused.version(), ACTOR, "resume"));
+        request(() -> cleanup.start(task.id(), paused.version(), ACTOR, "resume", CleanupGovernanceTask.KEY_NAME,
+                CleanupGovernanceTask.NAME_RISK));
         drain();
         assertEquals(COMPLETED, cleanup.get(task.id()).status());
         assertEquals(2, cleanup.runs(task.id()).size());
@@ -639,11 +769,12 @@ class TtlGovernanceLabTest extends TtlLabFixture {
         var task = approvedCleanup("blocked");
         var ttl = approve(create("blocked", 1, 10000));
         var skip = create("blocked", 1, 10000);
-        var other = request(() -> cleanup.create(1, db, "blocked", 1, 10000, ACTOR));
+        var other = request(() -> cleanup.create(1, db, "blocked", 1, 10000, ACTOR, CleanupGovernanceTask.KEY_NAME));
         var entered = new CyclicBarrier(2);
         var release = new CyclicBarrier(2);
         beforeWrite(entered, release);
-        var running = request(() -> cleanup.start(task.id(), task.version(), ACTOR, "initial"));
+        var running = request(() -> cleanup.start(task.id(), task.version(), ACTOR, "initial",
+                CleanupGovernanceTask.KEY_NAME, CleanupGovernanceTask.NAME_RISK));
         meet(entered);
         try {
             assertEquals("IN_FLIGHT", phase());
@@ -657,7 +788,9 @@ class TtlGovernanceLabTest extends TtlLabFixture {
             cleanup.recoverInterrupted();
             if (!cancel)
                 assertEquals("CLEANUP_CLUSTER_BUSY", assertThrows(BusinessException.class,
-                        () -> request(() -> cleanup.start(task.id(), stopped.version(), ACTOR, "resume"))).code());
+                        () -> request(() -> cleanup.start(task.id(), stopped.version(), ACTOR, "resume",
+                                CleanupGovernanceTask.KEY_NAME, CleanupGovernanceTask.NAME_RISK)))
+                        .code());
             assertEquals("GOVERNANCE_CLUSTER_BUSY", assertThrows(BusinessException.class, () -> start(ttl)).code());
             assertEquals("GOVERNANCE_CLUSTER_BUSY", assertThrows(BusinessException.class,
                     () -> request(() -> service.skipDryRunAndStart(skip.id(), skip.version(), ACTOR, "lab confirmed",
@@ -665,7 +798,7 @@ class TtlGovernanceLabTest extends TtlLabFixture {
                     .code());
             assertEquals("CLEANUP_CLUSTER_BUSY", assertThrows(BusinessException.class,
                     () -> request(() -> cleanup.skipDryRunAndStart(other.id(), other.version(), ACTOR, "lab confirmed",
-                            "skip2")))
+                            "skip2", CleanupGovernanceTask.KEY_NAME, CleanupGovernanceTask.NAME_RISK)))
                     .code());
             assertEquals(CREATED, service.get(skip.id()).status());
             assertEquals(CREATED, cleanup.get(other.id()).status());
@@ -704,7 +837,8 @@ class TtlGovernanceLabTest extends TtlLabFixture {
             new CountDownLatch(1).await(40, TimeUnit.SECONDS);
             return reply;
         }).when(child.writes).unlinkIfPresentBatch(eq(1L), eq(8), anyList());
-        child.request(() -> child.cleanup.start(id, task.version(), ACTOR, "child"));
+        child.request(() -> child.cleanup.start(id, task.version(), ACTOR, "child", CleanupGovernanceTask.KEY_NAME,
+                CleanupGovernanceTask.NAME_RISK));
         child.drain();
     }
 
@@ -825,7 +959,8 @@ class TtlGovernanceLabTest extends TtlLabFixture {
             try {
                 doAnswer(org.mockito.AdditionalAnswers.delegatesTo(intercepted)).when(writes)
                         .unlinkIfPresentBatch(eq(1L), eq(db), anyList());
-                request(() -> cleanup.start(task.id(), task.version(), ACTOR, "loss"));
+                request(() -> cleanup.start(task.id(), task.version(), ACTOR, "loss", CleanupGovernanceTask.KEY_NAME,
+                        CleanupGovernanceTask.NAME_RISK));
                 assertEquals(2, fault.get(12, TimeUnit.SECONDS));
                 drain();
             } finally {
@@ -849,7 +984,11 @@ class TtlGovernanceLabTest extends TtlLabFixture {
         assertEquals(1, impact.required("unknown").asLong());
         assertEquals(0, impact.required("unaffected").asLong());
         assertEquals(0, impact.required("unsent").asLong());
-        commands.set("loss:1", "replacement");
+        commands.set("loss:1", "fixture");
+        var next = request(() -> cleanup.create(1, db, "loss:*", 2, 10000, ACTOR, NAME));
+        assertEquals("CLEANUP_CLUSTER_BUSY", assertThrows(BusinessException.class,
+                () -> request(() -> cleanup.skipDryRunAndStart(next.id(), 0, ACTOR, "lab", "again", NAME, RISK)))
+                .code());
         service = instance();
         cleanup.recoverInterrupted();
         cleanup.execute(task.id(), task.version() + 1, RUNNING, false);
@@ -908,8 +1047,8 @@ class TtlGovernanceLabTest extends TtlLabFixture {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void pauseAfterScanBeforeReservationPreventsDispatch(boolean delete) throws Exception {
+    @CsvSource({"true,false", "false,false", "true,true"})
+    void pauseOrRevocationAfterScanBeforeReservationPreventsDispatch(boolean delete, boolean revoke) throws Exception {
         db = delete ? 13 : 14;
         commands.select(db);
         commands.set("stop", "fixture");
@@ -928,7 +1067,13 @@ class TtlGovernanceLabTest extends TtlLabFixture {
             assertEquals("ACTIVE", phase());
             long id = jdbc.queryForObject("SELECT task_id FROM governance_writer WHERE cluster_id=1 AND database_no=?",
                     Long.class, db);
-            if (delete)
+            if (revoke) {
+                // Simulate an out-of-band change without even bumping the task version.
+                assertEquals(1, jdbc.update(
+                        "UPDATE cleanup_governance_task SET cleanup_mode='STRICT',accepted_risk=NULL WHERE id=?", id));
+                assertFalse(cleanup.get(id).allowsNameDeletion());
+                assertLedger(id, 0, 0, 0);
+            } else if (delete)
                 request(() -> cleanup.pause(id, version, ACTOR));
             else
                 request(() -> service.pause(id, version, ACTOR));

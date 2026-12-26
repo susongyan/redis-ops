@@ -77,7 +77,11 @@ public class CleanupGovernanceService {
 
     @Transactional
     public CleanupGovernanceTask create(long clusterId, Integer database, String pattern, long impactLimit, int rate,
-            String operator) {
+            String operator, String mode) {
+        if (mode == null)
+            mode = CleanupGovernanceTask.STRICT;
+        if (!Set.of(CleanupGovernanceTask.STRICT, CleanupGovernanceTask.KEY_NAME).contains(mode))
+            throw new BusinessException("CLEANUP_INVALID_MODE", "unsupported cleanup mode");
         RedisCluster cluster = clusters.findById(clusterId)
                 .orElseThrow(() -> BusinessException.notFound("cluster", clusterId));
         if (cluster.status() != ClusterStatus.ACTIVE)
@@ -90,7 +94,8 @@ public class CleanupGovernanceService {
         var saved = tasks.saveTask(new CleanupGovernanceTask(null,
                 "CLEAN-" + UUID.randomUUID().toString().substring(0, 12), clusterId, db,
                 pattern == null || pattern.isBlank() ? "*" : pattern, impactLimit, Math.min(100_000, Math.max(1, rate)),
-                TtlGovernanceStatus.CREATED, TtlApprovalStatus.PENDING, null, 0, Instant.now(), Instant.now()));
+                TtlGovernanceStatus.CREATED, TtlApprovalStatus.PENDING, null, 0, Instant.now(), Instant.now(), mode,
+                null));
         audits.append(operator, "CLEANUP_GOVERNANCE_CREATE", "CLEANUP_GOVERNANCE", saved.id().toString(), "SUCCESS",
                 GovernanceAudit.details(saved));
         return saved;
@@ -135,23 +140,35 @@ public class CleanupGovernanceService {
                 GovernanceAudit.details(get(id)));
         return next;
     }
+    private static void requireNameConsent(CleanupGovernanceTask task, long version, String mode, String risk) {
+        if (task.version() != version)
+            throw new BusinessException("VERSION_CONFLICT", "cleanup task changed");
+        if (!CleanupGovernanceTask.KEY_NAME.equals(task.mode()))
+            throw new BusinessException("CLEANUP_IDENTITY_UNAVAILABLE", "严格保护缺少可在删除时验证的业务身份或受控停写证明，仅允许预检");
+        if (!task.mode().equals(mode) || !CleanupGovernanceTask.NAME_RISK.equals(risk))
+            throw new BusinessException("CLEANUP_RISK_REQUIRED", "按名清理可能删除同名重建或扫描后修改的数据，须明确接受风险");
+    }
     @Transactional
-    public CleanupGovernanceTask approve(long id, long version, String operator, String note) {
+    public CleanupGovernanceTask approve(long id, long version, String operator, String note, String mode,
+            String risk) {
+        var current = get(id);
+        requireNameConsent(current, version, mode, risk);
         if (note == null || note.isBlank())
             throw new BusinessException("CLEANUP_CONFIRMATION_REQUIRED", "approval note is required");
-        if (get(id).status() != TtlGovernanceStatus.AWAITING_APPROVAL)
+        if (current.status() != TtlGovernanceStatus.AWAITING_APPROVAL)
             throw new BusinessException("CLEANUP_NOT_READY",
                     "preflight must complete or be explicitly skipped before approval");
-        var next = transition(id, version, TtlGovernanceStatus.APPROVED, TtlApprovalStatus.APPROVED, note);
+        var next = transition(id, version, TtlGovernanceStatus.APPROVED, TtlApprovalStatus.APPROVED, note, risk);
         audits.append(operator, "CLEANUP_GOVERNANCE_APPROVE", "CLEANUP_GOVERNANCE", Long.toString(id), "SUCCESS",
                 GovernanceAudit.details(get(id)));
         return next;
     }
     @Transactional
-    public CleanupGovernanceTask start(long id, long version, String operator, String key) {
+    public CleanupGovernanceTask start(long id, long version, String operator, String key, String mode, String risk) {
         var current = get(id);
+        requireNameConsent(current, version, mode, risk);
         if ((current.status() != TtlGovernanceStatus.APPROVED && current.status() != TtlGovernanceStatus.PAUSED)
-                || current.approvalStatus() != TtlApprovalStatus.APPROVED)
+                || !current.allowsNameDeletion())
             throw new BusinessException("CLEANUP_APPROVAL_REQUIRED", "approved dry run is required");
         previousRunExiting(id);
         runner.checkCapacity("CLEANUP_GOVERNANCE");
@@ -192,14 +209,18 @@ public class CleanupGovernanceService {
         return next;
     }
     @Transactional
-    public CleanupGovernanceTask skipDryRunAndStart(long id, long version, String operator, String reason, String key) {
+    public CleanupGovernanceTask skipDryRunAndStart(long id, long version, String operator, String reason, String key,
+            String mode, String risk) {
         var current = get(id);
+        requireNameConsent(current, version, mode, risk);
         if (!Set.of(TtlGovernanceStatus.CREATED, TtlGovernanceStatus.DRY_RUN_PAUSED).contains(current.status()))
             throw new BusinessException("CLEANUP_INVALID_STATE", "pause preflight before skipping");
-        String details = GovernanceAudit.skip(current.status(), reason);
+        String details = GovernanceAudit.skip(current.status(), reason,
+                Map.of("状态", TtlGovernanceStatus.RUNNING, "清理模式", mode, "接受同名重建和扫描后变更删除风险", risk, "请求版本", version));
         previousRunExiting(id);
         runner.checkCapacity("CLEANUP_GOVERNANCE");
-        var next = transition(id, version, TtlGovernanceStatus.RUNNING, TtlApprovalStatus.APPROVED, reason.trim());
+        var next = transition(id, version, TtlGovernanceStatus.RUNNING, TtlApprovalStatus.APPROVED, reason.trim(),
+                risk);
         audits.append(operator, "CLEANUP_GOVERNANCE_SKIP_DRY_RUN", "CLEANUP_GOVERNANCE", Long.toString(id), "SUCCESS",
                 details);
         audits.append(operator, "CLEANUP_GOVERNANCE_EXECUTION_AUTHORIZED", "CLEANUP_GOVERNANCE", Long.toString(id),
@@ -221,11 +242,17 @@ public class CleanupGovernanceService {
             throw new BusinessException("REQUEST_IN_PROGRESS", "上一个执行批次仍在退出，请稍后重试");
         });
     }
-    public CleanupGovernanceTask transition(long id, long version, TtlGovernanceStatus status,
+    private CleanupGovernanceTask transition(long id, long version, TtlGovernanceStatus status,
             TtlApprovalStatus approval, String note) {
+        return transition(id, version, status, approval, note, null);
+    }
+    private CleanupGovernanceTask transition(long id, long version, TtlGovernanceStatus status,
+            TtlApprovalStatus approval, String note, String grant) {
         var c = get(id);
+        String risk = approval == TtlApprovalStatus.PENDING ? null : grant == null ? c.acceptedRisk() : grant;
         var n = new CleanupGovernanceTask(c.id(), c.taskNo(), c.clusterId(), c.databaseNo(), c.includePattern(),
-                c.impactLimit(), c.scanRatePerSecond(), status, approval, note, version, c.createdAt(), Instant.now());
+                c.impactLimit(), c.scanRatePerSecond(), status, approval, note, version, c.createdAt(), Instant.now(),
+                c.mode(), risk);
         if (!tasks.updateTask(n, version))
             throw new BusinessException("VERSION_CONFLICT", "cleanup task changed");
         return get(id);
@@ -280,7 +307,8 @@ public class CleanupGovernanceService {
     private void failTask(CleanupGovernanceTask task) {
         tasks.updateTask(new CleanupGovernanceTask(task.id(), task.taskNo(), task.clusterId(), task.databaseNo(),
                 task.includePattern(), task.impactLimit(), task.scanRatePerSecond(), TtlGovernanceStatus.FAILED,
-                task.approvalStatus(), task.approvalNote(), task.version(), task.createdAt(), Instant.now()),
+                task.approvalStatus(), task.approvalNote(), task.version(), task.createdAt(), Instant.now(),
+                task.mode(), task.acceptedRisk()),
                 task.version());
     }
     private void executeScan(long id, long expectedVersion, TtlGovernanceStatus phase, boolean resume) {
@@ -288,6 +316,8 @@ public class CleanupGovernanceService {
         CleanupGovernanceTask task = get(id);
         if (!accepts(expectedVersion, phase, task))
             return;
+        if (apply && !task.allowsNameDeletion())
+            throw new IllegalStateException("CLEANUP_APPROVAL_REQUIRED");
         var topology = apply ? null : reads.topology(task.clusterId(), task.databaseNo());
         var targets = apply
                 ? redis.scanShards(task.clusterId(), task.databaseNo()).stream()

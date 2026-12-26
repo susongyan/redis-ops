@@ -136,3 +136,4 @@ ADR 记录会长期影响代码结构、运行方式、安全边界或迁移成�
 ```
 
 - [ADR-084 治理写入互斥和不可逆操作记账](ADR-084-governance-writer.md)
+- [ADR-085 清理身份保护与按名授权](ADR-085-cleanup-mode.md)

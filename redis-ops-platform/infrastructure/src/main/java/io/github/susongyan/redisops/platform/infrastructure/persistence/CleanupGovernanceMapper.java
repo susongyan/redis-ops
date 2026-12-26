@@ -7,16 +7,16 @@ import org.apache.ibatis.annotations.*;
 
 @Mapper
 public interface CleanupGovernanceMapper {
-    @Insert("INSERT INTO cleanup_governance_task(task_no,cluster_id,database_no,include_pattern,impact_limit,scan_rate_per_second,status,approval_status,approval_note,version) VALUES(#{taskNo},#{clusterId},#{databaseNo},#{includePattern},#{impactLimit},#{scanRatePerSecond},#{status},#{approvalStatus},#{approvalNote},0)")
+    @Insert("INSERT INTO cleanup_governance_task(task_no,cluster_id,database_no,include_pattern,impact_limit,scan_rate_per_second,status,approval_status,approval_note,version,cleanup_mode) VALUES(#{taskNo},#{clusterId},#{databaseNo},#{includePattern},#{impactLimit},#{scanRatePerSecond},#{status},#{approvalStatus},#{approvalNote},0,#{mode})")
     @Options(useGeneratedKeys = true, keyProperty = "id")
     void insertTask(TaskRow row);
-    @Select("SELECT id,task_no taskNo,cluster_id clusterId,database_no databaseNo,include_pattern includePattern,impact_limit impactLimit,scan_rate_per_second scanRatePerSecond,status,approval_status approvalStatus,approval_note approvalNote,version,created_at createdAt,updated_at updatedAt FROM cleanup_governance_task WHERE id=#{id}")
+    @Select("SELECT id,task_no taskNo,cluster_id clusterId,database_no databaseNo,include_pattern includePattern,impact_limit impactLimit,scan_rate_per_second scanRatePerSecond,status,approval_status approvalStatus,approval_note approvalNote,version,created_at createdAt,updated_at updatedAt,cleanup_mode mode,accepted_risk acceptedRisk FROM cleanup_governance_task WHERE id=#{id}")
     CleanupGovernanceTask task(long id);
-    @Select("SELECT id,task_no taskNo,cluster_id clusterId,database_no databaseNo,include_pattern includePattern,impact_limit impactLimit,scan_rate_per_second scanRatePerSecond,status,approval_status approvalStatus,approval_note approvalNote,version,created_at createdAt,updated_at updatedAt FROM cleanup_governance_task ORDER BY id DESC")
+    @Select("SELECT id,task_no taskNo,cluster_id clusterId,database_no databaseNo,include_pattern includePattern,impact_limit impactLimit,scan_rate_per_second scanRatePerSecond,status,approval_status approvalStatus,approval_note approvalNote,version,created_at createdAt,updated_at updatedAt,cleanup_mode mode,accepted_risk acceptedRisk FROM cleanup_governance_task ORDER BY id DESC")
     List<CleanupGovernanceTask> tasks();
-    @Select("SELECT id,task_no taskNo,cluster_id clusterId,database_no databaseNo,include_pattern includePattern,impact_limit impactLimit,scan_rate_per_second scanRatePerSecond,status,approval_status approvalStatus,approval_note approvalNote,version,created_at createdAt,updated_at updatedAt FROM cleanup_governance_task WHERE status IN ('DRY_RUN','RUNNING') AND updated_at < DATE_SUB(CURRENT_TIMESTAMP(3), INTERVAL #{minutes} MINUTE)")
+    @Select("SELECT id,task_no taskNo,cluster_id clusterId,database_no databaseNo,include_pattern includePattern,impact_limit impactLimit,scan_rate_per_second scanRatePerSecond,status,approval_status approvalStatus,approval_note approvalNote,version,created_at createdAt,updated_at updatedAt,cleanup_mode mode,accepted_risk acceptedRisk FROM cleanup_governance_task WHERE status IN ('DRY_RUN','RUNNING') AND updated_at < DATE_SUB(CURRENT_TIMESTAMP(3), INTERVAL #{minutes} MINUTE)")
     List<CleanupGovernanceTask> findStaleQueuedTasks(@Param("minutes") int minutes);
-    @Update("UPDATE cleanup_governance_task SET status=#{status},approval_status=#{approvalStatus},approval_note=#{approvalNote},version=version+1,updated_at=CURRENT_TIMESTAMP(3) WHERE id=#{id} AND version=#{version}")
+    @Update("UPDATE cleanup_governance_task SET status=#{status},approval_status=#{approvalStatus},approval_note=#{approvalNote},accepted_risk=#{acceptedRisk},version=version+1,updated_at=CURRENT_TIMESTAMP(3) WHERE id=#{id} AND version=#{version} AND cleanup_mode=#{mode}")
     int updateTask(TaskRow row);
     @Insert("INSERT INTO cleanup_governance_run(task_id,run_no,status,planned_keys,scanned_keys,candidate_keys,deleted_keys,skipped_keys,failed_keys,started_at,completed_at,heartbeat_at,error_code) VALUES(#{taskId},#{runNo},#{status},#{plannedKeys},#{scannedKeys},#{candidateKeys},#{deletedKeys},#{skippedKeys},#{failedKeys},#{startedAt},#{completedAt},CURRENT_TIMESTAMP(3),#{errorCode})")
     @Options(useGeneratedKeys = true, keyProperty = "id")
@@ -51,7 +51,7 @@ public interface CleanupGovernanceMapper {
     int finalizeCheckpoints(@Param("runId") long runId, @Param("status") String status);
     class TaskRow {
         public Long id;
-        public String taskNo, includePattern, status, approvalStatus, approvalNote;
+        public String taskNo, includePattern, status, approvalStatus, approvalNote, mode, acceptedRisk;
         public long clusterId, impactLimit, version;
         public int databaseNo, scanRatePerSecond;
     }

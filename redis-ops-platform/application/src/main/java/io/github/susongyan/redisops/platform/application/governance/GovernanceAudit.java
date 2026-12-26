@@ -20,13 +20,17 @@ final class GovernanceAudit {
         return AuditDetails.change("数据清理操作", Map.of(), AuditDetails.fields(
                 "任务", t.taskNo(), "状态", t.status(), "审批状态", t.approvalStatus(), "版本", t.version(),
                 "集群 ID", t.clusterId(), "DB", t.databaseNo(), "规则 SHA-256", fingerprint(t.includePattern()),
-                "影响上限", t.impactLimit(), "速率 Key/s", t.scanRatePerSecond()), t.approvalNote());
+                "清理模式", t.mode(), "接受同名重建和扫描后变更删除风险", t.acceptedRisk(), "影响上限", t.impactLimit(), "速率 Key/s",
+                t.scanRatePerSecond()), t.approvalNote());
     }
     static String skip(TtlGovernanceStatus before, String reason) {
+        return skip(before, reason, Map.of("状态", TtlGovernanceStatus.RUNNING));
+    }
+    static String skip(TtlGovernanceStatus before, String reason, Map<String, Object> after) {
         if (reason == null || reason.isBlank() || reason.length() > 500)
             throw new IllegalArgumentException("GOVERNANCE_SKIP_REASON_REQUIRED");
         return AuditDetails.change("明确跳过预检并授权执行", Map.of("状态", before),
-                Map.of("状态", TtlGovernanceStatus.RUNNING), reason.trim());
+                after, reason.trim());
     }
     private static String fingerprint(String pattern) {
         try {

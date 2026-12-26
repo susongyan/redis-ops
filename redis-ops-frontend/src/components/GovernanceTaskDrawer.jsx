@@ -1,3 +1,4 @@
+import {byName, authorized, strictWarning, nameWarning} from '../cleanupMode.js'
 import { Alert, Badge, Descriptions, Divider, Drawer, Progress, Space, Table, Tag, Typography } from 'antd'
 import { useEffect, useRef, useState } from 'react'
 import ScanReadNotice, { scanTargetLabel } from './ScanReadNotice.jsx'
@@ -50,8 +51,12 @@ export default function GovernanceTaskDrawer({ detail, clusters, kind, actions, 
   }, [signature])
   return <Drawer open={!!task} onClose={onClose} title={`${ttl ? 'TTL 治理' : '数据清理'}详情 · ${task?.taskNo || ''}`} width="min(920px, 100vw)" footer={task && <Space wrap>{actions(task)}</Space>} destroyOnHidden>
     {task && <>
-      <Space wrap style={{ marginBottom: 16 }}><Tag color={governanceColors[task.status]}>{governanceLabels[task.status] || task.status}</Tag><Tag>{task.approvalStatus === 'APPROVED' ? '执行已授权' : '尚未授权执行'}</Tag></Space>
-      {paused && <Alert type="info" showIcon message="预检已暂停，统计可能尚在完成当前批次" description="可以恢复只读预检，或填写原因并确认跳过剩余预检直接执行。部分统计不能代表全量分布；跳过需等待上一批次退出。" style={{ marginBottom: 16 }} />}
+      <Space wrap style={{ marginBottom: 16 }}><Tag color={governanceColors[task.status]}>{governanceLabels[task.status] || task.status}</Tag><Tag>{(ttl ? task.approvalStatus === 'APPROVED' : authorized(task)) ? '执行已授权' : '尚未授权执行'}</Tag></Space>
+      {!ttl && <>
+        <Alert type="warning" showIcon message={byName(task) ? '按 Key 名清理' : '严格保护'} description={byName(task) ? nameWarning : strictWarning} />
+        {detail.impact && <p>累计确认删除 {detail.impact.confirmed} · 未知占用 {detail.impact.unknown}（不代表已删除） · 明确无影响 {detail.impact.unaffected}（含未发送 {detail.impact.unsent}）</p>}
+      </>}
+      {paused && (ttl || byName(task)) && <Alert type="info" showIcon message="预检已暂停，统计可能尚在完成当前批次" description="可以恢复只读预检，或填写原因并确认跳过剩余预检直接执行。部分统计不能代表全量分布；跳过需等待上一批次退出。" style={{ marginBottom: 16 }} />}
       <Descriptions title="任务配置" bordered size="small" column={{ xs: 1, sm: 2 }} styles={{ content: { overflowWrap: 'anywhere' } }}>
         <Descriptions.Item label="状态">{executing ? <Badge status="processing" text={<Tag color={governanceColors[task.status]}>{governanceLabels[task.status]}</Tag>} /> : <Tag color={governanceColors[task.status]}>{governanceLabels[task.status] || task.status}</Tag>}</Descriptions.Item>
         <Descriptions.Item label="集群">{clusters.find(c => c.id === task.clusterId)?.name || `#${task.clusterId}`}</Descriptions.Item>
@@ -128,7 +133,7 @@ export default function GovernanceTaskDrawer({ detail, clusters, kind, actions, 
       {!run && <>
         <Divider />
         <ScanReadNotice governance checkpoints={checkpoints} />
-        <Alert type="info" showIcon message="暂无运行记录" description="可以运行只读预检，或核对范围后选择跳过预检并执行。" />
+        <Alert type="info" showIcon message="暂无运行记录" description={ttl || byName(task) ? "可以运行只读预检，或核对范围后选择跳过预检并执行。" : strictWarning} />
       </>}
     </>}
   </Drawer>

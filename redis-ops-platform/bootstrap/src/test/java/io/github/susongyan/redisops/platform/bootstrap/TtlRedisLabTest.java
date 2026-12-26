@@ -15,6 +15,35 @@ import static org.junit.jupiter.api.Assertions.*;
 
 @EnabledIfEnvironmentVariable(named = "LAB_REDIS_AUTH", matches = "[a-f0-9]{48}")
 class TtlRedisLabTest extends TtlLabFixture {
+    // Synthetic producer protocol only. A generation is trusted only if no writer can reuse it.
+    @Test
+    void atomicGenerationAndDeadlineDistinguishRecreationEvenWithIdenticalPayload() {
+        String script = """
+                local now = tonumber(redis.call('TIME')[1])
+                if ARGV[1] == '' or now >= tonumber(ARGV[2]) then return 0 end
+                if redis.call('HGET', KEYS[1], 'generation') ~= ARGV[1] then return 0 end
+                return redis.call('UNLINK', KEYS[1])
+                """;
+        String key = "generation";
+        java.util.function.BiFunction<String, String, Long> remove = (generation, expiry) -> commands.eval(script,
+                io.lettuce.core.ScriptOutputType.INTEGER, new String[]{key}, generation, expiry);
+        String future = Long.toString(Long.parseLong(commands.time().getFirst()) + 120);
+        commands.hset(key, "payload", "same");
+        assertEquals(0L, remove.apply("1", future));
+        commands.hset(key, "generation", "1");
+        assertEquals(0L, remove.apply("", future));
+        assertEquals(0L, remove.apply("1", "1"));
+        for (String value : List.of("same", "different")) {
+            assertEquals(1L, commands.del(key));
+            commands.hset(key, "generation", "2");
+            commands.hset(key, "payload", value);
+            assertEquals(0L, remove.apply("1", future));
+            assertEquals(value, commands.hget(key, "payload"));
+        }
+        assertEquals(1L, remove.apply("2", future));
+        assertEquals(0L, commands.exists(key));
+    }
+
     @Test
     void noScriptPermissionNeverFallsBackToUnconditionalExpiry() {
         commands.set("acl-check", "fixture");

@@ -21,6 +21,10 @@ class GovernanceSkipApiTest {
                 .build();
         for (String type : new String[]{"ttl", "cleanup"}) {
             String url = "/api/v1/" + type + "-governance-tasks/1/skip-dry-run-and-start";
+            if (type.equals("cleanup"))
+                mvc.perform(post(url).principal(() -> "user:7").header("If-Match", "0").header("Idempotency-Key", "key")
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"reason\":\"CHG-1\",\"confirmed\":true}"))
+                        .andExpect(status().isBadRequest());
             for (String body : new String[]{"{}", "{\"reason\":\"CHG-1\"}",
                     "{\"reason\":\"CHG-1\",\"confirmed\":false}", "{\"reason\":\" \",\"confirmed\":true}"})
                 mvc.perform(post(url).principal(() -> "user:7").header("If-Match", "0").header("Idempotency-Key", "key")
@@ -30,6 +34,14 @@ class GovernanceSkipApiTest {
                     .andExpect(status().isBadRequest());
             mvc.perform(post(url).principal(() -> "user:7").header("If-Match", "0")
                     .contentType(MediaType.APPLICATION_JSON).content("{\"reason\":\"CHG-1\",\"confirmed\":true}"))
+                    .andExpect(status().isBadRequest());
+        }
+        for (String invalid : new String[]{"\"reason\":\"lab\",\"confirmed\":false",
+                "\"reason\":\" \",\"confirmed\":true"}) {
+            mvc.perform(post("/api/v1/cleanup-governance-tasks/1/skip-dry-run-and-start").principal(() -> "user:7")
+                    .header("If-Match", "0").header("Idempotency-Key", "key").contentType(MediaType.APPLICATION_JSON)
+                    .content("{\"mode\":\"KEY_NAME\",\"acceptedRisk\":\"DELETE_CHANGED_OR_RECREATED_V1\"," + invalid
+                            + "}"))
                     .andExpect(status().isBadRequest());
         }
         verifyNoInteractions(ttl, cleanup, idempotency);

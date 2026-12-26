@@ -43,7 +43,7 @@ public class JdbcGovernanceWriter implements GovernanceWriter {
                     "another writer or unresolved dispatch owns this database");
         }
         if (owner.kind() == Kind.CLEANUP && !Boolean.TRUE.equals(jdbc.queryForObject(
-                "SELECT unknown_count=0 AND confirmed_count<impact_limit FROM cleanup_governance_task WHERE id=? FOR UPDATE",
+                "SELECT cleanup_mode='KEY_NAME' AND accepted_risk='DELETE_CHANGED_OR_RECREATED_V1' AND approval_status='APPROVED' AND unknown_count=0 AND confirmed_count<impact_limit FROM cleanup_governance_task WHERE id=? FOR UPDATE",
                 Boolean.class, owner.task())))
             throw new BusinessException("CLEANUP_REVIEW_REQUIRED", "cleanup impact requires review");
     }
@@ -70,7 +70,7 @@ public class JdbcGovernanceWriter implements GovernanceWriter {
                     owner.task(), owner.version()));
             if (owner.kind() == Kind.CLEANUP && jdbc.update(
                     "UPDATE cleanup_governance_task SET unknown_count=unknown_count+?,updated_at=updated_at"
-                            + " WHERE id=? AND unknown_count=0 AND confirmed_count+?<=impact_limit",
+                            + " WHERE id=? AND cleanup_mode='KEY_NAME' AND accepted_risk='DELETE_CHANGED_OR_RECREATED_V1' AND unknown_count=0 AND confirmed_count+?<=impact_limit",
                     count, owner.task(), count) != 1)
                 throw new IllegalStateException("CLEANUP_IMPACT_LIMIT");
         });
