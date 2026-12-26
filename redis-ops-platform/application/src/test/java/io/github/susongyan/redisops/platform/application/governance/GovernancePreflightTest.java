@@ -137,7 +137,7 @@ class GovernancePreflightTest {
                 () -> cleanupService.skipDryRunAndStart(2, 1, "user:1", "reason", "job-key"));
     }
     @Test
-    void bothRejectConflictingWritesButAllowPreflight() {
+    void bothRejectConflictingWrites() {
         doThrow(new BusinessException("GOVERNANCE_CLUSTER_BUSY", "busy")).when(writer)
                 .acquire(new GovernanceWriter.Owner(GovernanceWriter.Kind.TTL, 1, 1), 10, 0);
         doThrow(new BusinessException("CLEANUP_CLUSTER_BUSY", "busy")).when(writer)
@@ -147,9 +147,13 @@ class GovernancePreflightTest {
         assertEquals("CLEANUP_CLUSTER_BUSY", assertThrows(BusinessException.class,
                 () -> cleanupService.skipDryRunAndStart(2, 0, "user:1", "r", "k")).code());
         verify(runner, never()).submitAfterCommit(anyString(), any());
-        setup();
+    }
+
+    @Test
+    void preflightDoesNotClaimWriter() {
         assertEquals(TtlGovernanceStatus.DRY_RUN, ttlService.dryRun(1, 0, "user:1", "k").status());
         assertEquals(TtlGovernanceStatus.DRY_RUN, cleanupService.dryRun(2, 0, "user:1", "k").status());
+        verify(writer, never()).acquire(any(), anyLong(), anyInt());
     }
 
     @Test
