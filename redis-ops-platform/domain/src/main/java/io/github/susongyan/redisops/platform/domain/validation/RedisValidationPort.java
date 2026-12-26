@@ -28,6 +28,30 @@ public interface RedisValidationPort {
      */
     List<Boolean> unlinkIfPresentBatch(long clusterId, int database, List<byte[]> keys);
 
+    /** Aggregate only. Unsent groups and explicit negative replies are known to have no effect. */
+    final class UnlinkFailure extends RuntimeException {
+        private final int confirmed, unaffected, unknown, unsent;
+        public UnlinkFailure(int confirmed, int unaffected, int unknown, int unsent, RuntimeException cause) {
+            super(unknown > 0 ? "CLEANUP_UNKNOWN_RESULT" : "CLEANUP_PARTIAL_FAILURE", cause);
+            this.confirmed = confirmed;
+            this.unaffected = unaffected;
+            this.unknown = unknown;
+            this.unsent = unsent;
+        }
+        public int unsent() {
+            return unsent;
+        }
+        public int confirmed() {
+            return confirmed;
+        }
+        public int unaffected() {
+            return unaffected;
+        }
+        public int unknown() {
+            return unknown;
+        }
+    }
+
     record ValidationKey(byte[] bytes) {
     }
 

@@ -25,12 +25,14 @@ class GovernanceExecutionTest {
     final TtlGovernanceRepository ttlRepo = mock(TtlGovernanceRepository.class);
     final CleanupGovernanceRepository cleanupRepo = mock(CleanupGovernanceRepository.class);
     final AlertService alerts = mock(AlertService.class);
+    final GovernanceWriter writer = mock(GovernanceWriter.class);
     final TtlGovernanceService ttlService = new TtlGovernanceService(ttlRepo, mock(ClusterRepository.class),
             mock(AuditRepository.class), mock(io.github.susongyan.redisops.platform.application.LocalJobRunner.class),
-            redis, reads, alerts);
+            redis, reads, alerts, null, writer);
     final CleanupGovernanceService cleanupService = new CleanupGovernanceService(cleanupRepo,
             mock(ClusterRepository.class), mock(AuditRepository.class),
-            mock(io.github.susongyan.redisops.platform.application.LocalJobRunner.class), redis, reads, alerts);
+            mock(io.github.susongyan.redisops.platform.application.LocalJobRunner.class), redis, reads, alerts, null,
+            writer);
     TtlGovernanceTask ttl(TtlGovernanceStatus status, long version) {
         return new TtlGovernanceTask(1L, "TTL-1", 10, 0, "*", 60, 100000, 1000, status,
                 status == TtlGovernanceStatus.RUNNING ? TtlApprovalStatus.APPROVED : TtlApprovalStatus.PENDING,
@@ -43,6 +45,7 @@ class GovernanceExecutionTest {
     }
     @BeforeEach
     void setup() {
+        when(writer.begin(any())).thenReturn(true);
         when(reads.topology(10, 0)).thenReturn(topology);
         when(reads.count(eq(10L), eq(0), any())).thenReturn(100L);
         when(redis.countKeys(10, 0)).thenReturn(100L);

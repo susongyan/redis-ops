@@ -8,7 +8,6 @@ public interface CleanupGovernanceRepository {
     CleanupGovernanceTask saveTask(CleanupGovernanceTask task);
     Optional<CleanupGovernanceTask> findTask(long id);
     List<CleanupGovernanceTask> findTasks();
-    Optional<CleanupGovernanceTask> findActiveTaskForCluster(long clusterId);
     List<CleanupGovernanceTask> findStaleQueuedTasks(int minutes);
     boolean updateTask(CleanupGovernanceTask task, long version);
     CleanupGovernanceRun saveRun(CleanupGovernanceRun run);

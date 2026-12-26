@@ -16,8 +16,6 @@ public interface TtlGovernanceMapper {
 
     @Select("SELECT id,task_no taskNo,cluster_id clusterId,database_no databaseNo,include_pattern includePattern,target_ttl_seconds targetTtlSeconds,scan_rate_per_second scanRatePerSecond,max_keys maxKeys,status,approval_status approvalStatus,version,created_at createdAt,updated_at updatedAt FROM ttl_governance_task ORDER BY id DESC")
     List<TtlGovernanceTask> tasks();
-    @Select("SELECT id,task_no taskNo,cluster_id clusterId,database_no databaseNo,include_pattern includePattern,target_ttl_seconds targetTtlSeconds,scan_rate_per_second scanRatePerSecond,max_keys maxKeys,status,approval_status approvalStatus,version,created_at createdAt,updated_at updatedAt FROM ttl_governance_task WHERE status IN ('DRY_RUN','RUNNING') AND cluster_id=#{clusterId} ORDER BY id DESC LIMIT 1")
-    TtlGovernanceTask findActiveTaskForCluster(long clusterId);
     @Select("SELECT id,task_no taskNo,cluster_id clusterId,database_no databaseNo,include_pattern includePattern,target_ttl_seconds targetTtlSeconds,scan_rate_per_second scanRatePerSecond,max_keys maxKeys,status,approval_status approvalStatus,version,created_at createdAt,updated_at updatedAt FROM ttl_governance_task WHERE status IN ('DRY_RUN','RUNNING') AND updated_at < DATE_SUB(CURRENT_TIMESTAMP(3), INTERVAL #{minutes} MINUTE)")
     List<TtlGovernanceTask> findStaleQueuedTasks(@Param("minutes") int minutes);
 
@@ -28,8 +26,8 @@ public interface TtlGovernanceMapper {
     @Options(useGeneratedKeys = true, keyProperty = "id")
     void insertRun(RunRow row);
 
-    @Update("UPDATE ttl_governance_run SET status=#{status},planned_keys=#{plannedKeys},scanned_keys=#{scannedKeys},candidate_keys=#{candidateKeys},applied_keys=#{appliedKeys},skipped_keys=#{skippedKeys},failed_keys=#{failedKeys},completed_at=#{completedAt},heartbeat_at=CURRENT_TIMESTAMP(3),error_code=#{errorCode} WHERE id=#{id}")
-    void updateRun(RunRow row);
+    @Update("UPDATE ttl_governance_run SET status=#{status},planned_keys=#{plannedKeys},scanned_keys=#{scannedKeys},candidate_keys=#{candidateKeys},applied_keys=#{appliedKeys},skipped_keys=#{skippedKeys},failed_keys=#{failedKeys},completed_at=#{completedAt},heartbeat_at=CURRENT_TIMESTAMP(3),error_code=#{errorCode} WHERE id=#{id} AND status IN ('DRY_RUN','RUNNING')")
+    int updateRun(RunRow row);
 
     @Select("SELECT id,task_id taskId,run_no runNo,status,planned_keys plannedKeys,scanned_keys scannedKeys,candidate_keys candidateKeys,applied_keys appliedKeys,skipped_keys skippedKeys,failed_keys failedKeys,started_at startedAt,completed_at completedAt,error_code errorCode FROM ttl_governance_run WHERE task_id=#{taskId} ORDER BY id DESC LIMIT 1")
     TtlGovernanceRun latestRun(long taskId);

@@ -23,12 +23,14 @@ class GovernancePreflightTest {
     final CleanupGovernanceRepository cleanupRepo = mock(CleanupGovernanceRepository.class);
     final AtomicReference<TtlGovernanceTask> ttl = new AtomicReference<>();
     final AtomicReference<CleanupGovernanceTask> cleanup = new AtomicReference<>();
+    final GovernanceWriter writer = mock(GovernanceWriter.class);
     final TtlGovernanceService ttlService = new TtlGovernanceService(ttlRepo, mock(ClusterRepository.class), audits,
-            runner, mock(RedisValidationPort.class), mock(ReadOnlyScanPort.class), mock(AlertService.class));
+            runner, mock(RedisValidationPort.class), mock(ReadOnlyScanPort.class), mock(AlertService.class), null,
+            writer);
     final CleanupGovernanceService cleanupService = new CleanupGovernanceService(cleanupRepo,
             mock(ClusterRepository.class), audits, runner, mock(RedisValidationPort.class),
             mock(ReadOnlyScanPort.class),
-            mock(AlertService.class));
+            mock(AlertService.class), null, writer);
     TtlGovernanceTask ttlTask(TtlGovernanceStatus state, TtlApprovalStatus approval, long version) {
         return new TtlGovernanceTask(1L, "TTL-1", 10, 0, "private-pattern:*", 60, 100, 1000, state, approval, version,
                 Instant.EPOCH, Instant.EPOCH);
@@ -39,6 +41,7 @@ class GovernancePreflightTest {
     }
     @BeforeEach
     void setup() {
+        when(writer.begin(any())).thenReturn(true);
         ttl.set(ttlTask(TtlGovernanceStatus.CREATED, TtlApprovalStatus.PENDING, 0));
         cleanup.set(cleanupTask(TtlGovernanceStatus.CREATED, TtlApprovalStatus.PENDING, 0));
         when(ttlRepo.findTask(1)).thenAnswer(i -> Optional.of(ttl.get()));
@@ -134,21 +137,19 @@ class GovernancePreflightTest {
                 () -> cleanupService.skipDryRunAndStart(2, 1, "user:1", "reason", "job-key"));
     }
     @Test
-    void bothRejectExecutionWhenAnotherTaskRunsOnTheSameCluster() {
-        when(ttlRepo.findActiveTaskForCluster(10L))
-                .thenReturn(Optional.of(ttlTask(TtlGovernanceStatus.RUNNING, TtlApprovalStatus.APPROVED, 9)));
-        when(cleanupRepo.findActiveTaskForCluster(10L))
-                .thenReturn(Optional.of(cleanupTask(TtlGovernanceStatus.RUNNING, TtlApprovalStatus.APPROVED, 9)));
-        assertEquals("GOVERNANCE_CLUSTER_BUSY",
-                assertThrows(BusinessException.class, () -> ttlService.dryRun(1, 0, "user:1", "k")).code());
-        assertEquals("GOVERNANCE_CLUSTER_BUSY",
-                assertThrows(BusinessException.class, () -> ttlService.skipDryRunAndStart(1, 0, "user:1", "r", "k"))
-                        .code());
-        assertEquals("CLEANUP_CLUSTER_BUSY",
-                assertThrows(BusinessException.class, () -> cleanupService.dryRun(2, 0, "user:1", "k")).code());
-        assertEquals("CLEANUP_CLUSTER_BUSY",
-                assertThrows(BusinessException.class,
-                        () -> cleanupService.skipDryRunAndStart(2, 0, "user:1", "r", "k")).code());
+    void bothRejectConflictingWritesButAllowPreflight() {
+        doThrow(new BusinessException("GOVERNANCE_CLUSTER_BUSY", "busy")).when(writer)
+                .acquire(new GovernanceWriter.Owner(GovernanceWriter.Kind.TTL, 1, 1), 10, 0);
+        doThrow(new BusinessException("CLEANUP_CLUSTER_BUSY", "busy")).when(writer)
+                .acquire(new GovernanceWriter.Owner(GovernanceWriter.Kind.CLEANUP, 2, 1), 10, 0);
+        assertEquals("GOVERNANCE_CLUSTER_BUSY", assertThrows(BusinessException.class,
+                () -> ttlService.skipDryRunAndStart(1, 0, "user:1", "r", "k")).code());
+        assertEquals("CLEANUP_CLUSTER_BUSY", assertThrows(BusinessException.class,
+                () -> cleanupService.skipDryRunAndStart(2, 0, "user:1", "r", "k")).code());
+        verify(runner, never()).submitAfterCommit(anyString(), any());
+        setup();
+        assertEquals(TtlGovernanceStatus.DRY_RUN, ttlService.dryRun(1, 0, "user:1", "k").status());
+        assertEquals(TtlGovernanceStatus.DRY_RUN, cleanupService.dryRun(2, 0, "user:1", "k").status());
     }
 
     @Test

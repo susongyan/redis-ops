@@ -60,22 +60,29 @@ class TtlGovernanceLabTest extends TtlLabFixture {
 
     @BeforeAll
     static void schema() {
+        connectDatabase(true);
+    }
+
+    private static void connectDatabase(boolean initialize) {
         String name = System.getenv("LAB_DB");
+        assertTrue(name.matches("lab[a-f0-9]{20}"));
         int port = Integer.parseInt(System.getenv("LAB_SQL_PORT"));
         var ds = new DriverManagerDataSource("jdbc:mysql://127.0.0.1:" + port + "/" + name
                 + "?connectTimeout=3000&socketTimeout=5000", name, System.getenv("LAB_DB_AUTH"));
         jdbc = new JdbcTemplate(ds);
         assertEquals(name, jdbc.queryForObject("SELECT DATABASE()", String.class));
-        assertEquals(0, jdbc.queryForObject(
-                "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE()", Integer.class));
-        var migrations = new ResourceDatabasePopulator();
-        for (String file : List.of("V1__asset_management", "V2__complete_asset_management", "V21__ttl_governance",
-                "V22__cleanup_governance",
-                "V33__audit_change_details", "V42__governance_run_heartbeat"))
-            migrations.addScript(new ClassPathResource("db/migration/" + file + ".sql"));
-        migrations.execute(ds);
-        // Only the audit column of V32; unrelated sync and failover tables are not loaded here.
-        jdbc.execute("ALTER TABLE audit_log ADD COLUMN operator_snapshot JSON NULL");
+        if (initialize) {
+            assertEquals(0, jdbc.queryForObject(
+                    "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE()", Integer.class));
+            var migrations = new ResourceDatabasePopulator();
+            for (String file : List.of("V1__asset_management", "V2__complete_asset_management", "V21__ttl_governance",
+                    "V22__cleanup_governance",
+                    "V33__audit_change_details", "V42__governance_run_heartbeat", "V55__governance_writer"))
+                migrations.addScript(new ClassPathResource("db/migration/" + file + ".sql"));
+            migrations.execute(ds);
+            // Only the audit column of V32; unrelated sync and failover tables are not loaded here.
+            jdbc.execute("ALTER TABLE audit_log ADD COLUMN operator_snapshot JSON NULL");
+        }
         var cfg = new Configuration(new Environment("lab", new SpringManagedTransactionFactory(), ds));
         cfg.addMapper(TtlGovernanceMapper.class);
         cfg.addMapper(AssetMapper.class);
@@ -101,10 +108,11 @@ class TtlGovernanceLabTest extends TtlLabFixture {
                 new ActorSnapshots(jdbc, new ObjectMapper()));
         cleanup = new CleanupGovernanceService(new MyBatisCleanupGovernanceRepository(
                 sql.getMapper(CleanupGovernanceMapper.class)), clusters, audits, runner, writes,
-                new BoundedDistributionRedis(profiles), mock(AlertService.class), tx.getTransactionManager());
+                new BoundedDistributionRedis(profiles), mock(AlertService.class), tx.getTransactionManager(),
+                new JdbcGovernanceWriter(jdbc, tx.getTransactionManager()));
         return new TtlGovernanceService(new MyBatisTtlGovernanceRepository(sql.getMapper(TtlGovernanceMapper.class)),
                 clusters, audits, runner, writes, new BoundedDistributionRedis(profiles), mock(AlertService.class),
-                tx.getTransactionManager());
+                tx.getTransactionManager(), new JdbcGovernanceWriter(jdbc, tx.getTransactionManager()));
     }
 
     @AfterEach
@@ -353,7 +361,10 @@ class TtlGovernanceLabTest extends TtlLabFixture {
     }
 
     private CleanupGovernanceTask approvedCleanup(String pattern) throws InterruptedException {
-        var task = request(() -> cleanup.create(1, db, pattern, 10, 10000, ACTOR));
+        return approvedCleanup(pattern, 10);
+    }
+    private CleanupGovernanceTask approvedCleanup(String pattern, long limit) throws InterruptedException {
+        var task = request(() -> cleanup.create(1, db, pattern, limit, 10000, ACTOR));
         request(() -> cleanup.dryRun(task.id(), task.version(), ACTOR, UUID.randomUUID().toString()));
         drain();
         var ready = cleanup.get(task.id());
@@ -412,7 +423,7 @@ class TtlGovernanceLabTest extends TtlLabFixture {
                 + "('CLEANUP_GOVERNANCE_START','TTL_GOVERNANCE_START')", Integer.class);
     }
 
-    // D1 characterization. Force both transactions past the idle check before either commits.
+    // Both transactions enter start together. Keep the winner queued until the loser has returned.
     @ParameterizedTest
     @CsvSource({"false,false", "true,true", "false,true"})
     void concurrentRequestsShareOneCandidate(boolean leftDelete, boolean rightDelete) throws Exception {
@@ -420,37 +431,37 @@ class TtlGovernanceLabTest extends TtlLabFixture {
         commands.set(key, "fixture");
         var attempts = List.of(prepare(leftDelete, key), prepare(rightDelete, key));
         int before = starts();
-        runner.destroy();
-        runner = new LocalJobRunner(2, 4);
-        service = instance();
-        var commit = new CyclicBarrier(2);
-        var write = new CyclicBarrier(2);
-        beforeWrite(write);
+        var enter = new CyclicBarrier(2);
+        var release = new CyclicBarrier(2);
+        runner.submit("freeze", () -> meet(release));
+        int winner;
         try (var pool = Executors.newFixedThreadPool(2)) {
-            var futures = attempts.stream().map(attempt -> pool.submit(() -> request(() -> {
-                long version = attempt.start().get();
-                meet(commit);
-                return version;
-            }))).toList();
-            for (int i = 0; i < 2; i++)
-                assertEquals(attempts.get(i).version() + 1, futures.get(i).get(15, TimeUnit.SECONDS));
+            var futures = attempts.stream().map(attempt -> pool.submit(() -> {
+                try {
+                    long version = request(() -> {
+                        meet(enter);
+                        return attempt.start().get();
+                    });
+                    assertEquals(attempt.version() + 1, version);
+                    return true;
+                } catch (BusinessException denied) {
+                    assertTrue(Set.of("GOVERNANCE_CLUSTER_BUSY", "CLEANUP_CLUSTER_BUSY").contains(denied.code()));
+                    return false;
+                }
+            })).toList();
+            boolean left = futures.getFirst().get(15, TimeUnit.SECONDS);
+            boolean right = futures.getLast().get(15, TimeUnit.SECONDS);
+            System.out.printf("lab cleanup=%b/%b admitted=%b/%b audits=%d%n", leftDelete, rightDelete, left, right,
+                    starts() - before);
+            assertNotEquals(left, right, "one writer per asset and DB");
+            assertEquals(1, starts() - before);
+            winner = left ? 0 : 1;
+        } finally {
+            meet(release);
+            drain();
         }
-        var finished = new CyclicBarrier(3);
-        runner.submit("lab-barrier", () -> meet(finished));
-        runner.submit("lab-barrier", () -> meet(finished));
-        meet(finished);
-        assertEquals(2, starts() - before);
-        long left = attempts.getFirst().affected().get();
-        long right = attempts.getLast().affected().get();
-        System.out.printf("lab cleanup=%b/%b approved=%d/%d starts=2 affected=%d/%d%n",
-                leftDelete, rightDelete, attempts.getFirst().version(), attempts.getLast().version(), left, right);
-        if (leftDelete == rightDelete)
-            assertEquals(1, left + right);
-        else {
-            assertEquals(1, right);
-            assertTrue(left == 0 || left == 1);
-        }
-        if (rightDelete)
+        assertEquals(1L, attempts.get(winner).affected().get());
+        if (winner == 0 ? leftDelete : rightDelete)
             assertEquals(-2L, commands.ttl(key));
         else
             assertTrue(commands.ttl(key) > 550);
@@ -459,7 +470,7 @@ class TtlGovernanceLabTest extends TtlLabFixture {
     @Test
     void cleanupCheckpointFailureAndStaleDeliveryCannotDeleteReplacement() throws Exception {
         commands.set("partial:one", "fixture");
-        var task = approvedCleanup("partial:*");
+        var task = approvedCleanup("partial:*", 1);
         jdbc.execute("CREATE TRIGGER lab_cleanup BEFORE INSERT ON cleanup_governance_checkpoint "
                 + "FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='injected checkpoint failure'");
         CleanupGovernanceTask running;
@@ -480,6 +491,17 @@ class TtlGovernanceLabTest extends TtlLabFixture {
                 cleanup.get(task.id()).version(), ACTOR, "repeat")));
         assertEquals(2, cleanup.runs(task.id()).size());
         assertTrue(commands.ttl("partial:one") > 3500);
+        assertLedger(task.id(), 1, 0, 0);
+        var failed = cleanup.get(task.id());
+        request(() -> cleanup.dryRun(failed.id(), failed.version(), ACTOR, "repeat-preflight"));
+        drain();
+        var ready = cleanup.get(task.id());
+        var approved = request(() -> cleanup.approve(ready.id(), ready.version(), ACTOR, "review"));
+        assertEquals("CLEANUP_REVIEW_REQUIRED", assertThrows(BusinessException.class,
+                () -> request(() -> cleanup.start(task.id(), approved.version(), ACTOR, "retry"))).code());
+        assertEquals(APPROVED, cleanup.get(task.id()).status());
+        assertTrue(commands.ttl("partial:one") > 3500);
+        assertLedger(task.id(), 1, 0, 0);
     }
 
     @ParameterizedTest
@@ -510,6 +532,9 @@ class TtlGovernanceLabTest extends TtlLabFixture {
             assertEquals(affected, keys.stream().filter(k -> commands.ttl(k) == -2).count() - 1);
         } else {
             assertTrue(commands.ttl("edit:ttl") > 3500);
+            assertEquals(2, affected);
+            assertTrue(commands.ttl("edit:value") > 550);
+            assertTrue(commands.ttl("edit:reborn") > 550);
             assertTrue("changed".equals(commands.get("edit:value")));
             assertTrue("replacement".equals(commands.get("edit:reborn")));
             assertEquals(affected, keys.stream().filter(k -> commands.ttl(k) > 0).count() - 1);
@@ -520,9 +545,9 @@ class TtlGovernanceLabTest extends TtlLabFixture {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void repeatedStartAtControllerCannotTouchRebuiltKey(boolean delete) throws Exception {
-        String key = "api:" + delete;
+    @CsvSource({"false,false", "true,false", "false,true", "true,true"})
+    void repeatedStartAtControllerCannotTouchRebuiltKey(boolean delete, boolean skip) throws Exception {
+        String key = "api:" + delete + skip;
         commands.set(key, "fixture");
         var idempotency = new IdempotencyService(
                 new MyBatisIdempotencyRepository(sql.getMapper(IdempotencyMapper.class)));
@@ -531,29 +556,34 @@ class TtlGovernanceLabTest extends TtlLabFixture {
         long id;
         long version;
         if (delete) {
-            var task = approvedCleanup(key);
+            var task = skip ? request(() -> cleanup.create(1, db, key, 1, 10000, ACTOR)) : approvedCleanup(key);
             id = task.id();
             version = task.version();
         } else {
-            var task = approve(create(key, 1, 10000));
+            var task = skip ? create(key, 1, 10000) : approve(create(key, 1, 10000));
             id = task.id();
             version = task.version();
         }
-        String url = "/api/v1/" + (delete ? "cleanup" : "ttl") + "-governance-tasks/" + id + "/start";
+        String url = "/api/v1/" + (delete ? "cleanup" : "ttl") + "-governance-tasks/" + id
+                + (skip ? "/skip-dry-run-and-start" : "/start");
         String token = UUID.randomUUID().toString();
         int before = starts();
         for (int n = 0; n < 2; n++) {
             tx.executeWithoutResult(status -> {
                 try {
-                    mvc.perform(post(url).principal(() -> ACTOR).header("If-Match", version)
-                            .header("Idempotency-Key", token)).andExpect(status().isOk());
+                    var postRequest = post(url).principal(() -> ACTOR).header("If-Match", version)
+                            .header("Idempotency-Key", token);
+                    if (skip)
+                        postRequest.contentType("application/json")
+                                .content("{\"reason\":\"lab confirmed\",\"confirmed\":true}");
+                    mvc.perform(postRequest).andExpect(status().isOk());
                 } catch (Exception e) {
                     throw new IllegalStateException(e);
                 }
             });
             drain();
             assertEquals(1, starts() - before);
-            assertEquals(2, delete ? cleanup.runs(id).size() : service.runs(id).size());
+            assertEquals(skip ? 1 : 2, delete ? cleanup.runs(id).size() : service.runs(id).size());
             if (n == 0) {
                 if (delete)
                     assertEquals(-2L, commands.ttl(key));
@@ -584,5 +614,332 @@ class TtlGovernanceLabTest extends TtlLabFixture {
         assertEquals(2, cleanup.runs(task.id()).size());
         assertEquals(1, cleanup.latest(task.id()).orElseThrow().deletedKeys());
         assertEquals(-2L, commands.ttl("hold:one"));
+    }
+
+    private void assertLedger(long id, long confirmed, long unknown, long unaffected) {
+        // DriverManagerDataSource outside any transaction opens a fresh connection.
+        var amounts = jdbc.queryForObject(
+                "SELECT confirmed_count,unknown_count,unaffected_count FROM cleanup_governance_task WHERE id=?",
+                (rs, n) -> List.of(rs.getLong(1), rs.getLong(2), rs.getLong(3)), id);
+        System.out.printf("lab ledger confirmed/unknown/unaffected=%s%n", amounts);
+        assertEquals(List.of(confirmed, unknown, unaffected), amounts);
+    }
+
+    private String phase() {
+        return jdbc.queryForObject("SELECT phase FROM governance_writer WHERE cluster_id=1 AND database_no=?",
+                String.class, db);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void pauseOrCancelCannotFreeDispatchedPage(boolean cancel) throws Exception {
+        db = cancel ? 6 : 7;
+        commands.select(db);
+        commands.set("blocked", "fixture");
+        var task = approvedCleanup("blocked");
+        var ttl = approve(create("blocked", 1, 10000));
+        var skip = create("blocked", 1, 10000);
+        var other = request(() -> cleanup.create(1, db, "blocked", 1, 10000, ACTOR));
+        var entered = new CyclicBarrier(2);
+        var release = new CyclicBarrier(2);
+        beforeWrite(entered, release);
+        var running = request(() -> cleanup.start(task.id(), task.version(), ACTOR, "initial"));
+        meet(entered);
+        try {
+            assertEquals("IN_FLIGHT", phase());
+            assertLedger(task.id(), 0, 1, 0);
+            var stopped = request(() -> cancel
+                    ? cleanup.cancel(task.id(), running.version(), ACTOR)
+                    : cleanup.pause(task.id(), running.version(), ACTOR));
+            assertEquals(1, jdbc.update(
+                    "UPDATE cleanup_governance_run SET heartbeat_at=NOW()-INTERVAL 11 MINUTE WHERE task_id=? AND status='RUNNING'",
+                    task.id()));
+            cleanup.recoverInterrupted();
+            if (!cancel)
+                assertEquals("CLEANUP_CLUSTER_BUSY", assertThrows(BusinessException.class,
+                        () -> request(() -> cleanup.start(task.id(), stopped.version(), ACTOR, "resume"))).code());
+            assertEquals("GOVERNANCE_CLUSTER_BUSY", assertThrows(BusinessException.class, () -> start(ttl)).code());
+            assertEquals("GOVERNANCE_CLUSTER_BUSY", assertThrows(BusinessException.class,
+                    () -> request(() -> service.skipDryRunAndStart(skip.id(), skip.version(), ACTOR, "lab confirmed",
+                            "skip")))
+                    .code());
+            assertEquals("CLEANUP_CLUSTER_BUSY", assertThrows(BusinessException.class,
+                    () -> request(() -> cleanup.skipDryRunAndStart(other.id(), other.version(), ACTOR, "lab confirmed",
+                            "skip2")))
+                    .code());
+            assertEquals(CREATED, service.get(skip.id()).status());
+            assertEquals(CREATED, cleanup.get(other.id()).status());
+            cleanup.execute(task.id(), running.version(), RUNNING, false);
+            assertEquals("IN_FLIGHT", phase());
+            assertEquals(-1L, commands.ttl("blocked"));
+        } finally {
+            meet(release);
+            drain();
+        }
+        assertLedger(task.id(), 1, 0, 0);
+        assertEquals(-2L, commands.ttl("blocked"));
+        assertEquals(cancel ? CANCELLED : PAUSED, cleanup.get(task.id()).status());
+        commands.set("blocked", "replacement");
+        doAnswer(org.mockito.AdditionalAnswers.delegatesTo(adapter)).when(writes).applyTtlIfUnchangedBatch(eq(1L),
+                eq(db), anyList(), eq(-1L), eq(600L));
+        start(ttl);
+        drain();
+        assertTrue(commands.ttl("blocked") > 550);
+    }
+
+    // Run a second Platform service JVM with the same private DB and Redis. No Boot or discovery.
+    public static void main(String[] args) throws Exception {
+        var child = new TtlGovernanceLabTest();
+        child.db = 8;
+        child.connectToChild();
+        connectDatabase(false);
+        child.setup();
+        long id = Long.parseLong(args[0]);
+        var task = child.cleanup.get(id);
+        assertEquals(8, task.databaseNo());
+        assertEquals(APPROVED, task.status());
+        doAnswer(call -> {
+            var reply = child.adapter.unlinkIfPresentBatch(1, 8, call.getArgument(2));
+            // Simulate death after Redis confirmation but before the application can persist it.
+            new CountDownLatch(1).await(40, TimeUnit.SECONDS);
+            return reply;
+        }).when(child.writes).unlinkIfPresentBatch(eq(1L), eq(8), anyList());
+        child.request(() -> child.cleanup.start(id, task.version(), ACTOR, "child"));
+        child.drain();
+    }
+
+    @Test
+    void killedWriterBlocksAnotherJvmEvenAfterRecovery() throws Exception {
+        db = 8;
+        commands.select(db);
+        commands.set("kill", "fixture");
+        var task = approvedCleanup("kill", 1);
+        var ttl = approve(create("kill", 1, 10000));
+        var process = new ProcessBuilder(System.getProperty("java.home") + "/bin/java", "-cp",
+                System.getProperty("surefire.test.class.path"), getClass().getName(), task.id().toString())
+                .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start();
+        try {
+            long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+            while (commands.ttl("kill") != -2) {
+                assertTrue(process.isAlive() && System.nanoTime() < until, "second JVM did not reach UNLINK");
+                Thread.sleep(25);
+            }
+            assertEquals("IN_FLIGHT", phase());
+            assertLedger(task.id(), 0, 1, 0);
+            assertEquals("GOVERNANCE_CLUSTER_BUSY", assertThrows(BusinessException.class, () -> start(ttl)).code());
+            var read = approve(create("kill", 1, 10000));
+            assertEquals(APPROVED, read.status());
+            // Same asset, different logical database may write concurrently.
+            db = 9;
+            commands.select(db);
+            commands.set("kill", "fixture");
+            var other = create("kill", 1, 10000);
+            request(() -> service.skipDryRunAndStart(other.id(), other.version(), ACTOR, "lab confirmed",
+                    "independent"));
+            drain();
+            assertTrue(commands.ttl("kill") > 550);
+            db = 8;
+            commands.select(db);
+        } finally {
+            process.destroyForcibly();
+            assertTrue(process.waitFor(5, TimeUnit.SECONDS));
+        }
+        assertNotEquals(0, process.exitValue());
+        commands.set("kill", "replacement");
+        assertEquals(1, jdbc.update(
+                "UPDATE cleanup_governance_run SET heartbeat_at=NOW()-INTERVAL 11 MINUTE WHERE task_id=? AND status='RUNNING'",
+                task.id()));
+        service = instance();
+        cleanup.recoverInterrupted();
+        cleanup.recoverInterrupted();
+        assertEquals(FAILED, cleanup.get(task.id()).status());
+        assertEquals("GOVERNANCE_EXECUTOR_LOST", cleanup.latest(task.id()).orElseThrow().errorCode());
+        cleanup.execute(task.id(), task.version() + 1, RUNNING, false);
+        assertEquals("IN_FLIGHT", phase());
+        assertLedger(task.id(), 0, 1, 0);
+        assertEquals("GOVERNANCE_CLUSTER_BUSY", assertThrows(BusinessException.class, () -> start(ttl)).code());
+        assertEquals(-1L, commands.ttl("kill"));
+        System.out.println("lab child JVM killed after UNLINK; DB 9 admitted, DB 8 still blocked");
+    }
+
+    @Test
+    void loseSecondUnlinkReplyAfterRedisExecutedBoth() throws Exception {
+        db = 10;
+        commands.select(db);
+        commands.set("loss:1", "fixture");
+        commands.set("loss:2", "fixture");
+        var task = approvedCleanup("loss:*", 2);
+        var competitor = approve(create("loss:*", 2, 10000));
+        var loopback = java.net.InetAddress.getByName("127.0.0.1");
+        try (var listener = new java.net.ServerSocket(0, 1, loopback);
+                var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            listener.setSoTimeout(8000);
+            var fault = pool.submit(() -> {
+                try (var client = listener.accept();
+                        var server = new java.net.Socket(loopback, Integer.parseInt(System.getenv("LAB_REDIS_PORT")))) {
+                    server.setSoTimeout(8000);
+                    client.setSoTimeout(8000);
+                    // Relay the handshake unmodified. After the first UNLINK command, keep its
+                    // integer reply, consume the second successful reply locally and close.
+                    var unlink = new java.util.concurrent.atomic.AtomicBoolean();
+                    pool.submit(() -> {
+                        var input = client.getInputStream();
+                        var output = server.getOutputStream();
+                        byte[] marker = "UNLINK\r\n".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+                        int pos = 0;
+                        for (int c; (c = input.read()) != -1;) {
+                            if (c == marker[pos]) {
+                                if (++pos == marker.length) {
+                                    unlink.set(true);
+                                    pos = 0;
+                                }
+                            } else
+                                pos = 0;
+                            output.write(c);
+                        }
+                        return null;
+                    });
+                    var in = server.getInputStream();
+                    var out = client.getOutputStream();
+                    int successes = 0;
+                    for (int c; (c = in.read()) != -1;) {
+                        if (unlink.get() && c == ':') {
+                            var suffix = in.readNBytes(3);
+                            assertArrayEquals(new byte[]{'1', '\r', '\n'}, suffix);
+                            if (++successes == 2) {
+                                client.shutdownOutput();
+                                return successes;
+                            }
+                            out.write(c);
+                            out.write(suffix);
+                        } else
+                            out.write(c);
+                    }
+                    throw new IllegalStateException("fixture closed early");
+                }
+            });
+            var intercepted = new io.github.susongyan.redisops.platform.infrastructure.redis.LettuceRedisValidationAdapter(
+                    id -> new RedisConnectionProfile(id, ClusterMode.STANDALONE,
+                            List.of("127.0.0.1:" + listener.getLocalPort()),
+                            null, null, "PASSWORD", System.getenv("LAB_REDIS_AUTH").toCharArray()));
+            try {
+                doAnswer(org.mockito.AdditionalAnswers.delegatesTo(intercepted)).when(writes)
+                        .unlinkIfPresentBatch(eq(1L), eq(db), anyList());
+                request(() -> cleanup.start(task.id(), task.version(), ACTOR, "loss"));
+                assertEquals(2, fault.get(12, TimeUnit.SECONDS));
+                drain();
+            } finally {
+                intercepted.shutdown();
+            }
+        }
+        assertEquals(-2L, commands.ttl("loss:1"));
+        assertEquals(-2L, commands.ttl("loss:2"));
+        assertEquals(FAILED, cleanup.get(task.id()).status());
+        assertEquals("CLEANUP_UNKNOWN_RESULT", cleanup.latest(task.id()).orElseThrow().errorCode());
+        assertLedger(task.id(), 1, 1, 0);
+        assertEquals("UNCERTAIN", phase());
+        var mvc = MockMvcBuilders.standaloneSetup(new CleanupGovernanceController(cleanup,
+                new IdempotencyService(new MyBatisIdempotencyRepository(sql.getMapper(IdempotencyMapper.class)))))
+                .build();
+        var result = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(
+                "/api/v1/cleanup-governance-tasks/" + task.id()).principal(() -> ACTOR))
+                .andExpect(status().isOk()).andReturn();
+        var impact = new ObjectMapper().readTree(result.getResponse().getContentAsByteArray()).at("/data/impact");
+        assertEquals(1, impact.required("confirmed").asLong());
+        assertEquals(1, impact.required("unknown").asLong());
+        assertEquals(0, impact.required("unaffected").asLong());
+        assertEquals(0, impact.required("unsent").asLong());
+        commands.set("loss:1", "replacement");
+        service = instance();
+        cleanup.recoverInterrupted();
+        cleanup.execute(task.id(), task.version() + 1, RUNNING, false);
+        assertEquals("GOVERNANCE_CLUSTER_BUSY", assertThrows(BusinessException.class, () -> start(competitor)).code());
+        assertEquals(-1L, commands.ttl("loss:1"));
+        assertLedger(task.id(), 1, 1, 0);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void lateReplyCannotReopenRunAfterRecovery(boolean delete) throws Exception {
+        db = delete ? 11 : 12;
+        commands.select(db);
+        commands.set("late", "fixture");
+        var task = prepare(delete, "late");
+        var barrier = new CyclicBarrier(2);
+        var release = new CyclicBarrier(2);
+        org.mockito.stubbing.Answer<Object> delayed = call -> {
+            var result = org.mockito.AdditionalAnswers.delegatesTo(adapter).answer(call);
+            meet(barrier);
+            meet(release);
+            return result;
+        };
+        doAnswer(delayed).when(writes).applyTtlIfUnchangedBatch(eq(1L), eq(db), anyList(), eq(-1L), eq(600L));
+        doAnswer(delayed).when(writes).unlinkIfPresentBatch(eq(1L), eq(db), anyList());
+        request(task.start());
+        meet(barrier);
+        String table = delete ? "cleanup_governance_run" : "ttl_governance_run";
+        long taskId = jdbc.queryForObject("SELECT task_id FROM governance_writer WHERE cluster_id=1 AND database_no=?",
+                Long.class, db);
+        try {
+            assertEquals(1,
+                    jdbc.update(
+                            "UPDATE " + table
+                                    + " SET heartbeat_at=NOW()-INTERVAL 11 MINUTE WHERE task_id=? AND status='RUNNING'",
+                            taskId));
+            if (delete)
+                cleanup.recoverInterrupted();
+            else
+                service.recoverInterrupted();
+            assertEquals("IN_FLIGHT", phase());
+        } finally {
+            meet(release);
+            drain();
+        }
+        assertEquals(FAILED, delete ? cleanup.get(taskId).status() : service.get(taskId).status());
+        assertEquals(FAILED,
+                delete ? cleanup.latest(taskId).orElseThrow().status() : service.latest(taskId).orElseThrow().status());
+        if (delete) {
+            assertLedger(taskId, 1, 0, 0);
+            assertEquals(-2L, commands.ttl("late"));
+        } else
+            assertTrue(commands.ttl("late") > 550);
+        assertEquals(0, jdbc.queryForObject(
+                "SELECT COUNT(*) FROM governance_writer WHERE cluster_id=1 AND database_no=?", Integer.class, db));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void pauseAfterScanBeforeReservationPreventsDispatch(boolean delete) throws Exception {
+        db = delete ? 13 : 14;
+        commands.select(db);
+        commands.set("stop", "fixture");
+        var task = prepare(delete, "stop");
+        var scanned = new CyclicBarrier(2);
+        var release = new CyclicBarrier(2);
+        doAnswer(call -> {
+            var page = org.mockito.AdditionalAnswers.delegatesTo(adapter).answer(call);
+            meet(scanned);
+            meet(release);
+            return page;
+        }).when(writes).scan(eq(1L), eq(db), anyString(), anyString(), anyInt());
+        long version = request(task.start());
+        meet(scanned);
+        try {
+            assertEquals("ACTIVE", phase());
+            long id = jdbc.queryForObject("SELECT task_id FROM governance_writer WHERE cluster_id=1 AND database_no=?",
+                    Long.class, db);
+            if (delete)
+                request(() -> cleanup.pause(id, version, ACTOR));
+            else
+                request(() -> service.pause(id, version, ACTOR));
+        } finally {
+            meet(release);
+            drain();
+        }
+        verify(writes, never()).unlinkIfPresentBatch(anyLong(), anyInt(), anyList());
+        verify(writes, never()).applyTtlIfUnchangedBatch(anyLong(), anyInt(), anyList(), anyLong(), anyLong());
+        assertEquals(-1L, commands.ttl("stop"));
+        assertEquals(0, jdbc.queryForObject(
+                "SELECT COUNT(*) FROM governance_writer WHERE cluster_id=1 AND database_no=?", Integer.class, db));
     }
 }

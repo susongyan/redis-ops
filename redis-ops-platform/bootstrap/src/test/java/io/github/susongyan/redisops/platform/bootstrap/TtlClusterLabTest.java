@@ -15,6 +15,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 @EnabledIfEnvironmentVariable(named = "LAB_A_PID", matches = "[0-9]+")
 @EnabledIfEnvironmentVariable(named = "LAB_REDIS_AUTH", matches = "[a-f0-9]{48}")
+@org.junit.jupiter.api.TestMethodOrder(org.junit.jupiter.api.MethodOrderer.OrderAnnotation.class)
 class TtlClusterLabTest {
     private RedisURI child(String name) {
         int port = Integer.parseInt(System.getenv(name));
@@ -40,6 +41,7 @@ class TtlClusterLabTest {
 
     @Test
     @Timeout(45)
+    @org.junit.jupiter.api.Order(1)
     void routesAcrossThreePrimariesAfterPromotionAndDoesNotTouchOtherCluster() {
         var a = child("LAB_A");
         var b = child("LAB_B");
@@ -74,6 +76,7 @@ class TtlClusterLabTest {
 
     @Test
     @Timeout(45)
+    @org.junit.jupiter.api.Order(2)
     void promotionBetweenScanAndApplyInvalidatesCursorAndPreservesBusinessExpiry() throws Exception {
         var a = child("LAB_A");
         var b = child("LAB_B");
@@ -132,6 +135,77 @@ class TtlClusterLabTest {
             adapter.shutdown();
             first.shutdown();
             second.shutdown();
+            client.shutdown();
+        }
+    }
+
+    @Test
+    @org.junit.jupiter.api.Order(3)
+    @Timeout(45)
+    void migratingSlotRejectsStaleWritesAndStopsLaterGroups() {
+        var source = child("LAB_A");
+        var target = child("LAB_STANDBY");
+        var client = RedisClient.create();
+        var cluster = RedisClusterClient.create(source);
+        var control = RedisClusterClient.create(child("LAB_B"));
+        var adapter = adapter(source);
+        try (var from = client.connect(source);
+                var to = client.connect(target);
+                var routes = cluster.connect();
+                var other = control.connect()) {
+            var a = from.sync();
+            var b = to.sync();
+            String src = a.clusterMyId(), dst = b.clusterMyId();
+            var keys = java.util.stream.IntStream.range(0, 1000).mapToObj(i -> "move:" + i)
+                    .filter(k -> cluster.getPartitions().getPartitionBySlot(SlotHash.getSlot(k)).getNodeId()
+                            .equals(src))
+                    .filter(k -> a.clusterCountKeysInSlot(SlotHash.getSlot(k)) == 0).limit(2).toList();
+            assertEquals(2, keys.size());
+            String moved = keys.getFirst(), prefix = keys.getLast();
+            int slot = SlotHash.getSlot(moved);
+            assertNotEquals(slot, SlotHash.getSlot(prefix));
+            String later = java.util.stream.IntStream.range(0, 1000).mapToObj(i -> "later:" + i)
+                    .filter(k -> cluster.getPartitions().getPartitionBySlot(SlotHash.getSlot(k)).getNodeId()
+                            .equals(dst))
+                    .findFirst().orElseThrow();
+            a.set(moved, "fixture");
+            a.set(prefix, "fixture");
+            b.set(later, "fixture");
+            other.sync().set(moved, "fixture");
+            assertEquals("OK", b.clusterSetSlotImporting(slot, src));
+            assertEquals("OK", a.clusterSetSlotMigrating(slot, dst));
+            assertEquals("OK",
+                    a.migrate("127.0.0.1", target.getPort(), 0, 3000, new io.lettuce.core.MigrateArgs<String>()
+                            .auth(System.getenv("LAB_REDIS_AUTH").toCharArray()).key(moved)));
+            var failure = assertThrows(
+                    io.github.susongyan.redisops.platform.domain.validation.RedisValidationPort.UnlinkFailure.class,
+                    () -> adapter.unlinkIfPresentBatch(1, 0, List.of(TtlLabFixture.bytes(prefix),
+                            TtlLabFixture.bytes(moved), TtlLabFixture.bytes(later))));
+            assertTrue(failure.getCause().getMessage().startsWith("ASK "));
+            assertEquals(1, failure.confirmed());
+            assertEquals(2, failure.unaffected());
+            assertEquals(1, failure.unsent());
+            assertEquals(0, failure.unknown());
+            assertEquals(-2L, a.ttl(prefix));
+            assertEquals(-1L, b.ttl(later));
+            assertTrue(assertThrows(io.lettuce.core.RedisCommandExecutionException.class,
+                    () -> adapter.applyTtlIfUnchanged(1, 0, TtlLabFixture.bytes(moved), -1, 600)).getMessage()
+                    .startsWith("ASK "));
+            assertEquals("OK", b.clusterSetSlotNode(slot, dst));
+            assertEquals("OK", a.clusterSetSlotNode(slot, dst));
+            assertTrue(assertThrows(io.lettuce.core.RedisCommandExecutionException.class, () -> a.unlink(moved))
+                    .getMessage().startsWith("MOVED "));
+            assertEquals(-1L, b.ttl(moved));
+            assertTrue(b.expire(moved, 3600));
+            assertTrue(adapter.applyTtlIfUnchanged(1, 0, TtlLabFixture.bytes(moved), -1, 600).skipped());
+            assertTrue(b.ttl(moved) > 3500);
+            assertEquals(-1L, other.sync().ttl(moved));
+            System.out.println(
+                    "lab migrated slot: ASK prefix=1 rejected=1 unsent=1; stale UNLINK MOVED; controls intact");
+        } finally {
+            adapter.shutdown();
+            cluster.shutdown();
+            control.shutdown();
             client.shutdown();
         }
     }

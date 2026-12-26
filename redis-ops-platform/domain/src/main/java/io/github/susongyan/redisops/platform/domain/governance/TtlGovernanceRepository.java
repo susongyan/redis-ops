@@ -8,7 +8,6 @@ public interface TtlGovernanceRepository {
     TtlGovernanceTask saveTask(TtlGovernanceTask task);
     Optional<TtlGovernanceTask> findTask(long id);
     List<TtlGovernanceTask> findTasks();
-    Optional<TtlGovernanceTask> findActiveTaskForCluster(long clusterId);
     List<TtlGovernanceTask> findStaleQueuedTasks(int minutes);
     boolean updateTask(TtlGovernanceTask task, long version);
     TtlGovernanceRun saveRun(TtlGovernanceRun run);

@@ -35,7 +35,9 @@ public class CleanupGovernanceController {
     ApiResponse<Detail> get(@PathVariable long id, HttpServletRequest request) {
         var runs = service.runs(id).stream().map(r -> new RunDetail(r, service.runCheckpoints(r.id()))).toList();
         return response(
-                new Detail(service.get(id), service.latest(id).orElse(null), service.checkpoints(id), runs), request);
+                new Detail(service.get(id), service.latest(id).orElse(null), service.checkpoints(id), runs,
+                        service.impact(id)),
+                request);
     }
     @PostMapping("/api/v1/cleanup-governance-tasks/{id}/dry-run")
     ApiResponse<CleanupGovernanceTask> dryRun(@PathVariable long id, @RequestHeader("Idempotency-Key") String key,
@@ -91,7 +93,7 @@ public class CleanupGovernanceController {
     record RunDetail(CleanupGovernanceRun run, List<CleanupGovernanceCheckpoint> checkpoints) {
     }
     record Detail(CleanupGovernanceTask task, CleanupGovernanceRun latestRun,
-            List<CleanupGovernanceCheckpoint> checkpoints, List<RunDetail> runs) {
+            List<CleanupGovernanceCheckpoint> checkpoints, List<RunDetail> runs, GovernanceWriter.Impact impact) {
     }
     private static String operator(HttpServletRequest request) {
         String value = request.getUserPrincipal().getName();

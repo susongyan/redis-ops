@@ -3,6 +3,7 @@ package io.github.susongyan.redisops.platform.infrastructure.redis;
 import io.github.susongyan.redisops.platform.domain.asset.ClusterMode;
 import io.github.susongyan.redisops.platform.domain.asset.RedisConnectionProfile;
 import io.lettuce.core.*;
+import io.github.susongyan.redisops.platform.domain.validation.RedisValidationPort.UnlinkFailure;
 import io.lettuce.core.api.StatefulRedisConnection;
 import io.lettuce.core.api.async.RedisAsyncCommands;
 import io.lettuce.core.codec.ByteArrayCodec;
@@ -51,8 +52,12 @@ class CleanupReplayTest {
             var adapter = new LettuceRedisValidationAdapter(id -> new RedisConnectionProfile(id,
                     ClusterMode.STANDALONE, List.of("127.0.0.1:1"), null, null, "NONE", null));
             try {
-                assertThrows(RedisCommandExecutionException.class,
+                var partial = assertThrows(UnlinkFailure.class,
                         () -> adapter.unlinkIfPresentBatch(1, 0, List.of(first, second)));
+                assertInstanceOf(RedisCommandExecutionException.class, partial.getCause());
+                assertEquals(1, partial.confirmed());
+                assertEquals(1, partial.unaffected());
+                assertEquals(0, partial.unknown());
                 assertEquals(1, deletions.get(), "successful prefix must not be replayed");
                 verify(connection, times(1)).flushCommands();
                 assertFalse(client.getOptions().isAutoReconnect());

@@ -38,7 +38,7 @@ public class LettuceRedisValidationAdapter implements RedisValidationPort {
     private final ConcurrentMap<String, Pooled> pool = new ConcurrentHashMap<>();
     /** Pipelined batch connections share one client (and its event loops) for the adapter's lifetime. */
     private volatile RedisClient pipelineClient;
-    private volatile RedisClient cleanupClient;
+    private volatile RedisClient writeClient;
     public LettuceRedisValidationAdapter(RedisConnectionProfileProvider profiles) {
         this.profiles = profiles;
     }
@@ -49,8 +49,8 @@ public class LettuceRedisValidationAdapter implements RedisValidationPort {
         pool.clear();
         if (pipelineClient != null)
             pipelineClient.shutdown();
-        if (cleanupClient != null)
-            cleanupClient.shutdown();
+        if (writeClient != null)
+            writeClient.shutdown();
     }
 
     @Override
@@ -231,7 +231,7 @@ public class LettuceRedisValidationAdapter implements RedisValidationPort {
         for (int index = 0; index < keys.size(); index++) {
             int slot = SlotHash.getSlot(keys.get(index));
             MasterSlots owner = masters.stream().filter(master -> master.owns(slot)).findFirst()
-                    .orElse(masters.get(0));
+                    .orElseThrow(() -> new IllegalStateException("cluster slot owner unavailable"));
             groups.computeIfAbsent(owner.endpoint(), unused -> new ArrayList<>()).add(index);
         }
         return groups;
@@ -506,26 +506,12 @@ public class LettuceRedisValidationAdapter implements RedisValidationPort {
             // same per-master grouping as inspectBatch so a pipeline only carries same-node commands
             if (profile.mode() == ClusterMode.CLUSTER)
                 for (Map.Entry<String, List<Integer>> group : slotsByEndpoint(profile, database, keys).entrySet())
-                    applyEndpointBatch(profile, group.getKey(), database, keys, group.getValue(),
+                    endpointApplyBatch(profile, group.getKey(), database, keys, group.getValue(),
                             expectedTtlSeconds, targetTtlSeconds, out);
             else
-                applyEndpointBatch(profile, profile.seedEndpoints().get(0), database, keys,
+                endpointApplyBatch(profile, profile.seedEndpoints().get(0), database, keys,
                         IntStream.range(0, keys.size()).boxed().toList(), expectedTtlSeconds, targetTtlSeconds, out);
             return Arrays.asList(out);
-        }
-    }
-
-    private void applyEndpointBatch(RedisConnectionProfile profile, String endpoint, int database,
-            List<byte[]> keys, List<Integer> positions, long expectedTtlSeconds, long targetTtlSeconds,
-            TtlApplyResult[] out) {
-        try {
-            endpointApplyBatch(profile, endpoint, database, keys, positions, expectedTtlSeconds, targetTtlSeconds,
-                    out);
-        } catch (RuntimeException error) {
-            if (!transientError(error))
-                throw error;
-            endpointApplyBatch(profile, endpoint, database, keys, positions, expectedTtlSeconds, targetTtlSeconds,
-                    out);
         }
     }
 
@@ -547,7 +533,7 @@ public class LettuceRedisValidationAdapter implements RedisValidationPort {
     private void endpointApplyBatch(RedisConnectionProfile profile, String endpoint, int database,
             List<byte[]> keys, List<Integer> positions, long expectedTtlSeconds, long targetTtlSeconds,
             TtlApplyResult[] out) {
-        try (StatefulRedisConnection<byte[], byte[]> connection = pipelineClient()
+        try (StatefulRedisConnection<byte[], byte[]> connection = writeClient()
                 .connect(ByteArrayCodec.INSTANCE, uri(endpoint, database, profile))) {
             connection.setTimeout(Duration.ofSeconds(120));
             connection.setAutoFlushCommands(false);
@@ -578,7 +564,7 @@ public class LettuceRedisValidationAdapter implements RedisValidationPort {
                 var attempt = async.expire(keys.get(first), targetTtlSeconds, ExpireArgs.Builder.nx());
                 connection.flushCommands();
                 try {
-                    boolean applied = Boolean.TRUE.equals(await(attempt));
+                    boolean applied = (Boolean) Objects.requireNonNull(await(attempt));
                     out[first] = new TtlApplyResult(-1, applied, !applied);
                     useNx = true;
                 } catch (RedisCommandExecutionException error) {
@@ -596,41 +582,60 @@ public class LettuceRedisValidationAdapter implements RedisValidationPort {
             }
             connection.flushCommands();
             for (int i = 0; i < expires.size(); i++) {
-                boolean applied = Boolean.TRUE.equals(await(expires.get(i)));
+                boolean applied = (Boolean) Objects.requireNonNull(await(expires.get(i)));
                 out[applyPositions.get(start + i)] = new TtlApplyResult(expectedTtlSeconds, applied, !applied);
             }
         }
+    }
+
+    private enum UnlinkState {
+        UNSENT, UNKNOWN, DELETED, UNAFFECTED
     }
 
     @Override
     public List<Boolean> unlinkIfPresentBatch(long clusterId, int database, List<byte[]> keys) {
         if (keys.isEmpty())
             return List.of();
+        UnlinkState[] out = new UnlinkState[keys.size()];
+        Arrays.fill(out, UnlinkState.UNSENT);
         try (RedisConnectionProfile profile = profiles.get(clusterId)) {
-            Boolean[] out = new Boolean[keys.size()];
             if (profile.mode() == ClusterMode.CLUSTER)
                 for (Map.Entry<String, List<Integer>> group : slotsByEndpoint(profile, database, keys).entrySet())
                     endpointUnlinkBatch(profile, group.getKey(), database, keys, group.getValue(), out);
             else
                 endpointUnlinkBatch(profile, profile.seedEndpoints().get(0), database, keys,
                         IntStream.range(0, keys.size()).boxed().toList(), out);
-            return Arrays.asList(out);
+            if (Arrays.stream(out).anyMatch(state -> state == UnlinkState.UNKNOWN || state == UnlinkState.UNSENT))
+                throw new IllegalStateException("incomplete UNLINK batch");
+            return Arrays.stream(out).map(state -> state == UnlinkState.DELETED).toList();
+        } catch (RuntimeException failure) {
+            int confirmed = 0, unknown = 0, unsent = 0;
+            for (UnlinkState value : out) {
+                if (value == UnlinkState.UNKNOWN)
+                    unknown++;
+                else if (value == UnlinkState.UNSENT)
+                    unsent++;
+                else if (value == UnlinkState.DELETED)
+                    confirmed++;
+            }
+            throw new UnlinkFailure(confirmed, out.length - confirmed - unknown, unknown, unsent, failure);
         }
     }
 
     // A partial reply cannot prove which UNLINKs ran. A replay could delete newly created keys.
-    private synchronized RedisClient cleanupClient() {
-        if (cleanupClient == null) {
+    private synchronized RedisClient writeClient() {
+        if (writeClient == null) {
             var client = RedisClient.create();
-            client.setOptions(ClientOptions.builder().autoReconnect(false).build());
-            cleanupClient = client;
+            client.setOptions(ClientOptions.builder().autoReconnect(false)
+                    .timeoutOptions(TimeoutOptions.enabled(Duration.ofSeconds(120))).build());
+            writeClient = client;
         }
-        return cleanupClient;
+        return writeClient;
     }
 
     private void endpointUnlinkBatch(RedisConnectionProfile profile, String endpoint, int database,
-            List<byte[]> keys, List<Integer> positions, Boolean[] out) {
-        try (StatefulRedisConnection<byte[], byte[]> connection = cleanupClient()
+            List<byte[]> keys, List<Integer> positions, UnlinkState[] out) {
+        try (StatefulRedisConnection<byte[], byte[]> connection = writeClient()
                 .connect(ByteArrayCodec.INSTANCE, uri(endpoint, database, profile))) {
             connection.setTimeout(Duration.ofSeconds(120));
             connection.setAutoFlushCommands(false);
@@ -638,11 +643,43 @@ public class LettuceRedisValidationAdapter implements RedisValidationPort {
             List<RedisFuture<Long>> unlinks = new ArrayList<>(positions.size());
             for (int position : positions)
                 unlinks.add(async.unlink(keys.get(position)));
-            connection.flushCommands();
-            for (int index = 0; index < positions.size(); index++)
-                out[positions.get(index)] = ((Long) await(unlinks.get(index))) > 0;
+            // Before flush the group is unsent. From this point each position needs its own reply.
+            for (int position : positions)
+                out[position] = UnlinkState.UNKNOWN;
+            RuntimeException failure = null;
+            try {
+                connection.flushCommands();
+            } catch (RuntimeException lost) {
+                failure = lost;
+            }
+            boolean flushFailed = failure != null;
+            for (int index = 0; index < positions.size(); index++) {
+                var reply = unlinks.get(index);
+                if (flushFailed && !reply.isDone())
+                    continue;
+                int position = positions.get(index);
+                try {
+                    long deleted = (Long) await(reply);
+                    if (deleted != 0 && deleted != 1)
+                        throw new IllegalStateException("unexpected UNLINK reply");
+                    out[position] = deleted == 1 ? UnlinkState.DELETED : UnlinkState.UNAFFECTED;
+                } catch (RuntimeException error) {
+                    if (error instanceof RedisCommandExecutionException && rejectedBeforeExecution(error.getMessage()))
+                        out[position] = UnlinkState.UNAFFECTED;
+                    if (failure == null)
+                        failure = error;
+                }
+            }
+            if (failure != null)
+                throw failure;
         }
     }
+    private static boolean rejectedBeforeExecution(String message) {
+        return message != null && (message.startsWith("MOVED ") || message.startsWith("ASK ")
+                || message.startsWith("TRYAGAIN ") || message.startsWith("CLUSTERDOWN ")
+                || message.startsWith("READONLY ") || message.startsWith("NOPERM "));
+    }
+
     private Optional<ValidationValue> inspect(RedisKeyCommands<byte[], byte[]> commands,
             RedisServerCommands<byte[], byte[]> server, RedisStringCommands<byte[], byte[]> strings, byte[] key,
             ValidationTask task) {

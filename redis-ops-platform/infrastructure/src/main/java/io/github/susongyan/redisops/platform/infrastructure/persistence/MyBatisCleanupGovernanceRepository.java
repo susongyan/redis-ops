@@ -30,9 +30,6 @@ public class MyBatisCleanupGovernanceRepository implements CleanupGovernanceRepo
     public List<CleanupGovernanceTask> findTasks() {
         return mapper.tasks();
     }
-    public Optional<CleanupGovernanceTask> findActiveTaskForCluster(long clusterId) {
-        return Optional.ofNullable(mapper.findActiveTaskForCluster(clusterId));
-    }
     public List<CleanupGovernanceTask> findStaleQueuedTasks(int minutes) {
         return mapper.findStaleQueuedTasks(minutes);
     }
@@ -62,8 +59,8 @@ public class MyBatisCleanupGovernanceRepository implements CleanupGovernanceRepo
         r.errorCode = x.errorCode();
         if (x.id() == null)
             mapper.insertRun(r);
-        else
-            mapper.updateRun(r);
+        else if (mapper.updateRun(r) != 1)
+            throw new IllegalStateException("GOVERNANCE_RUN_STOPPED");
         return mapper.latestRun(x.taskId());
     }
     public Optional<CleanupGovernanceRun> latestRun(long id) {

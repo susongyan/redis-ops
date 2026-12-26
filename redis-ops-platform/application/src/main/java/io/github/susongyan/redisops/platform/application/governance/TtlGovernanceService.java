@@ -47,14 +47,15 @@ public class TtlGovernanceService {
     private final ReadOnlyScanPort reads;
     private final AlertService alerts;
     private final TransactionTemplate pages;
-    public TtlGovernanceService(TtlGovernanceRepository tasks, ClusterRepository clusters, AuditRepository audits,
-            LocalJobRunner runner, RedisValidationPort redis, ReadOnlyScanPort reads, AlertService alerts) {
-        this(tasks, clusters, audits, runner, redis, reads, alerts, null);
+    private final GovernanceWriter writer;
+    private static GovernanceWriter.Owner owner(long id, long version) {
+        return new GovernanceWriter.Owner(GovernanceWriter.Kind.TTL, id, version);
     }
     @Autowired
     public TtlGovernanceService(TtlGovernanceRepository tasks, ClusterRepository clusters, AuditRepository audits,
             LocalJobRunner runner, RedisValidationPort redis, ReadOnlyScanPort reads, AlertService alerts,
-            org.springframework.transaction.PlatformTransactionManager manager) {
+            org.springframework.transaction.PlatformTransactionManager manager, GovernanceWriter writer) {
+        this.writer = Objects.requireNonNull(writer);
         this.tasks = tasks;
         this.clusters = clusters;
         this.audits = audits;
@@ -120,7 +121,6 @@ public class TtlGovernanceService {
                 .contains(current.status()))
             throw new BusinessException("GOVERNANCE_INVALID_STATE", "task must be created or failed before dry run");
         previousRunExiting(id);
-        clusterIdle(current.clusterId());
         runner.checkCapacity("TTL_GOVERNANCE");
         boolean resume = current.status() == TtlGovernanceStatus.DRY_RUN_PAUSED;
         TtlGovernanceTask task = transition(id, version, TtlGovernanceStatus.DRY_RUN, TtlApprovalStatus.PENDING);
@@ -149,10 +149,10 @@ public class TtlGovernanceService {
                 || task.approvalStatus() != TtlApprovalStatus.APPROVED)
             throw new BusinessException("GOVERNANCE_APPROVAL_REQUIRED", "approved dry run is required");
         previousRunExiting(id);
-        clusterIdle(task.clusterId());
         runner.checkCapacity("TTL_GOVERNANCE");
         boolean resume = task.status() == TtlGovernanceStatus.PAUSED;
         TtlGovernanceTask next = transition(id, version, TtlGovernanceStatus.RUNNING, TtlApprovalStatus.APPROVED);
+        writer.acquire(owner(id, next.version()), next.clusterId(), next.databaseNo());
         long expectedVersion = next.version();
         runner.submitAfterCommit("TTL_GOVERNANCE",
                 () -> execute(id, expectedVersion, TtlGovernanceStatus.RUNNING, resume));
@@ -191,12 +191,12 @@ public class TtlGovernanceService {
             throw new BusinessException("GOVERNANCE_INVALID_STATE", "pause preflight before skipping");
         String details = GovernanceAudit.skip(current.status(), reason);
         previousRunExiting(id);
-        clusterIdle(current.clusterId());
         runner.checkCapacity("TTL_GOVERNANCE");
         var next = transition(id, version, TtlGovernanceStatus.RUNNING, TtlApprovalStatus.APPROVED);
         audits.append(operator, "TTL_GOVERNANCE_SKIP_DRY_RUN", "TTL_GOVERNANCE", Long.toString(id), "SUCCESS", details);
         audits.append(operator, "TTL_GOVERNANCE_EXECUTION_AUTHORIZED", "TTL_GOVERNANCE", Long.toString(id), "SUCCESS",
                 GovernanceAudit.details(next));
+        writer.acquire(owner(id, next.version()), next.clusterId(), next.databaseNo());
         long expectedVersion = next.version();
         runner.submitAfterCommit("TTL_GOVERNANCE",
                 () -> execute(id, expectedVersion, TtlGovernanceStatus.RUNNING, false));
@@ -213,13 +213,6 @@ public class TtlGovernanceService {
             throw new BusinessException("REQUEST_IN_PROGRESS", "上一个执行批次仍在退出，请稍后重试");
         });
     }
-    /** One governance execution per cluster: a dry run or apply scans the whole cluster. */
-    private void clusterIdle(long clusterId) {
-        tasks.findActiveTaskForCluster(clusterId).ifPresent(active -> {
-            throw new BusinessException("GOVERNANCE_CLUSTER_BUSY",
-                    "governance task " + active.taskNo() + " is already running on this cluster");
-        });
-    }
     public TtlGovernanceTask transition(long id, long version, TtlGovernanceStatus status, TtlApprovalStatus approval) {
         TtlGovernanceTask current = get(id);
         var next = new TtlGovernanceTask(current.id(), current.taskNo(), current.clusterId(), current.databaseNo(),
@@ -232,6 +225,10 @@ public class TtlGovernanceService {
 
     /** Local-job entry point; fails the run and task closed on any error instead of requeueing. */
     public void execute(long id, long expectedVersion, TtlGovernanceStatus phase, boolean resume) {
+        var owner = owner(id, expectedVersion);
+        boolean apply = phase == TtlGovernanceStatus.RUNNING;
+        if (apply && !writer.begin(owner))
+            return;
         try {
             executeScan(id, expectedVersion, phase, resume);
         } catch (RuntimeException error) {
@@ -253,6 +250,9 @@ public class TtlGovernanceService {
             }
             log.warn("ttl governance task {} failed: {}", id, code);
             throw new IllegalStateException(code);
+        } finally {
+            if (apply)
+                writer.release(owner);
         }
     }
     /**
@@ -466,10 +466,15 @@ public class TtlGovernanceService {
                 if (!apply && !matched.isEmpty())
                     ttls = session.ttlBatch(matched);
                 if (apply && !matched.isEmpty()) {
-                    // one pipelined TTL read + EXPIRE round per page — the per-key form resolved the
-                    // cluster profile (a DB roundtrip) for every single key and crawled at ~100 key/s
-                    for (var result : redis.applyTtlIfUnchangedBatch(task.clusterId(), task.databaseNo(), matched,
-                            -1, task.targetTtlSeconds())) {
+                    var owner = owner(task.id(), expectedVersion);
+                    writer.reserve(owner, run.id(), matched.size());
+                    var replies = redis.applyTtlIfUnchangedBatch(task.clusterId(), task.databaseNo(), matched, -1,
+                            task.targetTtlSeconds());
+                    if (replies.size() != matched.size() || replies.stream().anyMatch(Objects::isNull))
+                        throw new IllegalStateException("GOVERNANCE_UNKNOWN_RESULT");
+                    int applied = (int) replies.stream().filter(RedisValidationPort.TtlApplyResult::applied).count();
+                    writer.settle(owner, applied, replies.size() - applied, 0, 0);
+                    for (var result : replies) {
                         if (result.applied()) {
                             ctx.candidates.incrementAndGet();
                             ctx.applied.incrementAndGet();

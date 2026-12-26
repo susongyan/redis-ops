@@ -47,16 +47,16 @@ public class CleanupGovernanceService {
     private final ReadOnlyScanPort reads;
     private final AlertService alerts;
     private final TransactionTemplate pages;
-    public CleanupGovernanceService(CleanupGovernanceRepository tasks, ClusterRepository clusters,
-            AuditRepository audits,
-            LocalJobRunner runner, RedisValidationPort redis, ReadOnlyScanPort reads, AlertService alerts) {
-        this(tasks, clusters, audits, runner, redis, reads, alerts, null);
+    private final GovernanceWriter writer;
+    private static GovernanceWriter.Owner owner(long id, long version) {
+        return new GovernanceWriter.Owner(GovernanceWriter.Kind.CLEANUP, id, version);
     }
     @Autowired
     public CleanupGovernanceService(CleanupGovernanceRepository tasks, ClusterRepository clusters,
             AuditRepository audits,
             LocalJobRunner runner, RedisValidationPort redis, ReadOnlyScanPort reads, AlertService alerts,
-            org.springframework.transaction.PlatformTransactionManager manager) {
+            org.springframework.transaction.PlatformTransactionManager manager, GovernanceWriter writer) {
+        this.writer = Objects.requireNonNull(writer);
         this.tasks = tasks;
         this.clusters = clusters;
         this.audits = audits;
@@ -95,6 +95,9 @@ public class CleanupGovernanceService {
                 GovernanceAudit.details(saved));
         return saved;
     }
+    public GovernanceWriter.Impact impact(long id) {
+        return writer.impact(id);
+    }
     public List<CleanupGovernanceTask> list() {
         return tasks.findTasks();
     }
@@ -122,7 +125,6 @@ public class CleanupGovernanceService {
                 .contains(current.status()))
             throw new BusinessException("CLEANUP_INVALID_STATE", "task must be created or failed before dry run");
         previousRunExiting(id);
-        clusterIdle(current.clusterId());
         runner.checkCapacity("CLEANUP_GOVERNANCE");
         boolean resume = current.status() == TtlGovernanceStatus.DRY_RUN_PAUSED;
         var next = transition(id, version, TtlGovernanceStatus.DRY_RUN, TtlApprovalStatus.PENDING, null);
@@ -152,11 +154,11 @@ public class CleanupGovernanceService {
                 || current.approvalStatus() != TtlApprovalStatus.APPROVED)
             throw new BusinessException("CLEANUP_APPROVAL_REQUIRED", "approved dry run is required");
         previousRunExiting(id);
-        clusterIdle(current.clusterId());
         runner.checkCapacity("CLEANUP_GOVERNANCE");
         boolean resume = current.status() == TtlGovernanceStatus.PAUSED;
         var next = transition(id, version, TtlGovernanceStatus.RUNNING, TtlApprovalStatus.APPROVED,
                 current.approvalNote());
+        writer.acquire(owner(id, next.version()), next.clusterId(), next.databaseNo());
         long expectedVersion = next.version();
         runner.submitAfterCommit("CLEANUP_GOVERNANCE",
                 () -> execute(id, expectedVersion, TtlGovernanceStatus.RUNNING, resume));
@@ -196,13 +198,13 @@ public class CleanupGovernanceService {
             throw new BusinessException("CLEANUP_INVALID_STATE", "pause preflight before skipping");
         String details = GovernanceAudit.skip(current.status(), reason);
         previousRunExiting(id);
-        clusterIdle(current.clusterId());
         runner.checkCapacity("CLEANUP_GOVERNANCE");
         var next = transition(id, version, TtlGovernanceStatus.RUNNING, TtlApprovalStatus.APPROVED, reason.trim());
         audits.append(operator, "CLEANUP_GOVERNANCE_SKIP_DRY_RUN", "CLEANUP_GOVERNANCE", Long.toString(id), "SUCCESS",
                 details);
         audits.append(operator, "CLEANUP_GOVERNANCE_EXECUTION_AUTHORIZED", "CLEANUP_GOVERNANCE", Long.toString(id),
                 "SUCCESS", GovernanceAudit.details(next));
+        writer.acquire(owner(id, next.version()), next.clusterId(), next.databaseNo());
         long expectedVersion = next.version();
         runner.submitAfterCommit("CLEANUP_GOVERNANCE",
                 () -> execute(id, expectedVersion, TtlGovernanceStatus.RUNNING, false));
@@ -219,13 +221,6 @@ public class CleanupGovernanceService {
             throw new BusinessException("REQUEST_IN_PROGRESS", "上一个执行批次仍在退出，请稍后重试");
         });
     }
-    /** One cleanup execution per cluster: a dry run or apply scans the whole cluster. */
-    private void clusterIdle(long clusterId) {
-        tasks.findActiveTaskForCluster(clusterId).ifPresent(active -> {
-            throw new BusinessException("CLEANUP_CLUSTER_BUSY",
-                    "cleanup task " + active.taskNo() + " is already running on this cluster");
-        });
-    }
     public CleanupGovernanceTask transition(long id, long version, TtlGovernanceStatus status,
             TtlApprovalStatus approval, String note) {
         var c = get(id);
@@ -238,6 +233,10 @@ public class CleanupGovernanceService {
 
     /** Local-job entry point; fails the run and task closed on any error instead of requeueing. */
     public void execute(long id, long expectedVersion, TtlGovernanceStatus phase, boolean resume) {
+        var owner = owner(id, expectedVersion);
+        boolean apply = phase == TtlGovernanceStatus.RUNNING;
+        if (apply && !writer.begin(owner))
+            return;
         try {
             executeScan(id, expectedVersion, phase, resume);
         } catch (RuntimeException error) {
@@ -259,6 +258,9 @@ public class CleanupGovernanceService {
             }
             log.warn("cleanup governance task {} failed: {}", id, code);
             throw new IllegalStateException(code);
+        } finally {
+            if (apply)
+                writer.release(owner);
         }
     }
     /**
@@ -473,10 +475,21 @@ public class CleanupGovernanceService {
                 if (!apply && !matched.isEmpty())
                     ttls = session.ttlBatch(matched);
                 if (apply && !matched.isEmpty()) {
-                    // one pipelined UNLINK round per page — the per-key form resolved the cluster profile
-                    // (a DB roundtrip) for every single key; a vanished key reads as false
-                    for (boolean deleted : redis.unlinkIfPresentBatch(task.clusterId(), task.databaseNo(),
-                            matched)) {
+                    var owner = owner(task.id(), expectedVersion);
+                    writer.reserve(owner, run.id(), matched.size());
+                    List<Boolean> replies;
+                    try {
+                        replies = redis.unlinkIfPresentBatch(task.clusterId(), task.databaseNo(), matched);
+                    } catch (RedisValidationPort.UnlinkFailure partial) {
+                        writer.settle(owner, partial.confirmed(), partial.unaffected(), partial.unknown(),
+                                partial.unsent());
+                        throw partial;
+                    }
+                    if (replies.size() != matched.size() || replies.stream().anyMatch(Objects::isNull))
+                        throw new IllegalStateException("CLEANUP_UNKNOWN_RESULT");
+                    int confirmed = Collections.frequency(replies, true);
+                    writer.settle(owner, confirmed, replies.size() - confirmed, 0, 0);
+                    for (boolean deleted : replies) {
                         if (deleted) {
                             ctx.candidates.incrementAndGet();
                             ctx.deleted.incrementAndGet();
@@ -492,11 +505,10 @@ public class CleanupGovernanceService {
                         ctx.candidates.incrementAndGet();
                     }
                 }
-                // page writes used to commit per page; 2s checkpoints cut DB roundtrips at the cost of
-                // re-scanning at most one page per shard after a crash (scan/cursor are idempotent)
+                // Never resume a paused cleanup from an older unpersisted page.
                 boolean shardDone = "0".equals(cursor);
                 long now = System.currentTimeMillis();
-                if (shardDone || now - persistedAt >= PERSIST_INTERVAL.toMillis()) {
+                if (apply || shardDone || now - persistedAt >= PERSIST_INTERVAL.toMillis()) {
                     var savedCheckpoint = new CleanupGovernanceCheckpoint(run.id(), shardId, cursor, ctx.scanned(),
                             shardDone ? TtlGovernanceStatus.COMPLETED : TtlGovernanceStatus.RUNNING, Instant.now());
                     var progress = ctx.snapshot(run, phase, null);

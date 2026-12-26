@@ -30,9 +30,6 @@ public class MyBatisTtlGovernanceRepository implements TtlGovernanceRepository {
     public List<TtlGovernanceTask> findTasks() {
         return mapper.tasks();
     }
-    public Optional<TtlGovernanceTask> findActiveTaskForCluster(long clusterId) {
-        return Optional.ofNullable(mapper.findActiveTaskForCluster(clusterId));
-    }
     public List<TtlGovernanceTask> findStaleQueuedTasks(int minutes) {
         return mapper.findStaleQueuedTasks(minutes);
     }
@@ -61,8 +58,8 @@ public class MyBatisTtlGovernanceRepository implements TtlGovernanceRepository {
         r.errorCode = x.errorCode();
         if (x.id() == null)
             mapper.insertRun(r);
-        else
-            mapper.updateRun(r);
+        else if (mapper.updateRun(r) != 1)
+            throw new IllegalStateException("GOVERNANCE_RUN_STOPPED");
         return mapper.latestRun(x.taskId());
     }
     public Optional<TtlGovernanceRun> latestRun(long id) {
