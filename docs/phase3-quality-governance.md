@@ -2,8 +2,7 @@
 
 状态：TTL 治理和数据清理治理闭环已实现，进入真实 Redis 验收阶段。
 
-更新：按 [ADR-027](adr/ADR-027-governance-optional-preflight.md)，两类治理均支持预检暂停/恢复，
-以及填写原因并明确确认后跳过预检直接执行；不再强制预检。
+按 [ADR-085](adr/ADR-085-cleanup-mode.md)，两类治理均支持预检暂停和恢复。只有 TTL 与按名清理可填写原因并明确确认后跳过预检。
 新接口、审计与发布边界见 [治理预检操作说明](governance-preflight.md)。下方审批链路为常规预检路径。
 
 ## 当前已实现：TTL 治理
@@ -35,7 +34,7 @@ CREATED → DRY_RUN → AWAITING_APPROVAL → APPROVED → RUNNING → COMPLETED
 
 ## 数据清理治理
 
-数据清理使用独立的 `cleanup_governance_task`，流程为：
+数据清理使用独立的 `cleanup_governance_task`，默认 STRICT 仅允许预检。显式选择 KEY_NAME 并接受同名重建和扫描后变更风险时可走以下常规流程。
 
 ```text
 规则定义 → Dry Run → 影响报告 → 审批 → UNLINK 限速执行 → 校验 → 结果报告

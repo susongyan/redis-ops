@@ -4,7 +4,7 @@
 
 ## 复现实验
 
-当前分支见[第二阶段验收记录](governance-dispatch-lab.md)和 [ADR-084](adr/ADR-084-governance-writer.md)。以下表格给出当前脚本的执行范围。
+当前分支见[第三阶段清理验收记录](cleanup-mode-lab.md)和 [ADR-085](adr/ADR-085-cleanup-mode.md)。[第二阶段](governance-dispatch-lab.md)的互斥与影响账本继续生效。以下表格给出当前脚本的执行范围。
 
 第一阶段的[TTL 与清理并发实验](governance-concurrency-lab.md)记录同键并发、扫描后业务变更、重复请求、清理重放和第二次真实切换。下方历史记录保留当时的版本与执行数。
 
@@ -21,13 +21,13 @@ python3 scripts/reliability.py --clusters
 
 | 模式 | 本次启动的资源 | 通过条件 |
 | --- | --- | --- |
-| `--redis-only` | 1 个 Standalone | 3 个适配器测试执行且无跳过 |
-| 默认 | Standalone 和新 MySQL | 另加 26 个治理服务和控制器测试，含独立治理 JVM、回包丢失和失联巡检 |
+| `--redis-only` | 1 个 Standalone | 4 个 Redis 测试执行且无跳过，含合成业务代际对照 |
+| 默认 | Standalone 和新 MySQL | 另加 29 个治理服务和控制器测试，含独立治理 JVM、回包丢失和失联巡检 |
 | `--clusters` | 默认环境，另加 A 的 3 主 3 从、B 的 3 主 | 另加 3 个双集群测试，含两次切换、迁槽、ASK 和 MOVED |
 | `--redis-only --clusters` | 以上 Redis 进程，无 MySQL | 只测适配器和集群 |
 
 - 用 PATH 选择 Redis 6.2 或 7 的二进制，每次重新创建数据。两个版本顺序执行。同一 checkout 不并跑 Maven，避免覆盖同名 Surefire 报告。
-- [启动器](../scripts/reliability.py) 不接受连接地址，不启动 Spring Boot、配置中心、调度巡检、通知或生产资产发现。子进程只继承基础构建环境。Redis 只监听回环地址，使用临时认证、独立目录、内存限制和 noeviction，写前比对进程 ID。MySQL 使用 `--no-defaults`、空 datadir、临时库和只授权该库的账号，锁定初始化 root。夹具从仓库加载 V1、V2、V21、V22、V33、V42、V55 及 V32 的审计列，拒绝非空库。未验证全部 Flyway 升级链。
+- [启动器](../scripts/reliability.py) 不接受连接地址，不启动 Spring Boot、配置中心、调度巡检、通知或生产资产发现。子进程只继承基础构建环境。Redis 只监听回环地址，使用临时认证、独立目录、内存限制和 noeviction，写前比对进程 ID。MySQL 使用 `--no-defaults`、空 datadir、临时库和只授权该库的账号，锁定初始化 root。夹具拒绝非空库，以 Flyway 从 V1 迁移到 V56 并校验。历史数据另用独立脚本分段注入。
 - 输入是固定的合成数据。无外部目标、无全库清空、无系统级网络修改。只在夹具内触发 SQL 错误、回环 TCP 重置、节点切换。进程退出、超时、常规中断由上下文管理器逆序回收。宿主强杀或掉电后不能依赖 finally，销毁专用 runner，禁止按名称批量杀进程或清理其他实例。
 - 用例报告在 `redis-ops-platform/bootstrap/target/surefire-reports/`，后续 Maven 运行会覆盖。启动器要求本轮实际产生报告且没有跳过。只保存非敏感摘要。Standalone 的 INFO 峰值内存、累计命令、CPU、淘汰与拒连计数用于检查实验条件，包含夹具命令，不代表集群吞吐或 Worker 性能。
 - 架构检查已接入 [.github/workflows/ci.yml](../.github/workflows/ci.yml)。检查生产 Java import 和 POM 直接非测试依赖，覆盖 Platform 六层、协议、服务和共享契约。能拦截 Domain 引入框架、Application 引入 Redis/SQL 客户端、Worker 依赖 Platform、协议依赖 Spring 等。反射、全限定内联引用、传递依赖、拼接 SQL 和运行时语义仍需审查。隔离故障实验需显式启动，常规 verify 的条件跳过不能代替实验。
@@ -54,7 +54,7 @@ python3 scripts/reliability.py --clusters
 | I04 大 Key | `RiskScanService`、`RiskScanMapper`、`RiskReplicaScanTest` | 只读 SCAN 与元数据检查，限制持久化发现数量，超限不转为全量读取。发现风险不自动触发治理 | 大 Key 记录写入 key_name 和 hash，无 TTL 分组保存 sample_key。架构契约第 7 节仅写 hash，与实现有偏差。ADR-039 允许内部排障展示，不授权外发 |
 | I05 分布分析 | `DistributionService`、`DistributionCoreTest`、`DistributionSocketTest` | 观测次数可重复，受部署预算和拓扑指纹约束。游标与聚合一起推进，预算中止保留不完整语义 | 预估数量、扫描观测、唯一 Key 数不可互换。跨进程中断和延迟落库需要独立实验 |
 | I06 TTL | `TtlGovernanceService`、`LettuceRedisValidationAdapter`、[ADR-083](adr/ADR-083-ttl-conditional-write.md) | 只对匹配资产、DB、规则且写入时仍无 TTL 的键设置有效期。缺失或已有 TTL 均跳过。maxKeys 约束匹配检查数 | 同名重建无版本身份。阈值结束的 COMPLETED 不表示全库扫描完成。Redis 生效与 MySQL 记账可能分离 |
-| I07 清理 | `CleanupGovernanceService`、`CleanupGovernanceMapper`、`GovernanceExecutionTest` | 独立授权、独立游标，执行使用 UNLINK，受 impactLimit 约束。暂停和取消不回滚 | 存在性无法区分同名重建。同任务的确认和未知影响均占用预算，结果以清理详情 impact 为准；不同任务不共用预算 |
+| I07 清理 | `CleanupGovernanceService`、`CleanupGovernanceMapper`、`GovernanceExecutionTest` | 默认 STRICT 只读预检。仅显式选择并授权 KEY_NAME 后允许 UNLINK，受 impactLimit 约束。暂停和取消不回滚 | 存在性无法区分同名重建。同任务的确认和未知影响均占用预算，结果以清理详情 impact 为准；不同任务不共用预算 |
 | I08 Console | `RedisOperationService`、`LettuceRedisOperationAdapter`、`ConsoleConfirmationTest` | 检查登录身份、操作归属、命令定义、DB、类型、状态与版本。危险确认检查目标和原因，未确认不可执行 | 预览到执行之间资产或拓扑可能变化。目录可见不代表命令已放行 |
 | I09 调度恢复 | `SyncDispatchService`、`LeaseGuard`、`LocalJobRunner`、`LocalRunRecoveryWorker` | Platform 定向派单，Worker 按指派领取并续租，过期后才接管。失租停止新写，checkpoint 比较 fence。治理走本机提交后执行，失联标失败，不自动接续写入 | 本地任务提交到线程池之间有窗口。两类治理经同一数据库登记互斥，异常遗留的登记需人工核查。Key 分布另有租约和执行器 |
 | I10 监控、告警与审计 | `RedisCollectorWorker`、`SyncProgressWatchdog`、`AlertService`、`MyBatisAuditRepository` | 采集只读。采样缺失不能证明零延迟。按规则和资源收敛，投递失败不能抹去告警。审计记录动作、版本、身份与范围摘要 | `trigger` 与 `triggerIfUnresolved` 的投递语义不同。未实测 Webhook。Key 禁入指标、审计、异步载荷和外部通知 |
@@ -122,7 +122,7 @@ mvn -o -s .mvn/settings.xml -pl sync-service -am \
 - **D1 并发范围**。已实施资产和 DB 级 TTL/清理写互斥，Cluster 固定 DB 0。预检只读，不占用写权限。Console 和同步不加入此互斥，跨领域规则待定。
 - **D2 身份变更**。审批绑定资产 ID、节点集合、槽归属还是业务数据集；合法切换与替换集群如何区分，何时重做审批。未自行加入身份推断。
 - **D3 规则语义**。页面称 Glob，治理的 matcher 只转义点和替换星号，其余正则元字符仍可能生效。需确定兼容语法、非 UTF-8 键范围和存量迁移，尤其在清理前。
-- **D4 部分成功**。TTL 允许对同名重建且仍无有效期的匹配键填充。清理同任务跨运行累计确认和未知影响，未知先阻断；严格身份绑定、业务停写条件及 ADR-027 执行兼容性仍需确认。
+- **D4 部分成功**。TTL 允许对同名重建且仍无有效期的匹配键填充。清理同任务跨运行累计确认和未知影响，未知先阻断；默认严格保护，缺可信业务身份或受控停写时拒绝写入。仅显式按名模式支持 ADR-027 跳过，需接受同名重建和扫描后修改风险。
 - **D5 数据保留**。确认风险样本明文名称的保留期、可见角色、导出范围与历史处理。未经决策不删除历史记录，不扩大展示和通知范围。
 - **D6 旧版权限与授权路径**。确定旧版拒绝脚本时可用的版本升级或受控授权方案，以及生产是否保留 ADR-027 的显式跳过入口。实验未修改任何生产策略。
 

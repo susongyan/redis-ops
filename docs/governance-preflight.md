@@ -1,6 +1,12 @@
 # TTL / 数据清理：预检、暂停和直接执行
 
-## 已实现流程
+## 清理模式
+
+按 [ADR-085](adr/ADR-085-cleanup-mode.md)，创建清理任务时 `mode` 省略或为 null 时使用 `STRICT`。当前没有生产级身份或停写证明，严格任务可只读预检、暂停或取消，不能批准、跳过、开始或恢复删除。历史审批记录保留，不能获得按名写权限。模式创建后不可编辑。需按名删除时另建任务，重新核对范围、预算并授权。
+
+显式选中 `KEY_NAME` 表示按执行时的名称匹配范围清理，可能删除预检后新增、扫描后修改或同名重建的数据。列表与详情返回 `mode` 和 `acceptedRisk`。后者为 null 表示未取得新版授权。即使已授权也需满足任务状态、版本、写入登记和累计预算条件。
+
+## TTL 和按名清理的流程
 
 - 常规：新建 → 运行预检 → 待审批 → 审批 → 确认执行。
 - 直接执行：新建 → **跳过预检并执行** → 填写原因、核对范围、勾选风险确认 → 提交正式执行。
@@ -13,7 +19,21 @@
 ## API
 
 TTL 与清理各新增 `POST /api/v1/{ttl|cleanup}-governance-tasks/{id}/skip-dry-run-and-start`。
-要求已登录、`Idempotency-Key`、`If-Match` 及请求体：
+保持登录、CSRF、`Idempotency-Key` 和 `If-Match`。创建尚无任务版本，使用幂等键。清理的 approve、start（含恢复）和 skip-dry-run-and-start 分别发送以下请求体。模式与风险字段必填，进入请求摘要和审计。不要复用旧客户端的幂等键。
+
+```json
+{"note":"CHG-123","mode":"KEY_NAME","acceptedRisk":"DELETE_CHANGED_OR_RECREATED_V1"}
+```
+
+```json
+{"mode":"KEY_NAME","acceptedRisk":"DELETE_CHANGED_OR_RECREATED_V1"}
+```
+
+```json
+{"reason":"CHG-123","confirmed":true,"mode":"KEY_NAME","acceptedRisk":"DELETE_CHANGED_OR_RECREATED_V1"}
+```
+
+TTL 跳过请求体不变。
 
 ```json
 {"reason":"CHG-123：已确认业务范围","confirmed":true}
@@ -28,7 +48,7 @@ TTL 与清理各新增 `POST /api/v1/{ttl|cleanup}-governance-tasks/{id}/skip-dr
 正式执行从头扫描，使用独立运行记录，不继承预检游标或计数。暂停恢复预检则复用未完成预检记录。
 保存进度时统计和游标使用同一事务。按分片约每 2 秒或到达末页时保存，已完成分片恢复时会跳过。未保存的扫描进度可能重放，SCAN 本身也可能重复返回。
 按 [ADR-038](adr/ADR-038-in-process-local-job-runner.md)，接收请求的 Platform 在本机执行，使用任务版本和运行心跳。暂停在批次边界生效，无法撤回在途写入。恢复时会拒绝最近 10 秒仍有心跳的同任务运行。
-执行心跳超过 10 分钟或排队超过 30 分钟且无近期活动时，由恢复巡检标记失败，实际发现时间还取决于巡检周期。失败后需人工重新发起。
+执行心跳超过 10 分钟或排队超过 30 分钟且无近期活动时，由恢复巡检标记失败，实际发现时间还取决于巡检周期。巡检不解除写入登记。出现未知影响必须保持阻断，不得根据当前 Key 或进度补删。
 
 跳过入口分别记录 `*_SKIP_DRY_RUN`、`*_EXECUTION_AUTHORIZED` 和 `*_START`。
 常规创建、预检、审批、执行、暂停、取消也补充审计快照：任务、集群/DB、状态、版本、数值预算和规则 SHA-256；不记录原始规则或 Key。
@@ -40,7 +60,7 @@ TTL 只对写入时仍无过期时间的 Key 设置过期时间，旧版 Redis �
 
 ## 验证和发布
 
-本次条件写修复只涉及 Platform，无新增 DDL。旧版 Redis 若禁止脚本，先在同版本同权限的隔离实例验证。不要自动扩大生产权限。
+清理模式需要 V56 迁移及配套前端，见[升级与验证](cleanup-mode-lab.md)。旧版 Redis 若禁止脚本，先在同版本同权限的隔离实例验证。不要自动扩大生产权限。
 部分写入后的排查与复验见[隔离实验记录](reliability.md)。
 
 ### 历史升级注意事项

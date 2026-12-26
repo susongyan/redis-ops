@@ -2,6 +2,8 @@
 
 状态：Active。范围：Platform TTL 治理、数据清理，不涉及 Sync Worker。
 
+清理适用范围已由 [ADR-085](ADR-085-cleanup-mode.md) 收紧。仅显式按名清理可跳过并授权执行，严格模式不可跳过。TTL 不变。
+
 ## 决策
 
 - 预检可由已授权运维显式跳过，必须填写原因并明确确认。单一 `skip-dry-run-and-start` 请求在同一事务内完成执行授权（APPROVED）、状态转换（RUNNING）、审计追加及 APPLY Job 入队；不再要求额外点击审批。
