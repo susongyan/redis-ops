@@ -1,0 +1,235 @@
+SYNC_VARIANT DIRECT
+SYNC_CPU mode=DIRECT size_KiB=1024 host_idle_pct=80.48 host_iowait_pct=3.22
+SYNC_LOAD_SAMPLE mode=DIRECT size_KiB=1024 elapsed_ms=1000.965 source_acks=1001 gap_bytes=0 spool_bytes=0 unflushed=0 ack_gap=0 apply_gap=0
+SYNC_LOAD_SAMPLE mode=DIRECT size_KiB=1024 elapsed_ms=2000.527 source_acks=2000 gap_bytes=0 spool_bytes=0 unflushed=0 ack_gap=0 apply_gap=0
+SYNC_LOAD_SAMPLE mode=DIRECT size_KiB=1024 elapsed_ms=3000.240 source_acks=3000 gap_bytes=0 spool_bytes=0 unflushed=0 ack_gap=0 apply_gap=0
+SYNC_LOAD_SAMPLE mode=DIRECT size_KiB=1024 elapsed_ms=4000.552 source_acks=4000 gap_bytes=0 spool_bytes=0 unflushed=0 ack_gap=0 apply_gap=0
+SYNC_LOAD_SAMPLE mode=DIRECT size_KiB=1024 elapsed_ms=5000.248 source_acks=5000 gap_bytes=0 spool_bytes=0 unflushed=0 ack_gap=0 apply_gap=0
+SYNC_LOAD_SAMPLE mode=DIRECT size_KiB=1024 elapsed_ms=6000.260 source_acks=6000 gap_bytes=0 spool_bytes=0 unflushed=0 ack_gap=0 apply_gap=0
+SYNC_LOAD_SAMPLE mode=DIRECT size_KiB=1024 elapsed_ms=7000.258 source_acks=7000 gap_bytes=0 spool_bytes=0 unflushed=0 ack_gap=0 apply_gap=0
+SYNC_LOAD_RESULT mode=DIRECT size_KiB=1024 seconds=8 limit_Bps=0 offered_ops=1000 submitted=8000 source_acks=8000 actual_ops=1000.00 input=MET guard_ms=0.000 info_ms=189.037 head_wait_ms=17.178 drain_ms=0.448 gap_slope_Bps=NA sampled_peak_gap_bytes=0 catchup_ms=0.000 confirmed_ops=1000.06 verified_keys=72
+SYNC_TARGET mode=DIRECT size_KiB=1024 master=1 received_MiBps=537.20 evals=0 eval_us=0.00
+SYNC_NODE mode=DIRECT size_KiB=1024 master=1 sets=4335 set_us=3.06 cpu_cores=0.166
+SYNC_TARGET mode=DIRECT size_KiB=1024 master=2 received_MiBps=261.48 evals=0 eval_us=0.00
+SYNC_NODE mode=DIRECT size_KiB=1024 master=2 sets=2110 set_us=3.47 cpu_cores=0.087
+SYNC_TARGET mode=DIRECT size_KiB=1024 master=3 received_MiBps=192.70 evals=0 eval_us=0.00
+SYNC_NODE mode=DIRECT size_KiB=1024 master=3 sets=1555 set_us=3.71 cpu_cores=0.067
+SYNC_PATH mode=DIRECT size_KiB=1024 construct_ms=0.000 jvm_cores=0.678 inbox_publish_ms=0.000 inbox_publish_count=0.000 apply_pacer_wait_ms=0.000 apply_pacer_wait_count=0.000 cluster_target_queue_time_ms=0.000 cluster_target_queue_time_count=0.000 cluster_target_send_time_ms=0.000 cluster_target_send_time_count=0.000 cluster_target_reply_time_ms=0.000 cluster_target_reply_time_count=0.000 cluster_target_pipeline_wait_ms=0.000 cluster_target_pipeline_wait_count=0.000 cluster_window_cursor_time_ms=0.000 cluster_window_cursor_time_count=0.000 spool_force_ms=0.000 spool_force_count=0.000 sent=0.000 force_locked_ms=0.000 force_threshold_ms=0.000 force_timer_ms=0.000
+SYNC_CPU mode=DIRECT size_KiB=1280 host_idle_pct=91.31 host_iowait_pct=2.06
+SYNC_LOAD_SAMPLE mode=DIRECT size_KiB=1280 elapsed_ms=1000.328 source_acks=1000 gap_bytes=0 spool_bytes=0 unflushed=0 ack_gap=0 apply_gap=0
+SYNC_LOAD_SAMPLE mode=DIRECT size_KiB=1280 elapsed_ms=2000.260 source_acks=2000 gap_bytes=0 spool_bytes=0 unflushed=0 ack_gap=0 apply_gap=0
+SYNC_LOAD_SAMPLE mode=DIRECT size_KiB=1280 elapsed_ms=3000.262 source_acks=3000 gap_bytes=0 spool_bytes=0 unflushed=0 ack_gap=0 apply_gap=0
+SYNC_LOAD_SAMPLE mode=DIRECT size_KiB=1280 elapsed_ms=4000.270 source_acks=4000 gap_bytes=0 spool_bytes=0 unflushed=0 ack_gap=0 apply_gap=0
+SYNC_LOAD_SAMPLE mode=DIRECT size_KiB=1280 elapsed_ms=5000.280 source_acks=5000 gap_bytes=0 spool_bytes=0 unflushed=0 ack_gap=0 apply_gap=0
+SYNC_LOAD_SAMPLE mode=DIRECT size_KiB=1280 elapsed_ms=6000.303 source_acks=6000 gap_bytes=0 spool_bytes=0 unflushed=0 ack_gap=0 apply_gap=0
+SYNC_LOAD_SAMPLE mode=DIRECT size_KiB=1280 elapsed_ms=7000.593 source_acks=7000 gap_bytes=0 spool_bytes=0 unflushed=0 ack_gap=0 apply_gap=0
+SYNC_LOAD_RESULT mode=DIRECT size_KiB=1280 seconds=8 limit_Bps=0 offered_ops=1000 submitted=8000 source_acks=8000 actual_ops=1000.00 input=MET guard_ms=0.000 info_ms=159.493 head_wait_ms=3.748 drain_ms=0.505 gap_slope_Bps=NA sampled_peak_gap_bytes=0 catchup_ms=0.000 confirmed_ops=1000.05 verified_keys=72
+SYNC_TARGET mode=DIRECT size_KiB=1280 master=1 received_MiBps=671.38 evals=0 eval_us=0.00
+SYNC_NODE mode=DIRECT size_KiB=1280 master=1 sets=4335 set_us=3.09 cpu_cores=0.185
+SYNC_TARGET mode=DIRECT size_KiB=1280 master=2 received_MiBps=326.78 evals=0 eval_us=0.00
+SYNC_NODE mode=DIRECT size_KiB=1280 master=2 sets=2110 set_us=3.54 cpu_cores=0.097
+SYNC_TARGET mode=DIRECT size_KiB=1280 master=3 received_MiBps=240.83 evals=0 eval_us=0.00
+SYNC_NODE mode=DIRECT size_KiB=1280 master=3 sets=1555 set_us=3.90 cpu_cores=0.073
+SYNC_PATH mode=DIRECT size_KiB=1280 construct_ms=0.000 jvm_cores=0.452 inbox_publish_ms=0.000 inbox_publish_count=0.000 apply_pacer_wait_ms=0.000 apply_pacer_wait_count=0.000 cluster_target_queue_time_ms=0.000 cluster_target_queue_time_count=0.000 cluster_target_send_time_ms=0.000 cluster_target_send_time_count=0.000 cluster_target_reply_time_ms=0.000 cluster_target_reply_time_count=0.000 cluster_target_pipeline_wait_ms=0.000 cluster_target_pipeline_wait_count=0.000 cluster_window_cursor_time_ms=0.000 cluster_window_cursor_time_count=0.000 spool_force_ms=0.000 spool_force_count=0.000 sent=0.000 force_locked_ms=0.000 force_threshold_ms=0.000 force_timer_ms=0.000
+SYNC_VARIANT CHANNEL
+SYNC_CPU mode=CHANNEL size_KiB=1024 host_idle_pct=58.78 host_iowait_pct=1.35
+SYNC_LOAD_SAMPLE mode=CHANNEL size_KiB=1024 elapsed_ms=1000.903 source_acks=1001 gap_bytes=0 spool_bytes=0 unflushed=0 ack_gap=0 apply_gap=0
+SYNC_LOAD_SAMPLE mode=CHANNEL size_KiB=1024 elapsed_ms=2000.173 source_acks=2000 gap_bytes=0 spool_bytes=0 unflushed=0 ack_gap=0 apply_gap=0
+SYNC_LOAD_SAMPLE mode=CHANNEL size_KiB=1024 elapsed_ms=3000.213 source_acks=3000 gap_bytes=0 spool_bytes=0 unflushed=0 ack_gap=0 apply_gap=0
+SYNC_LOAD_SAMPLE mode=CHANNEL size_KiB=1024 elapsed_ms=4000.277 source_acks=4000 gap_bytes=0 spool_bytes=0 unflushed=0 ack_gap=0 apply_gap=0
+SYNC_LOAD_SAMPLE mode=CHANNEL size_KiB=1024 elapsed_ms=5000.228 source_acks=5000 gap_bytes=0 spool_bytes=0 unflushed=0 ack_gap=0 apply_gap=0
+SYNC_LOAD_SAMPLE mode=CHANNEL size_KiB=1024 elapsed_ms=6000.204 source_acks=6000 gap_bytes=0 spool_bytes=0 unflushed=0 ack_gap=0 apply_gap=0
+SYNC_LOAD_SAMPLE mode=CHANNEL size_KiB=1024 elapsed_ms=7000.625 source_acks=7000 gap_bytes=0 spool_bytes=0 unflushed=0 ack_gap=0 apply_gap=0
+SYNC_LOAD_RESULT mode=CHANNEL size_KiB=1024 seconds=8 limit_Bps=0 offered_ops=1000 submitted=8000 source_acks=8000 actual_ops=1000.00 input=MET guard_ms=0.000 info_ms=245.903 head_wait_ms=11.006 drain_ms=0.528 gap_slope_Bps=NA sampled_peak_gap_bytes=0 catchup_ms=0.000 confirmed_ops=1000.04 verified_keys=72
+SYNC_TARGET mode=CHANNEL size_KiB=1024 master=1 received_MiBps=535.93 evals=0 eval_us=0.00
+SYNC_NODE mode=CHANNEL size_KiB=1024 master=1 sets=4335 set_us=3.38 cpu_cores=0.190
+SYNC_TARGET mode=CHANNEL size_KiB=1024 master=2 received_MiBps=260.86 evals=0 eval_us=0.00
+SYNC_NODE mode=CHANNEL size_KiB=1024 master=2 sets=2110 set_us=4.03 cpu_cores=0.094
+SYNC_TARGET mode=CHANNEL size_KiB=1024 master=3 received_MiBps=192.24 evals=0 eval_us=0.00
+SYNC_NODE mode=CHANNEL size_KiB=1024 master=3 sets=1555 set_us=4.15 cpu_cores=0.071
+SYNC_PATH mode=CHANNEL size_KiB=1024 construct_ms=1691.496 jvm_cores=0.875 inbox_publish_ms=0.000 inbox_publish_count=0.000 apply_pacer_wait_ms=0.000 apply_pacer_wait_count=0.000 cluster_target_queue_time_ms=238.610 cluster_target_queue_time_count=8000.000 cluster_target_send_time_ms=2927.263 cluster_target_send_time_count=7908.000 cluster_target_reply_time_ms=4171.135 cluster_target_reply_time_count=8000.000 cluster_target_pipeline_wait_ms=0.000 cluster_target_pipeline_wait_count=0.000 cluster_window_cursor_time_ms=0.000 cluster_window_cursor_time_count=0.000 spool_force_ms=0.000 spool_force_count=0.000 sent=8000.000 force_locked_ms=0.000 force_threshold_ms=0.000 force_timer_ms=0.000
+SYNC_CPU mode=CHANNEL size_KiB=1280 host_idle_pct=53.34 host_iowait_pct=1.19
+SYNC_LOAD_SAMPLE mode=CHANNEL size_KiB=1280 elapsed_ms=1000.584 source_acks=1000 gap_bytes=0 spool_bytes=0 unflushed=0 ack_gap=0 apply_gap=0
+SYNC_LOAD_SAMPLE mode=CHANNEL size_KiB=1280 elapsed_ms=2000.294 source_acks=2000 gap_bytes=0 spool_bytes=0 unflushed=0 ack_gap=0 apply_gap=0
+SYNC_LOAD_SAMPLE mode=CHANNEL size_KiB=1280 elapsed_ms=3000.272 source_acks=3000 gap_bytes=0 spool_bytes=0 unflushed=0 ack_gap=0 apply_gap=0
+SYNC_LOAD_SAMPLE mode=CHANNEL size_KiB=1280 elapsed_ms=4000.241 source_acks=4000 gap_bytes=0 spool_bytes=0 unflushed=0 ack_gap=0 apply_gap=0
+SYNC_LOAD_SAMPLE mode=CHANNEL size_KiB=1280 elapsed_ms=5000.225 source_acks=5000 gap_bytes=0 spool_bytes=0 unflushed=0 ack_gap=0 apply_gap=0
+SYNC_LOAD_SAMPLE mode=CHANNEL size_KiB=1280 elapsed_ms=6000.232 source_acks=6000 gap_bytes=0 spool_bytes=0 unflushed=0 ack_gap=0 apply_gap=0
+SYNC_LOAD_SAMPLE mode=CHANNEL size_KiB=1280 elapsed_ms=7000.259 source_acks=7000 gap_bytes=0 spool_bytes=0 unflushed=0 ack_gap=0 apply_gap=0
+SYNC_LOAD_RESULT mode=CHANNEL size_KiB=1280 seconds=8 limit_Bps=0 offered_ops=1000 submitted=8000 source_acks=8000 actual_ops=1000.00 input=MET guard_ms=0.000 info_ms=203.915 head_wait_ms=4.682 drain_ms=0.615 gap_slope_Bps=NA sampled_peak_gap_bytes=0 catchup_ms=0.000 confirmed_ops=1000.03 verified_keys=72
+SYNC_TARGET mode=CHANNEL size_KiB=1280 master=1 received_MiBps=669.51 evals=0 eval_us=0.00
+SYNC_NODE mode=CHANNEL size_KiB=1280 master=1 sets=4335 set_us=3.71 cpu_cores=0.233
+SYNC_TARGET mode=CHANNEL size_KiB=1280 master=2 received_MiBps=325.88 evals=0 eval_us=0.00
+SYNC_NODE mode=CHANNEL size_KiB=1280 master=2 sets=2110 set_us=4.78 cpu_cores=0.117
+SYNC_TARGET mode=CHANNEL size_KiB=1280 master=3 received_MiBps=240.16 evals=0 eval_us=0.00
+SYNC_NODE mode=CHANNEL size_KiB=1280 master=3 sets=1555 set_us=4.74 cpu_cores=0.086
+SYNC_PATH mode=CHANNEL size_KiB=1280 construct_ms=1000.594 jvm_cores=0.714 inbox_publish_ms=0.000 inbox_publish_count=0.000 apply_pacer_wait_ms=0.000 apply_pacer_wait_count=0.000 cluster_target_queue_time_ms=150.030 cluster_target_queue_time_count=8000.000 cluster_target_send_time_ms=3559.943 cluster_target_send_time_count=7951.000 cluster_target_reply_time_ms=4608.607 cluster_target_reply_time_count=8000.000 cluster_target_pipeline_wait_ms=0.000 cluster_target_pipeline_wait_count=0.000 cluster_window_cursor_time_ms=0.000 cluster_window_cursor_time_count=0.000 spool_force_ms=0.000 spool_force_count=0.000 sent=8000.000 force_locked_ms=0.000 force_threshold_ms=0.000 force_timer_ms=0.000
+SYNC_VARIANT PSYNC
+SYNC_CPU mode=PSYNC size_KiB=1024 host_idle_pct=23.61 host_iowait_pct=0.44
+SYNC_LOAD_SAMPLE mode=PSYNC size_KiB=1024 elapsed_ms=1001.082 source_acks=1001 gap_bytes=0 spool_bytes=0 unflushed=0 ack_gap=0 apply_gap=0
+SYNC_LOAD_SAMPLE mode=PSYNC size_KiB=1024 elapsed_ms=2000.621 source_acks=2000 gap_bytes=0 spool_bytes=0 unflushed=0 ack_gap=0 apply_gap=0
+SYNC_LOAD_SAMPLE mode=PSYNC size_KiB=1024 elapsed_ms=3002.316 source_acks=2990 gap_bytes=0 spool_bytes=0 unflushed=0 ack_gap=0 apply_gap=0
+SYNC_LOAD_SAMPLE mode=PSYNC size_KiB=1024 elapsed_ms=4000.407 source_acks=3999 gap_bytes=0 spool_bytes=0 unflushed=0 ack_gap=0 apply_gap=0
+SYNC_LOAD_SAMPLE mode=PSYNC size_KiB=1024 elapsed_ms=5000.778 source_acks=4999 gap_bytes=0 spool_bytes=0 unflushed=0 ack_gap=0 apply_gap=0
+SYNC_LOAD_SAMPLE mode=PSYNC size_KiB=1024 elapsed_ms=6000.173 source_acks=6000 gap_bytes=0 spool_bytes=0 unflushed=0 ack_gap=0 apply_gap=0
+SYNC_LOAD_SAMPLE mode=PSYNC size_KiB=1024 elapsed_ms=7000.219 source_acks=6999 gap_bytes=0 spool_bytes=0 unflushed=0 ack_gap=0 apply_gap=0
+SYNC_LOAD_RESULT mode=PSYNC size_KiB=1024 seconds=8 limit_Bps=0 offered_ops=1000 submitted=8000 source_acks=8000 actual_ops=1000.00 input=MET guard_ms=0.000 info_ms=369.746 head_wait_ms=282.990 drain_ms=0.931 gap_slope_Bps=NA sampled_peak_gap_bytes=0 catchup_ms=1.171 confirmed_ops=999.85 verified_keys=72
+SYNC_PATH mode=PSYNC size_KiB=1024 readers=3
+SYNC_CPU mode=PSYNC size_KiB=1280 host_idle_pct=27.87 host_iowait_pct=0.59
+SYNC_LOAD_SAMPLE mode=PSYNC size_KiB=1280 elapsed_ms=1000.695 source_acks=997 gap_bytes=0 spool_bytes=0 unflushed=0 ack_gap=0 apply_gap=0
+SYNC_LOAD_SAMPLE mode=PSYNC size_KiB=1280 elapsed_ms=2000.678 source_acks=1999 gap_bytes=0 spool_bytes=0 unflushed=0 ack_gap=0 apply_gap=0
+SYNC_LOAD_SAMPLE mode=PSYNC size_KiB=1280 elapsed_ms=3000.249 source_acks=3000 gap_bytes=0 spool_bytes=0 unflushed=0 ack_gap=0 apply_gap=0
+SYNC_LOAD_SAMPLE mode=PSYNC size_KiB=1280 elapsed_ms=4000.285 source_acks=3996 gap_bytes=0 spool_bytes=0 unflushed=0 ack_gap=0 apply_gap=0
+SYNC_LOAD_SAMPLE mode=PSYNC size_KiB=1280 elapsed_ms=5000.984 source_acks=4994 gap_bytes=0 spool_bytes=0 unflushed=0 ack_gap=0 apply_gap=0
+SYNC_LOAD_SAMPLE mode=PSYNC size_KiB=1280 elapsed_ms=6000.400 source_acks=6000 gap_bytes=0 spool_bytes=0 unflushed=0 ack_gap=0 apply_gap=0
+SYNC_LOAD_SAMPLE mode=PSYNC size_KiB=1280 elapsed_ms=7000.317 source_acks=6999 gap_bytes=0 spool_bytes=0 unflushed=0 ack_gap=0 apply_gap=0
+SYNC_LOAD_RESULT mode=PSYNC size_KiB=1280 seconds=8 limit_Bps=0 offered_ops=1000 submitted=8000 source_acks=7999 actual_ops=999.88 input=INSUFFICIENT_INPUT guard_ms=0.000 info_ms=310.976 head_wait_ms=90.787 drain_ms=1.146 gap_slope_Bps=NA sampled_peak_gap_bytes=0 catchup_ms=1.144 confirmed_ops=999.83 verified_keys=72
+SYNC_PATH mode=PSYNC size_KiB=1280 readers=3
+SYNC_VARIANT MEMORY
+SYNC_MEMORY_STREAM rdb=verified spoolFiles=0
+SYNC_CPU mode=MEMORY size_KiB=1024 host_idle_pct=1.51 host_iowait_pct=0.06
+SYNC_LOAD_SAMPLE mode=MEMORY size_KiB=1024 elapsed_ms=1041.055 source_acks=830 gap_bytes=216016516 spool_bytes=0 unflushed=0 ack_gap=17826604 apply_gap=17826604
+SYNC_LOAD_SAMPLE mode=MEMORY size_KiB=1024 elapsed_ms=2040.006 source_acks=1647 gap_bytes=335559637 spool_bytes=0 unflushed=0 ack_gap=8388992 apply_gap=8388992
+SYNC_LOAD_SAMPLE mode=MEMORY size_KiB=1024 elapsed_ms=3046.479 source_acks=2362 gap_bytes=197141289 spool_bytes=0 unflushed=0 ack_gap=17826608 apply_gap=17826608
+SYNC_LOAD_SAMPLE mode=MEMORY size_KiB=1024 elapsed_ms=4034.486 source_acks=3099 gap_bytes=57674310 spool_bytes=0 unflushed=0 ack_gap=13632112 apply_gap=13632112
+SYNC_LOAD_SAMPLE mode=MEMORY size_KiB=1024 elapsed_ms=5065.226 source_acks=3999 gap_bytes=153099086 spool_bytes=0 unflushed=0 ack_gap=62917429 apply_gap=62917429
+SYNC_LOAD_SAMPLE mode=MEMORY size_KiB=1024 elapsed_ms=6021.283 source_acks=4835 gap_bytes=326122017 spool_bytes=0 unflushed=0 ack_gap=293614680 apply_gap=293614680
+SYNC_LOAD_SAMPLE mode=MEMORY size_KiB=1024 elapsed_ms=7014.926 source_acks=5695 gap_bytes=216016512 spool_bytes=0 unflushed=0 ack_gap=131077980 apply_gap=131077980
+SYNC_QUEUE mode=MEMORY size_KiB=1024 heap_sample_max_MiB=1603.6 reserved_peak=130 in_flight_peak=21
+SYNC_LOAD_RESULT mode=MEMORY size_KiB=1024 seconds=8 limit_Bps=2097152000 offered_ops=1000 submitted=6599 source_acks=6588 actual_ops=823.50 input=INSUFFICIENT_INPUT guard_ms=597.976 info_ms=1254.745 head_wait_ms=5616.060 drain_ms=3.443 gap_slope_Bps=-0.7 sampled_peak_gap_bytes=335559637 catchup_ms=150.374 confirmed_ops=808.93 verified_keys=72
+SYNC_TARGET mode=MEMORY size_KiB=1024 master=1 received_MiBps=434.42 evals=782 eval_us=31.32
+SYNC_NODE mode=MEMORY size_KiB=1024 master=1 sets=4357 set_us=4.47 cpu_cores=0.226
+SYNC_TARGET mode=MEMORY size_KiB=1024 master=2 received_MiBps=211.37 evals=979 eval_us=40.43
+SYNC_NODE mode=MEMORY size_KiB=1024 master=2 sets=2718 set_us=4.31 cpu_cores=0.137
+SYNC_TARGET mode=MEMORY size_KiB=1024 master=3 received_MiBps=156.12 evals=0 eval_us=0.00
+SYNC_NODE mode=MEMORY size_KiB=1024 master=3 sets=1285 set_us=5.99 cpu_cores=0.094
+SYNC_PATH mode=MEMORY size_KiB=1024 construct_ms=0.000 jvm_cores=1.995 inbox_publish_ms=27.356 inbox_publish_count=6602.000 apply_pacer_wait_ms=8.978 apply_pacer_wait_count=7.000 cluster_target_queue_time_ms=110462.536 cluster_target_queue_time_count=6173.000 cluster_target_send_time_ms=12089.084 cluster_target_send_time_count=1966.000 cluster_target_reply_time_ms=28556.512 cluster_target_reply_time_count=6173.000 cluster_target_pipeline_wait_ms=0.000 cluster_target_pipeline_wait_count=0.000 cluster_window_cursor_time_ms=1987.010 cluster_window_cursor_time_count=1758.000 spool_force_ms=0.000 spool_force_count=0.000 sent=6599.000 force_locked_ms=0.000 force_threshold_ms=0.000 force_timer_ms=0.000
+SYNC_MEMORY_STREAM rdb=verified spoolFiles=0
+SYNC_CPU mode=MEMORY size_KiB=1280 host_idle_pct=1.84 host_iowait_pct=0.03
+SYNC_LOAD_SAMPLE mode=MEMORY size_KiB=1280 elapsed_ms=1044.745 source_acks=736 gap_bytes=53741478 spool_bytes=0 unflushed=0 ack_gap=43255337 apply_gap=43255337
+SYNC_LOAD_SAMPLE mode=MEMORY size_KiB=1280 elapsed_ms=2051.570 source_acks=1499 gap_bytes=150738304 spool_bytes=0 unflushed=0 ack_gap=138941391 apply_gap=138941391
+SYNC_LOAD_SAMPLE mode=MEMORY size_KiB=1280 elapsed_ms=3041.480 source_acks=2168 gap_bytes=43255337 spool_bytes=0 unflushed=0 ack_gap=22283052 apply_gap=22283052
+SYNC_LOAD_SAMPLE mode=MEMORY size_KiB=1280 elapsed_ms=4042.015 source_acks=2880 gap_bytes=10486142 spool_bytes=0 unflushed=0 ack_gap=15729214 apply_gap=15729214
+SYNC_LOAD_SAMPLE mode=MEMORY size_KiB=1280 elapsed_ms=5009.057 source_acks=3696 gap_bytes=297544301 spool_bytes=0 unflushed=0 ack_gap=289679693 apply_gap=289679693
+SYNC_LOAD_SAMPLE mode=MEMORY size_KiB=1280 elapsed_ms=6021.528 source_acks=4585 gap_bytes=246424364 spool_bytes=0 unflushed=0 ack_gap=30147664 apply_gap=30147664
+SYNC_LOAD_SAMPLE mode=MEMORY size_KiB=1280 elapsed_ms=7028.570 source_acks=5341 gap_bytes=176953687 spool_bytes=0 unflushed=0 ack_gap=155981390 apply_gap=146806016
+SYNC_QUEUE mode=MEMORY size_KiB=1280 heap_sample_max_MiB=2454.9 reserved_peak=130 in_flight_peak=21
+SYNC_LOAD_RESULT mode=MEMORY size_KiB=1280 seconds=8 limit_Bps=2097152000 offered_ops=1000 submitted=6144 source_acks=6144 actual_ops=768.00 input=INSUFFICIENT_INPUT guard_ms=812.485 info_ms=1097.748 head_wait_ms=5728.573 drain_ms=0.008 gap_slope_Bps=20590877.5 sampled_peak_gap_bytes=297544301 catchup_ms=24.632 confirmed_ops=764.69 verified_keys=72
+SYNC_TARGET mode=MEMORY size_KiB=1280 master=1 received_MiBps=513.48 evals=786 eval_us=38.30
+SYNC_NODE mode=MEMORY size_KiB=1280 master=1 sets=4115 set_us=6.73 cpu_cores=0.260
+SYNC_TARGET mode=MEMORY size_KiB=1280 master=2 received_MiBps=250.05 evals=639 eval_us=47.25
+SYNC_NODE mode=MEMORY size_KiB=1280 master=2 sets=2260 set_us=5.49 cpu_cores=0.156
+SYNC_TARGET mode=MEMORY size_KiB=1280 master=3 received_MiBps=184.14 evals=0 eval_us=0.00
+SYNC_NODE mode=MEMORY size_KiB=1280 master=3 sets=1194 set_us=6.92 cpu_cores=0.114
+SYNC_PATH mode=MEMORY size_KiB=1280 construct_ms=0.000 jvm_cores=1.695 inbox_publish_ms=7.169 inbox_publish_count=6147.000 apply_pacer_wait_ms=0.687 apply_pacer_wait_count=1.000 cluster_target_queue_time_ms=85343.429 cluster_target_queue_time_count=4332.000 cluster_target_send_time_ms=13125.765 cluster_target_send_time_count=1497.000 cluster_target_reply_time_ms=24693.463 cluster_target_reply_time_count=4332.000 cluster_target_pipeline_wait_ms=0.000 cluster_target_pipeline_wait_count=0.000 cluster_window_cursor_time_ms=1597.504 cluster_window_cursor_time_count=1422.000 spool_force_ms=0.000 spool_force_count=0.000 sent=6144.000 force_locked_ms=0.000 force_threshold_ms=0.000 force_timer_ms=0.000
+SYNC_VARIANT MEMORY_CAP
+SYNC_MEMORY_STREAM rdb=verified spoolFiles=0
+SYNC_CPU mode=MEMORY_CAP size_KiB=1024 host_idle_pct=36.26 host_iowait_pct=0.00
+SYNC_LOAD_SAMPLE mode=MEMORY_CAP size_KiB=1024 elapsed_ms=1020.514 source_acks=643 gap_bytes=50333942 spool_bytes=0 unflushed=0 ack_gap=20972477 apply_gap=20972477
+SYNC_LOAD_SAMPLE mode=MEMORY_CAP size_KiB=1024 elapsed_ms=2016.574 source_acks=1185 gap_bytes=136321117 spool_bytes=0 unflushed=0 ack_gap=19923869 apply_gap=19923869
+SYNC_LOAD_SAMPLE mode=MEMORY_CAP size_KiB=1024 elapsed_ms=3002.253 source_acks=1824 gap_bytes=268447702 spool_bytes=0 unflushed=0 ack_gap=248523849 apply_gap=248523849
+SYNC_LOAD_SAMPLE mode=MEMORY_CAP size_KiB=1024 elapsed_ms=4013.173 source_acks=2208 gap_bytes=268447709 spool_bytes=0 unflushed=0 ack_gap=213919268 apply_gap=213919268
+SYNC_LOAD_SAMPLE mode=MEMORY_CAP size_KiB=1024 elapsed_ms=5006.706 source_acks=2639 gap_bytes=48236697 spool_bytes=0 unflushed=0 ack_gap=18875228 apply_gap=18875228
+SYNC_LOAD_SAMPLE mode=MEMORY_CAP size_KiB=1024 elapsed_ms=6001.885 source_acks=3360 gap_bytes=268447709 spool_bytes=0 unflushed=0 ack_gap=11534864 apply_gap=11534864
+SYNC_LOAD_SAMPLE mode=MEMORY_CAP size_KiB=1024 elapsed_ms=7001.947 source_acks=3840 gap_bytes=268447702 spool_bytes=0 unflushed=0 ack_gap=11534859 apply_gap=11534859
+SYNC_QUEUE mode=MEMORY_CAP size_KiB=1024 heap_sample_max_MiB=2097.1 reserved_peak=195 in_flight_peak=22
+SYNC_LOAD_RESULT mode=MEMORY_CAP size_KiB=1024 seconds=8 limit_Bps=268435456 offered_ops=1000 submitted=4272 source_acks=4272 actual_ops=534.00 input=INSUFFICIENT_INPUT guard_ms=4176.187 info_ms=814.102 head_wait_ms=2625.575 drain_ms=0.006 gap_slope_Bps=36465136.8 sampled_peak_gap_bytes=268447709 catchup_ms=440.006 confirmed_ops=505.67 verified_keys=72
+SYNC_TARGET mode=MEMORY_CAP size_KiB=1024 master=1 received_MiBps=271.81 evals=96 eval_us=38.40
+SYNC_NODE mode=MEMORY_CAP size_KiB=1024 master=1 sets=2411 set_us=3.78 cpu_cores=0.110
+SYNC_TARGET mode=MEMORY_CAP size_KiB=1024 master=2 received_MiBps=132.35 evals=404 eval_us=42.28
+SYNC_NODE mode=MEMORY_CAP size_KiB=1024 master=2 sets=1531 set_us=4.45 cpu_cores=0.076
+SYNC_TARGET mode=MEMORY_CAP size_KiB=1024 master=3 received_MiBps=97.45 evals=0 eval_us=0.00
+SYNC_NODE mode=MEMORY_CAP size_KiB=1024 master=3 sets=830 set_us=5.41 cpu_cores=0.051
+SYNC_PATH mode=MEMORY_CAP size_KiB=1024 construct_ms=0.000 jvm_cores=1.344 inbox_publish_ms=19.372 inbox_publish_count=4275.000 apply_pacer_wait_ms=8832.291 apply_pacer_wait_count=1770.000 cluster_target_queue_time_ms=350386.312 cluster_target_queue_time_count=4033.000 cluster_target_send_time_ms=4430.150 cluster_target_send_time_count=567.000 cluster_target_reply_time_ms=12082.336 cluster_target_reply_time_count=4033.000 cluster_target_pipeline_wait_ms=0.000 cluster_target_pipeline_wait_count=0.000 cluster_window_cursor_time_ms=412.517 cluster_window_cursor_time_count=499.000 spool_force_ms=0.000 spool_force_count=0.000 sent=4272.000 force_locked_ms=0.000 force_threshold_ms=0.000 force_timer_ms=0.000
+SYNC_MEMORY_STREAM rdb=verified spoolFiles=0
+SYNC_CPU mode=MEMORY_CAP size_KiB=1280 host_idle_pct=42.76 host_iowait_pct=0.00
+SYNC_LOAD_SAMPLE mode=MEMORY_CAP size_KiB=1280 elapsed_ms=1029.833 source_acks=716 gap_bytes=173021359 spool_bytes=0 unflushed=0 ack_gap=66849160 apply_gap=66849160
+SYNC_LOAD_SAMPLE mode=MEMORY_CAP size_KiB=1280 elapsed_ms=2003.540 source_acks=1247 gap_bytes=340799639 spool_bytes=0 unflushed=0 ack_gap=11796912 apply_gap=11796912
+SYNC_LOAD_SAMPLE mode=MEMORY_CAP size_KiB=1280 elapsed_ms=3002.722 source_acks=1248 gap_bytes=137630667 spool_bytes=0 unflushed=0 ack_gap=137630639 apply_gap=137630639
+SYNC_LOAD_SAMPLE mode=MEMORY_CAP size_KiB=1280 elapsed_ms=4001.461 source_acks=1920 gap_bytes=293611997 spool_bytes=0 unflushed=0 ack_gap=2621534 apply_gap=2621534
+SYNC_LOAD_SAMPLE mode=MEMORY_CAP size_KiB=1280 elapsed_ms=5001.524 source_acks=2256 gap_bytes=293611997 spool_bytes=0 unflushed=0 ack_gap=2621536 apply_gap=2621536
+SYNC_LOAD_SAMPLE mode=MEMORY_CAP size_KiB=1280 elapsed_ms=6001.588 source_acks=2592 gap_bytes=275261252 spool_bytes=0 unflushed=0 ack_gap=174332123 apply_gap=174332123
+SYNC_LOAD_SAMPLE mode=MEMORY_CAP size_KiB=1280 elapsed_ms=7027.407 source_acks=3019 gap_bytes=228073609 spool_bytes=0 unflushed=0 ack_gap=86510681 apply_gap=86510681
+SYNC_QUEUE mode=MEMORY_CAP size_KiB=1280 heap_sample_max_MiB=2079.1 reserved_peak=195 in_flight_peak=22
+SYNC_LOAD_RESULT mode=MEMORY_CAP size_KiB=1280 seconds=8 limit_Bps=268435456 offered_ops=1000 submitted=3504 source_acks=3504 actual_ops=438.00 input=INSUFFICIENT_INPUT guard_ms=4763.221 info_ms=729.518 head_wait_ms=2275.971 drain_ms=0.005 gap_slope_Bps=9179086.8 sampled_peak_gap_bytes=340799639 catchup_ms=548.423 confirmed_ops=409.62 verified_keys=72
+SYNC_TARGET mode=MEMORY_CAP size_KiB=1280 master=1 received_MiBps=275.30 evals=85 eval_us=27.47
+SYNC_NODE mode=MEMORY_CAP size_KiB=1280 master=1 sets=1983 set_us=3.99 cpu_cores=0.105
+SYNC_TARGET mode=MEMORY_CAP size_KiB=1280 master=2 received_MiBps=133.90 evals=307 eval_us=40.58
+SYNC_NODE mode=MEMORY_CAP size_KiB=1280 master=2 sets=1230 set_us=4.86 cpu_cores=0.072
+SYNC_TARGET mode=MEMORY_CAP size_KiB=1280 master=3 received_MiBps=99.06 evals=0 eval_us=0.00
+SYNC_NODE mode=MEMORY_CAP size_KiB=1280 master=3 sets=683 set_us=5.80 cpu_cores=0.049
+SYNC_PATH mode=MEMORY_CAP size_KiB=1280 construct_ms=0.000 jvm_cores=1.102 inbox_publish_ms=4.872 inbox_publish_count=3507.000 apply_pacer_wait_ms=9915.810 apply_pacer_wait_count=1649.000 cluster_target_queue_time_ms=296130.384 cluster_target_queue_time_count=2889.000 cluster_target_send_time_ms=3763.471 cluster_target_send_time_count=418.000 cluster_target_reply_time_ms=8353.461 cluster_target_reply_time_count=2889.000 cluster_target_pipeline_wait_ms=0.000 cluster_target_pipeline_wait_count=0.000 cluster_window_cursor_time_ms=271.491 cluster_window_cursor_time_count=392.000 spool_force_ms=0.000 spool_force_count=0.000 sent=3504.000 force_locked_ms=0.000 force_threshold_ms=0.000 force_timer_ms=0.000
+SYNC_VARIANT MEMORY-10ms
+SYNC_MEMORY_STREAM rdb=verified spoolFiles=0
+SYNC_CPU mode=MEMORY size_KiB=1024 host_idle_pct=60.28 host_iowait_pct=0.00
+SYNC_LOAD_SAMPLE mode=MEMORY size_KiB=1024 elapsed_ms=1005.240 source_acks=672 gap_bytes=377504588 spool_bytes=0 unflushed=0 ack_gap=6291744 apply_gap=6291744
+SYNC_LOAD_SAMPLE mode=MEMORY size_KiB=1024 elapsed_ms=2002.002 source_acks=960 gap_bytes=404768808 spool_bytes=0 unflushed=0 ack_gap=6291744 apply_gap=6291744
+SYNC_LOAD_SAMPLE mode=MEMORY size_KiB=1024 elapsed_ms=3002.070 source_acks=1200 gap_bytes=377504594 spool_bytes=0 unflushed=0 ack_gap=6291744 apply_gap=6291744
+SYNC_LOAD_SAMPLE mode=MEMORY size_KiB=1024 elapsed_ms=4001.964 source_acks=1488 gap_bytes=406866060 spool_bytes=0 unflushed=0 ack_gap=6291743 apply_gap=6291743
+SYNC_LOAD_SAMPLE mode=MEMORY size_KiB=1024 elapsed_ms=5002.229 source_acks=1728 gap_bytes=386942252 spool_bytes=0 unflushed=0 ack_gap=5243120 apply_gap=5243120
+SYNC_LOAD_SAMPLE mode=MEMORY size_KiB=1024 elapsed_ms=6003.625 source_acks=2016 gap_bytes=248523861 spool_bytes=0 unflushed=0 ack_gap=6291744 apply_gap=6291744
+SYNC_LOAD_SAMPLE mode=MEMORY size_KiB=1024 elapsed_ms=7003.009 source_acks=2304 gap_bytes=276836709 spool_bytes=0 unflushed=0 ack_gap=6291744 apply_gap=6291744
+SYNC_QUEUE mode=MEMORY size_KiB=1024 heap_sample_max_MiB=1003.4 reserved_peak=73 in_flight_peak=38
+SYNC_LOAD_RESULT mode=MEMORY size_KiB=1024 seconds=8 limit_Bps=2097152000 offered_ops=1000 submitted=2544 source_acks=2544 actual_ops=318.00 input=INSUFFICIENT_INPUT guard_ms=6069.622 info_ms=439.453 head_wait_ms=906.821 drain_ms=0.007 gap_slope_Bps=-16784219.3 sampled_peak_gap_bytes=406866060 catchup_ms=1417.258 confirmed_ops=269.86 verified_keys=72
+SYNC_TARGET mode=MEMORY size_KiB=1024 master=1 received_MiBps=145.35 evals=1328 eval_us=26.65
+SYNC_NODE mode=MEMORY size_KiB=1024 master=1 sets=2707 set_us=2.98 cpu_cores=0.071
+SYNC_TARGET mode=MEMORY size_KiB=1024 master=2 received_MiBps=70.74 evals=808 eval_us=32.63
+SYNC_NODE mode=MEMORY size_KiB=1024 master=2 sets=1479 set_us=3.21 cpu_cores=0.040
+SYNC_TARGET mode=MEMORY size_KiB=1024 master=3 received_MiBps=52.03 evals=0 eval_us=0.00
+SYNC_NODE mode=MEMORY size_KiB=1024 master=3 sets=494 set_us=5.38 cpu_cores=0.024
+SYNC_PATH mode=MEMORY size_KiB=1024 construct_ms=0.000 jvm_cores=0.889 inbox_publish_ms=10.864 inbox_publish_count=2547.000 apply_pacer_wait_ms=3.343 apply_pacer_wait_count=15.000 cluster_target_queue_time_ms=6574.098 cluster_target_queue_time_count=2490.000 cluster_target_send_time_ms=1688.566 cluster_target_send_time_count=2118.000 cluster_target_reply_time_ms=4082.779 cluster_target_reply_time_count=2490.000 cluster_target_pipeline_wait_ms=0.000 cluster_target_pipeline_wait_count=0.000 cluster_window_cursor_time_ms=22777.704 cluster_window_cursor_time_count=2133.000 spool_force_ms=0.000 spool_force_count=0.000 sent=2544.000 force_locked_ms=0.000 force_threshold_ms=0.000 force_timer_ms=0.000
+SYNC_MEMORY_STREAM rdb=verified spoolFiles=0
+SYNC_CPU mode=MEMORY size_KiB=1280 host_idle_pct=61.25 host_iowait_pct=0.00
+SYNC_LOAD_SAMPLE mode=MEMORY size_KiB=1280 elapsed_ms=1002.314 source_acks=576 gap_bytes=370947312 spool_bytes=0 unflushed=0 ack_gap=5243072 apply_gap=5243072
+SYNC_LOAD_SAMPLE mode=MEMORY size_KiB=1280 elapsed_ms=2001.628 source_acks=816 gap_bytes=289679697 spool_bytes=0 unflushed=0 ack_gap=11796908 apply_gap=11796908
+SYNC_LOAD_SAMPLE mode=MEMORY size_KiB=1280 elapsed_ms=3002.600 source_acks=1056 gap_bytes=259532040 spool_bytes=0 unflushed=0 ack_gap=6553840 apply_gap=6553840
+SYNC_LOAD_SAMPLE mode=MEMORY size_KiB=1280 elapsed_ms=4002.767 source_acks=1344 gap_bytes=260842809 spool_bytes=0 unflushed=0 ack_gap=11796910 apply_gap=11796910
+SYNC_LOAD_SAMPLE mode=MEMORY size_KiB=1280 elapsed_ms=5001.591 source_acks=1584 gap_bytes=233316711 spool_bytes=0 unflushed=0 ack_gap=5243072 apply_gap=5243072
+SYNC_LOAD_SAMPLE mode=MEMORY size_KiB=1280 elapsed_ms=6003.881 source_acks=1968 gap_bytes=213655159 spool_bytes=0 unflushed=0 ack_gap=7864607 apply_gap=7864607
+SYNC_LOAD_SAMPLE mode=MEMORY size_KiB=1280 elapsed_ms=7002.074 source_acks=2256 gap_bytes=161224449 spool_bytes=0 unflushed=0 ack_gap=5243071 apply_gap=5243071
+SYNC_QUEUE mode=MEMORY size_KiB=1280 heap_sample_max_MiB=1879.0 reserved_peak=73 in_flight_peak=38
+SYNC_LOAD_RESULT mode=MEMORY size_KiB=1280 seconds=8 limit_Bps=2097152000 offered_ops=1000 submitted=2544 source_acks=2544 actual_ops=318.00 input=INSUFFICIENT_INPUT guard_ms=6002.252 info_ms=408.283 head_wait_ms=1060.906 drain_ms=0.006 gap_slope_Bps=-34955206.9 sampled_peak_gap_bytes=370947312 catchup_ms=1187.472 confirmed_ops=276.87 verified_keys=72
+SYNC_TARGET mode=MEMORY size_KiB=1280 master=1 received_MiBps=186.33 evals=1047 eval_us=29.49
+SYNC_NODE mode=MEMORY size_KiB=1280 master=1 sets=2426 set_us=3.56 cpu_cores=0.085
+SYNC_TARGET mode=MEMORY size_KiB=1280 master=2 received_MiBps=90.69 evals=779 eval_us=33.63
+SYNC_NODE mode=MEMORY size_KiB=1280 master=2 sets=1450 set_us=3.40 cpu_cores=0.046
+SYNC_TARGET mode=MEMORY size_KiB=1280 master=3 received_MiBps=66.72 evals=0 eval_us=0.00
+SYNC_NODE mode=MEMORY size_KiB=1280 master=3 sets=494 set_us=5.86 cpu_cores=0.028
+SYNC_PATH mode=MEMORY size_KiB=1280 construct_ms=0.000 jvm_cores=0.727 inbox_publish_ms=6.221 inbox_publish_count=2547.000 apply_pacer_wait_ms=11.549 apply_pacer_wait_count=36.000 cluster_target_queue_time_ms=2021.212 cluster_target_queue_time_count=2193.000 cluster_target_send_time_ms=1923.031 cluster_target_send_time_count=1811.000 cluster_target_reply_time_ms=3920.598 cluster_target_reply_time_count=2193.000 cluster_target_pipeline_wait_ms=0.000 cluster_target_pipeline_wait_count=0.000 cluster_window_cursor_time_ms=19527.467 cluster_window_cursor_time_count=1824.000 spool_force_ms=0.000 spool_force_count=0.000 sent=2544.000 force_locked_ms=0.000 force_threshold_ms=0.000 force_timer_ms=0.000
+SYNC_VARIANT MEMORY
+SYNC_MEMORY_STREAM rdb=verified spoolFiles=0
+SYNC_CPU mode=MEMORY size_KiB=1024 host_idle_pct=1.79 host_iowait_pct=0.00
+SYNC_LOAD_SAMPLE mode=MEMORY size_KiB=1024 elapsed_ms=1015.710 source_acks=768 gap_bytes=367018351 spool_bytes=0 unflushed=0 ack_gap=287322936 apply_gap=287322936
+SYNC_LOAD_SAMPLE mode=MEMORY size_KiB=1024 elapsed_ms=2054.829 source_acks=1584 gap_bytes=338705508 spool_bytes=0 unflushed=0 ack_gap=195044039 apply_gap=195044039
+SYNC_LOAD_SAMPLE mode=MEMORY size_KiB=1024 elapsed_ms=3023.957 source_acks=2459 gap_bytes=359677982 spool_bytes=0 unflushed=0 ack_gap=5243120 apply_gap=5243120
+SYNC_LOAD_SAMPLE mode=MEMORY size_KiB=1024 elapsed_ms=4048.175 source_acks=3001 gap_bytes=45090829 spool_bytes=0 unflushed=0 ack_gap=24118347 apply_gap=24118347
+SYNC_LOAD_SAMPLE mode=MEMORY size_KiB=1024 elapsed_ms=5038.722 source_acks=3803 gap_bytes=32507341 spool_bytes=0 unflushed=0 ack_gap=22021104 apply_gap=23069728
+SYNC_LOAD_SAMPLE mode=MEMORY size_KiB=1024 elapsed_ms=6023.373 source_acks=4645 gap_bytes=50333948 spool_bytes=0 unflushed=0 ack_gap=18875231 apply_gap=18875231
+SYNC_LOAD_SAMPLE mode=MEMORY size_KiB=1024 elapsed_ms=7027.445 source_acks=5535 gap_bytes=167779820 spool_bytes=0 unflushed=0 ack_gap=73403673 apply_gap=73403673
+SYNC_QUEUE mode=MEMORY size_KiB=1024 heap_sample_max_MiB=2135.1 reserved_peak=109 in_flight_peak=40
+SYNC_LOAD_RESULT mode=MEMORY size_KiB=1024 seconds=8 limit_Bps=2097152000 offered_ops=1000 submitted=6240 source_acks=6236 actual_ops=779.50 input=INSUFFICIENT_INPUT guard_ms=906.628 info_ms=1252.468 head_wait_ms=5315.959 drain_ms=0.006 gap_slope_Bps=-33141600.6 sampled_peak_gap_bytes=367018351 catchup_ms=14.278 confirmed_ops=778.17 verified_keys=72
+SYNC_TARGET mode=MEMORY size_KiB=1024 master=1 received_MiBps=416.85 evals=748 eval_us=32.72
+SYNC_NODE mode=MEMORY size_KiB=1024 master=1 sets=4128 set_us=4.65 cpu_cores=0.221
+SYNC_TARGET mode=MEMORY size_KiB=1024 master=2 received_MiBps=202.93 evals=916 eval_us=43.53
+SYNC_NODE mode=MEMORY size_KiB=1024 master=2 sets=2561 set_us=4.30 cpu_cores=0.128
+SYNC_TARGET mode=MEMORY size_KiB=1024 master=3 received_MiBps=149.82 evals=0 eval_us=0.00
+SYNC_NODE mode=MEMORY size_KiB=1024 master=3 sets=1215 set_us=7.37 cpu_cores=0.090
+SYNC_PATH mode=MEMORY size_KiB=1024 construct_ms=0.000 jvm_cores=2.049 inbox_publish_ms=59.067 inbox_publish_count=6243.000 apply_pacer_wait_ms=4.587 apply_pacer_wait_count=5.000 cluster_target_queue_time_ms=118306.969 cluster_target_queue_time_count=6239.000 cluster_target_send_time_ms=11472.597 cluster_target_send_time_count=1901.000 cluster_target_reply_time_ms=27636.207 cluster_target_reply_time_count=6239.000 cluster_target_pipeline_wait_ms=0.000 cluster_target_pipeline_wait_count=0.000 cluster_window_cursor_time_ms=2063.864 cluster_window_cursor_time_count=1661.000 spool_force_ms=0.000 spool_force_count=0.000 sent=6240.000 force_locked_ms=0.000 force_threshold_ms=0.000 force_timer_ms=0.000
+SYNC_MEMORY_STREAM rdb=verified spoolFiles=0
+SYNC_CPU mode=MEMORY size_KiB=1280 host_idle_pct=1.53 host_iowait_pct=0.00
+SYNC_LOAD_SAMPLE mode=MEMORY size_KiB=1280 elapsed_ms=1033.051 source_acks=743 gap_bytes=395851896 spool_bytes=0 unflushed=0 ack_gap=7864608 apply_gap=3932304
+SYNC_LOAD_SAMPLE mode=MEMORY size_KiB=1280 elapsed_ms=2033.038 source_acks=1288 gap_bytes=49809212 spool_bytes=0 unflushed=0 ack_gap=18350752 apply_gap=18350752
+SYNC_LOAD_SAMPLE mode=MEMORY size_KiB=1280 elapsed_ms=3021.967 source_acks=2001 gap_bytes=155981378 spool_bytes=0 unflushed=0 ack_gap=110104501 apply_gap=110104501
+SYNC_LOAD_SAMPLE mode=MEMORY size_KiB=1280 elapsed_ms=4028.120 source_acks=2669 gap_bytes=85199910 spool_bytes=0 unflushed=0 ack_gap=70781465 apply_gap=77335305
+SYNC_LOAD_SAMPLE mode=MEMORY size_KiB=1280 elapsed_ms=5041.067 source_acks=3425 gap_bytes=10486144 spool_bytes=0 unflushed=0 ack_gap=9175376 apply_gap=9175376
+SYNC_LOAD_SAMPLE mode=MEMORY size_KiB=1280 elapsed_ms=6017.549 source_acks=4272 gap_bytes=176953658 spool_bytes=0 unflushed=0 ack_gap=128455249 apply_gap=128455249
+SYNC_LOAD_SAMPLE mode=MEMORY size_KiB=1280 elapsed_ms=7070.196 source_acks=5102 gap_bytes=86510678 spool_bytes=0 unflushed=0 ack_gap=19661514 apply_gap=19661514
+SYNC_QUEUE mode=MEMORY size_KiB=1280 heap_sample_max_MiB=2061.2 reserved_peak=109 in_flight_peak=40
+SYNC_LOAD_RESULT mode=MEMORY size_KiB=1280 seconds=8 limit_Bps=2097152000 offered_ops=1000 submitted=5856 source_acks=5848 actual_ops=731.00 input=INSUFFICIENT_INPUT guard_ms=984.199 info_ms=1039.974 head_wait_ms=5652.942 drain_ms=2.599 gap_slope_Bps=-51239650.9 sampled_peak_gap_bytes=395851896 catchup_ms=13.839 confirmed_ops=730.15 verified_keys=72
+SYNC_TARGET mode=MEMORY size_KiB=1280 master=1 received_MiBps=490.67 evals=958 eval_us=35.95
+SYNC_NODE mode=MEMORY size_KiB=1280 master=1 sets=4131 set_us=5.02 cpu_cores=0.253
+SYNC_TARGET mode=MEMORY size_KiB=1280 master=2 received_MiBps=238.94 evals=760 eval_us=46.61
+SYNC_NODE mode=MEMORY size_KiB=1280 master=2 sets=2305 set_us=5.06 cpu_cores=0.144
+SYNC_TARGET mode=MEMORY size_KiB=1280 master=3 received_MiBps=175.95 evals=0 eval_us=0.00
+SYNC_NODE mode=MEMORY size_KiB=1280 master=3 sets=1138 set_us=6.70 cpu_cores=0.102
+SYNC_PATH mode=MEMORY size_KiB=1280 construct_ms=0.000 jvm_cores=1.806 inbox_publish_ms=12.554 inbox_publish_count=5859.000 apply_pacer_wait_ms=3.191 apply_pacer_wait_count=8.000 cluster_target_queue_time_ms=58822.939 cluster_target_queue_time_count=4802.000 cluster_target_send_time_ms=11682.569 cluster_target_send_time_count=1722.000 cluster_target_reply_time_ms=25428.126 cluster_target_reply_time_count=4802.000 cluster_target_pipeline_wait_ms=0.000 cluster_target_pipeline_wait_count=0.000 cluster_window_cursor_time_ms=1971.030 cluster_window_cursor_time_count=1715.000 spool_force_ms=0.000 spool_force_count=0.000 sent=5856.000 force_locked_ms=0.000 force_threshold_ms=0.000 force_timer_ms=0.000

@@ -18,7 +18,7 @@ sync:
 回环、通配、链路本地地址时不报告。显式配置必须是合法的非回环单播 IPv4/IPv6，不接受主机名。
 多网卡、Docker/Kubernetes 建议由部署配置注入可识别的机器 IP；自动获取可能是容器 IP，不能保证是宿主机 IP。
 同机多个 Worker 使用不同 instance-id、端口和 spool 目录；实际实例 ID 还会追加进程 UUID。
-配置修改后重启 Worker，在下一次领取任务时上报，不会主动迁移已有任务。
+配置修改后重启。注册心跳上报位置 region-code / idc-code，仅展示。runtime IP 按执行实例关联。
 
 ## 接口与状态
 
@@ -32,11 +32,10 @@ sync:
 - 未分配 / 已释放：没有租约持有者。
 - IP 未上报：旧版 Worker、无法自动识别或混合版本接管，不能猜测机器地址。
 
-## 升级
+## 注册、负载与派单
 
-先部署 Platform，由新增 V29 migration 向 sync_runtime 增加可空 IP 和上报 runtime ID 字段；再部署 Worker，最后前端。
-旧 Worker 可以继续运行，但不显示 IP。上报 runtime ID 与当前 runtime 不一致时隐藏 IP，防止旧版接管沿用历史地址。
-新环境使用 sql/latest 中的最新完整初始化 SQL（当前 V30）；历史 V26 快照保持不变，Worker IP 能力至少要求迁移到 V29。不要直接用新 Worker 连接未升级的库。
-回滚代码时保留新增可空列，不回改已执行 migration。
+从 Platform 查询 `GET /api/v1/sync-workers` 看注册心跳和容量，`GET /api/v1/sync-worker-tasks` 看任务归属，`GET /api/v1/sync-workers/{instanceName}/load` 按需查看负载。管理网访问失败与失租分别诊断。比较稳定名称、含 UUID 的 owner、派单到期、runtime 和 generation。新进程同名不能沿用上个进程的授权。派单取决于手工约束、心跳、原归属和容量，不按机房就近。
 
-验证：`node scripts/verify-analysis-migrations.mjs --worker-ip` 在独立临时 MySQL 中检查 V26 → V29、重复迁移、租约状态和混合版本接管。
+升级使用完整迁移，先排空停旧，再升级 Platform 与 Worker。历史 V29 只覆盖 runtime IP，不能满足当前注册与派单要求。
+
+[现行设计与九张时序图](sync-worker-design.md) · [参数](sync-worker-parameters.md) · [指标](sync-worker-metrics.md) · [运行手册](sync-operations-runbook.md)

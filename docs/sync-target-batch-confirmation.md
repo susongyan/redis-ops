@@ -1,5 +1,7 @@
 # 同步目标批次确认：阶段一实现记录
 
+> **历史文档**。下文同步实现、配图及升级顺序保留供追溯，操作时使用[现行设计与九张时序图](sync-worker-design.md) · [参数](sync-worker-parameters.md) · [指标](sync-worker-metrics.md) · [运行手册](sync-operations-runbook.md)。旧抢占流程见 ADR-077 的定向派单替代方案，旧 pending / WATCH 流程已由 ADR-076 元数据 CAS 取代。业务写仍可能先行生效。MEMORY 直流见 ADR-081，目标共享窗口与每主限速见 ADR-078/082。
+
 状态：第一阶段开发验收完成，尚未发布到运行中的 Worker。多 Key 扩展和源端事务组装尚未启用。
 
 ## 为什么需要三阶段

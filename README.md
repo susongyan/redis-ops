@@ -38,7 +38,7 @@ Platform 与 Worker 共享一个 MySQL 逻辑库，通过控制表和契约协�
 用户触发的校验、风险扫描、Key 分布与治理任务由接收请求的 Platform 实例**进程内**执行
 （`LocalJobRunner`，并发受 `platform.local-jobs.max-concurrent` 限制，池满显式拒绝，见
 [ADR-038](docs/adr/ADR-038-in-process-local-job-runner.md)）；这与独立 Sync Worker 进程不同。
-`platform.jobs.enabled` 只门控后台轻量任务（本地任务恢复、Worker 注册清理、凭据重加密），
+`platform.jobs.enabled` 同时门控 Platform 同步派单与多类本地任务，关闭所有副本会阻止新派单，
 不是同步进程开关。
 
 三个运行项目可独立构建部署；公司拆仓、私服、CI 和 Apollo 服务建设由企业负责。详见[拆仓说明](docs/split-repository-migration.md)。
@@ -162,7 +162,7 @@ npm run build
 | 审计操作内容与字段变更 | [审计变更详情](docs/audit-change-details.md) |
 | 应用与集群关系 | [关联管理](docs/application-bindings.md) |
 | Key 分布及导出 | [分布分析](docs/key-distribution.md)、[扫描策略](docs/key-distribution-scan.md) |
-| 同步恢复与安全 | [生命周期](docs/sync-worker-lifecycle.md)、[运行手册](docs/sync-operations-runbook.md)、[数据面设计分析](docs/sync-design-analysis.md) |
+| 同步恢复与安全 | [Worker 详细设计与时序](docs/sync-worker-design.md)、[运行手册](docs/sync-operations-runbook.md)、[参数](docs/sync-worker-parameters.md)、[指标](docs/sync-worker-metrics.md)、[历史性能证据](docs/benchmarks/worker/README.md) |
 | 大 Key 拆分设计 | [big-key-split-design](docs/big-key-split-design.md) |
 | 业务 Key 拆分与多 Key 同步（规划中） | [背景、设计与实施计划](docs/sync-business-key-migration-plan.md) |
 | 架构与约束 | [架构契约](docs/architecture-contract.md)、[ADR](docs/adr/README.md) |

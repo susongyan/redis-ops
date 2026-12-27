@@ -1,5 +1,7 @@
 # Redis 同步管理面与 Worker 分离方案
 
+> **历史文档**。下文同步实现、配图及升级顺序保留供追溯，操作时使用[现行设计与九张时序图](sync-worker-design.md) · [参数](sync-worker-parameters.md) · [指标](sync-worker-metrics.md) · [运行手册](sync-operations-runbook.md)。旧抢占流程见 ADR-077 的定向派单替代方案，旧 pending / WATCH 流程已由 ADR-076 元数据 CAS 取代。业务写仍可能先行生效。MEMORY 直流见 ADR-081，目标共享窗口与每主限速见 ADR-078/082。
+
 同步任务状态、控制命令、运行租约和故障接管的详细流程见
 [Redis 同步 Worker 管理流程与生命周期](sync-worker-lifecycle.md)。
 

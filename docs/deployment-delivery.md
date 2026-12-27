@@ -35,7 +35,7 @@ contract 是构建依赖，不是部署服务。消费者解析固定版本 arti
 | 用户浏览器 | Nginx HTTPS | 页面和同域 API |
 | Nginx | Platform 8080（可调整） | /api/ 代理 |
 | Platform | MySQL 3306；受管 Redis | 元数据、迁移、采集、校验、治理 |
-| Worker | 同一个 MySQL；源/目标 Redis | 领取 Job、租约、实际同步 |
+| Worker | 同一个 MySQL、源/目标 Redis | 领取 Platform 定向派单、维护租约并执行同步，见[参数](sync-worker-parameters.md) |
 | 监控/管理网 | 两个进程 Actuator | 健康与指标 |
 
 Worker 不依赖 Platform HTTP。Cluster 场景必须能到达拓扑返回的全部节点地址，不能仅打通 seed。
@@ -66,7 +66,7 @@ platform.jobs.discovery.poll-jitter-ms=500
 
 这是不兼容的配置重命名：升级时必须迁移旧 `worker.*` 配置和旧环境变量；旧名称不再生效，
 只设置旧关闭开关会导致新开关使用默认 true。请尤其检查纯 API 实例及部署配置中心。
-该开关控制拓扑发现、风险扫描、数据校验、TTL / 清理治理和凭据后台重加密；
+该开关控制拓扑发现、风险扫描、数据校验、TTL / 清理治理、同步派单和凭据后台重加密，
 不控制独立 Sync Worker、Collector、Key 分布执行器和通知发送。重加密自身间隔仍使用
 `redis-ops.credential.rotation-*`，加密算法不变。配置按进程重启生效，不提供动态热切换。
 
@@ -152,7 +152,7 @@ Cluster 检查全部主节点通道；生产前另测优雅停机、租约接管
 首次部署必须配置临时管理员密码并强制改密，详见[用户登录部署](user-access.md)。
 `X-Operator` 不再作为身份来源；脚本须携带真实登录会话及 CSRF。企业 SSO/LDAP 仅预留扩展。
 
-升级前备份数据库并演练恢复，检查 schema 与旧版兼容性，暂停/结束活跃同步任务。
+升级前备份数据库并演练恢复，检查 schema 兼容性，冻结新操作、排空活跃同步并确认所有旧 Worker 已退出。暂停本身不能证明停写。
 先完成 Platform migration，再启动匹配版本 Worker；滚动/混版本运行需单独验证，不默认保证。
 Worker spool 不随发布删除，不能让两个实例共享目录。回滚应用不代表回滚 schema，不随意执行 DROP 或 Flyway repair。
 

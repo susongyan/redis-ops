@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 750" width="1100" height="750">
+<title>05   多源共享目标窗口</title>
+<rect width="100%" height="100%" fill="#f6f9fc"/>
+<g font-family="sans-serif" fill="#153550" text-anchor="middle">
+<text x="550" y="36" font-size="24" font-weight="bold">05   多源共享目标窗口</text>
+<rect x="15" y="56" width="190" height="40" rx="8" fill="#163954"/>
+<text x="110" y="82" fill="white" font-size="17">源通道 A</text>
+<path d="M110 96 V698" stroke="#93aaba" stroke-dasharray="4 5"/>
+<rect x="235" y="56" width="190" height="40" rx="8" fill="#163954"/>
+<text x="330" y="82" fill="white" font-size="17">源通道 B</text>
+<path d="M330 96 V698" stroke="#93aaba" stroke-dasharray="4 5"/>
+<rect x="455" y="56" width="190" height="40" rx="8" fill="#163954"/>
+<text x="550" y="82" fill="white" font-size="17">目标 M1</text>
+<path d="M550 96 V698" stroke="#93aaba" stroke-dasharray="4 5"/>
+<rect x="675" y="56" width="190" height="40" rx="8" fill="#163954"/>
+<text x="770" y="82" fill="white" font-size="17">目标 M2</text>
+<path d="M770 96 V698" stroke="#93aaba" stroke-dasharray="4 5"/>
+<rect x="895" y="56" width="190" height="40" rx="8" fill="#163954"/>
+<text x="990" y="82" fill="white" font-size="17">游标锚点</text>
+<path d="M990 96 V698" stroke="#93aaba" stroke-dasharray="4 5"/>
+<rect x="15" y="108" width="670" height="29" rx="5" fill="#ffffff"/>
+<text x="350" y="129" fill="#006c70" font-size="16">01  A1 按目标槽入队，预占 M1 额度</text>
+<path d="M110 144 H550" stroke="#006c70" stroke-width="2"/>
+<path d="M550 144 l-11 -6 v12 Z" fill="#006c70"/>
+<rect x="105" y="165" width="670" height="29" rx="5" fill="#ffffff"/>
+<text x="440" y="186" fill="#006c70" font-size="16">02  B1 同任务共用 M1 的 Pipeline 与速率</text>
+<path d="M330 201 H550" stroke="#006c70" stroke-width="2"/>
+<path d="M550 201 l-11 -6 v12 Z" fill="#006c70"/>
+<rect x="105" y="222" width="670" height="29" rx="5" fill="#ffffff"/>
+<text x="440" y="243" fill="#006c70" font-size="16">03  A2 发往独立 M2，使用本节点额度</text>
+<path d="M110 258 H770" stroke="#006c70" stroke-width="2"/>
+<path d="M770 258 l-11 -6 v12 Z" fill="#006c70"/>
+<rect x="105" y="279" width="670" height="29" rx="5" fill="#ffffff"/>
+<text x="440" y="300" fill="#006c70" font-size="16">04  A2 先返回，释放 M2 位置</text>
+<path d="M770 315 H110" stroke="#006c70" stroke-width="2"/>
+<path d="M110 315 l11 -6 v12 Z" fill="#006c70"/>
+<rect x="215" y="336" width="670" height="29" rx="5" fill="#ffffff"/>
+<text x="550" y="357" fill="#ab332e" font-size="16">05  A1 尚未完成，不能跨缺口提交 A2</text>
+<path d="M110 372 H990" stroke="#ab332e" stroke-width="2"/>
+<path d="M990 372 l-11 -6 v12 Z" fill="#ab332e"/>
+<rect x="15" y="393" width="670" height="29" rx="5" fill="#ffffff"/>
+<text x="350" y="414" fill="#006c70" font-size="16">06  A1 成功，逐回复归还容量</text>
+<path d="M550 429 H110" stroke="#006c70" stroke-width="2"/>
+<path d="M110 429 l11 -6 v12 Z" fill="#006c70"/>
+<rect x="215" y="450" width="670" height="29" rx="5" fill="#ffffff"/>
+<text x="550" y="471" fill="#006c70" font-size="16">07  A 连续前缀 CAS，计入 A 的回收进度</text>
+<path d="M110 486 H990" stroke="#006c70" stroke-width="2"/>
+<path d="M990 486 l-11 -6 v12 Z" fill="#006c70"/>
+<rect x="105" y="507" width="670" height="29" rx="5" fill="#ffffff"/>
+<text x="440" y="528" fill="#006c70" font-size="16">08  B1 回包，错误也归还额度</text>
+<path d="M550 543 H330" stroke="#006c70" stroke-width="2"/>
+<path d="M330 543 l11 -6 v12 Z" fill="#006c70"/>
+<rect x="325" y="564" width="670" height="29" rx="5" fill="#ffffff"/>
+<text x="660" y="585" fill="#ab332e" font-size="16">09  B1 若部分成功且不可重放，阻断 B 的提交</text>
+<path d="M330 600 H990" stroke="#ab332e" stroke-width="2"/>
+<path d="M990 600 l-11 -6 v12 Z" fill="#ab332e"/>
+<rect x="325" y="621" width="670" height="29" rx="5" fill="#ffffff"/>
+<text x="660" y="642" fill="#006c70" font-size="16">10  仅成功时独立推进 B 的游标</text>
+<path d="M330 657 H990" stroke="#006c70" stroke-width="2"/>
+<path d="M990 657 l-11 -6 v12 Z" fill="#006c70"/>
+<text x="550" y="726" font-size="15">自上而下为因果或分支示例　·　红色为失败边界　·　间距不表示实际时长</text>
+</g></svg>

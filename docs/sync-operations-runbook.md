@@ -1,65 +1,26 @@
 # Redis 同步服务部署、恢复与验收手册
 
-## 1. 部署边界
+[设计和时序](sync-worker-design.md) · [部署](sync-worker-deployment.md) · [参数](sync-worker-parameters.md) · [指标](sync-worker-metrics.md) · [故障接管](sync-worker-failure-takeover.md)
 
-Platform 与 Sync Service 分别运行。两者共享 MySQL，但使用不同数据库账号：
+## 1. 发布与回滚
 
-- Platform：业务表、控制命令和审计读写。
-- Sync Service：资产和集群秘密只读；同步 runtime、channel、metric、event 和控制 Job 读写。
+1. 仅在专用实验资产上练习。确认源、目标和控制库身份与网络隔离，检查 ACL、目标备份、源复制输出缓冲和 backlog。Platform 负责迁移与派单，Worker 用独立账号读资产、领取作业、维护运行状态与观测。两侧保护相同凭据密钥环。每个 Worker 独占持久目录，SPOOL 默认未加密，按数据分级配置卷与 AES_GCM。
+2. 升级先冻结操作，确认旧任务策略、旧 pending、清空登记和历史 MEMORY 数据。排空并停旧执行者，保存证据及 MySQL 备份。执行 Platform 迁移，再启动匹配 Worker 和前端。不要混用新旧派单、命令或缓冲协议。应用回滚需证明 schema、解密、命令与恢复兼容，不能回改已执行迁移。
+3. 核对健康端点、[实例页](sync-worker-visibility.md)、心跳、容量、管理网和有效配置。至少一台 Platform 开启 platform.jobs.enabled。区分机器注册、任务指派、控制领取与运行租约。
 
-Sync Service 必须持久挂载 `SYNC_ENGINE_DATA_DIR`。`REDIS_OPS_CREDENTIAL_KEYS` 在 Platform 与
-Sync Service 中使用同一密钥环，首个 Key 是当前写入 Key；不得写入镜像、仓库或日志。
+## 2. 从页面到执行
 
-上线前至少设置：
+同步任务页对应 SyncController 的 `/api/v1/sync-tasks`。使用有权限的账号，写请求带 Idempotency-Key。同一意图重试复用键和请求体，新的操作重新读详情取 version 作 If-Match（创建与显式 spool 清理例外）。不要用重试掩盖冲突。以下任务子路径均相对 `/{id}/`。
 
-```text
-SYNC_ENGINE_DATA_DIR=/var/lib/redis-ops-sync
-SYNC_ENGINE_MAX_CONCURRENT_TASKS=2
-SYNC_ENGINE_LEASE_RENEW_INTERVAL_MS=5000
-SYNC_ENGINE_METRIC_INTERVAL_MS=1000
-REDIS_OPS_CREDENTIAL_KEYS=v2:<base64-32-byte>,v1:<base64-32-byte>
-```
-
-## 2. 发布与回滚
-
-业务过滤与 v2 / v3 策略升级另须遵守[交付说明](sync-business-key-delivery.md)：先 Worker，
-再 Platform，最后前端；旧任务策略不变。存在 `pending-batch-v2` 时禁止直接降级或自动重放。
-
-1. 先备份 MySQL，并确认 Flyway migration 版本。
-2. 暂停领取新的 START/PRECHECK 控制命令。
-3. 等待正在运行的 Worker 完成续租，逐实例滚动发布。
-4. 每次只停止一个实例；运行任务等待租约过期后由其他实例以更高 generation 接管。
-5. 检查 `/actuator/health/readiness`、租约续期、目标 fence generation 和任务事件。
-
-数据库 migration 只允许向前修复，不直接回滚已执行脚本。应用回滚前必须确认旧版本能够读取
-当前 schema；不兼容时保持新版本并发布修复 migration。
+1. POST 创建，核实方向、目的、DB、过滤、策略、模式、任务限速和容量。初次实验使用隔离空目标和 PRESERVE。GET 详情，确认 CREATED。
+2. POST prechecks，可指定 workerInstance。GET precheck 和 events。核对降级、类型、保留域、磁盘及拓扑。预检可能清理已失效的保留键。失败先解决再检。
+3. READY 后 10 分钟报告有效期内 POST start。确认目标隔离和备份，writeFenced 只记录声明。PRESERVE 可能覆盖同名、遗留旧键。FLUSH 须显式授权，可能逐主部分成功。检查 STARTING、FULL_SYNCING 和增量状态，GET runtime、channels、full-progress、metrics 与 events 核对各源。
+4. PUT limits 后核对 SYNC_LIMITS 与各主实际速率。POST pause 等待 PAUSED，核对原 runner 与源缓冲。POST resume 不能授权清库。BLOCKED 需人工决定是否 POST restart-full，重新评估前置条件与残留，不能假设复用 START 的十分钟门禁。
+5. 停写、校验各源尾和目标后才考虑切流。POST finish 只排空已接收内容，POST cancel 无排空保证。终态保留证据，确认不再需要恢复后才考虑 POST spool-cleanup。不要删除目标游标来触发重做。
 
 ## 3. 故障处置
 
-### Worker 崩溃或长时间 GC
-
-- 不手工修改 `lease_owner` 或 `fencing_generation`。
-- 等待 30 秒租约自然过期，新 Worker 会先发布目标 Redis Fence 再恢复。
-- 同机优先读取加密 spool；跨机从目标 checkpoint 执行 PSYNC。
-- backlog 不足时任务进入 `BLOCKED_REQUIRES_FULL_RESYNC`，必须重新执行预检查、写隔离和清空确认。
-
-### MySQL 中断
-
-- Worker 到达本地租约安全截止时间后停止源读取、ACK 和目标写入。
-- MySQL 恢复后先检查 runtime、目标 fence 和 checkpoint，再允许自动接管。
-- 不通过延长 JVM 本地超时绕过控制面。
-
-### Spool 磁盘告警
-
-- 70%：告警并降低源端或提高目标吞吐。
-- 90%：Worker 停止源读取，不再 ACK。
-- 磁盘满或 GCM/CRC 校验失败：保留现场，禁止删除 checkpoint 后强行恢复。
-
-### Sentinel failover
-
-- 事件应出现 `SOURCE_MASTER_CHANGED` 或 `TARGET_MASTER_CHANGED`。
-- 源端要求新 master 对原 replId/offset 返回 CONTINUE；否则进入重新全量阻塞。
-- 目标端重连后以目标 checkpoint 判断旧事务是否已提交，不依据 MySQL offset 猜测。
+GC、断库、目标切主、业务或游标丢回复见[接管手册](sync-worker-failure-takeover.md)。源切换检查每通道 CONTINUE。盘用量 70% 为建议告警，通道 90% 读取高水按分配预算计算，事务边界可能延后停读。后台仍可刷盘和 ACK 安全位置。检查源输出缓冲、磁盘硬限和已确认段回收，禁止在线删除文件。MEMORY 慢目标先查源积压。遇到不可证的非幂等重放风险，隔离并对账。
 
 ## 4. 上线前验收
 
@@ -92,9 +53,9 @@ Cluster→Cluster、Standalone→Cluster、Cluster→Standalone 的全量与增�
 
 - Sentinel 旧主降级、新主提升和 PSYNC 续传演练。
 - Cluster 多版本、master failover 和在线 reshard 的失败关闭/恢复演练。
-- Worker 在 `WATCH` 后、`EXEC` 后、spool fsync 后的崩溃注入。
+- Worker 在业务发送后、回复后游标 CAS 前、CAS 回复丢失、事务 EXEC 后与 spool fsync 后的崩溃注入。
 - MySQL 中断超过租约安全窗口、磁盘满和双 Worker 竞争。
-- 100 GB 全量与持续 5 万 ops/s 基准；记录吞吐、RPO、ETA、CPU、GC 和 spool 趋势。
+- 100 GB 全量与持续 5 万 ops/s 基准；记录吞吐、RPO、ETA、CPU、GC 和 spool 趋势，按[基准模板](benchmarks/worker/README.md)归档。
 - 正向同步、外部流量切换、反向全量的完整主备演练。
 
 任何验收失败都不得通过手工改任务状态、删除平台保留 Key 或跳过目标清空确认来继续。

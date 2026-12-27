@@ -1,5 +1,7 @@
 # Redis Governance Platform 总体架构设计
 
+同步模块早期规划与当前实现有差异。[现行设计与九张时序图](sync-worker-design.md) · [参数](sync-worker-parameters.md) · [指标](sync-worker-metrics.md) · [运行手册](sync-operations-runbook.md)
+
 ## 1. 建设目标与边界
 
 平台定位为企业 Redis 的旁路治理控制面，核心目标是：管资产、管同步、管风险、管数据质量。平台不承载业务 Redis 流量，规则系统负责执行，AI 助手负责分析，人工负责决策，平台负责审计。
@@ -23,7 +25,7 @@
 ## 2. 架构原则
 
 1. **旁路治理**：不进入业务请求链路，平台故障不能影响应用访问 Redis。
-2. **控制面与执行逻辑分离**：API 保存意图和任务，Worker 组件执行耗时或高风险操作；首期部署在同一进程。
+2. **控制面与执行逻辑分离**。同步数据面独立部署，其余任务按各自执行器管理。
 3. **模块化单体优先**：先按领域隔离代码和数据边界，达到独立扩缩容或团队拆分条件后再拆服务。
 4. **所有生产动作可控**：支持 Dry Run、审批、限速、暂停、恢复、幂等和审计。
 5. **元数据与指标分离**：业务状态进入 MySQL，时序指标进入 Prometheus/TSDB，日志进入日志平台。
@@ -52,16 +54,9 @@
 |---|---|---|
 | MIGRATION | 老集群迁移到新集群 | 全量进度、增量追平、校验、切换窗口 |
 | DISASTER_RECOVERY | 主备机房或地域同步 | RPO、延迟、backlog、持续稳定性 |
-| GOVERNANCE | 指定前缀或业务数据处理 | 过滤规则、影响范围、限速和结果 |
+| ADHOC | 临时同步 | 明确范围、限速和结果 |
 
-同步工具通过统一端口适配，领域状态不直接等同于某个工具的内部状态。标准状态为：
-
-```text
-CREATED → CHECKING → READY → FULL_SYNCING → INCR_SYNCING → CAUGHT_UP → FINISHED
-                ↘ FAILED       ↕ PAUSED                         ↘ CANCELLED
-```
-
-任务保存源/目标集群、同步工具、模式、QPS 限制、检查报告和暂停前状态。工具指标包括全量进度、延迟毫秒数、延迟字节数、处理/失败操作数、重试次数和最后错误。
+常规状态为 CREATED → CHECKING → READY → STARTING → FULL_SYNCING → INCR_SYNCING ↔ CAUGHT_UP。暂停、恢复、阻断与结束走独立分支，见[状态与并发](sync-worker-design.md)。按通道检查[观测字段与缺测](sync-worker-metrics.md)。
 
 ### 4.3 Redis Collector（[Phase 2 专项设计与验收](phase2-collector-risk-alert.md)）
 
@@ -175,9 +170,9 @@ Agent 不得绕过平台 API 直接写 Redis 或修改任务状态；远程 Agen
 
 当前物理形态已将真实同步数据面拆为独立 `sync-service`：Platform 持有控制命令、
 任务期望状态与审计，Sync Worker 以共享 MySQL 租约领取命令并执行 PSYNC、spool、目标写入。
-目标 Redis checkpoint/fence 是同步写入的最终事实；详情见[同步管理面与 Worker 分离](sync-control-worker-separation.md)。
+目标 Redis checkpoint/fence 记录通道确认与代次，业务写可先于游标生效。见[当前 Worker 设计](sync-worker-design.md)。
 
-Worker 使用数据库租约或调度平台领取任务，具备心跳、超时接管、有限重试、指数退避、幂等键、checkpoint 和取消信号。任务按 `discovery`、`collector`、`sync-control`、`scan`、`validation`、`governance` 分队列或执行池，防止大扫描耗尽同步监控资源。
+同步由 Platform 通过 MySQL 定向派单，Worker 按进程身份领取控制作业和运行租约。控制 token、运行代次、目标元数据 CAS 各有独立边界。
 
 治理执行类任务优先级低于同步控制和 P1 采集；每个集群设置并发上限，避免多个扫描或治理任务叠加冲击 Redis。
 

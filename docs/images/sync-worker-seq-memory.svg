@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 807" width="1100" height="807">
+<title>03   MEMORY 全量直流</title>
+<rect width="100%" height="100%" fill="#f6f9fc"/>
+<g font-family="sans-serif" fill="#153550" text-anchor="middle">
+<text x="550" y="36" font-size="24" font-weight="bold">03   MEMORY 全量直流</text>
+<rect x="15" y="56" width="190" height="40" rx="8" fill="#163954"/>
+<text x="110" y="82" fill="white" font-size="17">源 Master</text>
+<path d="M110 96 V755" stroke="#93aaba" stroke-dasharray="4 5"/>
+<rect x="235" y="56" width="190" height="40" rx="8" fill="#163954"/>
+<text x="330" y="82" fill="white" font-size="17">通道线程</text>
+<path d="M330 96 V755" stroke="#93aaba" stroke-dasharray="4 5"/>
+<rect x="455" y="56" width="190" height="40" rx="8" fill="#163954"/>
+<text x="550" y="82" fill="white" font-size="17">RDB 解析器</text>
+<path d="M550 96 V755" stroke="#93aaba" stroke-dasharray="4 5"/>
+<rect x="675" y="56" width="190" height="40" rx="8" fill="#163954"/>
+<text x="770" y="82" fill="white" font-size="17">恢复池</text>
+<path d="M770 96 V755" stroke="#93aaba" stroke-dasharray="4 5"/>
+<rect x="895" y="56" width="190" height="40" rx="8" fill="#163954"/>
+<text x="990" y="82" fill="white" font-size="17">目标 Redis</text>
+<path d="M990 96 V755" stroke="#93aaba" stroke-dasharray="4 5"/>
+<rect x="15" y="108" width="670" height="29" rx="5" fill="#ffffff"/>
+<text x="350" y="129" fill="#006c70" font-size="16">01  PSYNC，获得基准及有界输入流</text>
+<path d="M330 144 H110" stroke="#006c70" stroke-width="2"/>
+<path d="M110 144 l11 -6 v12 Z" fill="#006c70"/>
+<rect x="15" y="165" width="670" height="29" rx="5" fill="#ffffff"/>
+<text x="350" y="186" fill="#006c70" font-size="16">02  RDB 字节，慢应用反压源连接</text>
+<path d="M110 201 H330" stroke="#006c70" stroke-width="2"/>
+<path d="M330 201 l-11 -6 v12 Z" fill="#006c70"/>
+<rect x="105" y="222" width="670" height="29" rx="5" fill="#ffffff"/>
+<text x="440" y="243" fill="#006c70" font-size="16">03  直接解析，不生成任务快照、段或时间索引</text>
+<path d="M330 258 H550" stroke="#006c70" stroke-width="2"/>
+<path d="M550 258 l-11 -6 v12 Z" fill="#006c70"/>
+<rect x="325" y="279" width="670" height="29" rx="5" fill="#ffffff"/>
+<text x="660" y="300" fill="#006c70" font-size="16">04  条数与字节双门，超大单项独占</text>
+<path d="M550 315 H770" stroke="#006c70" stroke-width="2"/>
+<path d="M770 315 l-11 -6 v12 Z" fill="#006c70"/>
+<rect x="415" y="336" width="670" height="29" rx="5" fill="#ffffff"/>
+<text x="750" y="357" fill="#006c70" font-size="16">05  发出已解析对象，业务写可提前生效</text>
+<path d="M770 372 H990" stroke="#006c70" stroke-width="2"/>
+<path d="M990 372 l-11 -6 v12 Z" fill="#006c70"/>
+<rect x="105" y="393" width="670" height="29" rx="5" fill="#ffffff"/>
+<text x="440" y="414" fill="#006c70" font-size="16">06  验证校验和及长度或 EOF 结束标记</text>
+<path d="M550 429 H330" stroke="#006c70" stroke-width="2"/>
+<path d="M330 429 l11 -6 v12 Z" fill="#006c70"/>
+<rect x="415" y="450" width="670" height="29" rx="5" fill="#ffffff"/>
+<text x="750" y="471" fill="#006c70" font-size="16">07  收齐必要回复，等待池排空</text>
+<path d="M990 486 H770" stroke="#006c70" stroke-width="2"/>
+<path d="M770 486 l11 -6 v12 Z" fill="#006c70"/>
+<rect x="215" y="507" width="670" height="29" rx="5" fill="#ffffff"/>
+<text x="550" y="528" fill="#006c70" font-size="16">08  全量应用完成</text>
+<path d="M770 543 H330" stroke="#006c70" stroke-width="2"/>
+<path d="M330 543 l11 -6 v12 Z" fill="#006c70"/>
+<rect x="325" y="564" width="670" height="29" rx="5" fill="#ffffff"/>
+<text x="660" y="585" fill="#006c70" font-size="16">09  核验目标元数据并提交源通道基准</text>
+<path d="M330 600 H990" stroke="#006c70" stroke-width="2"/>
+<path d="M990 600 l-11 -6 v12 Z" fill="#006c70"/>
+<rect x="15" y="621" width="670" height="29" rx="5" fill="#ffffff"/>
+<text x="350" y="642" fill="#006c70" font-size="16">10  随后直接消费增量，恢复依赖目标游标与源历史</text>
+<path d="M330 657 H110" stroke="#006c70" stroke-width="2"/>
+<path d="M110 657 l11 -6 v12 Z" fill="#006c70"/>
+<rect x="325" y="678" width="670" height="29" rx="5" fill="#ffffff"/>
+<text x="660" y="699" fill="#ab332e" font-size="16">11  任一步失败不宣布全量完成，不能回滚已发写</text>
+<path d="M330 714 H990" stroke="#ab332e" stroke-width="2"/>
+<path d="M990 714 l-11 -6 v12 Z" fill="#ab332e"/>
+<text x="550" y="783" font-size="15">自上而下为因果或分支示例　·　红色为失败边界　·　间距不表示实际时长</text>
+</g></svg>

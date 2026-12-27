@@ -2,7 +2,7 @@
 
 > 状态：Active  
 > 适用范围：Redis Governance Platform 全部模块与后续服务拆分  
-> 依据：[项目设计总览](architecture.md)、[同步 Worker 生命周期](sync-worker-lifecycle.md)、
+> 依据：[项目设计总览](architecture.md)、[现行同步设计与时序](sync-worker-design.md)、
 > [控制面与 Worker 分离](sync-control-worker-separation.md)、
 > [Phase 2 采集、风险扫描与告警](phase2-collector-risk-alert.md)、
 > [Phase 3 质量治理](phase3-quality-governance.md)
@@ -50,7 +50,7 @@ Sync Worker ── PSYNC / RDB / RESP ──► Source Redis / Target Redis
 |---|---|---|
 | 资产、关系、审批、审计、任务期望状态 | MySQL | Platform 拥有写入权；核心资源用乐观锁。 |
 | Worker 运行资格 | MySQL runtime lease | Platform 定向派单，Worker 领取时递增 generation，过期后才可接管（ADR-077）。 |
-| 同步数据已应用 offset | 目标 Redis checkpoint | MySQL 只保存摘要；崩溃恢复必须以 checkpoint 为准。 |
+| 同步确认 offset | 目标 Redis checkpoint | MySQL 只保存摘要。恢复按通道读取目标，不能证明后继业务未生效。 |
 | 当前目标写资格 | 目标 Redis fence | Cluster 发送前检查本地租约，收到连续成功回复后在目标原子比较 fence 与原游标再推进 checkpoint（ADR-076）。 |
 | 全量进度 | `sync_full_progress` | 仅观测，按 task/epoch/channel/lane 单调累积；写入故障不得降低同步安全。 |
 | 高频指标 | Prometheus/TSDB（规划） | MySQL 仅保存低频摘要，禁止把高频采集点持续写入事务库。 |
@@ -63,17 +63,14 @@ migration 是不可变历史；任何 schema 演进均新增版本化 migration�
 ## 4. 同步安全契约
 
 1. 新全量同步仅允许 `FULL_AND_INCREMENTAL`；恢复增量必须拥有已有 checkpoint。
-2. 启动全量前必须有 10 分钟内通过的预检查、目标写隔离确认、目标清空确认和任务号二次确认。
-3. 不可安全恢复（backlog 不足、replId 不兼容、spool 损坏或全量 spool 不可用）时进入
-   `BLOCKED_REQUIRES_FULL_RESYNC`，绝不自动清空目标重做。
-4. 旧 Worker 在 GC、租约丢失或 generation 落后后，必须停止源读取、ACK、目标写入和
-   checkpoint 更新；新 Worker 先发布更高 generation fence，后恢复。
+2. START 要求 READY 且预检通过未超过 10 分钟。操作人落实写隔离、核对任务和备份。默认 PRESERVE，FLUSH 另需 allowTargetFlush 与冲突检查。writeFenced 是声明。BLOCKED 的 RESTART_FULL 单独授权新轮次，不能假定沿用 START 报告门禁。
+3. 有游标但历史不可续时阻断。无游标通道满足恢复条件可同轮重新全量，不重新清库。已登记清空而结果不明时禁止自动再清。
+4. 旧 Worker 失租后停止新读、ACK、业务写与游标推进。新 Worker 先发布更高代次 fence。目标同槽 CAS 保护元数据，不能撤回旧在途业务写。
 5. 默认未知命令、Module 数据、未知 RDB 编码、不安全过滤边界和不等价跨 slot 命令均失败关闭，
    记录命令名、offset、数量和 hash 摘要，禁止记录原始 key/value。
 6. 保留命名空间 `__redis_ops_sync_*` 不得同步为业务数据；发现业务冲突时预检查失败。
 7. 全量 `RESTORE ... REPLACE ABSTTL` 可以重放。发布 fence 后，各 lane 受本地租约约束，单机另查 owner。
-   已在途写不能撤销，接管后需核对目标数据（ADR-076）。
-8. ADR-040、ADR-076 取代 ADR-025 新写 pending 的机制。业务回复未知按现有上限重发，
+8. ADR-040、ADR-076 取代 ADR-025 新写 pending 的机制。单机默认最多一次业务重发，Cluster 源到单目标为零，Cluster 目标遇不可重放组结果不明时阻断。
    非幂等操作可能重复。旧 pending 阻塞。确认回复丢失时重读目标，禁止跳过未确认位置。
    增量 FLUSHDB/FLUSHALL 禁止执行，历史允许标记不再生效；首次全量经确认的初始化清空不受影响。
 9. 源事务仅显式 v3 接纳，完整 EXEC 是提交边界；禁止混合范围过滤和跨 Slot 拆分事务。

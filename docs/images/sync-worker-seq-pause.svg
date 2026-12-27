@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 864" width="1100" height="864">
+<title>06   暂停与恢复</title>
+<rect width="100%" height="100%" fill="#f6f9fc"/>
+<g font-family="sans-serif" fill="#153550" text-anchor="middle">
+<text x="550" y="36" font-size="24" font-weight="bold">06   暂停与恢复</text>
+<rect x="15" y="56" width="190" height="40" rx="8" fill="#163954"/>
+<text x="110" y="82" fill="white" font-size="17">操作人</text>
+<path d="M110 96 V812" stroke="#93aaba" stroke-dasharray="4 5"/>
+<rect x="235" y="56" width="190" height="40" rx="8" fill="#163954"/>
+<text x="330" y="82" fill="white" font-size="17">Platform</text>
+<path d="M330 96 V812" stroke="#93aaba" stroke-dasharray="4 5"/>
+<rect x="455" y="56" width="190" height="40" rx="8" fill="#163954"/>
+<text x="550" y="82" fill="white" font-size="17">MySQL</text>
+<path d="M550 96 V812" stroke="#93aaba" stroke-dasharray="4 5"/>
+<rect x="675" y="56" width="190" height="40" rx="8" fill="#163954"/>
+<text x="770" y="82" fill="white" font-size="17">Worker</text>
+<path d="M770 96 V812" stroke="#93aaba" stroke-dasharray="4 5"/>
+<rect x="895" y="56" width="190" height="40" rx="8" fill="#163954"/>
+<text x="990" y="82" fill="white" font-size="17">目标 Redis</text>
+<path d="M990 96 V812" stroke="#93aaba" stroke-dasharray="4 5"/>
+<rect x="15" y="108" width="670" height="29" rx="5" fill="#ffffff"/>
+<text x="350" y="129" fill="#006c70" font-size="16">01  PAUSE，携带当前版本</text>
+<path d="M110 144 H330" stroke="#006c70" stroke-width="2"/>
+<path d="M330 144 l-11 -6 v12 Z" fill="#006c70"/>
+<rect x="105" y="165" width="670" height="29" rx="5" fill="#ffffff"/>
+<text x="440" y="186" fill="#006c70" font-size="16">02  写 PAUSING 并派给当前持租进程</text>
+<path d="M330 201 H550" stroke="#006c70" stroke-width="2"/>
+<path d="M550 201 l-11 -6 v12 Z" fill="#006c70"/>
+<rect x="325" y="222" width="670" height="29" rx="5" fill="#ffffff"/>
+<text x="660" y="243" fill="#006c70" font-size="16">03  条件领取，关闭新应用批次入口</text>
+<path d="M770 258 H550" stroke="#006c70" stroke-width="2"/>
+<path d="M550 258 l11 -6 v12 Z" fill="#006c70"/>
+<rect x="415" y="279" width="670" height="29" rx="5" fill="#ffffff"/>
+<text x="750" y="300" fill="#006c70" font-size="16">04  已发批次仍可返回</text>
+<path d="M990 315 H770" stroke="#006c70" stroke-width="2"/>
+<path d="M770 315 l11 -6 v12 Z" fill="#006c70"/>
+<rect x="415" y="336" width="670" height="29" rx="5" fill="#ffffff"/>
+<text x="750" y="357" fill="#006c70" font-size="16">05  收尾确认并处理延迟游标</text>
+<path d="M770 372 H990" stroke="#006c70" stroke-width="2"/>
+<path d="M990 372 l-11 -6 v12 Z" fill="#006c70"/>
+<rect x="325" y="393" width="670" height="29" rx="5" fill="#ffffff"/>
+<text x="660" y="414" fill="#006c70" font-size="16">06  进入 PAUSED，活 runner 仍续租和占槽</text>
+<path d="M770 429 H550" stroke="#006c70" stroke-width="2"/>
+<path d="M550 429 l11 -6 v12 Z" fill="#006c70"/>
+<rect x="15" y="450" width="670" height="29" rx="5" fill="#ffffff"/>
+<text x="350" y="471" fill="#006c70" font-size="16">07  RESUME 不授权 FLUSH</text>
+<path d="M110 486 H330" stroke="#006c70" stroke-width="2"/>
+<path d="M330 486 l-11 -6 v12 Z" fill="#006c70"/>
+<rect x="105" y="507" width="670" height="29" rx="5" fill="#ffffff"/>
+<text x="440" y="528" fill="#006c70" font-size="16">08  RESUMING + RESUME，保留原 epoch</text>
+<path d="M330 543 H550" stroke="#006c70" stroke-width="2"/>
+<path d="M550 543 l-11 -6 v12 Z" fill="#006c70"/>
+<rect x="325" y="564" width="670" height="29" rx="5" fill="#ffffff"/>
+<text x="660" y="585" fill="#006c70" font-size="16">09  本地续跑或在新授权下重建</text>
+<path d="M770 600 H550" stroke="#006c70" stroke-width="2"/>
+<path d="M550 600 l11 -6 v12 Z" fill="#006c70"/>
+<rect x="415" y="621" width="670" height="29" rx="5" fill="#ffffff"/>
+<text x="750" y="642" fill="#006c70" font-size="16">10  重建读取目标游标，作为续传依据</text>
+<path d="M770 657 H990" stroke="#006c70" stroke-width="2"/>
+<path d="M990 657 l-11 -6 v12 Z" fill="#006c70"/>
+<rect x="325" y="678" width="670" height="29" rx="5" fill="#ffffff"/>
+<text x="660" y="699" fill="#ab332e" font-size="16">11  已有游标而历史断裂则阻断，需人工选择</text>
+<path d="M770 714 H550" stroke="#ab332e" stroke-width="2"/>
+<path d="M550 714 l11 -6 v12 Z" fill="#ab332e"/>
+<rect x="325" y="735" width="670" height="29" rx="5" fill="#ffffff"/>
+<text x="660" y="756" fill="#006c70" font-size="16">12  应用继续后重新判断追平</text>
+<path d="M770 771 H550" stroke="#006c70" stroke-width="2"/>
+<path d="M550 771 l11 -6 v12 Z" fill="#006c70"/>
+<text x="550" y="840" font-size="15">自上而下为因果或分支示例　·　红色为失败边界　·　间距不表示实际时长</text>
+</g></svg>

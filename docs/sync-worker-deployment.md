@@ -1,5 +1,7 @@
 # Sync Worker 构建、部署与扩容
 
+[现行设计与九张时序图](sync-worker-design.md) · [参数](sync-worker-parameters.md) · [指标](sync-worker-metrics.md) · [运行手册](sync-operations-runbook.md)
+
 任务对应的执行实例、机器 IP 与租约状态见 [Worker 状态展示及配置](sync-worker-visibility.md)。
 
 独立测试/生产部署以 [部署交付入口](deployment-delivery.md) 为主，配置模板在
@@ -7,7 +9,7 @@
 以下合并包和 redis-opsctl 是兼容入口，不代表 Worker 构建依赖 Platform。
 
 Sync Worker 是 `sync-service` 生成的独立 Java 进程。它通过共享 MySQL 领取同步
-控制命令、维护租约和运行状态，并在本机保存加密 spool；不依赖 Platform HTTP。
+定向控制命令、维护租约和运行状态。SPOOL 在本机落盘，默认 NONE，可选 AES_GCM。MEMORY 直接流式处理。数据面不依赖 Platform HTTP。
 
 ## 1. 构建和安装
 
@@ -59,7 +61,7 @@ SYNC_ENGINE_IDC_CODE='sh-idc-01'
 
 **已实现**：Worker 启动时读取区域和机房编码，对应 `sync.engine.region-code` 和
 `sync.engine.idc-code`。两项均默认空字符串，自动去除首尾空格。建议成对填写与资产管理一致的编码。
-**规划中**：心跳上报、资产关联和机房亲和调度。当前配置仅保存在 Worker 进程内，不影响实例名和租约。
+位置已随注册心跳上报，仅展示，不影响定向派单和租约。
 
 关键约束：
 
@@ -70,7 +72,7 @@ SYNC_ENGINE_IDC_CODE='sh-idc-01'
 - `SYNC_FLYWAY_ENABLED=false` 保持默认值。数据库升级只由 Platform 执行。
 
 Worker 的运行参数由 Spring Config Data 管理。可将 Worker 专属 YAML 挂载到 `config/`，或设置
-`SPRING_CONFIG_ADDITIONAL_LOCATION`。Apollo 需先引入适配器并完成启动加载验证，参见
+`SPRING_CONFIG_ADDITIONAL_LOCATION`。Apollo 通过现有适配器导入，先验证启动加载，参见
 [Apollo 接入说明](apollo-integration.md)。Worker 不读取 Platform 的配置文件；数据库密码和密钥环
 可直接配置为 Spring 属性，由外部配置中心负责存储安全，不要求只能通过环境变量注入。
 - Worker Actuator 端口只应向监控系统和管理网开放，不对外提供业务控制 API。
@@ -95,8 +97,8 @@ bin/redis-opsctl logs worker
 bin/redis-opsctl stop worker
 ```
 
-Worker 收到 SIGTERM 后由同步引擎撤销本地 Lease Guard、停止新写入并释放资源。若超过
-`STOP_TIMEOUT_SECONDS` 仍未退出，脚本才发送 SIGKILL；任务后续按租约和 Redis Fence 接管。
+SIGTERM 触发有界排空。检查 shutdown-drain-ms 和外层停止超时，给资源关闭留出余量。若超过
+`STOP_TIMEOUT_SECONDS` 仍未退出，脚本才发送 SIGKILL。按[故障手册](sync-worker-failure-takeover.md)核实不确定写。
 
 systemd 部署：
 
@@ -135,6 +137,7 @@ Cluster 预检和新全量启动各自并行扫描最多四个主节点，按节
 |---|---|
 | `SOURCE_OPEN` | 打开源端复制连接 |
 | `HANDSHAKE_TO_RDB_HEADER` | 复制握手到读取 RDB 头，含等待源端返回快照的时间 |
+| `RDB_STREAM_AND_CHECKPOINT` | MEMORY 流式解析、应用并确认基准 |
 | `RDB_RECEIVE_AND_SPOOL` | 接收快照并写入本地 Spool |
 | `RDB_APPLY_AND_CHECKPOINT` | 从本地快照应用数据到完成该阶段的检查点 |
 
@@ -142,11 +145,7 @@ Cluster 预检和新全量启动各自并行扫描最多四个主节点，按节
 
 ### Cluster 增量分发（已实现）
 
-按目标槽表分组，源和目标无需使用相同的槽边界。纯 SET 批次每个源通道同时向最多四个目标
-主节点发送，单节点多块可重叠收发。混合批次、广播和其他命令维持逐节点发送。每轮已发到
-其他节点的 SET 在某节点报错时仍可能成功。整个逻辑批成功后才提交该通道的目标游标。
-Spool 持久化、复制 ACK、任务带宽限额和批次重发预算不变。详见
-[ADR-056](adr/ADR-056-cluster-incremental-pipeline.md) 与 [ADR-057](adr/ADR-057-cluster-parallel-set.md)。
+每目标 Master 共享增量业务连接、命令窗口和速率限制。每源通道独立锚点，按连续前缀确认。扩展目标节点可能放大任务总写速率。见 [ADR-075](adr/ADR-075-sync-shared-command-transport.md)、[ADR-078](adr/ADR-078-sync-target-pipeline.md)、[ADR-082](adr/ADR-082-sync-target-rate.md)。
 
 ## 4. 分机部署与扩容
 
@@ -174,9 +173,9 @@ Worker 机器只要能访问共享 MySQL、源 Redis 和目标 Redis，即可与
 本版每次领取控制作业均使用独立标识。运行租约续租、释放及停机保留都匹配领取时的
 `runtime_id` 和持有者，运行观测更新匹配领取代次。复用同一 Worker 名称时，旧执行实例的
 延迟更新不会覆盖新实例。该保护依赖 Worker 执行的 SQL，混合版本期间旧进程仍执行旧 SQL。
-不需要新增数据库列。
+升级需对应版本的完整 schema，禁止由单个 SQL 变更推断兼容性。
 
-先升级 Platform，再滚动升级 Worker。Platform 调速时保留正在执行的启动、暂停、恢复和重启
+先排空并停旧 Worker，再升级 Platform 和匹配的 Worker。Platform 调速时保留正在执行的启动、暂停、恢复和重启
 意图。Worker 对收到的 `SYNC_START`、`SYNC_RESTART_FULL` 比对作业和任务的 `fullSyncEpoch`，
 过期或缺少轮次的作业不执行目标重置。升级前检查遗留的待执行作业，尤其是旧版调速后仍停在
 `RESUMING` 且意图已被覆盖的任务。普通恢复不能授权重新全量。
@@ -185,7 +184,7 @@ Worker 机器只要能访问共享 MySQL、源 Redis 和目标 Redis，即可与
 前复核运行资格。失去资格时不再向后续节点发送，之前已发出的命令仍可能生效。需结合逐节点
 `TARGET_FLUSH` 事件核对实际结果。详见 [ADR-058](adr/ADR-058-fresh-start-ownership.md)。
 
-1. 先停止一个 Worker，确认其任务已停止写入或被安全接管。
+1. 确认旧进程均退出且已核对在途结果，保存原目录与元数据。
 2. 在新目录解压新版本，不覆盖旧目录。
 3. 复制原配置并保持密钥环与 instance ID。
 4. 执行 `doctor worker` 后启动新版本。
@@ -198,11 +197,11 @@ Worker 机器只要能访问共享 MySQL、源 Redis 和目标 Redis，即可与
 ## 6. 验收清单
 
 - Worker Actuator 健康，日志中没有数据库密码、Redis 密码和密钥内容。
-- 能从共享 MySQL 领取任务并按 5 秒周期续租。
+- 确认 Platform 已开启派单，验证 CONTROL 与 RECOVER 归属。运行租约包内 60 秒、每 10 秒续，示例 30 秒、每 5 秒续。控制作业租约另计。
 - `SYNC_ENGINE_DATA_DIR` 可写，磁盘告警和容量限制符合部署预期。
 - Platform 页面显示唯一 worker ID、运行阶段、generation、心跳和指标。
-- 优雅停止后任务不再由旧 Worker 写入；接管时 generation 上升且目标 Fence 生效。
-- Worker 跨机器接管仅使用目标 checkpoint、可用 backlog 或人工确认的新全量，不会自动清空目标。
+- 停止后核对在途请求，接管时 generation 上升且旧代游标 CAS 被拒。
+- 跨机逐源检查目标 checkpoint 与 backlog，无游标重做边界按设计核对，禁止自动清空目标。
 
 更深入的运行和恢复操作参见 [同步服务部署与恢复手册](sync-operations-runbook.md) 与
 [Worker 停顿、崩溃与安全接管](sync-worker-failure-takeover.md)。
