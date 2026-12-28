@@ -1,6 +1,7 @@
 package io.github.susongyan.redisops.worker.persistence;
 
 import io.github.susongyan.redisops.sync.contract.SyncContractStatus;
+import io.github.susongyan.redisops.worker.domain.WorkerSyncChannelCheckpoint;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncTask;
 import io.github.susongyan.redisops.worker.runtime.SyncRuntimeLeasedException;
 import io.github.susongyan.redisops.worker.runtime.WorkerControlJob;
@@ -303,6 +304,60 @@ class WorkerPolicyMysqlTest {
         dispatch("CONTROL", "worker-a");
         assertEquals(1, tasks.claimRuntime(1, "first", "worker-a", 60, "10.0.0.1", runningControl(1)));
         return tasks.findTask(1);
+    }
+
+    @Test
+    void clusterSlotObservationsIgnorePriorStartsAndRejectDelayedWriters() throws Exception {
+        prepareFlush();
+        execute("""
+                CREATE TABLE sync_task_event (task_id BIGINT,from_status VARCHAR(32),to_status VARCHAR(32),
+                  created_at DATETIME(3))
+                """);
+        execute("""
+                CREATE TABLE sync_channel_checkpoint (task_id BIGINT, channel_id VARCHAR(160),
+                  source_node_id VARCHAR(160),slot_ranges VARCHAR(1024),replication_id VARCHAR(80),
+                  received_offset BIGINT,applied_offset BIGINT,status VARCHAR(32),last_heartbeat_at DATETIME(3),
+                  updated_at DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+                  UNIQUE KEY uk_sync_channel(task_id,channel_id))
+                """);
+        execute("""
+                INSERT INTO sync_task_event VALUES
+                  (1,'READY','STARTING',NOW(3)-INTERVAL 3 HOUR),
+                  (1,'READY','STARTING',NOW(3)-INTERVAL 1 HOUR),
+                  (1,'STARTING','STARTING',NOW(3)+INTERVAL 1 HOUR),
+                  (1,'PAUSED','RESUMING',NOW(3)+INTERVAL 1 HOUR),
+                  (2,'READY','STARTING',NOW(3)+INTERVAL 1 HOUR)
+                """);
+        execute("""
+                INSERT INTO sync_channel_checkpoint(task_id,channel_id,slot_ranges,updated_at)
+                VALUES(1,'master-previous','["0-9"]',NOW(3)-INTERVAL 2 HOUR)
+                """);
+        var repository = new WorkerMyBatisSyncRepository(session.getMapper(WorkerSyncMapper.class), "10.0.0.1");
+        var current = new WorkerSyncChannelCheckpoint(1, "master-a", "a:6379", "[\"0-9\"]", "repl-a",
+                120, 100, "RUNNING", null, java.time.Instant.now());
+        var delayed = new WorkerSyncChannelCheckpoint(1, "master-a", "b:6379", "[\"10-19\"]", "repl-b",
+                140, 130, "RUNNING", null, java.time.Instant.now());
+        repository.upsertChannel(current, "epoch-a", 1);
+        repository.upsertChannel(delayed, "EPOCH-A", 1);
+        repository.upsertChannel(delayed, "epoch-a", 0);
+        var rows = repository.sourceChannels(1);
+        assertEquals(1, rows.size());
+        assertEquals(current.channelId(), rows.getFirst().channelId());
+        assertEquals(current.slotRangesJson(), rows.getFirst().slotRangesJson());
+        assertEquals(current.sourceNode(), rows.getFirst().sourceNode());
+        assertEquals(current.appliedOffset(), rows.getFirst().appliedOffset());
+        execute("UPDATE sync_runtime SET lease_until=NOW(3)-INTERVAL 1 MINUTE");
+        repository.upsertChannel(delayed, "epoch-a", 1);
+        assertEquals(current.sourceNode(), repository.sourceChannels(1).getFirst().sourceNode());
+        execute("UPDATE sync_runtime SET fencing_generation=2, lease_until=NOW(3)+INTERVAL 1 MINUTE");
+        repository.upsertChannel(delayed, "epoch-a", 2);
+        repository.upsertChannel(current, "epoch-a", 1);
+        assertEquals(delayed.sourceNode(), repository.sourceChannels(1).getFirst().sourceNode());
+        try (var statement = session.getConnection().createStatement();
+                var count = statement.executeQuery("SELECT COUNT(*) FROM sync_channel_checkpoint")) {
+            assertTrue(count.next());
+            assertEquals(2, count.getInt(1), "the history filter must not delete a prior observation");
+        }
     }
 
     private boolean beginFlush(WorkerSyncTask expected, String runtime, String owner) throws SQLException {

@@ -269,9 +269,12 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         synchronized (applyGate) {
             leaseGuard.assertValid();
             paused.set(true);
-            detachedPause = channels.stream().allMatch(Channel::incremental);
             phase = "PAUSING";
         }
+        // The last RDB checkpoint can be in flight when the gate closes. Decide whether
+        // every channel may detach only after that write has settled.
+        waitForApplies();
+        detachedPause = channels.stream().allMatch(Channel::incremental);
         // A partially imported RDB has no safe restart point. Keep the original transport in
         // that case only. Completed tasks end each pipeline at its confirmed cursor.
         if (detachedPause) {
@@ -281,10 +284,9 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                 channel.awaitPaused(deadline);
             sync.updateTaskRpo(task.id(), null);
         }
-        waitForApplies();
         leaseGuard.assertValid();
-        if (cancelled.get())
-            throw new IllegalStateException("Cluster runner closed during pause");
+        if (cancelled.get() || channels.stream().anyMatch(channel -> channel.outage.unconfirmedWrite()))
+            throw new SyncBlockedException("BLOCKED_PAUSE_UNCONFIRMED", "unconfirmed Cluster writes during pause");
         phase = "PAUSED";
     }
 
@@ -1444,8 +1446,9 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                     throw new IllegalStateException("Cluster pipeline not started");
                 pipeline.get(Math.max(1, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
                 if (cancelled.get() || !disconnecting || outage.unconfirmedWrite() || cursorDeferred()
-                        || !incremental || applied.get() != persisted)
-                    throw new IllegalStateException("Cluster pause could not confirm the source cursor");
+                        || !incremental || persisted < 0 || applied.get() != persisted)
+                    throw new SyncBlockedException("BLOCKED_PAUSE_UNCONFIRMED",
+                            "Cluster pause could not confirm the source cursor");
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
                 throw new IllegalStateException("interrupted waiting for Cluster pause", interrupted);
@@ -2090,7 +2093,8 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         private void updateChannel(String status) {
             sync.upsertChannel(new WorkerSyncChannelCheckpoint(task.id(), spec.channel(),
                     sourceEndpoint.host() + ":" + sourceEndpoint.port(), slotRangesJson(spec.slots()),
-                    replicationId, received.get(), applied.get(), status, Instant.now(), Instant.now()));
+                    replicationId, received.get(), applied.get(), status, Instant.now(), Instant.now()),
+                    task.fullSyncEpoch(), generation);
         }
 
         /**

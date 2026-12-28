@@ -102,7 +102,7 @@ public class SyncPrecheckExecutor {
         run.durations.put("RESERVED_NAMESPACE", 0L);
         passed &= run.check("TARGET_RESET_MODE", () -> targetResetMode(task, masters));
         if (task.spoolIncremental())
-            passed &= run.check("WORKER_SPOOL_STORAGE", this::spoolStorage);
+            passed &= run.check("WORKER_SPOOL_STORAGE", () -> spoolStorage(task, masters));
         SourceCommands source = sourceCommands(task, masters);
         commandHistoryRisk(checks, task, source, masters);
         run.completed("SOURCE_COMMAND_HISTORY");
@@ -495,12 +495,26 @@ public class SyncPrecheckExecutor {
             default -> true;
         }).findFirst();
     }
-    private String spoolStorage() throws Exception {
+    private String spoolStorage(WorkerSyncTask task, Masters masters) throws Exception {
         Files.createDirectories(dataDirectory);
         long usable = Files.getFileStore(dataDirectory).getUsableSpace();
         if (usable < segmentBytes)
             throw new IllegalStateException("worker data volume cannot hold one configured spool segment");
-        return "usableBytes=" + usable + ", segmentBytes=" + segmentBytes;
+        WorkerClusterMode source = masters.asset(task.sourceClusterId()).mode();
+        int channels = clusterMasters(task.sourceClusterId(), source, masters);
+        boolean clustered = source == WorkerClusterMode.CLUSTER
+                || masters.asset(task.targetClusterId()).mode() == WorkerClusterMode.CLUSTER;
+        long perChannel = clustered
+                ? Math.max(segmentBytes, task.spoolLimitBytes() / Math.max(1, channels))
+                : task.spoolLimitBytes();
+        long total = Math.multiplyExact(perChannel, channels);
+        return "usableBytes=" + usable + ", segmentBytes=" + segmentBytes
+                + ", sourceChannels=" + channels + ", spoolBytesPerChannel=" + perChannel
+                + ", highWaterBytesPerChannel=" + SyncApplyLimits.highWaterBytes(perChannel)
+                + ", effectiveTotalBytes=" + total
+                + (total > task.spoolLimitBytes() ? ", SEGMENT_FLOOR_EXCEEDS_TASK_LIMIT" : "")
+                + ", RDB=" + (task.streamFull() ? "STREAM" : "SPOOL")
+                + ", check=ONE_SEGMENT_ONLY";
     }
 
     private String targetResetMode(WorkerSyncTask task, Masters masters) throws Exception {

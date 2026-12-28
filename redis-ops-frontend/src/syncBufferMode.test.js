@@ -97,6 +97,7 @@ test('new-round guidance preserves the difference between a failed snapshot and 
   const task = { ...started, status: 'BLOCKED', blockedReason: 'BLOCKED_REQUIRES_FULL_RESYNC' }
   assert.match(fullRestartReason({ ...task, lastError: 'FULL_SYNCING: incomplete RDB' }), /全量未完成/)
   assert.match(fullRestartReason({ ...task, lastError: 'INCR_SYNCING: no history' }), /增量无法续传/)
+  assert.match(fullRestartReason({ ...task, lastError: 'RESUMING: source replication history cannot continue from the confirmed target checkpoint' }), /增量无法续传/)
   assert.equal(fullRestartReason({ ...task, status: 'READY' }), null)
   assert.match(pauseNote({ status: 'FULL_SYNCING' }), /原地继续/)
   assert.match(pauseNote({ status: 'INCR_SYNCING' }), /断开源连接/)

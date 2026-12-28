@@ -301,7 +301,7 @@ public class WorkerMyBatisSyncRepository implements WorkerSyncStatePort, WorkerS
         String reason = orphaned ? "BLOCKED_PAUSE_UNCONFIRMED" : null;
         String message = orphaned
                 ? "Runtime lease lost during pause. Target writes unconfirmed. Inspect the target before manual resume."
-                : "target apply paused; source spool remains active";
+                : "target writes paused at a safe boundary";
         if (mapper.transitionTask(taskId, version, status, null, reason, orphaned ? message : null) != 1)
             throw new IllegalStateException("sync task version conflict: " + taskId);
         mapper.insertEvent(taskId, SyncContractStatus.PAUSING.name(), status, startupOperator(owner, runtimeId),
@@ -333,6 +333,10 @@ public class WorkerMyBatisSyncRepository implements WorkerSyncStatePort, WorkerS
     @Override
     public void upsertChannel(WorkerSyncChannelCheckpoint checkpoint) {
         mapper.upsertChannel(checkpoint);
+    }
+    @Override
+    public void upsertChannel(WorkerSyncChannelCheckpoint checkpoint, String epoch, long generation) {
+        mapper.upsertOwnedChannel(checkpoint, epoch, generation);
     }
     @Override
     public void saveMetric(WorkerSyncMetricSnapshot metric) {

@@ -42,7 +42,9 @@ export function fullRestartReason(task) {
   if (task.blockedReason === 'BLOCKED_CLUSTER_TOPOLOGY_CHANGED') return '源集群槽分布已改变，无法沿用原通道'
   if (/^FULL_SYNCING\b/.test(task.lastError)) return '全量未完成，不能从上次导入进度继续'
   if (task.blockedReason === 'BLOCKED_REQUIRES_FULL_RESYNC') {
-    if (/^(INCR_SYNCING|CAUGHT_UP|RECOVERING_PSYNC)\b/.test(task.lastError)) return '增量无法续传，请核对源端复制历史和目标确认位点'
+    if (/^(INCR_SYNCING|CAUGHT_UP|RECOVERING_PSYNC)\b|^RESUMING: source replication history cannot continue/.test(task.lastError)) {
+      return '增量无法续传，请核对源端复制历史和目标确认位点'
+    }
     return '无法确认全量基准或连续的增量历史'
   }
   return '本轮执行失败'

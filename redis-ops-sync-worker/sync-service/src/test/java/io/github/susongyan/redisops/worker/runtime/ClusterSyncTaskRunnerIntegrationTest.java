@@ -2355,7 +2355,7 @@ class ClusterSyncTaskRunnerIntegrationTest {
             WorkerSyncChannelCheckpoint checkpoint = call.getArgument(0);
             rows.put(checkpoint.channelId(), checkpoint);
             return null;
-        }).when(sync).upsertChannel(any());
+        }).when(sync).upsertChannel(any(), eq(task.fullSyncEpoch()), eq(1L));
         try (var source = sourceClient.connect();
                 var target = targetClient.connect();
                 var promoted = new ClusterSourceFailureIntegrationTest.SourceProxy(moved.endpoint().port())) {

@@ -1,6 +1,7 @@
 package io.github.susongyan.redisops.worker.persistence;
 
 import io.github.susongyan.redisops.worker.domain.WorkerSyncRuntime;
+import io.github.susongyan.redisops.worker.domain.WorkerSyncChannelCheckpoint;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncTask;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncPrecheckReport;
 import io.github.susongyan.redisops.worker.runtime.WorkerControlJob;
@@ -356,13 +357,18 @@ public interface WorkerSyncMapper {
             """)
     Integer latestPrecheckExpired(@Param("taskId") long taskId);
 
+    // The table has no epoch column. Use the same DB-clock lower bound as Platform's
+    // progress scan. Re-entering RESUMING or editing a STARTING task never resets it.
     @Select("""
-            SELECT task_id,channel_id,source_node_id AS source_node,CAST(slot_ranges AS CHAR) AS slot_ranges_json,
-              replication_id,received_offset,applied_offset,status,NULL AS started_at,last_heartbeat_at AS updated_at
-            FROM sync_channel_checkpoint WHERE task_id=#{taskId}
+            SELECT c.task_id,c.channel_id,c.source_node_id AS source_node,c.slot_ranges AS slot_ranges_json,
+              c.replication_id,c.received_offset,c.applied_offset,c.status,NULL AS started_at,c.updated_at
+            FROM sync_channel_checkpoint c JOIN sync_task t ON t.id=c.task_id
+            WHERE c.task_id=#{taskId}
+              AND c.updated_at>=COALESCE((SELECT MAX(e.created_at) FROM sync_task_event e
+                  WHERE e.task_id=t.id AND e.to_status='STARTING'
+                    AND (e.from_status IS NULL OR e.from_status<>e.to_status)),t.created_at)
             """)
-    List<io.github.susongyan.redisops.worker.domain.WorkerSyncChannelCheckpoint> sourceChannels(
-            @Param("taskId") long taskId);
+    List<WorkerSyncChannelCheckpoint> sourceChannels(@Param("taskId") long taskId);
 
     @Insert("""
             INSERT INTO sync_channel_checkpoint(task_id,channel_id,source_node_id,slot_ranges,replication_id,
@@ -373,7 +379,23 @@ public interface WorkerSyncMapper {
               replication_id=VALUES(replication_id),received_offset=VALUES(received_offset),
               applied_offset=VALUES(applied_offset),status=VALUES(status),last_heartbeat_at=VALUES(last_heartbeat_at)
             """)
-    void upsertChannel(io.github.susongyan.redisops.worker.domain.WorkerSyncChannelCheckpoint checkpoint);
+    void upsertChannel(WorkerSyncChannelCheckpoint checkpoint);
+
+    @Insert("""
+            INSERT INTO sync_channel_checkpoint(task_id,channel_id,source_node_id,slot_ranges,replication_id,
+              received_offset,applied_offset,status,last_heartbeat_at)
+            SELECT t.id,#{c.channelId},#{c.sourceNode},#{c.slotRangesJson},#{c.replicationId},
+              #{c.receivedOffset},#{c.appliedOffset},#{c.status},#{c.updatedAt}
+            FROM sync_task t JOIN sync_runtime r ON r.task_id=t.id
+            WHERE t.id=#{c.taskId} AND t.full_sync_epoch=CAST(#{epoch} AS BINARY)
+              AND r.fencing_generation=#{generation} AND r.lease_owner IS NOT NULL
+              AND r.lease_until>CURRENT_TIMESTAMP(3)
+            ON DUPLICATE KEY UPDATE source_node_id=VALUES(source_node_id),slot_ranges=VALUES(slot_ranges),
+              replication_id=VALUES(replication_id),received_offset=VALUES(received_offset),
+              applied_offset=VALUES(applied_offset),status=VALUES(status),last_heartbeat_at=VALUES(last_heartbeat_at)
+            """)
+    void upsertOwnedChannel(@Param("c") WorkerSyncChannelCheckpoint checkpoint, @Param("epoch") String epoch,
+            @Param("generation") long generation);
 
     @Insert("""
             INSERT INTO sync_metric_snapshot(task_id,channel_id,timestamp_lag_seconds,estimated_lag_seconds,

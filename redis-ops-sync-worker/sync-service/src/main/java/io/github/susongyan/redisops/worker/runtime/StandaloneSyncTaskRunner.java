@@ -337,14 +337,16 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     public void pause() {
         synchronized (applyGate) {
             paused.set(true);
-            detachedPause = live && persistedOffset >= 0;
             phase = "PAUSING";
         }
+        // A pause can race the very last RDB cursor write. Decide only once that write has
+        // completed. The same gate prevents a pending full commit from starting after this point.
+        waitForApplyToStop();
+        detachedPause = (live || recovery) && persistedOffset >= 0;
         if (detachedPause) {
             disconnect();
             waitForPipeline(Duration.ofSeconds(30));
         }
-        waitForApplyToStop();
         if (outage.unconfirmedWrite() || stoppedByFailure.get() || cancelled.get()
                 || (detachedPause && deferredCursor.dirty()))
             throw new SyncBlockedException("BLOCKED_PAUSE_UNCONFIRMED", "could not confirm the final target cursor");
@@ -382,11 +384,11 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         phase = "RESUMING";
         caughtUp = false;
         if (detachedPause) {
+            detachedPause = false;
+            paused.set(false);
             pipeline = workers.submit(() -> {
                 try {
                     restartInput();
-                    detachedPause = false;
-                    paused.set(false);
                     applyLive();
                 } catch (Exception error) {
                     fail(error);
@@ -670,12 +672,18 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                 throw error.getCause();
             }
         }
-        sourceDatabase = 0;
-        TargetCheckpoint checkpoint = applyTarget(List.of(),
-                new TargetCheckpoint(originalTask.fullSyncEpoch(), generation, replicationId,
-                        baseOffset, sourceDatabase, Instant.now()));
-        appliedOffset.set(checkpoint.appliedOffset());
-        persistedOffset = checkpoint.appliedOffset();
+        waitForApplyPermission();
+        try {
+            sourceDatabase = 0;
+            TargetCheckpoint checkpoint = applyTarget(List.of(),
+                    new TargetCheckpoint(originalTask.fullSyncEpoch(), generation, replicationId,
+                            baseOffset, sourceDatabase, Instant.now()));
+            appliedOffset.set(checkpoint.appliedOffset());
+            persistedOffset = checkpoint.appliedOffset();
+            live = true;
+        } finally {
+            targetApplyFinished();
+        }
         notifyAck();
         logFullStage("RDB_APPLY_AND_CHECKPOINT", applyStarted);
         fullProgress.completed();
@@ -815,8 +823,14 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
 
     private void restartInput() throws IOException {
         leaseGuard.assertValid();
-        reopenTarget(); // readControlState caches the last CAS on a live connection.
-        var state = target.readControlState(leaseGuard);
+        TargetCommandSession.ControlState state;
+        try {
+            reopenTarget(); // readControlState caches the last CAS on a live connection.
+            state = target.readControlState(leaseGuard);
+        } catch (IOException | RespProtocolException unavailable) {
+            throw new SyncBlockedException("BLOCKED_TARGET_UNREACHABLE",
+                    "cannot verify the confirmed target checkpoint", unavailable);
+        }
         if (state.fence().isEmpty() || !state.fence().get().ownedBy(targetFence))
             throw new TargetCommandSession.FencingException("target fence changed before source reconnect");
         TargetCheckpoint c = state.cursor().orElseThrow(() -> new SyncBlockedException(
@@ -839,15 +853,26 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         appliedOffset.set(persistedOffset);
         receivedOffset.set(persistedOffset);
         caughtUp = false;
-        disconnected = false;
+        synchronized (applyGate) {
+            if (detachedPause)
+                return;
+            disconnected = false;
+        }
         try {
-            source = openSource();
-            var reply = source.resumeFrom(replicationId, persistedOffset);
+            SourceReplicationSession next = openSource();
+            source = next;
+            if (disconnected || cancelled.get() || stoppedByFailure.get()) {
+                closeSource();
+                return;
+            }
+            var reply = next.resumeFrom(replicationId, persistedOffset);
             if (reply.replicationId() != null)
                 replicationId = reply.replicationId();
-            source.startCommands(persistedOffset, persistedOffset);
-            startInput(source);
-        } catch (IOException failure) {
+            next.startCommands(persistedOffset, persistedOffset);
+            startInput(next);
+        } catch (IOException | RespProtocolException failure) {
+            if (detachedPause)
+                return;
             throw new SyncBlockedException("BLOCKED_SOURCE_TRANSIENT", "incremental source unreachable", failure);
         }
     }
@@ -1252,10 +1277,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         return openSourceSession();
     }
 
-    /**
-     * A link to the source: it acknowledges no record that is neither on disk in the spool nor
-     * applied on the target (ADR-048 §2).
-     */
+    /** Incremental ACKs follow the persisted target cursor, never the local log tail (ADR-086). */
     private SourceReplicationSession openSourceSession() throws IOException {
         SourceReplicationSession session = new SourceReplicationSession(sourceProfile, sourceEndpoint,
                 connectTimeout);
@@ -1430,7 +1452,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         if (cancelled.get() || !stoppedByFailure.compareAndSet(false, true))
             return;
         closeQuietly(monitor);
-        if (!recovery && persistedOffset < 0 && "FULL_SYNCING".equals(phase)
+        if (!recovery && persistedOffset < 0 && ("FULL_SYNCING".equals(phase) || paused.get())
                 && !(error instanceof LeaseGuard.LeaseLostException)
                 && !(error instanceof TargetCommandSession.FencingException))
             error = new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC",

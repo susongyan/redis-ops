@@ -2,6 +2,7 @@ package io.github.susongyan.redisops.worker.persistence;
 
 import io.github.susongyan.redisops.sync.contract.SyncContractStatus;
 import io.github.susongyan.redisops.worker.domain.WorkerRuntimeObservation;
+import io.github.susongyan.redisops.worker.domain.WorkerSyncChannelCheckpoint;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncPrecheckReport;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncTask;
 import io.github.susongyan.redisops.worker.runtime.SyncRuntimeLeasedException;
@@ -18,6 +19,28 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.*;
 
 class WorkerMyBatisSyncRepositoryTest {
+    @Test
+    void clusterObservationsAreReadFromTheLatestStartAndUpdatedOnlyByItsLiveGeneration() {
+        var observation = new WorkerSyncChannelCheckpoint(7, "master-a", "a:6379", "[\"0-9\"]", "id",
+                123, 120, "RUNNING", null, Instant.now());
+        repository.upsertChannel(observation, "epoch", 3);
+        verify(mapper).upsertOwnedChannel(observation, "epoch", 3);
+        verify(mapper, never()).upsertChannel(any());
+        when(mapper.sourceChannels(7)).thenReturn(java.util.List.of(observation));
+        assertThat(repository.sourceChannels(7)).containsExactly(observation);
+        var configuration = new org.apache.ibatis.session.Configuration();
+        configuration.addMapper(WorkerSyncMapper.class);
+        var read = configuration.getMappedStatement(WorkerSyncMapper.class.getName() + ".sourceChannels")
+                .getBoundSql(java.util.Map.of("taskId", 7L));
+        assertThat(read.getSql()).contains("c.task_id=?", "c.updated_at>=COALESCE", "MAX(e.created_at)",
+                "e.to_status='STARTING'", "e.from_status<>e.to_status");
+        var write = configuration.getMappedStatement(WorkerSyncMapper.class.getName() + ".upsertOwnedChannel")
+                .getBoundSql(java.util.Map.of("c", observation, "epoch", "epoch", "generation", 3L));
+        assertThat(write.getSql()).contains("t.full_sync_epoch=CAST(? AS BINARY)", "r.fencing_generation=?",
+                "r.lease_until>CURRENT_TIMESTAMP(3)");
+        assertThat(write.getParameterMappings()).extracting("property").endsWith("c.taskId", "epoch", "generation");
+    }
+
     @Test
     void validatesExplicitMachineIpWithoutAcceptingNamesOrLoopback() {
         assertThat(WorkerMyBatisSyncRepository.resolveIp(" 10.0.0.12 ")).isEqualTo("10.0.0.12");

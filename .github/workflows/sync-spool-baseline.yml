@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       m1:
-        description: Run M1 standalone import and incremental comparisons instead of the older Cluster baseline
+        description: Run M1 isolated Redis integration tests and standalone import comparisons
         required: false
         type: boolean
         default: false
@@ -51,6 +51,36 @@ jobs:
             grep -Eq 'Tests run: [1-9][0-9]*, Failures: 0, Errors: 0, Skipped: 0' bootstrap/target/surefire-reports/*"$suite".txt
           done
 
+  m1-integration:
+    name: M1 / Redis 7.4.2 / ${{ matrix.scenario }}
+    if: inputs.m1 || contains(github.event.head_commit.message, '[sync-m1]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [standalone, cluster, sentinel]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: Build isolated Redis binaries
+        run: bash scripts/sync-m1-build-redis.sh
+      - name: Install the shared contract
+        working-directory: redis-ops-sync-contract
+        run: mvn -B -ntp install
+      - name: Run selected tests and check each Surefire invocation
+        env:
+          SCENARIO: ${{ matrix.scenario }}
+        run: |
+          python3 scripts/sync-m1-integration.py "$SCENARIO"
+          echo "Verified M1 $SCENARIO on Redis 7.4.2 at $GITHUB_SHA. No selected tests skipped." >> "$GITHUB_STEP_SUMMARY"
+
   m1:
     name: M1 / H6 full import under writes
     if: inputs.m1 || contains(github.event.head_commit.message, '[sync-m1]')
@@ -74,14 +104,8 @@ jobs:
           ref: ${{ env.ORIGINAL }}
           path: original
           persist-credentials: false
-      - name: Build disposable Redis binary without starting a system service
-        working-directory: ${{ runner.temp }}
-        run: |
-          curl --fail --silent --show-error --retry 3 -o redis-7.4.2.tar.gz https://download.redis.io/releases/redis-7.4.2.tar.gz
-          echo '4ddebbf09061cbb589011786febdb34f29767dd7f89dbe712d2b68e808af6a1f  redis-7.4.2.tar.gz' | sha256sum -c -
-          tar -xzf redis-7.4.2.tar.gz
-          make -C redis-7.4.2 -j2 MALLOC=libc redis-server
-          echo "$RUNNER_TEMP/redis-7.4.2/src" >> "$GITHUB_PATH"
+      - name: Build isolated Redis binaries
+        run: bash scripts/sync-m1-build-redis.sh
       - name: Compare both revisions with the same probe and fresh loopback processes
         shell: bash
         run: |

@@ -107,6 +107,9 @@ class SyncPrecheckExecutorTest {
     void aValidJobCleansOnlyStaleForeignKeysAndReturnsAnUnpublishedReport() throws Exception {
         var report = check(List.of(STALE, "__redis_ops_sync_cursor__:{1}:ours"), () -> true);
         assertEquals("PASSED", report.status(), report.reportJson());
+        assertTrue(report.reportJson().contains("sourceChannels=1"));
+        assertTrue(report.reportJson().contains("highWaterBytesPerChannel="));
+        assertTrue(report.reportJson().contains("check=ONE_SEGMENT_ONLY"));
         assertEquals(1, deletes.get());
         verify(state, never()).finishPrecheck(any(), any(), any());
     }

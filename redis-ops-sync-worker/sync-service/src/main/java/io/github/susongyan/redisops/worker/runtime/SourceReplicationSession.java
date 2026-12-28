@@ -226,7 +226,7 @@ public final class SourceReplicationSession implements AutoCloseable {
         startCommands(initialOffset, initialOffset);
     }
 
-    /** Resume at received, even if the previous link left an unflushed or memory-only tail. */
+    /** Keep the parser position separate from the base eligible for the first ACK. */
     void startCommands(long initialOffset, long confirmedBase) {
         CountingInputStream counting = new CountingInputStream(input);
         commands = new ReplicationCommandReader(new RespCodec(counting, output), counting, initialOffset,
@@ -349,10 +349,8 @@ public final class SourceReplicationSession implements AutoCloseable {
     }
 
     /**
-     * Acknowledges {@code offset}, or less: never past the last record on disk or applied on the
-     * target, whichever is further (ADR-048 §2). The source takes an acknowledgement for what is
-     * received - WAIT returns on it, and the backlog may move on - so one past a record that is
-     * neither would be a promise a power loss breaks.
+     * Incremental ACKs cannot exceed the target cursor (ADR-086). The base is eligible only
+     * after SPOOL has staged the entire snapshot or a streaming import has committed it.
      *
      * <p>
      * The same end goes out once, not once per command: at the reader's pace that is a socket write

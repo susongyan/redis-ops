@@ -13,7 +13,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.DataOutputStream;
 import java.io.FileOutputStream;
@@ -69,10 +68,18 @@ class RunnerFailureBoundaryTest {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void failedForceAfterWritingARecordBlocksInsteadOfReconnecting(boolean cluster) throws Exception {
+    @org.junit.jupiter.params.provider.CsvSource({"false,true", "true,true", "false,false", "true,false"})
+    void failedForceAfterWritingARecordBlocksInsteadOfReconnecting(boolean cluster, boolean incremental)
+            throws Exception {
         try (var runner = runner(cluster)) {
             var reader = channel(runner);
+            // SPOOL starts the reader before RESTORE completes. A failure during that overlap
+            // needs fresh authorization even though a reader exists.
+            setField(runner, "phase", incremental ? "INCR_SYNCING" : "FULL_SYNCING");
+            if (cluster)
+                setField(reader, "incremental", incremental);
+            else if (incremental)
+                setField(reader, "persistedOffset", 0L);
             var source = mock(SourceReplicationSession.class, withSettings().mockMaker("mock-maker-inline"));
             when(source.readCommand()).thenReturn(increment);
             setField(reader, "source", source);
@@ -88,7 +95,8 @@ class RunnerFailureBoundaryTest {
 
             assertEquals("BLOCKED", runner.phase());
             verify(reporter).transition(eq(17L), eq(SyncContractStatus.BLOCKED), isNull(),
-                    eq("BLOCKED_SOURCE_READER_EXITED"), contains("spool"), anyString());
+                    eq(incremental ? "BLOCKED_SOURCE_READER_EXITED" : "BLOCKED_REQUIRES_FULL_RESYNC"),
+                    contains("spool"), anyString());
             verify(reporter, never()).purgeTargetIfTerminal(anyLong());
             verify(source, never()).acknowledge(anyLong());
             verifyNoInteractions(endpoints);

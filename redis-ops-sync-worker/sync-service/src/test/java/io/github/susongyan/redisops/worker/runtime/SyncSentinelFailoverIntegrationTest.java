@@ -45,11 +45,11 @@ class SyncSentinelFailoverIntegrationTest {
             throws Exception {
         var reporter = mock(SyncRunnerStateReporter.class);
         var sync = mock(WorkerSyncExecutionPort.class);
+        var meters = new SimpleMeterRegistry();
         try (var old = Node.start(root, null, false);
                 var next = Node.start(root, old, false);
                 var target = Node.start(root, null, false);
                 var sentinel = Node.start(root, old, true);
-                var meters = new SimpleMeterRegistry();
                 var runner = runner(root, sentinel, target, sync, reporter, meters)) {
             await("replica online", () -> next.field("replication", "master_link_status").equals("up"));
             await("Sentinel found replica", () -> !((RespValue.Array) sentinel.call("SENTINEL", "REPLICAS",
@@ -72,7 +72,10 @@ class SyncSentinelFailoverIntegrationTest {
             assertTrue(restores > 0);
             assertEquals(old.field("replication", "master_replid"), before.replicationId());
 
-            // Force a real Sentinel election without killing or disconnecting the old primary.
+            // Keep the old primary readable and its replication socket alive, but fence writes
+            // including Sentinel HELLO publications that could otherwise fork its offset history.
+            if (!expire)
+                old.call("CLIENT", "PAUSE", "15000", "WRITE");
             sentinel.call("SENTINEL", "FAILOVER", MASTER);
             await("promoted replica", () -> next.field("replication", "role").equals("master"));
             String promotedId = next.field("replication", "master_replid");
@@ -101,6 +104,8 @@ class SyncSentinelFailoverIntegrationTest {
                     Thread.sleep(10);
                 }
                 await("Sentinel reports new primary", () -> sentinel.primaryPort() == next.port);
+                assertTrue(
+                        before.appliedOffset() + 1 <= Long.parseLong(next.field("replication", "second_repl_offset")));
                 await("exactly once on promoted primary", () -> target.at(501)
                         && promotedId.equals(target.cursor().replicationId()));
                 var after = target.cursor();
@@ -113,6 +118,8 @@ class SyncSentinelFailoverIntegrationTest {
             old.call("PING");
             verify(sync, atLeastOnce()).appendTaskEvent(eq(912L), anyString(), startsWith("SOURCE_MASTER_CHANGED "));
             assertEquals(restores, target.restores(), "no second snapshot applied");
+        } finally {
+            meters.close();
         }
     }
 
@@ -146,7 +153,7 @@ class SyncSentinelFailoverIntegrationTest {
         }
     }
 
-    private record Node(Process process, int port, Socket socket, RespCodec codec) implements AutoCloseable {
+    private record Node(Process process, int port) implements AutoCloseable {
         static Node start(Path root, Node master, boolean sentinel) throws Exception {
             Path dir = Files.createTempDirectory(root, "redis-");
             int port;
@@ -168,15 +175,10 @@ class SyncSentinelFailoverIntegrationTest {
                 command.add("--sentinel");
             Process process = new ProcessBuilder(command).directory(dir.toFile()).redirectErrorStream(true)
                     .redirectOutput(dir.resolve("redis.log").toFile()).start();
-            Socket socket = null;
             try {
                 for (int i = 0; i < 250 && process.isAlive(); i++) {
                     try {
-                        socket = new Socket(HOST, port);
-                        socket.setSoTimeout(5000);
-                        var node = new Node(process, port, socket, new RespCodec(
-                                new BufferedInputStream(socket.getInputStream()),
-                                new BufferedOutputStream(socket.getOutputStream())));
+                        var node = new Node(process, port);
                         assertEquals(process.pid(), Long.parseLong(node.field("server", "process_id")));
                         return node;
                     } catch (ConnectException waiting) {
@@ -186,18 +188,23 @@ class SyncSentinelFailoverIntegrationTest {
                 throw new IOException("temporary Redis did not start");
             } catch (Throwable failure) {
                 stop(process);
-                if (socket != null)
-                    socket.close();
                 throw failure;
             }
         }
 
         RespValue call(String... args) throws IOException {
-            codec.writeCommand(args);
-            var result = codec.read();
-            if (result instanceof RespValue.Error)
-                throw new IOException("temporary Redis command failed: " + args[0]);
-            return result;
+            // Sentinel closes normal clients during promotion. Never retry a write of unknown outcome.
+            assertTrue(process.isAlive());
+            try (var socket = new Socket(HOST, port)) {
+                socket.setSoTimeout(5000);
+                var codec = new RespCodec(new BufferedInputStream(socket.getInputStream()),
+                        new BufferedOutputStream(socket.getOutputStream()));
+                codec.writeCommand(args);
+                var result = codec.read();
+                if (result instanceof RespValue.Error)
+                    throw new IOException("temporary Redis command failed: " + args[0]);
+                return result;
+            }
         }
 
         int primaryPort() throws IOException {
@@ -225,7 +232,8 @@ class SyncSentinelFailoverIntegrationTest {
 
         private static String ascii(RespValue value) {
             return value instanceof RespValue.Bulk b && b.value() != null
-                    ? new String(b.value(), StandardCharsets.US_ASCII) : null;
+                    ? new String(b.value(), StandardCharsets.US_ASCII)
+                    : null;
         }
 
         private static void stop(Process process) throws InterruptedException {
@@ -235,12 +243,8 @@ class SyncSentinelFailoverIntegrationTest {
         }
 
         @Override
-        public void close() throws Exception {
-            try {
-                socket.close();
-            } finally {
-                stop(process);
-            }
+        public void close() throws InterruptedException {
+            stop(process);
         }
     }
 }

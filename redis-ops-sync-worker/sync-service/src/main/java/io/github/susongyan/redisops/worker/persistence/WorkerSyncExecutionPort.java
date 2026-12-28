@@ -25,6 +25,9 @@ public interface WorkerSyncExecutionPort {
 
     void upsertChannel(WorkerSyncChannelCheckpoint checkpoint);
 
+    /** A late report from a superseded runtime must not overwrite a Cluster slot assignment. */
+    void upsertChannel(WorkerSyncChannelCheckpoint checkpoint, String epoch, long generation);
+
     void saveMetric(WorkerSyncMetricSnapshot metric);
     /** Mirrors the latest RPO observation into the task; {@code null} empties it (ADR-043). */
     void updateTaskRpo(long taskId, Long rpoSeconds);

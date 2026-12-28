@@ -2332,14 +2332,10 @@ class StandaloneSyncTaskRunnerIntegrationTest {
         }
     }
 
-    /**
-     * ADR-043 on a pause: the paused runner keeps sampling, so the source moving on shows as a
-     * growing gap, no RPO on the sample and an empty RPO on the task; the resume catches up and both
-     * say zero again. Before, the paused applier skipped its sampler and the task kept the zero of
-     * its catch-up for the whole pause.
-     */
-    @Test
-    void aPausedTaskDisconnectsAndClearsRpoBeforeTheSourceMoves() throws Exception {
+    /** ADR-087: a detached pause cannot keep reporting the last observed RPO. */
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"SPOOL", "HYBRID", "MEMORY"})
+    void aPausedTaskDisconnectsAndClearsRpoBeforeTheSourceMoves(String mode) throws Exception {
         RedisClient sourceClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6390"));
         RedisClient targetClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6391"));
         WorkerRedisConnectionProfilePort profiles = clusterId -> new WorkerRedisConnectionProfile(clusterId,
@@ -2360,7 +2356,7 @@ class StandaloneSyncTaskRunnerIntegrationTest {
             source.sync().flushall();
             target.sync().flushall();
             source.sync().set("base", "copied");
-            var runner = runner(task(186, "epoch-paused-rpo"), sync, profiles,
+            var runner = runner(withBuffer(task(186, "epoch-paused-rpo"), mode), sync, profiles,
                     "v1:" + Base64.getEncoder().encodeToString(new byte[32]), splitSettings());
             try {
                 runner.prepare();
