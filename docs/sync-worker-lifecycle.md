@@ -1,5 +1,7 @@
 # Redis 同步 Worker 管理流程与生命周期设计
 
+> 本页保留旧版本背景。M1 的全量授权、暂停、ACK、日志与恢复规则以 [M1 设计](sync-hybrid-design.md) 和[升级手册](sync-operations-runbook.md)为准。
+
 长时间 GC、进程崩溃、跨 Worker 接管及目标 Redis Fence 的详细处理见
 [Sync Worker 停顿、崩溃与安全接管](sync-worker-failure-takeover.md)。
 
@@ -310,38 +312,35 @@ pending → 业务事务 → checkpoint 确认协议，不将 Redis EXEC 误认�
 
 ### 6.3 增量同步与追平
 
-每条或每批增量命令经历：
+增量处理遵循下列顺序。
 
-1. 从 PSYNC 流读取完整 RESP 命令并计算命令结束 offset。
-2. 执行保留命名空间过滤和 include/exclude 过滤。
-3. 根据目标模式拆分安全的多 Key 命令；不可等价拆分则进入 `BLOCKED_FILTER_BOUNDARY`。
-4. 写入加密 spool 并 fsync。
-5. 按目标节点或 slot 批量应用业务命令。
-6. 在 fence 保护下先持久化 pending，执行业务事务并检查全部回复，再确认目标 checkpoint。
-   未确认结果阻塞，不自动重放；具体边界见[目标批次确认记录](sync-target-batch-confirmation.md)。
-7. checkpoint 成功后推进 applied offset，并删除不再需要的 spool segment。
-8. 默认每 1 秒将 channel 和 metric 摘要写入 MySQL；可通过
-   `SYNC_ENGINE_METRIC_INTERVAL_MS` 调整。
+1. 从 PSYNC 流读取完整 RESP 命令并计算结束 offset。SPOOL 和 HYBRID 追加成功后才发布接收进度，MEMORY 按需直读。
+2. 过滤保留命名空间，应用 include/exclude 规则，核验事务边界及多 Key 拆分策略。遇到不安全的转换时停止。
+3. 按目标节点和槽路由，检查连续成功回复，按 [ADR-076](adr/ADR-076-sync-cursor-cas.md) 条件提交目标 checkpoint。
+4. 只用目标连续确认位点推进增量 ACK 上限和回收已消费的分段。故障恢复不以刷盘进度为依据。
+5. 默认每秒将通道和指标摘要写入 MySQL，可通过 `SYNC_ENGINE_METRIC_INTERVAL_MS` 调整。
 
-所有通道连续三个采样周期满足目标 RPO，且指标新鲜度、时钟偏差合格时进入 `CAUGHT_UP`。
+当前 Runner 在各通道应用追上接收位点、队列排空后报告 `CAUGHT_UP`。连续三个采样周期满足目标 RPO、指标新鲜度及时间偏差要求属于规划中的稳定性条件。
+
+<a id="source-failover"></a>
+#### 运行中如何发现源切主（当前实现）
+
+任何一端为 Cluster 时使用 Cluster Runner。三种缓冲模式均按 [ADR-087](adr/ADR-087-sync-pause-and-master-probe.md) 处理。查主独立于增量读取，持续写入、空闲或反压期间也可运行。调度间隔不构成发现时限保证。
+
+| 源端 | 定位与恢复 |
+| --- | --- |
+| Sentinel，含目标为 Cluster | 每任务约每 3 秒查询 Sentinel。确认地址变化时冻结旧通道，按目标确认点向新主请求增量。旧连接仍可读也需重新核验 |
+| Cluster | 每任务约每 5 秒查完整槽表。原槽集不变时可尝试续传，槽集改变则阻塞。新 Runner 无法把地址派生的通道名关联到原游标时也须阻塞 |
+| Standalone 直连 | 只重连配置地址，不搜索其他副本。明确检测到角色降级时不能继续把旧连接当作主节点 |
+
+水位连接可提供角色变化信号。查询失败不推断切主。Worker 不发起选主或切换业务流量。新主必须保留可续接的复制 ID 和 offset 范围，原地址可达或任务曾经追平均不能证明历史连续。全量尚未确认时失去复制会话，不能在新主续传半份 RDB。
 
 ### 6.4 暂停与恢复
 
-PAUSE 是“暂停目标应用”，不是立刻断开源复制：
-
-1. Platform 将任务置为 `PAUSING` 并写命令。
-2. Worker 停止调度新的目标批次，等待在途批次和 checkpoint 提交完成。
-3. Worker 继续接收源数据并写加密 spool。
-4. runtime 进入 `PAUSED`，任务进入 `PAUSED`。
-5. spool 达 70% 告警；达 90% 停止从源读取。
-
-RESUME 时：
-
-1. Worker 验证运行租约和 generation。
-2. 读取目标 checkpoint 与本地 spool 目录中的 RDB、元数据和命令分段。
-3. 先重放 spool，再尝试从最后 received offset 执行 PSYNC。
-4. backlog 不足时进入 `BLOCKED_REQUIRES_FULL_RESYNC`，不得自行清空目标。
-5. 恢复成功后返回 `FULL_SYNCING`、`INCR_SYNCING` 或 `CAUGHT_UP`。
+- **全部通道已进入增量**。Platform 发起 `PAUSING`。Worker 停止新目标批次、源读取和 ACK，关闭源连接，核对在途写与延迟游标，隔离旧队列。确认后才报告 `PAUSED`，期间不自动重连。
+- **还有全量未完成**。只允许原执行者在租约、原会话和本次全量仍有效时原地继续。失败后不得自动重取或重放快照。
+- **暂停结果不明**。核对旧执行者、租约、目标 Fence、在途写和事件。失主结算遵循 [ADR-071](adr/ADR-071-sync-orphaned-pause.md)，不能依据旧心跳推断写入均已停止。
+- **普通恢复**。只处理已有轮次的 `PAUSED` 或可恢复的 `BLOCKED`。断源后按第 4 节核对所有通道。缺少有效基准或历史不足时进入 `BLOCKED_REQUIRES_FULL_RESYNC`，槽集冲突按 `BLOCKED_CLUSTER_TOPOLOGY_CHANGED` 处理。这两种原因均需核对后按第 6.2 节人工授权新轮次。
 
 ### 6.5 正常结束与取消
 
@@ -376,8 +375,8 @@ CANCEL 用于放弃任务：
 
 1. 原子更新 runtime，取得新 generation。
 2. 从目标 Redis 读取 checkpoint。
-3. 校验本地持久卷是否包含对应 spool；没有共享持久卷时尝试 PSYNC。
-4. 若目标 checkpoint 到源 backlog 范围内，执行部分恢复。
+3. 同机和跨机均按第 4 节核对目标基准与原通道，不重放旧 Spool。
+4. 向源请求部分同步，整任务恢复须全部通道返回 CONTINUE 后才应用。
 5. backlog 不足则进入 `BLOCKED_REQUIRES_FULL_RESYNC`。
 6. 接管事件记录旧实例、新实例、generation、恢复来源和最终决定。
 

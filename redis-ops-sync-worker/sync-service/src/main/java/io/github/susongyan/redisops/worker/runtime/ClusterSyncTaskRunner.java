@@ -1920,6 +1920,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         /** ACK is bounded by the confirmed target cursor, never by the local queue. */
         private void replaceSource() throws IOException {
             leaseGuard.assertValid();
+            sourceNode(sourceEndpoint); // A promoted endpoint must also fit the observation column.
             var replacement = openSource();
             synchronized (this) {
                 if (stopped.get() || cancelled.get() || !leaseGuard.valid()) {
@@ -2092,7 +2093,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
 
         private void updateChannel(String status) {
             sync.upsertChannel(new WorkerSyncChannelCheckpoint(task.id(), spec.channel(),
-                    sourceEndpoint.host() + ":" + sourceEndpoint.port(), slotRangesJson(spec.slots()),
+                    sourceNode(sourceEndpoint), slotRangesJson(spec.slots()),
                     replicationId, received.get(), applied.get(), status, Instant.now(), Instant.now()),
                     task.fullSyncEpoch(), generation);
         }
@@ -2256,9 +2257,22 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         void accept(byte[] payload) throws IOException;
     }
 
+    private static String sourceNode(RedisEndpoint endpoint) {
+        String value = endpoint.host() + ":" + endpoint.port();
+        if (value.length() > 160)
+            throw new SyncBlockedException("BLOCKED_CLUSTER_TOPOLOGY", "source address exceeds the channel column");
+        return value;
+    }
+
     record SourceSpec(String channel, RedisEndpoint endpoint, BitSet slots) {
         SourceSpec {
             slots = (BitSet) slots.clone();
+            // sync_channel_checkpoint (V7). Reject an unrepresentable mapping before a
+            // fresh target reset or any restore, even if MySQL would silently truncate it.
+            sourceNode(endpoint);
+            if (channel.length() > 160 || slotRangesJson(slots).length() > 1024)
+                throw new SyncBlockedException("BLOCKED_CLUSTER_TOPOLOGY",
+                        "source channel or its slot ranges exceed the observation columns");
         }
         @Override
         public BitSet slots() {

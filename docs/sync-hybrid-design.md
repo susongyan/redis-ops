@@ -1,12 +1,12 @@
 # M1 技术设计 · 全量流式导入与增量 Spool
 
-**进行中，范围已确认。** 对应[路线图 M1](sync-roadmap.md) 和 [ADR-084 提议](adr/ADR-084-sync-hybrid-buffer.md)。HYBRID 的本地日志容量只承担增量积压。SPOOL 和 HYBRID 的增量恢复采用[方案 B](adr/ADR-086-sync-runtime-spool.md)，仅在当前运行中使用 Spool。此阶段仍由一个进程持有整项任务的租约，保持现有全量并发、源事务策略、目标限速和确认协议。
+**已实现，默认仍为 SPOOL。** [控制接口与启用条件](sync-buffer-api.md)和[实测报告](reports/sync-m1-performance.md)分别记录上线前提和性能边界。 对应[路线图 M1](sync-roadmap.md) 和 [ADR-084](adr/ADR-084-sync-hybrid-buffer.md)。HYBRID 的本地日志容量只承担增量积压。SPOOL 和 HYBRID 的增量恢复采用[方案 B](adr/ADR-086-sync-runtime-spool.md)，仅在当前运行中使用 Spool。此阶段仍由一个进程持有整项任务的租约，保持现有全量并发、源事务策略、目标限速和确认协议。
 
 **评审范围**。三种模式采用同一套恢复规则，默认仍为 SPOOL。第 4.1 节的主动暂停行为和第 4.3 节的周期查主均按 [ADR-087](adr/ADR-087-sync-pause-and-master-probe.md) 实施。第 3 节的增量 ACK 上限需通过 H3、H5 协议测试验证。M2 负责 Worker 全量并发预算，M3 负责跨 Worker 分片。
 
 ## 1. 模式与数据流
 
-下表描述 M1 的目标行为。当前版本的 SPOOL 在特定条件下仍会重放本地 RDB，M1 按 [ADR-085](adr/ADR-085-sync-manual-full-restart.md) 取消这条故障恢复路径。
+下表描述 M1 的实际行为。旧版 SPOOL 曾在特定条件下重放本地 RDB，M1 按 [ADR-085](adr/ADR-085-sync-manual-full-restart.md) 取消这条故障恢复路径。
 
 | 任务 `bufferMode` | 全量输入 | 何时开始读取增量 | 增量处理 | 全量失败后自动重放快照 |
 | --- | --- | --- | --- | --- |
@@ -35,11 +35,11 @@ HYBRID 每个源 Master 的一条 PSYNC 连接
 | `streamFull` | MEMORY、HYBRID | `streamRdb`、全量校验、是否写入 / 打开 / 清理 RDB 与 full metadata、无游标恢复 |
 | `spoolIncremental` | SPOOL、HYBRID | 目录锁、日志与 TTL 索引、独立读线程、回放、ACK、容量观测、目标断联等待、暂停与清理 |
 
-先对现有两种模式写行为测试。逐处拆分 [Cluster Runner](../redis-ops-sync-worker/sync-service/src/main/java/io/github/susongyan/redisops/worker/runtime/ClusterSyncTaskRunner.java) 和 [Standalone Runner](../redis-ops-sync-worker/sync-service/src/main/java/io/github/susongyan/redisops/worker/runtime/StandaloneSyncTaskRunner.java) 的 `streaming` 判断。特别检查 Cluster 的窗口预读和单机的 `replaySpool`，两处都必须按增量策略执行。
+实现见 [Cluster Runner](../redis-ops-sync-worker/sync-service/src/main/java/io/github/susongyan/redisops/worker/runtime/ClusterSyncTaskRunner.java) 和 [Standalone Runner](../redis-ops-sync-worker/sync-service/src/main/java/io/github/susongyan/redisops/worker/runtime/StandaloneSyncTaskRunner.java)。Cluster 窗口预读与单机的独立读线程均按增量策略启用。
 
 ### 变更落点
 
-| 边界 | 拟改动 |
+| 边界 | 实现 |
 | --- | --- |
 | Platform API / application | `SyncController` 的创建和调参 DTO、`SyncService` 与 `SyncTask` 的白名单同步扩展。`POST /api/v1/sync-tasks` 省略模式仍取 SPOOL，`PUT /api/v1/sync-tasks/{id}/limits` 省略时保留原值。检查中、已通过预检或已有 epoch 禁止换模式，保留版本、幂等与审计。`AuditDetails` 用“同步缓冲模式”记录枚举 |
 | 存储与契约 | [V50](../redis-ops-platform/bootstrap/src/main/resources/db/migration/V50__sync_buffer_mode.sql) 已有 `VARCHAR(16)`。复用 `sync_task.buffer_mode`，不改历史迁移、事件负载或目标键格式。`sync-contract` 当前没有缓冲枚举，Platform 和 Worker 两端严格校验，用同一组样例验证读写兼容性 |
@@ -53,10 +53,10 @@ HYBRID 每个源 Master 的一条 PSYNC 连接
 2. **读取快照**。保留 PSYNC 返回的复制 ID 和基准 offset。固定长度严格限读，无盘传输校验 EOF 标记，预读到的 RESP 字节退回同一连接。边读边写，保留 RDB 解析器、过期处理、过滤、编码转换、安全拆分和有界恢复队列。文件校验结束前可能已有部分写入，失败不会自动撤销。
 3. **提交基准**。确认解析和校验结束、全部 RESTORE 和拆分写成功、租约仍有效，再按原 fence 协议提交目标全量 checkpoint。回复不明时读回目标确认，无法确认就停止。此前不启动增量读线程，不发基准或后续复制 ACK，不报告通道全量完成。MySQL 进度失败只影响观测。
 4. **切换输入**。确认基准后在同一连接调用 `continueCommands(baseOffset)`，发首次安全 ACK 并启动 ACK 发送器。将源读取权一次性交给独立读线程，应用线程从 Inbox 读取。保留无盘复制的 ACK 轮询。每个通道独立切换，其他通道仍可处于全量阶段。
-5. **持续增量**。成功追加后才发布 received。拟将增量 ACK 上限设为本连接完整接收位点与目标连续确认游标 C 的较小值。刷盘和未提交的 applied 均不能提高上限。SPOOL 的 RDB 基准握手单独处理，见 [ADR-086](adr/ADR-086-sync-runtime-spool.md)。删段仍要求目标连续确认覆盖且段已封口并验证。事务、相对 TTL、非幂等重试预算与 [ADR-076](adr/ADR-076-sync-cursor-cas.md) 保持一致。
+5. **持续增量**。成功追加后才发布 received。增量 ACK 上限为本连接完整接收位点与目标连续确认游标 C 的较小值。刷盘和未提交的 applied 均不能提高上限。SPOOL 的 RDB 基准握手单独处理，见 [ADR-086](adr/ADR-086-sync-runtime-spool.md)。删段仍要求目标连续确认覆盖且段已封口并验证。事务、相对 TTL、非幂等重试预算与 [ADR-076](adr/ADR-076-sync-cursor-cas.md) 保持一致。
 6. **收尾**。已确认游标后的目标传输断联沿用 [ADR-059](adr/ADR-059-spool-target-outage.md)。达到高水位时在事务边界反压，硬限或刷盘失败不能丢记录继续。取消、失租需唤醒等待者，停止读写并安全释放会话与日志锁。暂停单独处理。FINISH 仍要求所有通道排空并确认截止位点，不能用于证明源端停写。
 
-现有 Cluster 按 `max(段大小, 任务额度 / 源通道数)` 分配每通道日志上限，事务外 90% 水位停读。M1 沿用这一规则。若每通道最低段大小之和大于任务配置，预检需明确提示实际总额度。热点通道仍可能先满。估算每通道所需空间时，按峰值增量输入与可确认消费速率之差的正值乘以预计持续时间，另计日志编码、未回收段与最大事务余量。
+现有 Cluster 按 `max(段大小, 任务额度 / 源通道数)` 分配每通道日志上限，事务外 90% 水位停读。M1 沿用这一规则。若每通道最低段大小之和大于任务配置，预检列出每通道水位及实际总额度，并标注 SEGMENT_FLOOR_EXCEEDS_TASK_LIMIT。热点通道仍可能先满。估算每通道所需空间时，按峰值增量输入与可确认消费速率之差的正值乘以预计持续时间，另计日志编码、未回收段与最大事务余量。
 
 ## 4. 恢复与失败边界
 
@@ -73,15 +73,15 @@ HYBRID 每个源 Master 的一条 PSYNC 连接
 
 **源切主**。[当前查主时机](sync-worker-lifecycle.md#source-failover)随 Runner 和模式变化。检测到切主时，先冻结旧流的新写，再核对新主角色、槽集、原通道身份与复制历史。Cluster 通道名目前随地址生成，重建 Runner 若不能定位原游标就阻塞。不能将其当成新通道直接全量。旧主已确认的写若超出新主保留的历史，需人工核对目标差异。
 
-**增量续传检查**。针对每个原通道，先用只读 [INFO replication](https://redis.io/docs/latest/commands/info/) 核对主节点、复制 ID 或第二复制 ID 的有效上界，以及 backlog 是否活跃。设首字节为 F，实际历史长度为 H，按 [Redis 7.4 的范围判断](https://github.com/redis/redis/blob/7.4/src/replication.c#L668-L705) 需要 F ≤ C+1 ≤ F+H，包含恰好追平。明确缺口时不发 PSYNC，信息不可读时单独报告检查失败。检查后历史仍可能滚动，只有同一节点实际返回 `CONTINUE` 才允许恢复写入。收到 `FULLRESYNC` 立即关闭连接并阻塞，不等待 RDB 头或导入快照。需拆分现有握手响应解析。关闭连接无法保证源端没有启动快照生成。
+**增量续传检查**。针对每个原通道，先用只读 [INFO replication](https://redis.io/docs/latest/commands/info/) 核对主节点、复制 ID 或第二复制 ID 的有效上界，以及 backlog 是否活跃。设首字节为 F，实际历史长度为 H，按 [Redis 7.4 的范围判断](https://github.com/redis/redis/blob/7.4/src/replication.c#L668-L705) 需要 F ≤ C+1 ≤ F+H，包含恰好追平。明确缺口时不发 PSYNC，信息不可读时单独报告检查失败。检查后历史仍可能滚动，只有同一节点实际返回 `CONTINUE` 才允许恢复写入。收到 `FULLRESYNC` 立即关闭连接并阻塞，不等待 RDB 头或导入快照。关闭连接无法保证源端没有启动快照生成。
 
 **运行期保护**。本次队列仍需校验连续性与记录完整性，无法证明时停写。恢复时不扫描旧段寻找更高位点。重启全量前要核对目标残留，仅检查额外对象无法发现同名对象内容错误。
 
 ### 4.1 主动暂停与断源
 
-现有 [ADR-071](adr/ADR-071-sync-orphaned-pause.md) 在正常暂停时关闭目标应用入口，SPOOL 独立读线程可继续接收至高水位。其收益是减少对源端历史的依赖，代价是仍占用源端带宽和本地磁盘。将用户主动暂停与目标临时断联区分开，后者仍可用日志吸收积压。
+旧版 [ADR-071](adr/ADR-071-sync-orphaned-pause.md) 在正常暂停时关闭目标应用入口，SPOOL 独立读线程可继续接收至高水位。其收益是减少对源端历史的依赖，代价是仍占用源端带宽和本地磁盘。将用户主动暂停与目标临时断联区分开，后者仍可用日志吸收积压。
 
-- **所有通道均已完成全量**。主动暂停时停止新目标批次和新源读取，在安全边界处理在途回复、事务和延迟游标，确认最终目标游标并停止 ACK，主动关闭复制连接且禁止读线程自行重连。无法确认在途结果时按暂停未确认处理。PAUSED 期间保留目标位点，隔离未消费队列，原地保留的 Runner 持有目录锁并续租。若销毁 Runner，须先停止读写再释放锁，恢复时重新验证租约与 fence。
+- **所有通道均已完成全量**。主动暂停时停止新目标批次和新源读取，在安全边界处理在途回复、事务和延迟游标，确认最终目标游标并停止 ACK，主动关闭复制连接且禁止读线程自行重连。无法确认在途结果时按暂停未确认处理。PAUSED 期间保留目标位点，隔离未消费队列，保留的 Runner 续租，结束的缓冲目录按运行期策略回收。若销毁 Runner，须先停止读写再释放锁，恢复时重新验证租约与 fence。
 - **仍有通道处于全量**。断开流式 RDB 后不能从中间继续。普通暂停仅在原执行者和原传输仍有效时原地继续，受限队列提供反压。连接中断或全量失败后必须人工重新启动，禁止 RESUME 偷偷重新取快照。
 - **恢复增量**。按方案 B 对所有通道执行上述检查，只使用各自的目标游标 C。
 - **整任务恢复**。全部预检通过后再请求增量。只有全部通道返回 `CONTINUE` 后才恢复目标应用。部分通道被拒时关闭本次已建立的连接，保留原游标。
@@ -101,7 +101,9 @@ SPOOL 和 HYBRID 的增量日志包含复制命令和业务载荷，持久化需
 - 在线增量切主时只重连受影响的通道。若槽集变化、身份不明或无法安全续传，阻塞任务。整任务接管和断开后的整任务恢复仍须核对全部通道。全量失败遵循 ADR-085。
 - 扩展 H7 验证旧连接不断时能主动发现切主、单次查询超时不会误切换、100 个通道共享一次周期查询，记录发现耗时、请求次数及重连峰值。
 
-## 5. 验收矩阵（全部待执行）
+## 5. 验收矩阵
+
+下列为验收条件。实际执行范围见 [M1 验收记录](reports/sync-m1-acceptance.md)。未覆盖的组合和环境限制单独列出。
 
 | 编号 | 测试场景 | 必须断言 |
 | --- | --- | --- |
@@ -113,7 +115,7 @@ SPOOL 和 HYBRID 的增量日志包含复制命令和业务载荷，持久化需
 | H6 | 同一负载 SPOOL、MEMORY、HYBRID 对照，正常与慢目标，源在导入期间持续写 | 记录最慢全量、首次 ACK、首次增量接收、源输出积压峰值及断开、磁盘 I/O、稳态和排空。报告可持续输入边界与失败档位，不能只测追平后的吞吐 |
 | H7 | Sentinel 空闲和持续写入时切主、旧连接不断、Sentinel → Cluster、Cluster 同槽换主与槽集变更、切主后重建 Runner | 分别记录发现时机和续传结果。拒绝续传时读线程不能静默退出或继续显示追平。新主不接受原历史、槽集变化或通道身份不明时阻塞。不得拼接旧日志或自动全量 |
 
-先扩展 `StandaloneSyncTaskRunnerIntegrationTest`、`ClusterSyncTaskRunnerIntegrationTest` 和可控协议测试，再接入[云端验证](sync-roadmap.md)。现有 `splitTargetAndSpool` 对探测值有白名单，并将非 MEMORY 路径映射为 SPOOL，计时从追平后开始。H6 需单独的全量探针，显式校验实际模式、预填量、全量期间成功写入数、预期测试名与报告零跳过。只修改环境变量无法完成验收。
+[隔离集成入口](../scripts/sync-m1-integration.py) 校验单机、Cluster、Sentinel 的预期方法名、调用次数及零跳过。现有 `splitTargetAndSpool` 对探测值有白名单，并将非 MEMORY 路径映射为 SPOOL，计时从追平后开始。H6 使用独立的 SyncHybridBenchmarkTest 和[报告校验器](../scripts/sync-m1-report.py)，显式校验实际模式、预填量、全量期间成功写入数、预期测试名与报告零跳过。只修改环境变量无法完成验收。
 
 ## 6. 分批上线和回退
 

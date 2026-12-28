@@ -63,15 +63,20 @@ migration 是不可变历史；任何 schema 演进均新增版本化 migration�
 ## 4. 同步安全契约
 
 1. 新全量同步仅允许 `FULL_AND_INCREMENTAL`；恢复增量必须拥有已有 checkpoint。
-2. 启动全量前必须有 10 分钟内通过的预检查、目标写隔离确认、目标清空确认和任务号二次确认。
-3. 不可安全恢复（backlog 不足、replId 不兼容、spool 损坏或全量 spool 不可用）时进入
-   `BLOCKED_REQUIRES_FULL_RESYNC`，绝不自动清空目标重做。
+2. 启动全量前必须有 10 分钟内通过且仍有效的预检查和目标写隔离确认。选择清空时须单独确认。
+   已有全量轮次时还须明确选择目标处理方式并输入任务号。全量失败禁止自动重取或重放 RDB，
+   重新启动仅走人工预检、确认和新轮次（[ADR-085](adr/ADR-085-sync-manual-full-restart.md)）。
+3. [ADR-084](adr/ADR-084-sync-hybrid-buffer.md) 保留 SPOOL 默认值。HYBRID 确认全量后才开始增量落盘。
+   SPOOL 和 HYBRID 的日志只缓冲本次运行。增量 ACK 不超过目标确认位点，重建时只从目标位点
+   下一字节请求续传。缺少基准、复制历史不符或已出 backlog 时阻塞，禁止自动清空或重做全量
+   （[ADR-086](adr/ADR-086-sync-runtime-spool.md)）。全部通道进入增量后暂停会断源，恢复仍需
+   核对原通道、角色及历史。查主和故障检测没有切换业务流量的权限（[ADR-087](adr/ADR-087-sync-pause-and-master-probe.md)）。
 4. 旧 Worker 在 GC、租约丢失或 generation 落后后，必须停止源读取、ACK、目标写入和
    checkpoint 更新；新 Worker 先发布更高 generation fence，后恢复。
 5. 默认未知命令、Module 数据、未知 RDB 编码、不安全过滤边界和不等价跨 slot 命令均失败关闭，
    记录命令名、offset、数量和 hash 摘要，禁止记录原始 key/value。
 6. 保留命名空间 `__redis_ops_sync_*` 不得同步为业务数据；发现业务冲突时预检查失败。
-7. 全量 `RESTORE ... REPLACE ABSTTL` 可以重放。发布 fence 后，各 lane 受本地租约约束，单机另查 owner。
+7. 全量写使用 `RESTORE ... REPLACE ABSTTL`。发布 fence 后，各 lane 受本地租约约束，单机另查 owner。
    已在途写不能撤销，接管后需核对目标数据（ADR-076）。
 8. ADR-040、ADR-076 取代 ADR-025 新写 pending 的机制。业务回复未知按现有上限重发，
    非幂等操作可能重复。旧 pending 阻塞。确认回复丢失时重读目标，禁止跳过未确认位置。

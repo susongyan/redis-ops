@@ -1,6 +1,6 @@
 # ADR-085 全量失败后由人工重新启动
 
-**原则已确认，实现规划中。** 适用于 SPOOL、MEMORY 和拟新增的 HYBRID。拟取代 [ADR-052](ADR-052-resume-continuation-probe-and-channel-full-redo.md) 中失败后自动重做或重放全量的部分。保留增量续传和 [ADR-066](ADR-066-sync-flush-recovery.md) 的目标初始化保护。
+**已实现。** 适用于 SPOOL、MEMORY 和 HYBRID。取代 [ADR-052](ADR-052-resume-continuation-probe-and-channel-full-redo.md) 中失败后自动重做或重放全量的部分。保留增量续传和 [ADR-066](ADR-066-sync-flush-recovery.md) 的目标初始化保护。
 
 ## 决定
 

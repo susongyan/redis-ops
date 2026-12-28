@@ -1,5 +1,7 @@
 # Sync Worker 构建、部署与扩容
 
+> 本页保留旧版本背景。M1 的全量授权、暂停、ACK、日志与恢复规则以 [M1 设计](sync-hybrid-design.md) 和[升级手册](sync-operations-runbook.md)为准。
+
 任务对应的执行实例、机器 IP 与租约状态见 [Worker 状态展示及配置](sync-worker-visibility.md)。
 
 独立测试/生产部署以 [部署交付入口](deployment-delivery.md) 为主，配置模板在
@@ -170,6 +172,14 @@ Worker 机器只要能访问共享 MySQL、源 Redis 和目标 Redis，即可与
 同时评估 CPU、网络、目标 Redis 写能力和 spool 磁盘容量。
 
 ## 5. 升级和回滚
+
+### 首次升级至 M1
+
+1. 关闭新增 HYBRID 的入口，暂停新任务派发，核对旧控制作业和清空登记。旧版全量应等到目标基准确认或明确失败，再决定是否升级。普通 RESUME 或重投不能补发全量授权。
+2. 排空旧 Spool，核对各通道在途写、目标游标及源 backlog。仍依赖旧文件的任务先在兼容版本处理。停止旧 Worker 领取并确认旧执行者退出，新旧版本不得混跑或共用目录。
+3. 应用所需的既有数据库迁移。M1 沿用 V50 的 `buffer_mode` 列。**启动新版 Worker 前**，按 [Worker 账号授权模板](../redis-ops-platform/sql/10-worker-grants.sql.template) 为各 Worker 账号补充 `sync_channel_checkpoint` 的 `SELECT` 和 `sync_task_event` 的列级 `SELECT (task_id, created_at, from_status, to_status)`。核对授权已生效。保留原写权限，无需新增写入、删除或读取事件正文的权限。即使尚未启用 HYBRID，旧模式的 Cluster 接管也需要这些读取权限。
+4. 升级全部 Platform、Worker、备用进程及其他读取路径。保留 `SYNC_HYBRID_ENABLED=false`，先验证旧任务查询、调速、暂停、按目标游标恢复及人工启动新轮次。
+5. 确认所有实例能读取三种模式，并已演练恢复规则后，在全部 Platform 实例设置 `SYNC_HYBRID_ENABLED=true`。检查 `GET /api/v1/sync-buffer-modes` 的 `data` 包含 `HYBRID` 后再开放前端选项。派单没有模式能力匹配，仅隐藏页面入口无法避免旧实例读到未知值。
 
 本版每次领取控制作业均使用独立标识。运行租约续租、释放及停机保留都匹配领取时的
 `runtime_id` 和持有者，运行观测更新匹配领取代次。复用同一 Worker 名称时，旧执行实例的

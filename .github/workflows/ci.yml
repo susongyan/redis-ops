@@ -45,6 +45,9 @@ jobs:
       - name: Install frontend dependencies
         working-directory: redis-ops-frontend
         run: npm ci
+      - name: Test sync buffer selection and recovery actions
+        working-directory: redis-ops-frontend
+        run: node --test src/syncBufferMode.test.js
       - name: Build frontend
         working-directory: redis-ops-frontend
         run: npm run build

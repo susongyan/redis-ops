@@ -94,6 +94,25 @@ class NativeSyncCoordinatorTest {
     }
 
     @Test
+    void failedPauseNeedsTheLeaseAbsenceCheckAndNeverReportsPaused() {
+        var service = mock(WorkerSyncStatePort.class);
+        var runners = mock(NativeSyncRunnerManager.class);
+        var coordinator = new NativeSyncCoordinator(service, mock(SyncPrecheckExecutor.class),
+                mock(TargetResetter.class), runners, mock(SyncReservedKeyJanitor.class), "test", 30);
+        var pause = new WorkerControlJob(1L, "SYNC_PAUSE", 1L, "claim", null);
+        when(runners.managedRuntimeId(1)).thenReturn("runtime");
+        when(service.pauseCurrent(pause, "runtime", coordinator.instanceId())).thenReturn(true);
+        doThrow(new SyncBlockedException("BLOCKED_PAUSE_UNCONFIRMED", "uncertain")).when(runners)
+                .pause(1, "runtime");
+
+        coordinator.pause(pause);
+
+        verify(service).finishPause(pause, null, coordinator.instanceId());
+        verify(service, never()).finishPause(eq(pause), anyString(), anyString());
+        verify(runners, never()).abort(anyLong(), any());
+    }
+
+    @Test
     void onlyTheCapturedLiveRunnerCanConfirmAPause() {
         var service = mock(WorkerSyncStatePort.class);
         var runners = mock(NativeSyncRunnerManager.class);

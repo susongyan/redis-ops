@@ -136,7 +136,14 @@ public class NativeSyncCoordinator {
     public void pause(WorkerControlJob job) {
         String runtimeId = runners.managedRuntimeId(job.taskId());
         if (runtimeId != null && service.pauseCurrent(job, runtimeId, instanceId)) {
-            runners.pause(job.taskId(), runtimeId);
+            try {
+                runners.pause(job.taskId(), runtimeId);
+            } catch (SyncBlockedException unconfirmed) {
+                // A failed pause retired the exact runner. The transaction rechecks the
+                // latest job and lease absence before recording BLOCKED (ADR-071/087).
+                service.finishPause(job, null, instanceId);
+                return;
+            }
             service.finishPause(job, runtimeId, instanceId);
         } else {
             // Never prepare a replacement to process PAUSE. Only the original runner can

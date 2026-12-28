@@ -300,7 +300,7 @@ public class WorkerMyBatisSyncRepository implements WorkerSyncStatePort, WorkerS
         String status = orphaned ? SyncContractStatus.BLOCKED.name() : SyncContractStatus.PAUSED.name();
         String reason = orphaned ? "BLOCKED_PAUSE_UNCONFIRMED" : null;
         String message = orphaned
-                ? "Runtime lease lost during pause. Target writes unconfirmed. Inspect the target before manual resume."
+                ? "Pause ended without a live runtime. Target writes unconfirmed. Inspect the target before manual resume."
                 : "target writes paused at a safe boundary";
         if (mapper.transitionTask(taskId, version, status, null, reason, orphaned ? message : null) != 1)
             throw new IllegalStateException("sync task version conflict: " + taskId);

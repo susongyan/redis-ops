@@ -1,5 +1,9 @@
 # Architecture Decision Records
 
+- [ADR-087 暂停断开增量源连接并主动检查复制源](ADR-087-sync-pause-and-master-probe.md)
+- [ADR-086 增量 Spool 只用于运行期缓冲](ADR-086-sync-runtime-spool.md)
+- [ADR-085 全量失败后由人工重新启动](ADR-085-sync-manual-full-restart.md)
+- [ADR-084 全量流式导入，增量使用 Spool](ADR-084-sync-hybrid-buffer.md)
 - [ADR-082 增量限速按目标 Master 生效](ADR-082-sync-target-rate.md)
 - [ADR-081 MEMORY 流式同步与目标通道容量](ADR-081-sync-memory-stream.md)
 - [ADR-080 源通道后台刷盘与复制 ACK](ADR-080-sync-async-flush-ack.md)

@@ -24,6 +24,21 @@ import static org.mockito.Mockito.*;
 
 class ClusterSyncTaskRunnerTest {
     @Test
+    void channelMappingMustFitWithoutTruncationBeforeFullSync() {
+        var address = new RedisEndpoint("a".repeat(155), 6379);
+        var slots = new BitSet();
+        slots.set(0, 16384);
+        assertDoesNotThrow(() -> new SourceSpec("a".repeat(160), address, slots));
+        assertThrows(SyncBlockedException.class, () -> new SourceSpec("a".repeat(161), address, slots));
+        assertThrows(SyncBlockedException.class,
+                () -> new SourceSpec("source", new RedisEndpoint("b".repeat(156), 6379), slots));
+        for (int i = 1; i < 512; i += 2)
+            slots.clear(i);
+        var failure = assertThrows(SyncBlockedException.class, () -> new SourceSpec("master-a", address, slots));
+        assertEquals("BLOCKED_CLUSTER_TOPOLOGY", failure.reason());
+    }
+
+    @Test
     void prepareReadsOneTargetTopologyAndProbesEveryDistinctMasterInParallel(@TempDir Path data) throws Exception {
         var source = profile(1L);
         var target = profile(2L);

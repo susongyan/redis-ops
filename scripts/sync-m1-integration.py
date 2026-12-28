@@ -31,6 +31,7 @@ SUITES = {
             "aRecordThatDoesNotFitUnderTheSpoolLimitBlocksTheTaskOnce": 1,
             "recoversWhenNothingWasConsumedAfterTheFullSync": 1,
             "copiesTheWritesTheSourceTookWhileTheTaskWasDownAfterAFullSync": 1,
+            "hybridWaitsForTheFinalRestoreAndRecoversALostFirstAckFromTheTarget": 1,
             "blocksAnUnconfirmedFullEvenAfterTheSourceBacklogExpires": 1,
             "blockedTakeoverNeitherReplaysNorDownloadsAFreshRdb": 1,
             "aPausedTaskDisconnectsAndClearsRpoBeforeTheSourceMoves": 3,

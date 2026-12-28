@@ -2011,6 +2011,66 @@ class StandaloneSyncTaskRunnerIntegrationTest {
         }
     }
 
+    @Test
+    void hybridWaitsForTheFinalRestoreAndRecoversALostFirstAckFromTheTarget() throws Exception {
+        RedisClient sourceClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6390"));
+        RedisClient targetClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6391"));
+        var progress = mock(WorkerSyncExecutionPort.class);
+        var task = withBuffer(task(219, "hybrid-first-ack"), "HYBRID");
+        WorkerRedisConnectionProfilePort profiles = id -> new WorkerRedisConnectionProfile(id,
+                WorkerClusterMode.STANDALONE, List.of("127.0.0.1:" + (id == 1 ? 6390 : 6391)),
+                null, null, "NONE", null);
+        try (var source = sourceClient.connect();
+                var target = targetClient.connect();
+                var runner = runner(task, false, progress, profiles,
+                        "v1:" + Base64.getEncoder().encodeToString(new byte[32]))) {
+            source.sync().flushall();
+            target.sync().flushall();
+            source.sync().set("baseline", "one");
+            var parsed = new java.util.concurrent.CountDownLatch(1);
+            var cut = new java.util.concurrent.atomic.AtomicBoolean();
+            var link = new AtomicReference<SourceReplicationSession>();
+            doAnswer(call -> {
+                io.github.susongyan.redisops.worker.domain.WorkerSyncFullProgress row = call.getArgument(0);
+                if (row.totalKeys() != null && row.totalKeys() == 1 && "RESTORING".equals(row.stage()))
+                    parsed.countDown();
+                if ("COMPLETED".equals(row.status()) && cut.compareAndSet(false, true)) {
+                    // Target has committed. Lose the link and this observational update before ACK.
+                    link.get().close();
+                    throw new IllegalStateException("simulated progress outage");
+                }
+                return null;
+            }).when(progress).upsertFullProgress(any());
+            runner.prepare();
+            runner.leaseAcquired(runtime(task.id(), 1));
+            runner.prepareFreshTarget();
+            runner.pause();
+            long requests = fullSyncs(source.sync());
+            long restores = targetRestores(target);
+            runner.start();
+            assertTrue(parsed.await(10, java.util.concurrent.TimeUnit.SECONDS), runner.diagnostics());
+            link.set((SourceReplicationSession) org.springframework.test.util.ReflectionTestUtils
+                    .getField(runner, "source"));
+            source.sync().incr("after-snapshot");
+            assertTrue(link.get().lastAckOffset() < 0);
+            assertEquals(0, runner.spoolBytes());
+            assertNull(target.sync().get("baseline"));
+            assertNull(target.sync().get("after-snapshot"));
+            assertFalse(cut.get());
+
+            runner.resume();
+            await(() -> cut.get() && "CAUGHT_UP".equals(runner.phase())
+                    && "1".equals(target.sync().get("after-snapshot")), runner);
+            assertEquals("one", target.sync().get("baseline"));
+            assertEquals(requests + 1, fullSyncs(source.sync()));
+            assertEquals(restores + 1, targetRestores(target));
+            assertTrue(link.get().lastAckOffset() < 0, "the original connection never sent its first ACK");
+        } finally {
+            sourceClient.shutdown();
+            targetClient.shutdown();
+        }
+    }
+
     /** ADR-085. No disk artifact can replace the missing target baseline. */
     @Test
     void blocksAnUnconfirmedFullEvenAfterTheSourceBacklogExpires() throws Exception {

@@ -1,5 +1,7 @@
 # Sync Worker 停顿、崩溃与安全接管
 
+> 本页保留旧版本背景。M1 的全量授权、暂停、ACK、日志与恢复规则以 [M1 设计](sync-hybrid-design.md) 和[升级手册](sync-operations-runbook.md)为准。
+
 ## 1. 安全模型
 
 系统采用两层互补控制：
@@ -66,32 +68,27 @@ workerId，然后在同一个事务中提交业务命令与 checkpoint。
 
 ## 5. Spool 与恢复顺序
 
-恢复依据按以下顺序使用：
+M1 已统一 SPOOL、MEMORY、HYBRID 的恢复依据。同机重启、跨机接管和断源重连都从目标确认游标请求增量。
 
-1. 目标 Redis checkpoint，确定最终 applied offset。
-2. 能取得文件锁且通过 AES-GCM、CRC 和 manifest 校验的本地 spool。
-3. 从目标 checkpoint 请求 `PSYNC replId offset`。
-4. backlog 不足、replication ID 不兼容或缺少完整 RDB spool 时进入
-   `BLOCKED_REQUIRES_FULL_RESYNC`。
+1. 核对租约、目标 Fence、在途结果及全部预期通道的目标 checkpoint。以原轮次、通道、复制 ID、源 DB 和最后确认字节 C 为准。Cluster 会参考本轮进入 STARTING 之后的通道观测识别冲突，观测数据不能证明全量完成。
+2. 核验源角色、复制历史和 backlog。只请求从 C + 1 开始的部分同步。整任务恢复须全部通道返回 `CONTINUE` 后才能应用增量。
+3. 缺少基准、历史不兼容或无法续传时等待人工处理。不得接受新的 `FULLRESYNC`，不得自动重新导入快照或执行 `FLUSHDB`。槽集改变时保留 `BLOCKED_CLUSTER_TOPOLOGY_CHANGED`。
 
-Spool 使用任务目录进程锁。同机进程崩溃后操作系统释放锁，新 Worker 可以复用；旧进程只是
-长 GC 时仍持有锁，新 Worker 不并发打开旧 spool，而是创建新的接管 spool 并走 PSYNC。
-跨机器默认不共享 spool。
+SPOOL 和 HYBRID 每次使用独立的运行目录和文件锁。仅目标暂时断联且原复制会话、租约和运行队列仍有效时，可以继续缓冲并在目标恢复后核验和消费。重建执行者时，即使同机能取得旧文件锁，也不复用旧分段或 RDB。MEMORY 不写本地 Spool。详见 [ADR-086](adr/ADR-086-sync-runtime-spool.md)。
 
-恢复流程绝不自动执行 `FLUSHDB` 或接受新的 `FULLRESYNC`。需要重新全量时必须回到平台执行
-预检查、写隔离和人工清空确认。
+需要重新全量时，按[新轮次授权流程](sync-buffer-api.md)核对目标残值和清空结果，重新预检，并在十分钟内确认目标写隔离、任务号和处理方式。只有显式选择 `FLUSH` 且另行授权才清空目标。普通恢复、旧控制作业重投和直接 `restart-full` 均不能替代本次确认。
 
 ## 6. 崩溃边界
 
 | 崩溃位置 | 恢复行为 |
 |---|---|
-| 收到源命令但 spool 尚未 fsync | 未 ACK，源端会重发 |
-| spool 已 fsync但尚未 ACK | 允许重发，按复制 offset 去重 |
-| 已 ACK但尚未应用目标 | 从 spool 或源 backlog 恢复 |
-| 目标事务提交前 | 业务命令和 checkpoint 都不生效 |
-| 目标事务提交后、MySQL 更新前 | 读取目标 checkpoint 重建 MySQL 摘要 |
-| 全量 RESTORE 批次提交后 | 从完整 RDB 重新播放并收敛 |
-| 跨机接管且 backlog、全量 spool 均不可用 | 阻塞并等待人工重新全量 |
+| 已接收增量但目标未确认 | 刷盘不能推进增量 ACK，重新连接时只从目标确认位点的下一字节请求增量 |
+| 目标已确认但 ACK 未发出或丢失 | 以目标确认游标恢复，不重复导入全量 |
+| SPOOL 已确认快照接收基准但目标尚未确认全量 | 快照握手不证明目标已完成，停止并等待人工处理 |
+| 业务请求已发，游标尚未提交 | 数据可能部分生效，恢复会有重放风险 |
+| 目标游标提交后、MySQL 更新前 | 读取目标 checkpoint 重建 MySQL 摘要 |
+| 全量 RESTORE 批次已提交但基准确认结果不明 | 在新连接核实本次 Fence 和目标基准，确认后仅续接增量，不能确认则停止 |
+| 任一通道缺少有效目标基准或源 backlog 不足 | 整任务停止恢复，等待核对目标并人工启动新轮次 |
 
 ## 7. 自动接管与观测
 
