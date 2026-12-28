@@ -44,14 +44,16 @@ class SyncPrecheckReplicationBufferTest {
     private final RedisEndpoint closed = new RedisEndpoint("127.0.0.1", 1);
 
     @Test
-    void aSpoolTaskGetsNoEntryWhateverTheSourceSays() throws Exception {
-        List<Map<String, Object>> checks = new ArrayList<>();
-        executor(id -> {
-            throw new IllegalStateException("the source is not even asked");
-        },
-                endpoints)
-                .sourceReplicationBufferRisk(checks, task("SPOOL"));
-        assertTrue(checks.isEmpty());
+    void recoveryNeedsSourceHistoryEvenWhenIncrementalInputIsSpooled() {
+        for (String mode : List.of("HYBRID", "SPOOL")) {
+            List<Map<String, Object>> checks = new ArrayList<>();
+            executor(id -> {
+                throw new IllegalStateException("unreadable");
+            }, endpoints)
+                    .sourceReplicationBufferRisk(checks, task(mode));
+            assertEquals("WARNING", checks.getFirst().get("status"));
+            assertTrue(checks.getFirst().get("message").toString().contains(mode));
+        }
     }
 
     @Test

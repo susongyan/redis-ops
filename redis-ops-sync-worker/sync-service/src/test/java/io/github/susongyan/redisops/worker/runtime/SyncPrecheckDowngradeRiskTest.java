@@ -242,7 +242,8 @@ class SyncPrecheckDowngradeRiskTest {
         assertEquals(List.of("DISTINCT_CLUSTERS", "SOURCE_ASSET", "TARGET_ASSET", "VERSION_COMPATIBILITY",
                 "DATABASE_MAPPING", "RUNNER_TOPOLOGY", "COMMAND_POLICY", "SOURCE_CONNECTION", "TARGET_CONNECTION",
                 "RESERVED_NAMESPACE", "TARGET_RESET_MODE", "WORKER_SPOOL_STORAGE", "SOURCE_COMMAND_HISTORY",
-                "DOWNGRADE_RISK", "TARGET_DATA_POLICY", "TARGET_BULK_LIMIT", "SOURCE_KEY_SAMPLE"),
+                "DOWNGRADE_RISK", "TARGET_DATA_POLICY", "TARGET_BULK_LIMIT", "SOURCE_REPLICATION_BUFFER",
+                "SOURCE_KEY_SAMPLE"),
                 checks.stream().map(check -> check.get("name")).toList());
         assertEquals("INFO server: source=[7.0.10] -> target=[5.0.7]（降级迁移：全量按目标端版本重编码，"
                 + "增量阶段的风险见 DOWNGRADE_RISK）", checks.get(3).get("message"));
@@ -278,7 +279,7 @@ class SyncPrecheckDowngradeRiskTest {
             }
             assertTrue(stages.contains("RESERVED_NAMESPACE=<ms>"));
             assertTrue(stages.contains("DOWNGRADE_RISK=<ms>"));
-            assertFalse(stages.contains("SOURCE_REPLICATION_BUFFER=<ms>"));
+            assertTrue(stages.contains("SOURCE_REPLICATION_BUFFER=<ms>"));
             assertEquals(1, messages.list.size());
             String line = messages.list.get(0).getFormattedMessage();
             assertEquals("Sync task 1 precheck passed=false totalMs=<ms> checksMs={"

@@ -101,7 +101,7 @@ public class SyncPrecheckExecutor {
         int namespacePosition = checks.size();
         run.durations.put("RESERVED_NAMESPACE", 0L);
         passed &= run.check("TARGET_RESET_MODE", () -> targetResetMode(task, masters));
-        if (!WorkerSyncTask.BUFFER_MODE_MEMORY.equals(task.bufferMode()))
+        if (task.spoolIncremental())
             passed &= run.check("WORKER_SPOOL_STORAGE", this::spoolStorage);
         SourceCommands source = sourceCommands(task, masters);
         commandHistoryRisk(checks, task, source, masters);
@@ -609,8 +609,6 @@ public class SyncPrecheckExecutor {
     }
 
     private void sourceReplicationBufferRisk(List<Map<String, Object>> checks, WorkerSyncTask task, Masters masters) {
-        if (!WorkerSyncTask.BUFFER_MODE_MEMORY.equals(task.bufferMode()))
-            return;
         long minBacklog = Long.MAX_VALUE;
         int nodes = 0;
         int unknown = 0;
@@ -639,7 +637,11 @@ public class SyncPrecheckExecutor {
                 + (unreadable ? ", the source nodes could not be listed" : "");
         checks.add(Map.of("name", "SOURCE_REPLICATION_BUFFER", "status",
                 nodes == 0 || unknown > 0 || unreadable ? "WARNING" : "PASSED", "message",
-                sizes + ". MEMORY resumes from the target checkpoint. Missing source history can require a fresh full sync."));
+                sizes + ". " + task.bufferMode()
+                        + " resumes from the target checkpoint. Missing history requires manual full restart."
+                        + (task.streamFull()
+                                ? " A slow restore delays incremental reads and can exhaust source output buffers."
+                                : "")));
     }
 
     /**

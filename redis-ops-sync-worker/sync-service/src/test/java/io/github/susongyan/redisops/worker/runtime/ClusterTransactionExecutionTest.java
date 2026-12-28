@@ -152,6 +152,7 @@ class ClusterTransactionExecutionTest {
         }
         Fixture(Path directory, ReplicationLimits replicationLimits, int incrementalBatchSize) throws Exception {
             when(task.id()).thenReturn(17L);
+            when(task.spoolIncremental()).thenReturn(true);
             when(task.fullSyncEpoch()).thenReturn("test-epoch");
             when(task.commandPolicyJson()).thenReturn("{\"policyVersion\":\"v3\",\"allowSafeSplit\":true}");
             when(task.incrementalApplyPipelineSize()).thenReturn(incrementalBatchSize);

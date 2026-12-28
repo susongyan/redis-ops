@@ -352,6 +352,11 @@ public class NativeSyncRunnerManager {
     }
 
     /** True when this instance still manages the task with a runner that can continue in place. */
+    boolean pausedDuringFull(long taskId) {
+        ManagedRunner managed = active.get(taskId);
+        return managed != null && managed.runner().pausedDuringFull();
+    }
+
     public boolean resumableInPlace(long taskId) {
         ManagedRunner managed = active.get(taskId);
         return managed != null && managed.runner().resumableInPlace();

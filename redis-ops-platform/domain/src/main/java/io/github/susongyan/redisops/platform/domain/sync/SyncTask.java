@@ -12,10 +12,12 @@ public record SyncTask(Long id, String taskNo, Long relationId, long sourceClust
         Instant createdAt, Instant updatedAt, Instant finishedAt) {
     public static final String RESET_MODE_PRESERVE = "PRESERVE";
     public static final String RESET_MODE_FLUSH = "FLUSH";
-    /** Every incremental command on disk, as before ADR-055 (redis-ops-sync). */
+    /** Spool the snapshot and buffer incremental commands during the current run. */
     public static final String BUFFER_MODE_SPOOL = "SPOOL";
-    /** Once the applier has caught up, incremental commands pass through memory alone (ADR-055). */
+    /** Stream the snapshot and incremental commands directly. */
     public static final String BUFFER_MODE_MEMORY = "MEMORY";
+    /** Stream the snapshot, then buffer incremental commands on disk (ADR-084). */
+    public static final String BUFFER_MODE_HYBRID = "HYBRID";
     public static final long DEFAULT_RATE_LIMIT_OPS = 50_000;
     public static final long DEFAULT_BANDWIDTH_LIMIT = 1024L * 1024 * 1024;
     public static final long DEFAULT_SPOOL_LIMIT = 50L * 1024 * 1024 * 1024;
@@ -85,12 +87,13 @@ public record SyncTask(Long id, String taskNo, Long relationId, long sourceClust
         return normalized;
     }
 
-    /** SPOOL, MEMORY, or SPOOL when nothing is named; anything else is refused. */
+    /** Keep reading all supported modes even while creation of new HYBRID tasks is disabled. */
     public static String normalizeBufferMode(String value) {
         if (value == null || value.isBlank())
             return BUFFER_MODE_SPOOL;
         String normalized = value.trim().toUpperCase(Locale.ROOT);
-        if (!BUFFER_MODE_SPOOL.equals(normalized) && !BUFFER_MODE_MEMORY.equals(normalized))
+        if (!BUFFER_MODE_SPOOL.equals(normalized) && !BUFFER_MODE_MEMORY.equals(normalized)
+                && !BUFFER_MODE_HYBRID.equals(normalized))
             throw new IllegalArgumentException("invalid sync task buffer mode: " + value);
         return normalized;
     }

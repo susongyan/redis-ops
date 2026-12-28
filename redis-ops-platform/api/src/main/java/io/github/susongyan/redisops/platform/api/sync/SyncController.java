@@ -49,6 +49,11 @@ public class SyncController {
         return wrap(service.list(relationId), request);
     }
 
+    @GetMapping("/api/v1/sync-buffer-modes")
+    ApiResponse<List<String>> bufferModes(HttpServletRequest request) {
+        return wrap(service.selectableBufferModes(), request);
+    }
+
     @GetMapping("/api/v1/sync-command-capabilities")
     ApiResponse<CommandCapabilityResponse> commandCapabilities(
             @RequestParam ClusterMode targetMode,
@@ -121,7 +126,7 @@ public class SyncController {
             HttpServletRequest request) {
         return action(request, key, "SYNC_START", body, () -> service.requestStart(id, version, body.writeFenced,
                 body.writeFenceNote, body.resetMode, body.allowTargetFlush, body.workerInstance(),
-                body.clearWorkerAssignment(), operator(request), key));
+                body.clearWorkerAssignment(), body.confirmTaskNo(), operator(request), key));
     }
 
     @PostMapping("/api/v1/sync-tasks/{id}/pause")
@@ -242,7 +247,7 @@ public class SyncController {
             @Min(1) @Max(64) Integer fullApplyConcurrency,
             @Min(1) @Max(10000) Integer fullApplyPipelineSize,
             @Min(1) @Max(10000) Integer incrementalApplyPipelineSize,
-            @Pattern(regexp = "SPOOL|MEMORY") String bufferMode,
+            @Pattern(regexp = "SPOOL|MEMORY|HYBRID") String bufferMode,
             @Valid SyncCommandPolicyRequest commandPolicy, Boolean confirmFullKeyspace) {
         @AssertTrue(message = "full keyspace requires explicit confirmation")
         public boolean isFullKeyspaceConfirmed() {
@@ -269,7 +274,8 @@ public class SyncController {
     // workerInstance = null keeps the assignment chosen at precheck time, it never clears it.
     public record StartRequest(boolean writeFenced, String writeFenceNote,
             @Pattern(regexp = "PRESERVE|FLUSH") String resetMode, boolean allowTargetFlush,
-            @Size(max = 128) String workerInstance, boolean clearWorkerAssignment) {
+            @Size(max = 128) String workerInstance, boolean clearWorkerAssignment,
+            @Size(max = 64) String confirmTaskNo) {
     }
     public record RestartFullRequest(Boolean writeFenced, String writeFenceNote,
             @Pattern(regexp = "PRESERVE|FLUSH") String resetMode, boolean allowTargetFlush) {
@@ -285,7 +291,7 @@ public class SyncController {
             @Min(1) @Max(10000) Integer fullApplyPipelineSize,
             @Min(1) @Max(10000) Integer incrementalApplyPipelineSize,
             // null keeps the buffer as it is; a change is allowed before the precheck only (ADR-055).
-            @Pattern(regexp = "SPOOL|MEMORY") String bufferMode) {
+            @Pattern(regexp = "SPOOL|MEMORY|HYBRID") String bufferMode) {
     }
     public record TaskDetail(SyncTask task, List<SyncTaskEvent> events, long eventTotal, SyncRuntime runtime,
             List<SyncChannelCheckpoint> channels, SyncPrecheckReport precheck,

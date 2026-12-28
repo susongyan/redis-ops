@@ -3,6 +3,8 @@ package io.github.susongyan.redisops.worker.runtime;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.susongyan.redisops.sync.contract.SyncContractStatus;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncTask;
+import io.github.susongyan.redisops.worker.domain.WorkerSyncChannelCheckpoint;
+import io.github.susongyan.redisops.worker.runtime.ClusterSyncTaskRunner.SourceSpec;
 import io.github.susongyan.redisops.worker.persistence.WorkerSyncExecutionPort;
 import io.github.susongyan.redisops.worker.runtime.RedisDataEndpointResolver.ClusterMaster;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -13,6 +15,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.BitSet;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -60,6 +63,39 @@ class ClusterSyncTaskRunnerTest {
         } finally {
             meters.close();
         }
+    }
+
+    @Test
+    void coldTakeoverMatchesDisjointSlotsToTheOriginalAnchorNameDespitePromotion() {
+        var slots = new BitSet();
+        slots.set(0, 2);
+        slots.set(80);
+        var current = new SourceSpec("master-new-6379", new RedisEndpoint("new", 6379), slots);
+        var observed = row("master-old-6379", "[\"0-1\", \"80\"]");
+        var mapped = ClusterSyncTaskRunner.recoverySources(List.of(current), List.of(observed), new ObjectMapper());
+        assertEquals("master-old-6379", mapped.getFirst().channel());
+        assertEquals(current.endpoint(), mapped.getFirst().endpoint());
+        assertEquals(current.slots(), mapped.getFirst().slots());
+    }
+
+    @Test
+    void coldTakeoverRejectsAChangedSlotSetOrAmbiguousAnchors() {
+        var slots = new BitSet();
+        slots.set(0, 2);
+        var current = List.of(new SourceSpec("master-a", new RedisEndpoint("a", 6379), slots));
+        for (var rows : List.of(List.of(row("master-a", "[\"0\"]")),
+                List.of(row("master-a", "[\"0-1\"]"), row("master-b", "[\"0-1\"]")),
+                List.of(row("master-a", "[\"0-1\"]"), row("master-b", "[\"2\"]")),
+                List.of(row("master-a", "malformed")))) {
+            var failure = assertThrows(SyncBlockedException.class,
+                    () -> ClusterSyncTaskRunner.recoverySources(current, rows, new ObjectMapper()));
+            assertEquals("BLOCKED_CLUSTER_TOPOLOGY_CHANGED", failure.reason());
+        }
+    }
+
+    private static WorkerSyncChannelCheckpoint row(String name, String slots) {
+        return new WorkerSyncChannelCheckpoint(17, name, "old:6379", slots, "unknown", 200, 100,
+                "RUNNING", Instant.EPOCH, Instant.EPOCH);
     }
 
     private static void expectConcurrentProbes(RedisDataEndpointResolver endpoints,

@@ -151,6 +151,7 @@ class SyncPrecheckExecutorTest {
                 while (true) {
                     var args = codec.readCommandArguments(4096, 16);
                     String response = switch (new String(args.getFirst(), US_ASCII)) {
+                        case "CONFIG" -> "-NOPERM unavailable\r\n";
                         case "INFO" -> "$0\r\n\r\n";
                         case "EVAL" -> evalReply;
                         case "COMMAND" -> "*0\r\n";

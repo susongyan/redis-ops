@@ -160,6 +160,14 @@ public class NativeSyncCoordinator {
         }
         boolean preparedHere = false;
         try {
+            if (task.fullSyncEpoch() == null || task.fullSyncEpoch().isBlank()
+                    || "BLOCKED_REQUIRES_FULL_RESYNC".equals(task.blockedReason())
+                    || "BLOCKED_CLUSTER_TOPOLOGY_CHANGED".equals(task.blockedReason())) {
+                service.engineTransition(taskId, task.version(), SyncContractStatus.BLOCKED, null,
+                        "BLOCKED_REQUIRES_FULL_RESYNC", "manual full restart required",
+                        "resume denied without a valid incremental baseline", "sync:" + instanceId);
+                return;
+            }
             boolean alreadyResumable = runners.resumableInPlace(taskId);
             // Prepare before mutating the task row so capacity backpressure or a competing recovery
             // takeover never leaves the task in INCR_SYNCING with no runner (ADR-050).
@@ -173,15 +181,11 @@ public class NativeSyncCoordinator {
                             "task left RESUMING during resume preparation: " + current.status()));
                 return;
             }
-            // A task whose full sync is not over on every channel is a full sync again (a channel
-            // re-applies its RDB, or starts over when the source cannot continue it); the state
-            // machine never goes back from INCR_SYNCING to FULL_SYNCING, so the choice is made
-            // here (ADR-052).
+            // Progress rows are observational. Only a still-running full import may be resumed in place.
             service.engineTransition(taskId, current.version(),
-                    current.fullSyncEpoch() == null
-                            || service.hasUnfinishedFullProgress(current.id(), current.fullSyncEpoch())
-                                    ? SyncContractStatus.FULL_SYNCING
-                                    : SyncContractStatus.INCR_SYNCING,
+                    alreadyResumable && runners.pausedDuringFull(taskId)
+                            ? SyncContractStatus.FULL_SYNCING
+                            : SyncContractStatus.INCR_SYNCING,
                     current.lastRpoSeconds(), null, null, "resuming sync runner", "sync:" + instanceId);
             runners.resumePrepared(taskId);
         } catch (SyncCapacityException capacity) {
@@ -212,34 +216,9 @@ public class NativeSyncCoordinator {
         if (!"RESTART_FULL".equals(task.desiredAction()))
             return;
         slotWaitSince.remove(taskId);
-        String runtimeId;
-        try {
-            String previous = runners.managedRuntimeId(taskId);
-            if (previous != null) {
-                if (!freshIntent(task, service.get(taskId)))
-                    return;
-                if (!runners.resumableInPlace(taskId) && runners.atCapacity()) {
-                    // Fresh full sync discards old spool anyway, so there is no local affinity worth
-                    // holding a zombie lease for. Release immediately so a free worker picks it up.
-                    runners.discardTornDown(taskId, "releasing lease for restart-full on another worker");
-                    safeAppendEngineEvent(taskId,
-                            "SLOT_HANDOVER_RELEASED worker=" + instanceId + " reason=RESTART_FULL");
-                    throw SyncCapacityException.immediateHandover(
-                            "released local zombie lease for restart-full handover");
-                }
-                // A zombie runner (when a slot is free) or a live PAUSED runner (reusing its own
-                // slot) may still hold the runtime lease — abort first.
-                runners.abortPrepared(taskId, previous, new IllegalStateException("full resync restart requested"));
-            }
-            runtimeId = runners.prepare(task, instanceId, leaseSeconds, job);
-        } catch (SyncCapacityException | SyncRuntimeLeasedException deferred) {
-            throw deferred;
-        } catch (RuntimeException error) {
-            failFreshIfCurrent(task, job, error, "sync runner failed");
-            throw error;
-        }
-        startPrepared(task, runtimeId,
-                "full resync restart; fresh fullSyncEpoch published, starting replication runner");
+        // Reject a legacy command already in the queue at upgrade as well as new submissions.
+        service.failPendingStartup(taskId, task.version(), instanceId, job,
+                "manual precheck and START required", "RESTART_FULL disabled; repeat precheck and confirm a new epoch");
     }
 
     private static boolean sameTarget(WorkerSyncTask expected, WorkerSyncTask current) {

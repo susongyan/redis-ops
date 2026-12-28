@@ -18,6 +18,11 @@ public interface WorkerSyncExecutionPort {
      */
     void deleteFullProgress(long taskId, String fullSyncEpoch, String channelId);
 
+    /** Observation only. A previously published slot assignment can veto an unsafe takeover. */
+    default java.util.List<WorkerSyncChannelCheckpoint> sourceChannels(long taskId) {
+        return java.util.List.of();
+    }
+
     void upsertChannel(WorkerSyncChannelCheckpoint checkpoint);
 
     void saveMetric(WorkerSyncMetricSnapshot metric);

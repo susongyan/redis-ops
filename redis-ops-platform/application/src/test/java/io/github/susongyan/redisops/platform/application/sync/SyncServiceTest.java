@@ -189,7 +189,7 @@ class SyncServiceTest {
     @Test
     void startsWithPreserveModeWithoutFlushConfirmation() {
         Fixture fixture = new Fixture();
-        when(fixture.sync.findTask(8)).thenReturn(Optional.of(fixture.task(SyncTaskStatus.READY)));
+        when(fixture.sync.findTask(8)).thenReturn(Optional.of(unstarted(SyncTaskStatus.READY, "SPOOL")));
         when(fixture.sync.findLatestPrecheck(8)).thenReturn(Optional.of(new SyncPrecheckReport(1L, 8, "PASSED",
                 "{}", Instant.now(), Instant.now().plusSeconds(600))));
         when(fixture.sync.updateTask(any(), eq(2L), anyString(), anyString())).thenReturn(true);
@@ -208,7 +208,7 @@ class SyncServiceTest {
     void startKeepsWorkerAssignmentChosenAtPrecheck() {
         Fixture fixture = new Fixture();
         when(fixture.sync.findTask(8)).thenReturn(
-                Optional.of(fixture.task(SyncTaskStatus.READY).withAssignedWorker("worker-1")));
+                Optional.of(unstarted(SyncTaskStatus.READY, "SPOOL").withAssignedWorker("worker-1")));
         when(fixture.sync.findLatestPrecheck(8)).thenReturn(Optional.of(new SyncPrecheckReport(1L, 8, "PASSED",
                 "{}", Instant.now(), Instant.now().plusSeconds(600))));
         when(fixture.sync.findWorker(eq("worker-1"), anyLong())).thenReturn(Optional.of(online("worker-1")));
@@ -227,7 +227,7 @@ class SyncServiceTest {
     void startRejectsOfflinePrecheckAssignedWorker() {
         Fixture fixture = new Fixture();
         when(fixture.sync.findTask(8)).thenReturn(
-                Optional.of(fixture.task(SyncTaskStatus.READY).withAssignedWorker("worker-1")));
+                Optional.of(unstarted(SyncTaskStatus.READY, "SPOOL").withAssignedWorker("worker-1")));
         when(fixture.sync.findLatestPrecheck(8)).thenReturn(Optional.of(new SyncPrecheckReport(1L, 8, "PASSED",
                 "{}", Instant.now(), Instant.now().plusSeconds(600))));
         when(fixture.sync.findWorker(eq("worker-1"), anyLong())).thenReturn(Optional.of(
@@ -247,7 +247,7 @@ class SyncServiceTest {
     void startRejectsUnregisteredPrecheckAssignedWorker() {
         Fixture fixture = new Fixture();
         when(fixture.sync.findTask(8)).thenReturn(
-                Optional.of(fixture.task(SyncTaskStatus.READY).withAssignedWorker("worker-gone")));
+                Optional.of(unstarted(SyncTaskStatus.READY, "SPOOL").withAssignedWorker("worker-gone")));
         when(fixture.sync.findLatestPrecheck(8)).thenReturn(Optional.of(new SyncPrecheckReport(1L, 8, "PASSED",
                 "{}", Instant.now(), Instant.now().plusSeconds(600))));
         when(fixture.sync.findWorker(eq("worker-gone"), anyLong())).thenReturn(Optional.empty());
@@ -264,7 +264,7 @@ class SyncServiceTest {
     void startClearsPrecheckAssignmentWhenExplicitlyRequested() throws Exception {
         Fixture fixture = new Fixture();
         when(fixture.sync.findTask(8)).thenReturn(
-                Optional.of(fixture.task(SyncTaskStatus.READY).withAssignedWorker("worker-1")));
+                Optional.of(unstarted(SyncTaskStatus.READY, "SPOOL").withAssignedWorker("worker-1")));
         when(fixture.sync.findLatestPrecheck(8)).thenReturn(Optional.of(new SyncPrecheckReport(1L, 8, "PASSED",
                 "{}", Instant.now(), Instant.now().plusSeconds(600))));
         when(fixture.sync.updateTask(any(), eq(2L), anyString(), anyString())).thenReturn(true);
@@ -292,7 +292,7 @@ class SyncServiceTest {
     void startRejectsBothWorkerInstanceAndClearFlag() {
         Fixture fixture = new Fixture();
         when(fixture.sync.findTask(8)).thenReturn(
-                Optional.of(fixture.task(SyncTaskStatus.READY).withAssignedWorker("worker-1")));
+                Optional.of(unstarted(SyncTaskStatus.READY, "SPOOL").withAssignedWorker("worker-1")));
         when(fixture.sync.findLatestPrecheck(8)).thenReturn(Optional.of(new SyncPrecheckReport(1L, 8, "PASSED",
                 "{}", Instant.now(), Instant.now().plusSeconds(600))));
 
@@ -308,7 +308,7 @@ class SyncServiceTest {
     void startReassignsToExplicitOnlineWorker() {
         Fixture fixture = new Fixture();
         when(fixture.sync.findTask(8)).thenReturn(
-                Optional.of(fixture.task(SyncTaskStatus.READY).withAssignedWorker("worker-1")));
+                Optional.of(unstarted(SyncTaskStatus.READY, "SPOOL").withAssignedWorker("worker-1")));
         when(fixture.sync.findLatestPrecheck(8)).thenReturn(Optional.of(new SyncPrecheckReport(1L, 8, "PASSED",
                 "{}", Instant.now(), Instant.now().plusSeconds(600))));
         when(fixture.sync.updateTask(any(), eq(2L), anyString(), anyString())).thenReturn(true);
@@ -347,7 +347,7 @@ class SyncServiceTest {
     void precheckWithoutWorkerClearsAssignment() {
         Fixture fixture = new Fixture();
         when(fixture.sync.findTask(8)).thenReturn(
-                Optional.of(fixture.task(SyncTaskStatus.READY).withAssignedWorker("worker-1")));
+                Optional.of(unstarted(SyncTaskStatus.READY, "SPOOL").withAssignedWorker("worker-1")));
         when(fixture.sync.updateTask(any(), eq(2L), anyString(), anyString())).thenReturn(true);
 
         fixture.service.requestPrecheck(8, 2, null, "operator", "request-1");
@@ -463,7 +463,7 @@ class SyncServiceTest {
     @Test
     void rejectsFlushModeWithoutFlushConfirmation() {
         Fixture fixture = new Fixture();
-        when(fixture.sync.findTask(8)).thenReturn(Optional.of(fixture.task(SyncTaskStatus.READY)));
+        when(fixture.sync.findTask(8)).thenReturn(Optional.of(unstarted(SyncTaskStatus.READY, "SPOOL")));
         when(fixture.sync.findLatestPrecheck(8)).thenReturn(Optional.of(new SyncPrecheckReport(1L, 8, "PASSED",
                 "{}", Instant.now(), Instant.now().plusSeconds(600))));
 
@@ -477,11 +477,11 @@ class SyncServiceTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"START,READY,true", "START,READY,false", "RESTART_FULL,BLOCKED,true",
-            "RESTART_FULL,BLOCKED,false", "RESUME,PAUSED,false", "RESUME,BLOCKED,false"})
+    @CsvSource({"START,READY,true", "START,READY,false", "RESUME,PAUSED,false", "RESUME,BLOCKED,false"})
     void rejectsTargetFlushConflictBeforeChangingTaskOrQueue(SyncAction action, SyncTaskStatus status, boolean flush) {
         Fixture fixture = new Fixture();
-        when(fixture.sync.findTask(8)).thenReturn(Optional.of(fixture.task(status).withResetMode("FLUSH")));
+        SyncTask task = action == SyncAction.START ? unstarted(status, "SPOOL") : fixture.task(status);
+        when(fixture.sync.findTask(8)).thenReturn(Optional.of(task.withResetMode("FLUSH")));
         when(fixture.sync.findLatestPrecheck(8)).thenReturn(Optional.of(new SyncPrecheckReport(1L, 8, "PASSED",
                 "{}", Instant.now(), Instant.now().plusSeconds(600))));
         when(fixture.sync.lockTargetAndFindFlushConflict(8, 22, 0, flush)).thenReturn(Optional.of(99L));
@@ -490,7 +490,6 @@ class SyncServiceTest {
         BusinessException error = assertThrows(BusinessException.class, () -> {
             switch (action) {
                 case START -> fixture.service.requestStart(8, 2, true, "fenced", mode, flush, null, "op", "req");
-                case RESTART_FULL -> fixture.service.requestRestartFull(8, 2, mode, flush, null, null, "op", "req");
                 case RESUME -> fixture.service.requestResume(8, 2, "op", "req");
                 default -> fail("unexpected action");
             }
@@ -503,27 +502,103 @@ class SyncServiceTest {
         verifyNoInteractions(fixture.jobs);
     }
 
-    @Test
-    void restartFullTransitionsBlockedTaskWithFreshEpochAndKeepsFenceChoice() {
-        Fixture fixture = new Fixture();
-        when(fixture.sync.findTask(8)).thenReturn(Optional.of(fixture.task(SyncTaskStatus.BLOCKED)
-                .withStatus(SyncTaskStatus.BLOCKED, null, "BLOCKED_REQUIRES_FULL_RESYNC", null, null)));
+    @ParameterizedTest
+    @CsvSource({"SPOOL,BLOCKED_REQUIRES_FULL_RESYNC", "MEMORY,BLOCKED_REQUIRES_FULL_RESYNC",
+            "HYBRID,BLOCKED_REQUIRES_FULL_RESYNC", "SPOOL,BLOCKED_CLUSTER_TOPOLOGY_CHANGED"})
+    void resumeAndLegacyRestartCannotBypassManualStart(String mode, String reason) {
+        var fixture = new Fixture();
+        var task = fixture.task(SyncTaskStatus.BLOCKED, mode)
+                .withStatus(SyncTaskStatus.BLOCKED, null, reason, null, null);
+        when(fixture.sync.findTask(8)).thenReturn(Optional.of(task));
+        assertThrows(BusinessException.class, () -> fixture.service.requestResume(8, 2, "operator", "key"));
+        assertThrows(BusinessException.class, () -> fixture.service.requestRestartFull(8, 2, "FLUSH",
+                true, true, null, "operator", "restart"));
+        assertThrows(BusinessException.class, () -> fixture.service.requestStart(8, 2, true, null, "PRESERVE",
+                false, null, false, "SYNC-X", "operator", "start"));
+        when(fixture.sync.findTask(8)).thenReturn(Optional.of(unstarted(SyncTaskStatus.BLOCKED, mode)));
+        assertThrows(BusinessException.class, () -> fixture.service.requestResume(8, 2, "operator", "key"));
+        verify(fixture.sync, never()).updateTask(any(), anyLong(), anyString(), anyString());
+        verifyNoInteractions(fixture.jobs);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"SPOOL,PAUSED", "MEMORY,BLOCKED", "HYBRID,PAUSED", "HYBRID,BLOCKED"})
+    void incrementalResumeKeepsEpochAndModeEvenDuringHybridRollBack(String mode, SyncTaskStatus status) {
+        var fixture = new Fixture();
+        var task = fixture.task(status, mode).withStatus(status, null,
+                status == SyncTaskStatus.BLOCKED ? "BLOCKED_TARGET_UNREACHABLE" : null, null, null);
+        when(fixture.sync.findTask(8)).thenReturn(Optional.of(task));
         when(fixture.sync.updateTask(any(), eq(2L), anyString(), anyString())).thenReturn(true);
+        fixture.service.requestResume(8, 2, "operator", "resume");
+        verify(fixture.sync).updateTask(argThat(t -> t.status() == SyncTaskStatus.RESUMING
+                && "RESUME".equals(t.desiredAction()) && mode.equals(t.bufferMode())
+                && task.fullSyncEpoch().equals(t.fullSyncEpoch())), eq(2L), eq("operator"), anyString());
+        assertEquals("{\"taskId\":8}", fixture.enqueuedPayload("SYNC_RESUME", 8));
+    }
 
-        fixture.service.requestRestartFull(8, 2, null, false, null, null, "operator", "request-1");
+    @ParameterizedTest
+    @CsvSource({"BLOCKED,SPOOL", "FAILED,MEMORY", "BLOCKED,HYBRID"})
+    void onlyFreshPrecheckAndExplicitStartMayCreateNewEpoch(SyncTaskStatus status, String mode) {
+        var fixture = new Fixture();
+        var old = fixture.task(status, mode);
+        when(fixture.sync.findTask(8)).thenReturn(Optional.of(old));
+        when(fixture.sync.updateTask(any(), anyLong(), anyString(), anyString())).thenReturn(true);
+        fixture.service.requestPrecheck(8, 2, null, "operator", "check");
+        verify(fixture.sync).updateTask(argThat(t -> t.status() == SyncTaskStatus.CHECKING
+                && !t.writeFenced() && old.fullSyncEpoch().equals(t.fullSyncEpoch())),
+                eq(2L), eq("operator"), anyString());
+        when(fixture.sync.findTask(8)).thenReturn(Optional.of(fixture.task(SyncTaskStatus.READY, mode)));
+        when(fixture.sync.findLatestPrecheck(8)).thenReturn(Optional.of(new SyncPrecheckReport(1L, 8,
+                "PASSED", "{}", Instant.now().minusSeconds(601), Instant.now().plusSeconds(1))));
+        assertThrows(BusinessException.class, () -> fixture.service.requestStart(8, 2, true, null,
+                "PRESERVE", false, null, false, "SYNC-X", "operator", "stale"));
+        when(fixture.sync.findLatestPrecheck(8)).thenReturn(Optional.of(new SyncPrecheckReport(2L, 8,
+                "PASSED", "{}", Instant.now(), Instant.now().plusSeconds(600))));
+        for (String taskNo : new String[]{null, "", "SYNC-Y"})
+            assertThrows(BusinessException.class, () -> fixture.service.requestStart(8, 2, true, null,
+                    "PRESERVE", false, null, false, taskNo, "operator", "missing"));
+        assertThrows(BusinessException.class, () -> fixture.service.requestStart(8, 2, false, null,
+                "PRESERVE", false, null, false, "SYNC-X", "operator", "unfenced"));
+        assertThrows(BusinessException.class, () -> fixture.service.requestStart(8, 2, true, null,
+                null, false, null, false, "SYNC-X", "operator", "unspecified"));
+        assertThrows(BusinessException.class, () -> fixture.service.requestStart(8, 2, true, null,
+                "FLUSH", false, null, false, "SYNC-X", "operator", "unconfirmed"));
+        verify(fixture.jobs, never()).enqueue(eq("SYNC_START"), anyLong(), anyString(), anyString());
+        fixture.service.requestStart(8, 2, true, null, "PRESERVE", false, null, false, "SYNC-X",
+                "operator", "manual");
+        verify(fixture.sync).updateTask(argThat(t -> t.status() == SyncTaskStatus.STARTING && t.writeFenced()
+                && mode.equals(t.bufferMode()) && t.fullSyncEpoch() != null
+                && !old.fullSyncEpoch().equals(t.fullSyncEpoch())), eq(2L), eq("operator"), anyString());
+        assertFalse(fixture.enqueuedPayload("SYNC_START", 8).contains("SYNC-X"));
+    }
 
-        ArgumentCaptor<SyncTask> saved = ArgumentCaptor.forClass(SyncTask.class);
-        verify(fixture.sync).updateTask(saved.capture(), eq(2L), anyString(), anyString());
-        assertEquals(SyncTaskStatus.RESUMING, saved.getValue().status());
-        assertEquals("RESTART_FULL", saved.getValue().desiredAction());
-        assertNull(saved.getValue().blockedReason());
-        assertEquals(SyncTask.RESET_MODE_PRESERVE, saved.getValue().resetMode());
-        assertTrue(saved.getValue().writeFenced());
-        assertEquals("initial fence", saved.getValue().writeFenceNote());
-        assertNotEquals("epoch", saved.getValue().fullSyncEpoch());
-        verify(fixture.jobs).enqueue(eq("SYNC_RESTART_FULL"), eq(8L), argThat(json -> json != null
-                && json.contains("\"resetMode\":\"PRESERVE\"") && json.contains("\"allowTargetFlush\":false")
-                && json.contains(saved.getValue().fullSyncEpoch())), eq("sync:8:RESTART_FULL:request-1"));
+    @Test
+    void firstStartWithoutATaskNumberOrResetChoiceStillPreservesData() {
+        var fixture = new Fixture();
+        when(fixture.sync.findTask(8)).thenReturn(Optional.of(unstarted(SyncTaskStatus.READY, "SPOOL")));
+        when(fixture.sync.findLatestPrecheck(8)).thenReturn(Optional.of(new SyncPrecheckReport(1L, 8, "PASSED",
+                "{}", Instant.now(), Instant.now().plusSeconds(600))));
+        when(fixture.sync.updateTask(any(), anyLong(), anyString(), anyString())).thenReturn(true);
+        fixture.service.requestStart(8, 2, true, null, null, false, null, "operator", "first");
+        verify(fixture.sync).updateTask(argThat(t -> t.status() == SyncTaskStatus.STARTING
+                && "PRESERVE".equals(t.resetMode()) && t.fullSyncEpoch() != null),
+                eq(2L), eq("operator"), anyString());
+        assertTrue(fixture.enqueuedPayload("SYNC_START", 8).contains("\"allowTargetFlush\":false"));
+    }
+
+    @Test
+    void manuallyConfirmedNewRoundStillGuardsTheReverseDirection() {
+        var fixture = new Fixture();
+        when(fixture.sync.findTask(8)).thenReturn(Optional.of(fixture.task(SyncTaskStatus.READY)));
+        when(fixture.sync.findLatestPrecheck(8)).thenReturn(Optional.of(new SyncPrecheckReport(1L, 8, "PASSED",
+                "{}", Instant.now(), Instant.now().plusSeconds(600))));
+        when(fixture.sync.findReverseActiveTaskId(11, 22)).thenReturn(Optional.of(99L));
+        var error = assertThrows(BusinessException.class,
+                () -> fixture.service.requestStart(8, 2, true, null, "PRESERVE", false, null, false,
+                        "SYNC-X", "operator", "restart"));
+        assertEquals("RESOURCE_IN_USE", error.code());
+        verify(fixture.relations).lock(3L);
+        verifyNoInteractions(fixture.jobs);
     }
 
     @Test
@@ -672,11 +747,11 @@ class SyncServiceTest {
                 eq("sync:8:RATE_LIMIT:request-1"));
     }
 
-    /** ADR-055: the buffer is the task's own, SPOOL unless MEMORY is named, and nothing else passes. */
     @Test
-    void bufferModeDefaultsToSpoolAndTakesMemoryOnCreate() {
-        for (String requested : new String[]{null, "SPOOL", " memory "}) {
-            Fixture fixture = new Fixture();
+    void bufferModeDefaultsToSpoolAndTakesAllEnabledModesOnCreate() {
+        for (String requested : new String[]{null, "SPOOL", " memory ", "hybrid"}) {
+            Fixture fixture = new Fixture(true);
+            assertEquals(List.of("SPOOL", "MEMORY", "HYBRID"), fixture.service.selectableBufferModes());
             when(fixture.clusters.findById(11)).thenReturn(Optional.of(cluster(11, ClusterMode.STANDALONE)));
             when(fixture.clusters.findById(22)).thenReturn(Optional.of(cluster(22, ClusterMode.STANDALONE)));
             when(fixture.sync.saveTask(any(), anyString(), anyString()))
@@ -700,11 +775,50 @@ class SyncServiceTest {
         verify(fixture.sync, never()).saveTask(any(), anyString(), anyString());
     }
 
-    /**
-     * ADR-055: the buffer may change before the precheck only - a MEMORY task's precheck reads the
-     * source's replication backlog against the memory budget, and a READY task cannot be prechecked
-     * again - and is fixed once the task has started, whatever else changes around it.
-     */
+    @Test
+    void rolloutGateRejectsNewHybridButKeepsExistingModesReadableAndTunable() {
+        var fixture = new Fixture();
+        assertEquals(List.of("SPOOL", "MEMORY"), fixture.service.selectableBufferModes());
+        when(fixture.clusters.findById(11)).thenReturn(Optional.of(cluster(11, ClusterMode.STANDALONE)));
+        when(fixture.clusters.findById(22)).thenReturn(Optional.of(cluster(22, ClusterMode.STANDALONE)));
+        assertThrows(BusinessException.class, () -> fixture.service.create(null, 11L, 22L, SyncPurpose.ADHOC,
+                SyncMode.FULL_AND_INCREMENTAL, 0, 0, List.of("biz:*"), List.of(), null, null, null, null, null,
+                null, "hybrid", false, true, java.util.Set.of(), "v3", "operator"));
+        verify(fixture.sync, never()).saveTask(any(), anyString(), anyString());
+        var hybrid = unstarted(SyncTaskStatus.CREATED, "HYBRID");
+        var spool = unstarted(SyncTaskStatus.CREATED, "SPOOL");
+        var memory = unstarted(SyncTaskStatus.CREATED, "MEMORY");
+        when(fixture.sync.findTasks(null)).thenReturn(List.of(hybrid, spool, memory));
+        assertEquals(List.of(hybrid, spool, memory), fixture.service.list(null));
+        when(fixture.sync.findTask(8)).thenReturn(Optional.of(spool));
+        assertThrows(BusinessException.class, () -> fixture.service.updateLimits(8, 2, 10, 20, 30,
+                null, null, null, "HYBRID", "operator", "change"));
+        verify(fixture.sync, never()).updateTask(any(), anyLong(), anyString(), anyString());
+        when(fixture.sync.findTask(8)).thenReturn(Optional.of(hybrid));
+        when(fixture.sync.updateTask(any(), eq(2L), anyString(), anyString())).thenReturn(true);
+        for (String mode : new String[]{null, "HYBRID"})
+            fixture.service.updateLimits(8, 2, 10, 20, 30, null, null, null, mode, "operator", "limits");
+        verify(fixture.sync, times(2)).updateTask(argThat(t -> t.bufferMode().equals("HYBRID")),
+                eq(2L), eq("operator"), anyString());
+    }
+
+    @Test
+    void hybridSelectionIsAuditedAndLockedByPrecheckOrExistingEpoch() {
+        var fixture = new Fixture(true);
+        when(fixture.sync.findTask(8)).thenReturn(Optional.of(unstarted(SyncTaskStatus.CREATED, "SPOOL")));
+        when(fixture.sync.updateTask(any(), eq(2L), anyString(), anyString())).thenReturn(true);
+        fixture.service.updateLimits(8, 2, 10, 20, 30, null, null, null, "HYBRID", "operator", "change");
+        verify(fixture.audits).append(eq("operator"), eq("SYNC_TASK_CREATED"), eq("SYNC_TASK"), eq("8"),
+                eq("SUCCESS"), argThat(s -> s.contains("同步缓冲模式") && s.contains("HYBRID")));
+        for (var locked : List.of(unstarted(SyncTaskStatus.CHECKING, "SPOOL"),
+                unstarted(SyncTaskStatus.READY, "SPOOL"), fixture.task(SyncTaskStatus.FAILED))) {
+            when(fixture.sync.findTask(8)).thenReturn(Optional.of(locked));
+            assertThrows(BusinessException.class, () -> fixture.service.updateLimits(8, 2, 10, 20, 30,
+                    null, null, null, "HYBRID", "operator", "change"));
+        }
+        verify(fixture.sync).updateTask(any(), eq(2L), anyString(), anyString());
+    }
+
     @Test
     void bufferModeChangesOnlyBeforeThePrecheck() {
         Fixture fixture = new Fixture();
@@ -868,9 +982,13 @@ class SyncServiceTest {
         private final JobRepository jobs = mock(JobRepository.class);
         private final AuditRepository audits = mock(AuditRepository.class);
         private final WorkerLoadPort loads = mock(WorkerLoadPort.class);
-        private final SyncService service = new SyncService(sync, relations, relationService, clusters, jobs, audits,
-                new ObjectMapper(), 60, 21600, loads);
-        {
+        private final SyncService service;
+        private Fixture() {
+            this(false);
+        }
+        private Fixture(boolean hybridEnabled) {
+            service = new SyncService(sync, relations, relationService, clusters, jobs, audits,
+                    new ObjectMapper(), 60, 21600, loads, hybridEnabled);
             // 单向守卫:无反向活态任务;关系行锁返回任一关系(守卫只做存在性与反向检查)
             lenient().when(sync.findReverseActiveTaskId(anyLong(), anyLong())).thenReturn(Optional.empty());
             lenient().when(relations.lock(3L)).thenReturn(Optional.of(relation(Instant.now())));

@@ -162,7 +162,9 @@ public final class TargetCommandSession implements AutoCloseable, SourceOffsetWa
             failOnError(response, "INFO replication");
             if (!(response instanceof RespValue.Bulk bulk))
                 throw new RespProtocolException("INFO replication returned an unexpected response");
-            return parseReplicationOffset(new String(bulk.value(), StandardCharsets.US_ASCII));
+            String info = new String(bulk.value(), StandardCharsets.US_ASCII);
+            demoted = info.lines().anyMatch(line -> line.equals("role:slave") || line.equals("role:replica"));
+            return parseReplicationOffset(info);
         } finally {
             socket.setSoTimeout(previousTimeout);
         }
@@ -247,6 +249,13 @@ public final class TargetCommandSession implements AutoCloseable, SourceOffsetWa
         if (!"master".equals(role) || replicationId == null || replicationId.isEmpty() || offset == null)
             return Optional.empty();
         return Optional.of(new SourceOffsetWatermark.MasterOffset(replicationId, offset));
+    }
+
+    private volatile boolean demoted;
+
+    @Override
+    public boolean demoted() {
+        return demoted;
     }
 
     private static Long parseOffset(String value) {

@@ -356,6 +356,14 @@ public interface WorkerSyncMapper {
             """)
     Integer latestPrecheckExpired(@Param("taskId") long taskId);
 
+    @Select("""
+            SELECT task_id,channel_id,source_node_id AS source_node,CAST(slot_ranges AS CHAR) AS slot_ranges_json,
+              replication_id,received_offset,applied_offset,status,NULL AS started_at,last_heartbeat_at AS updated_at
+            FROM sync_channel_checkpoint WHERE task_id=#{taskId}
+            """)
+    List<io.github.susongyan.redisops.worker.domain.WorkerSyncChannelCheckpoint> sourceChannels(
+            @Param("taskId") long taskId);
+
     @Insert("""
             INSERT INTO sync_channel_checkpoint(task_id,channel_id,source_node_id,slot_ranges,replication_id,
               received_offset,applied_offset,status,last_heartbeat_at)

@@ -66,6 +66,8 @@ platform:
     validation:
       poll-interval-ms: 1000
 sync:
+  # Enable new HYBRID selections only after all Platform/Worker readers support ADR-084.
+  hybrid-enabled: ${SYNC_HYBRID_ENABLED:false}
   dispatch:
     interval-ms: ${SYNC_DISPATCH_INTERVAL_MS:1000}
     ttl-seconds: ${SYNC_DISPATCH_TTL_SECONDS:30}

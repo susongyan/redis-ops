@@ -3,6 +3,12 @@ import assert from 'node:assert/strict'
 import {
   bufferModeEditable,
   bufferModeLabel,
+  bufferModeOptions,
+  canResumeSync,
+  fullRestartReason,
+  pauseNote,
+  RESUME_NOTE,
+  BUFFER_MODE_HELP,
   isMemoryBuffer,
   memoryBufferStateLabel,
   memoryBufferStates,
@@ -56,4 +62,43 @@ test('the state labels name what the reader is doing', () => {
   assert.equal(memoryBufferStateLabel('STALLED'), '内存缓冲已满，正在停读')
   assert.equal(memoryBufferStateLabel('DISCONNECTED'), '内存缓冲已满，已断开源连接，等写线程写到一半预算时重连')
   assert.equal(memoryBufferStateLabel('OTHER'), 'OTHER')
+})
+
+test('HYBRID is selectable only on enabled servers and remains visible for existing tasks', () => {
+  const values = (modes, current) => bufferModeOptions(modes, current).map(option => option.value)
+  for (const modes of [null, undefined, [], ['SPOOL', 'MEMORY'], 'HYBRID']) {
+    assert.deepEqual(values(modes), ['SPOOL', 'MEMORY'])
+    assert.deepEqual(values(modes, 'HYBRID'), ['SPOOL', 'MEMORY', 'HYBRID'])
+  }
+  assert.deepEqual(values(['SPOOL', 'MEMORY', 'HYBRID', 'FUTURE']), ['SPOOL', 'MEMORY', 'HYBRID'])
+  assert.equal(bufferModeLabel('HYBRID'), '全量直通，增量落盘')
+  assert.equal(isMemoryBuffer({ bufferMode: 'HYBRID' }), false)
+  assert.match(BUFFER_MODE_HELP.HYBRID, /目标确认全量后才开始接收增量/)
+  assert.match(RESUME_NOTE, /只从目标确认位点/)
+})
+
+test('RESUME never substitutes for the manual precheck and new round', () => {
+  for (const bufferMode of ['SPOOL', 'MEMORY', 'HYBRID']) {
+    const task = { ...started, bufferMode }
+    assert.equal(canResumeSync(task), true)
+    assert.equal(canResumeSync({ ...task, fullSyncEpoch: null }), false)
+    assert.equal(canResumeSync({ ...task, status: 'READY' }), false)
+    assert.equal(canResumeSync({ ...task, status: 'FAILED' }), false)
+    assert.equal(canResumeSync({ ...task, status: 'BLOCKED', blockedReason: 'BLOCKED_TARGET_UNREACHABLE' }), true)
+    for (const blockedReason of ['BLOCKED_REQUIRES_FULL_RESYNC', 'BLOCKED_CLUSTER_TOPOLOGY_CHANGED']) {
+      const blocked = { ...task, status: 'BLOCKED', blockedReason }
+      assert.equal(canResumeSync(blocked), false)
+      assert.ok(fullRestartReason(blocked))
+    }
+  }
+})
+
+test('new-round guidance preserves the difference between a failed snapshot and an incremental gap', () => {
+  const task = { ...started, status: 'BLOCKED', blockedReason: 'BLOCKED_REQUIRES_FULL_RESYNC' }
+  assert.match(fullRestartReason({ ...task, lastError: 'FULL_SYNCING: incomplete RDB' }), /全量未完成/)
+  assert.match(fullRestartReason({ ...task, lastError: 'INCR_SYNCING: no history' }), /增量无法续传/)
+  assert.equal(fullRestartReason({ ...task, status: 'READY' }), null)
+  assert.match(pauseNote({ status: 'FULL_SYNCING' }), /原地继续/)
+  assert.match(pauseNote({ status: 'INCR_SYNCING' }), /断开源连接/)
+  assert.match(pauseNote({ status: 'CAUGHT_UP' }), /暂停过久/)
 })

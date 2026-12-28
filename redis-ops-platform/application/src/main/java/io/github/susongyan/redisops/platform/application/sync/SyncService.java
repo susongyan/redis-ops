@@ -36,13 +36,14 @@ public class SyncService {
     private final long workerHeartbeatStaleSeconds;
     private final long workerRegistryRetentionSeconds;
     private final WorkerLoadPort workerLoads;
+    private final List<String> selectableBufferModes;
 
     public SyncService(SyncRepository sync, ClusterRelationRepository relations,
             ClusterRelationService relationService, ClusterRepository clusters,
             JobRepository jobs, AuditRepository audits, ObjectMapper json,
             @Value("${sync.worker.heartbeat-stale-seconds:60}") long workerHeartbeatStaleSeconds,
             @Value("${sync.worker.registry-retention-seconds:1800}") long workerRegistryRetentionSeconds,
-            WorkerLoadPort workerLoads) {
+            WorkerLoadPort workerLoads, @Value("${sync.hybrid-enabled:false}") boolean hybridEnabled) {
         this.sync = sync;
         this.relations = relations;
         this.relationService = relationService;
@@ -53,6 +54,18 @@ public class SyncService {
         this.workerHeartbeatStaleSeconds = workerHeartbeatStaleSeconds;
         this.workerRegistryRetentionSeconds = workerRegistryRetentionSeconds;
         this.workerLoads = workerLoads;
+        this.selectableBufferModes = hybridEnabled
+                ? List.of(SyncTask.BUFFER_MODE_SPOOL, SyncTask.BUFFER_MODE_MEMORY, SyncTask.BUFFER_MODE_HYBRID)
+                : List.of(SyncTask.BUFFER_MODE_SPOOL, SyncTask.BUFFER_MODE_MEMORY);
+    }
+
+    public List<String> selectableBufferModes() {
+        return selectableBufferModes;
+    }
+
+    private void requireSelectableBufferMode(String mode) {
+        if (!selectableBufferModes.contains(mode))
+            throw invalid("当前未开放 HYBRID，请选择其他同步缓冲模式");
     }
 
     @Transactional
@@ -99,13 +112,7 @@ public class SyncService {
                 additionalBlockedCommands, policyVersion, operator);
     }
 
-    /**
-     * {@code bufferMode} is the task's incremental buffer (ADR-055 in redis-ops-sync): null or SPOOL
-     * puts every command on disk, MEMORY lets them pass through memory alone once the applier has
-     * caught up. It is fixed here: the worker reads it from the row at every start, a MEMORY task's
-     * precheck reads the source's replication backlog against it, and it cannot be changed once the
-     * task is started ({@link #updateLimits}).
-     */
+    /** Buffer mode determines both the full transfer and the current run's incremental queue. */
     @Transactional
     public SyncTask create(Long relationId, Long sourceId, Long targetId, SyncPurpose purpose, SyncMode mode,
             Integer sourceDb, Integer targetDb, List<String> includes, List<String> excludes,
@@ -314,16 +321,32 @@ public class SyncService {
     public SyncTask requestStart(long id, long version, boolean writeFenced, String writeFenceNote,
             String resetMode, boolean allowTargetFlush, String workerInstance, boolean clearWorkerAssignment,
             String operator, String requestKey) {
+        return requestStart(id, version, writeFenced, writeFenceNote, resetMode, allowTargetFlush,
+                workerInstance, clearWorkerAssignment, null, operator, requestKey);
+    }
+
+    @Transactional
+    public SyncTask requestStart(long id, long version, boolean writeFenced, String writeFenceNote,
+            String resetMode, boolean allowTargetFlush, String workerInstance, boolean clearWorkerAssignment,
+            String confirmTaskNo, String operator, String requestKey) {
         var old = get(id);
         if (old.status() != SyncTaskStatus.READY)
             throw invalid("task must be READY");
         var report = sync.findLatestPrecheck(id).orElseThrow(() -> invalid("a successful precheck is required"));
         if (!report.validAt(Instant.now()))
             throw invalid("precheck report is missing, failed or older than 10 minutes");
+        if (!writeFenced)
+            throw invalid("请确认目标写入已隔离");
+        if ((old.fullSyncEpoch() != null || confirmTaskNo != null) && !old.taskNo().equals(confirmTaskNo))
+            throw invalid("请准确输入任务号，确认启动新的全量轮次");
+        if (old.fullSyncEpoch() != null && (resetMode == null || resetMode.isBlank()))
+            throw invalid("启动新轮次需要明确选择目标数据处理方式");
         String mode = resetMode == null || resetMode.isBlank()
                 ? SyncTask.RESET_MODE_PRESERVE
                 : resetMode.trim().toUpperCase(Locale.ROOT);
         boolean flush = SyncTask.RESET_MODE_FLUSH.equals(mode);
+        if (!flush && !SyncTask.RESET_MODE_PRESERVE.equals(mode))
+            throw invalid("resetMode must be PRESERVE or FLUSH");
         if (flush && !allowTargetFlush)
             throw invalid("FLUSH reset mode requires allowTargetFlush=true");
         // 契约 3: workerInstance=null keeps the assignment chosen at precheck time; clearing requires
@@ -336,6 +359,9 @@ public class SyncService {
         String assigned = clearWorkerAssignment ? null : (worker != null ? worker : previousAssigned);
         if (assigned != null)
             requireOnlineWorker(assigned, !clearWorkerAssignment && worker == null);
+        // A new round must retain the direction check previously enforced by RESTART_FULL.
+        if (old.fullSyncEpoch() != null)
+            guardSingleDirection(old.relationId(), old.sourceClusterId(), old.targetClusterId());
         guardTargetFlush(old, flush);
         String epoch = UUID.randomUUID().toString();
         var updated = replace(old, SyncTaskStatus.STARTING, SyncAction.START.name(), writeFenced, writeFenceNote,
@@ -375,9 +401,13 @@ public class SyncService {
     @Transactional
     public SyncTask requestResume(long id, long version, String operator, String requestKey) {
         var old = get(id);
-        guardSingleDirection(old.relationId(), old.sourceClusterId(), old.targetClusterId());
         if (!(old.status() == SyncTaskStatus.PAUSED || old.status() == SyncTaskStatus.BLOCKED))
             throw invalid("task must be PAUSED or BLOCKED");
+        if (old.fullSyncEpoch() == null || old.fullSyncEpoch().isBlank()
+                || "BLOCKED_REQUIRES_FULL_RESYNC".equals(old.blockedReason())
+                || "BLOCKED_CLUSTER_TOPOLOGY_CHANGED".equals(old.blockedReason()))
+            throw invalid("无法恢复本轮同步，请核对目标数据，重新预检并确认启动新一轮全量同步");
+        guardSingleDirection(old.relationId(), old.sourceClusterId(), old.targetClusterId());
         guardTargetFlush(old, false);
         update(replace(old, SyncTaskStatus.RESUMING, SyncAction.RESUME.name(), old.writeFenced(),
                 old.writeFenceNote(), null, null, null), version, operator, "resume requested");
@@ -388,30 +418,8 @@ public class SyncService {
     @Transactional
     public SyncTask requestRestartFull(long id, long version, String resetMode, boolean allowTargetFlush,
             Boolean writeFenced, String writeFenceNote, String operator, String requestKey) {
-        var old = get(id);
-        guardSingleDirection(old.relationId(), old.sourceClusterId(), old.targetClusterId());
-        if (old.status() != SyncTaskStatus.BLOCKED)
-            throw invalid("task must be BLOCKED");
-        String mode = resetMode == null || resetMode.isBlank()
-                ? SyncTask.RESET_MODE_PRESERVE
-                : resetMode.trim().toUpperCase(Locale.ROOT);
-        boolean flush = SyncTask.RESET_MODE_FLUSH.equals(mode);
-        if (flush && !allowTargetFlush)
-            throw invalid("FLUSH reset mode requires allowTargetFlush=true");
-        guardTargetFlush(old, flush);
-        // null keeps the current source-fence choice; an explicit value overrides it.
-        boolean fenced = writeFenced == null ? old.writeFenced() : writeFenced;
-        String fenceNote = writeFenced == null ? old.writeFenceNote() : writeFenceNote;
-        String epoch = UUID.randomUUID().toString();
-        var updated = replace(old, SyncTaskStatus.RESUMING, SyncAction.RESTART_FULL.name(), fenced, fenceNote,
-                null, epoch, null).withResetMode(mode);
-        update(updated, version, operator, flush
-                ? "full resync restart confirmed; target reset authorized"
-                : "full resync restart confirmed; target data preserved");
-        enqueue(SyncAction.RESTART_FULL, id, requestKey,
-                Map.of("taskId", id, "resetMode", mode, "allowTargetFlush", flush, "fullSyncEpoch", epoch));
-        audit(operator, "SYNC_RESTART_FULL_REQUEST", "SYNC_TASK", id);
-        return get(id);
+        // ADR-085: retain a clear rejection for old clients. START is the only full authorization.
+        throw invalid("请先重新预检，再核对目标数据并确认启动新一轮全量同步");
     }
 
     @Transactional
@@ -458,13 +466,7 @@ public class SyncService {
         return get(id);
     }
 
-    /**
-     * {@code bufferMode} null leaves the buffer as it is (ADR-055). A change is allowed only before
-     * the precheck: the precheck of a MEMORY task reports the source backlog for checkpoint recovery, so a report made
-     * for the other mode says nothing of the new one, and a READY
-     * task cannot be prechecked again. Once a task has started, its epoch is set and the mode is fixed:
-     * the worker reads it when it builds the runner, at a resume as at a start.
-     */
+    /** Omission keeps the previous mode. A completed precheck or prior run locks it. */
     @Transactional
     public SyncTask updateLimits(long id, long version, long rateLimit, long bandwidth, long spoolLimit,
             Integer fullApplyConcurrency, Integer fullApplyPipelineSize, Integer incrementalApplyPipelineSize,
@@ -494,10 +496,10 @@ public class SyncService {
             if (old.status() == SyncTaskStatus.READY)
                 throw invalid("buffer mode cannot be changed after the precheck, which was made for "
                         + buffer + "; start the task as it is or cancel it");
+            requireSelectableBufferMode(requestedBuffer);
             buffer = requestedBuffer;
         }
-        // The limit job is independent of an in-flight transition. In particular, the worker
-        // distinguishes RESUME from RESTART_FULL by desiredAction while both are RESUMING (ADR-050).
+        // Keep the pending control action intact when a limit update races a transition.
         String desired = switch (old.status()) {
             case CHECKING, STARTING, PAUSING, RESUMING, STOPPING -> old.desiredAction();
             default -> SyncAction.RATE_LIMIT.name();
@@ -705,6 +707,7 @@ public class SyncService {
             String includes, String excludes, String commandPolicy, long ops, long bandwidth, long spool,
             int fullApplyConcurrency, int fullApplyPipelineSize, int incrementalApplyPipelineSize,
             String bufferMode) {
+        requireSelectableBufferMode(bufferMode);
         var now = Instant.now();
         return new SyncTask(null,
                 "SYNC-" + UUID.randomUUID().toString().replace("-", "").substring(0, 20).toUpperCase(),
@@ -795,12 +798,11 @@ public class SyncService {
             throw invalid("key patterns must be nonblank and at most 1024 UTF-8 bytes");
         return List.copyOf(result);
     }
-    /** SPOOL, MEMORY, or SPOOL when nothing is named (ADR-055); anything else is refused. */
     private static String normalizeBufferMode(String value) {
         try {
             return SyncTask.normalizeBufferMode(value);
         } catch (IllegalArgumentException unknown) {
-            throw invalid("bufferMode must be SPOOL or MEMORY");
+            throw invalid("bufferMode must be SPOOL, MEMORY or HYBRID");
         }
     }
     private static long rateOrDefault(Long value, long fallback, String field) {

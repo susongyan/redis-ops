@@ -248,10 +248,23 @@ public final class EncryptedSpool implements AutoCloseable {
         this.limitBytes = limitBytes;
     }
 
+    private boolean runtimeOnly;
+
+    /** ADR-086. Never open or clear the files of a previous incarnation, even within one epoch. */
+    EncryptedSpool runtimeOnly() {
+        if (fullSyncEpoch == null || recovery || prepared)
+            throw new IllegalStateException("runtime buffer requires a fresh epoch directory");
+        runtimeOnly = true;
+        return this;
+    }
+
     public void prepare() throws IOException {
         if (fullSyncEpoch != null)
             directory = resolveEpochDirectory();
         createDirectoriesPinned(directory);
+        if (runtimeOnly) {
+            directory = Files.createDirectory(directory.resolve("run-" + java.util.UUID.randomUUID()));
+        }
         lockChannel = FileChannel.open(directory.resolve(".owner.lock"),
                 StandardOpenOption.CREATE, StandardOpenOption.WRITE);
         try {
@@ -265,7 +278,8 @@ public final class EncryptedSpool implements AutoCloseable {
             throw new SpoolLockedException("sync spool is already owned by another process");
         }
         try {
-            wipeFreshEpochDirectory();
+            if (!runtimeOnly)
+                wipeFreshEpochDirectory();
             // Before the tail check: a truncate and the force behind it stamp the last segment with now.
             lastAppendMillis = lastAppendMillis(existingSegments());
             Path marker = directory.resolve(CLEAN_CLOSE_MARKER);
@@ -1199,6 +1213,17 @@ public final class EncryptedSpool implements AutoCloseable {
             fsyncDirectory();
     }
 
+    private void releaseRuntimeFiles() {
+        // Only the private, randomly allocated run directory, with its owner lock still held.
+        try (var files = Files.list(directory)) {
+            for (Path file : files.toList())
+                if (!file.getFileName().toString().equals(".owner.lock"))
+                    Files.deleteIfExists(file);
+        } catch (IOException failure) {
+            log.warn("Deferring cleanup of runtime buffer for task {}", taskId);
+        }
+    }
+
     @Override
     public void close() {
         synchronized (this) {
@@ -1231,9 +1256,21 @@ public final class EncryptedSpool implements AutoCloseable {
                 }
                 if (key != null)
                     Arrays.fill(key, (byte) 0);
-                if (prepared && durable && !incompleteAppend && directoryLock != null)
-                    markCleanLocked();
+                if (prepared && directoryLock != null) {
+                    if (runtimeOnly)
+                        releaseRuntimeFiles();
+                    else if (durable && !incompleteAppend)
+                        markCleanLocked();
+                }
                 closeLock();
+                if (runtimeOnly && prepared) {
+                    try {
+                        Files.deleteIfExists(directory.resolve(".owner.lock"));
+                        Files.deleteIfExists(directory);
+                    } catch (IOException error) {
+                        log.warn("Retaining closed runtime spool for task {}", taskId);
+                    }
+                }
             }
         } finally {
             flushLock.unlock();

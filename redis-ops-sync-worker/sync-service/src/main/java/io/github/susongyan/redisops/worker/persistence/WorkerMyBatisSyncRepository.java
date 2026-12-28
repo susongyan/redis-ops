@@ -326,6 +326,11 @@ public class WorkerMyBatisSyncRepository implements WorkerSyncStatePort, WorkerS
         return fullSyncEpoch != null && mapper.countUnfinishedFullProgress(taskId, fullSyncEpoch) > 0;
     }
     @Override
+    public java.util.List<WorkerSyncChannelCheckpoint> sourceChannels(long taskId) {
+        return mapper.sourceChannels(taskId);
+    }
+
+    @Override
     public void upsertChannel(WorkerSyncChannelCheckpoint checkpoint) {
         mapper.upsertChannel(checkpoint);
     }

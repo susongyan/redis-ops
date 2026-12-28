@@ -41,6 +41,10 @@ final class SourceOffsetWatermark implements AutoCloseable {
          */
         Optional<MasterOffset> replicationOffset() throws IOException;
 
+        default boolean demoted() {
+            return false;
+        }
+
         /**
          * Wall-clock time of the connected node in milliseconds since the epoch, as {@code TIME}
          * reports it; empty when it does not answer with one.
@@ -263,5 +267,9 @@ final class SourceOffsetWatermark implements AutoCloseable {
         if (error instanceof RedisErrorException reply)
             return TargetErrorClass.errorWord(new RespValue.Error(reply.errorText())).orElse("ERR");
         return error.getClass().getSimpleName();
+    }
+    boolean demoted() {
+        Session current = session;
+        return current != null && current.demoted();
     }
 }

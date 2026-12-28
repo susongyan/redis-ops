@@ -21,6 +21,16 @@ public record WorkerSyncTask(Long id, String taskNo, Long relationId, long sourc
     /** Once the applier has caught up, incremental commands pass through memory alone (ADR-055). */
     public static final String BUFFER_MODE_MEMORY = "MEMORY";
 
+    public static final String BUFFER_MODE_HYBRID = "HYBRID";
+
+    public boolean streamFull() {
+        return !BUFFER_MODE_SPOOL.equals(bufferMode);
+    }
+
+    public boolean spoolIncremental() {
+        return !BUFFER_MODE_MEMORY.equals(bufferMode);
+    }
+
     public WorkerSyncTask {
         resetMode = normalizeResetMode(resetMode);
         bufferMode = normalizeBufferMode(bufferMode);
@@ -44,7 +54,8 @@ public record WorkerSyncTask(Long id, String taskNo, Long relationId, long sourc
         if (value == null || value.isBlank())
             return BUFFER_MODE_SPOOL;
         String normalized = value.trim().toUpperCase(Locale.ROOT);
-        if (!BUFFER_MODE_SPOOL.equals(normalized) && !BUFFER_MODE_MEMORY.equals(normalized))
+        if (!BUFFER_MODE_SPOOL.equals(normalized) && !BUFFER_MODE_MEMORY.equals(normalized)
+                && !BUFFER_MODE_HYBRID.equals(normalized))
             throw new IllegalArgumentException("invalid sync task buffer mode: " + value);
         return normalized;
     }

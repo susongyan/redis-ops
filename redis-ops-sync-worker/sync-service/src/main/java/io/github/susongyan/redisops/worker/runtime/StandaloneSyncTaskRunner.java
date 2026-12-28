@@ -38,7 +38,13 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     // warm so the resume finds it; these phases can only continue through a fresh recovery runner.
     private static final Set<String> TORN_DOWN_PHASES = Set.of("BLOCKED", "FAILED", "CANCELLED", "FINISHED",
             "LEASE_LOST");
-    private final boolean streaming;
+    private final boolean streamFull;
+    private final boolean spoolIncremental;
+    private volatile boolean disconnected;
+    private volatile boolean detachedPause;
+    private volatile SourceMasterMonitor monitor;
+    private static final class InputDetached extends RuntimeException {
+    }
     private final WorkerSyncTask originalTask;
     private final boolean recovery;
     private final WorkerRedisConnectionProfilePort profiles;
@@ -64,7 +70,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
      * The reader's handover to the applier (ADR-054): every command on disk, the applier reads its batches from the
      * spool.
      */
-    /** Replaced together with the spool when a resume starts the full sync over (ADR-052). */
+
     private volatile IncrementalInbox inbox;
     private final AtomicBoolean cancelled = new AtomicBoolean();
     private final AtomicBoolean stoppedByFailure = new AtomicBoolean();
@@ -89,14 +95,11 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     private volatile Future<?> reader;
     private volatile String lastFailure;
     private volatile boolean readerStarted;
-    private volatile boolean spoolFallback;
     /** When the spool makes an appended record durable (ADR-048 §2); the factory sets it before prepare(). */
     private long fsyncIntervalMillis = EncryptedSpool.DEFAULT_FSYNC_INTERVAL_MILLIS;
     private long fsyncBatchBytes = EncryptedSpool.DEFAULT_FSYNC_BATCH_BYTES;
     /** Incremental frame, argument and transaction ceilings (ADR-051); set before prepare(). */
     private ReplicationLimits replicationLimits = ReplicationLimits.defaults();
-    /** Whether a resume starts the full sync over for a task the source can no longer continue (ADR-052). */
-    private volatile boolean freshFullOnResume = true;
     private volatile SourceReplicationSession source;
     private volatile RedisEndpoint sourceEndpoint;
     private volatile RedisEndpoint targetEndpoint;
@@ -105,7 +108,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     private TargetCommandSession target;
     /** The source's replication offset as the reader last read it (ADR-043 §2); it decides an RPO of zero. */
     private volatile SourceOffsetWatermark watermark;
-    /** Read from other threads ({@link #spoolBytes()}, {@link #close()}); replaced on a full redo (ADR-052). */
+    /** Read from other threads ({@link #spoolBytes()}, {@link #close()}); replaced after disconnect (ADR-086). */
     private volatile EncryptedSpool spool;
     private CommandPlanner planner;
     private SourceExecutionBatcher transactionBatcher;
@@ -117,7 +120,6 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     private long lastMetricReceived;
     private long lastMetricApplied;
     private Instant lastMetricAt = Instant.now();
-    private long lastSourceMasterCheckNanos;
     /** Cleared by {@link #resume()} from the control thread; the applier is the only one to set it. */
     private volatile boolean caughtUp;
     /**
@@ -154,7 +156,8 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             long fullApplyQueueMaxBytes, Duration leaseSafetyMargin, Duration metricInterval,
             SplitKeySettings splitSettings, io.micrometer.core.instrument.MeterRegistry meters) {
         this.originalTask = task;
-        this.streaming = WorkerSyncTask.BUFFER_MODE_MEMORY.equals(task.bufferMode());
+        this.streamFull = task.streamFull();
+        this.spoolIncremental = task.spoolIncremental();
         this.recovery = recovery;
         this.profiles = profiles;
         this.sync = sync;
@@ -185,7 +188,8 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         this.limits = task;
         this.targetBatches = new TargetBatchApplier(this::reopenTargetSession, this::targetEvent);
         this.outage = new SpoolTargetRecovery(leaseGuard, applyGate, activeApplies, paused,
-                () -> finishing || cancelled.get() || stoppedByFailure.get(), this::saveMetricThrottled);
+                () -> finishing || disconnected || cancelled.get() || stoppedByFailure.get(),
+                this::saveMetricThrottled);
         this.workers = Executors.newFixedThreadPool(2, runnable -> {
             Thread thread = new Thread(runnable, "redis-sync-" + task.id());
             thread.setDaemon(true);
@@ -224,6 +228,16 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                 transactionPlanner = new SourceTransactionPlanner(filter, false, commandPolicy(),
                         originalTask.sourceDb());
             }
+            monitor = new SourceMasterMonitor(endpoints, sourceProfile, (primary, ignored) -> {
+                if (!cancelled.get() && !stoppedByFailure.get() && !detachedPause && leaseGuard.valid()
+                        && !primary.equals(sourceEndpoint)) {
+                    if (persistedOffset < 0)
+                        fail(new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC",
+                                "primary changed during full sync"));
+                    else
+                        disconnect();
+                }
+            });
             prepareSpool();
             target = new TargetCommandSession(targetProfile, targetEndpoint, originalTask.targetDb(), originalTask.id(),
                     connectTimeout, fullApplySocketTimeout);
@@ -313,6 +327,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             appliedOffset.set(full.offset());
             phase = "FULL_SYNCING";
             pipeline = workers.submit(() -> runFullPipeline(full));
+            monitor.start();
         } catch (IOException error) {
             throw new UncheckedIOException("cannot start source replication", error);
         }
@@ -322,9 +337,20 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     public void pause() {
         synchronized (applyGate) {
             paused.set(true);
+            detachedPause = live && persistedOffset >= 0;
+            phase = "PAUSING";
         }
-        phase = "PAUSING";
+        if (detachedPause) {
+            disconnect();
+            waitForPipeline(Duration.ofSeconds(30));
+        }
         waitForApplyToStop();
+        if (outage.unconfirmedWrite() || stoppedByFailure.get() || cancelled.get()
+                || (detachedPause && deferredCursor.dirty()))
+            throw new SyncBlockedException("BLOCKED_PAUSE_UNCONFIRMED", "could not confirm the final target cursor");
+        leaseGuard.assertValid();
+        if (detachedPause)
+            sync.updateTaskRpo(originalTask.id(), null);
         phase = "PAUSED";
     }
 
@@ -353,16 +379,29 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     @Override
     public void resume() {
         requirePrepared();
-        // The coordinator moves the task to INCR_SYNCING for the resume (ADR-040 §3, 2026-12-08):
-        // the catch-up is reported again from here. Nothing else made the applier leave its catch-up
-        // when the inbox was drained, and the task stayed in INCR_SYNCING until the next command.
-        // Both writes precede the un-paused flag the applier waits on, so it sees them.
         phase = "RESUMING";
         caughtUp = false;
-        paused.set(false);
-        if (pipeline == null || pipeline.isDone()) {
-            pipeline = workers.submit(this::runRecoveryPipeline);
+        if (detachedPause) {
+            pipeline = workers.submit(() -> {
+                try {
+                    restartInput();
+                    detachedPause = false;
+                    paused.set(false);
+                    applyLive();
+                } catch (Exception error) {
+                    fail(error);
+                }
+            });
+            return;
         }
+        paused.set(false);
+        if (pipeline == null || pipeline.isDone())
+            pipeline = workers.submit(this::runRecoveryPipeline);
+    }
+
+    @Override
+    public boolean pausedDuringFull() {
+        return !recovery && paused.get() && !live && persistedOffset < 0;
     }
 
     @Override
@@ -377,6 +416,8 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
 
     @Override
     public void finish() {
+        if (detachedPause || disconnected)
+            throw new SyncBlockedException("BLOCKED_FINAL_OFFSET_UNCONFIRMED", "cannot finish a disconnected source");
         finishing = true;
         SourceReplicationSession current = source;
         if (current != null) {
@@ -416,6 +457,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     public void cancel() {
         leaseGuard.revoke();
         cancelled.set(true);
+        closeQuietly(monitor);
         paused.set(false);
         closeSource();
         workers.shutdownNow();
@@ -432,7 +474,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     private void logLimits(WorkerSyncTask current, boolean update) {
         if (targetProfile != null)
             log.info(applyLimits.logLine(update, current, current, targetProfile.mode(), 1,
-                    originalTask.spoolLimitBytes(), current.spoolLimitBytes(), streaming, replicationLimits,
+                    originalTask.spoolLimitBytes(), current.spoolLimitBytes(), !spoolIncremental, replicationLimits,
                     fsyncIntervalMillis, fsyncBatchBytes));
     }
 
@@ -442,15 +484,6 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
      */
     public void configureReplicationLimits(ReplicationLimits replicationLimits) {
         this.replicationLimits = Objects.requireNonNull(replicationLimits, "replication limits are required");
-    }
-
-    /**
-     * Whether a resume whose source can no longer continue a task without a target cursor starts the
-     * full sync over (ADR-052) instead of blocking on {@code BLOCKED_REQUIRES_FULL_RESYNC}. To be
-     * called before {@link #prepare()}; the default is on.
-     */
-    public void configureResumePolicy(boolean freshFullOnResume) {
-        this.freshFullOnResume = freshFullOnResume;
     }
 
     /**
@@ -497,6 +530,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         try {
             leaseGuard.revoke();
             cancelled.set(true);
+            closeQuietly(monitor);
             closeSource();
             workers.shutdownNow();
             closeQuietly(target);
@@ -525,120 +559,20 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     private void runRecoveryPipeline() {
         try {
             leaseGuard.assertValid();
-            Optional<TargetCheckpoint> existing = checkpointAtFence;
-            // The continuation is asked for before anything is re-applied (ADR-052): the source's
-            // backlog only moves on while an RDB and a spool are replayed, so a link made behind them
-            // was refused for a gap the replay itself created. The reader streams from the
-            // continuation into the spool meanwhile; what the reader appends behind the replay, the
-            // applier skips (ADR-049: re-delivery is harmless). The offset asked for is the spool's
-            // end, the offset the replay would have reached.
-            long continuation;
-            long baseOffset = -1;
-            if (existing.isPresent()) {
-                TargetCheckpoint checkpoint = existing.get();
-                replicationId = checkpoint.replicationId();
-                appliedOffset.set(checkpoint.appliedOffset());
-                notifyAck();
-                receivedOffset.accumulateAndGet(checkpoint.appliedOffset(), Math::max);
-                sourceDatabase = checkpoint.sourceDatabase();
-                TargetCheckpoint adopted = applyTarget(List.of(),
-                        new TargetCheckpoint(originalTask.fullSyncEpoch(), generation, replicationId,
-                                checkpoint.appliedOffset(), sourceDatabase, Instant.now()));
-                appliedOffset.set(adopted.appliedOffset());
-                persistedOffset = adopted.appliedOffset();
-                receivedOffset.accumulateAndGet(adopted.appliedOffset(), Math::max);
-                continuation = continuationOffset(adopted.appliedOffset());
-            } else {
-                EncryptedSpool.FullMetadata metadata = streaming ? null : spool.fullMetadata().orElse(null);
-                if (metadata == null) {
-                    // Nothing of this full sync is on this disk (a takeover on another worker), and
-                    // the target has no cursor: the full sync is all there is to do.
-                    if (!freshFullOnResume)
-                        throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC",
-                                "full sync spool metadata is missing");
-                    freshFullOnResume(streaming ? "CHECKPOINT_MISSING" : "SPOOL_METADATA_MISSING", -1);
-                    return;
-                }
-                replicationId = metadata.replicationId();
-                baseOffset = metadata.baseOffset();
-                appliedOffset.set(baseOffset);
-                continuation = continuationOffset(baseOffset);
-            }
-            receivedOffset.accumulateAndGet(continuation, Math::max);
+            TargetCheckpoint previous = checkpointAtFence.orElseThrow(() -> new SyncBlockedException(
+                    "BLOCKED_REQUIRES_FULL_RESYNC", "full checkpoint missing; manual restart required"));
+            if (!previous.epoch().equals(originalTask.fullSyncEpoch()) || previous.generation() > generation)
+                throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC", "invalid target checkpoint");
+            TargetCheckpoint adopted = applyTarget(List.of(), new TargetCheckpoint(originalTask.fullSyncEpoch(),
+                    generation, previous.replicationId(), previous.appliedOffset(), previous.sourceDatabase(),
+                    Instant.now()));
             reportRecovery("RECOVERING_PSYNC", "RECOVERY_FROM_PSYNC");
-            try {
-                connectPartial(continuation);
-            } catch (SyncBlockedException refused) {
-                // A task without a cursor has nothing to lose but time: its target is a partial
-                // RESTORE of an RDB the source sends whole again.
-                if (!"BLOCKED_REQUIRES_FULL_RESYNC".equals(refused.reason()) || existing.isPresent()
-                        || !freshFullOnResume)
-                    throw refused;
-                freshFullOnResume("SOURCE_BACKLOG_GAP", continuation);
-                return;
-            }
-            if (existing.isEmpty()) {
-                restartFullProgress();
-                applyRdb(baseOffset, null);
-            }
-            if (!streaming) {
-                reportRecovery("RECOVERING_SPOOL", "RECOVERY_FROM_SPOOL");
-                replaySpool();
-            }
+            attachInput(adopted);
+            monitor.start();
             applyLive();
         } catch (Exception error) {
             fail(error);
         }
-    }
-
-    /**
-     * Where a resume asks the source to continue: the spool's last durable record and where the target
-     * stopped, whichever is further. In the memory phase the disk ends behind the target (ADR-055):
-     * what was applied from the queue is not on it, and the source is asked to continue from the
-     * cursor then, as from a record.
-     */
-    private long continuationOffset(long fallback) {
-        long durableEnd = streaming ? -1 : spool.durableEndOffset();
-        return durableEnd >= 0 ? Math.max(durableEnd, fallback) : fallback;
-    }
-
-    /**
-     * The full sync of a task without a target cursor starts over inside the same epoch (ADR-052):
-     * the source cannot continue the stream the spool ended at ({@code SOURCE_BACKLOG_GAP}), or
-     * nothing of the full sync is on this disk ({@code SPOOL_METADATA_MISSING}). The spool of the
-     * attempt goes first - its RDB and commands belong to a stream the source no longer offers -
-     * then the fresh start's pipeline runs on the wiped directory. The fence stays: it was
-     * published for this runtime above.
-     */
-    private void freshFullOnResume(String reason, long continuationOffset) throws Exception {
-        closeSource();
-        closeQuietly(spool);
-        spool = null;
-        // Wiped under its lock, exactly like a start that begins the epoch (ADR-047).
-        openSpool(false);
-        sync.deleteFullProgress(originalTask.id(), originalTask.fullSyncEpoch(), CHANNEL);
-        ReplicationReply.FullResync full = requestFullSync("full resync on resume did not receive FULLRESYNC");
-        reportRecovery("FULL_SYNCING", "FULL_RESYNC_STARTED channel=" + CHANNEL + " reason=" + reason
-                + " continuationOffset=" + continuationOffset + " fromReplId=" + replicationId
-                + " toReplId=" + full.replicationId() + " sourceOffset=" + full.offset());
-        replicationId = full.replicationId();
-        receivedOffset.set(full.offset());
-        appliedOffset.set(full.offset());
-        spoolRdb(source, full);
-    }
-
-    /**
-     * The progress rows of the full sync start over with the attempt that re-applies the spooled
-     * RDB (ADR-052): the upsert keeps the greater of old and new, so the first attempt's numbers
-     * would hide the re-apply. The RDB is already on disk, so it counts as received.
-     */
-    private void restartFullProgress() throws IOException {
-        sync.deleteFullProgress(originalTask.id(), originalTask.fullSyncEpoch(), CHANNEL);
-        fullProgress = new FullSyncProgressTracker(originalTask.id(), originalTask.fullSyncEpoch(), CHANNEL,
-                applyLimits.fullConcurrency(limits), sync);
-        long rdbBytes = spool.rdbBytes();
-        fullProgress.startReceiving(rdbBytes);
-        fullProgress.rdbReceived(rdbBytes);
     }
 
     private ReplicationReply.FullResync requestFullSync(String refusal) throws IOException {
@@ -666,13 +600,17 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                 restoreConcurrency, sync);
         fullProgress.startReceiving(full.transfer().length());
         long receiveStarted = System.nanoTime();
-        if (streaming) {
+        if (streamFull) {
             applyRdb(full.offset(), session.streamRdb(full, fullProgress::received));
             logFullStage("RDB_STREAM_AND_CHECKPOINT", receiveStarted);
             session.continueCommands(full.offset());
-            session.acknowledge(full.offset());
-            session.startAckSender(flowMetrics);
-            session.readTimeout(Duration.ofSeconds(1));
+            try {
+                session.acknowledge(full.offset());
+                startInput(session);
+            } catch (IOException lostAck) {
+                // The target baseline is already durable. Never erase it or re-run the full.
+                disconnect();
+            }
             applyLive();
             return;
         }
@@ -683,11 +621,8 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         logFullStage("RDB_RECEIVE_AND_SPOOL", receiveStarted);
         leaseGuard.assertValid();
         session.acknowledge(full.offset());
-        session.startAckSender(flowMetrics);
-        session.readTimeout(Duration.ofSeconds(1));
-        reader = workers.submit(this::readLoop);
+        startInput(session);
         applyRdb(full.offset(), null);
-        replaySpool();
         applyLive();
     }
 
@@ -740,11 +675,11 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                 new TargetCheckpoint(originalTask.fullSyncEpoch(), generation, replicationId,
                         baseOffset, sourceDatabase, Instant.now()));
         appliedOffset.set(checkpoint.appliedOffset());
-        notifyAck();
         persistedOffset = checkpoint.appliedOffset();
+        notifyAck();
         logFullStage("RDB_APPLY_AND_CHECKPOINT", applyStarted);
         fullProgress.completed();
-        if (!streaming)
+        if (!streamFull)
             spool.discardFullRdb();
         updateChannel("INCR_SYNCING");
         phase = "INCR_SYNCING";
@@ -792,129 +727,190 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         return splitSettings.enabled() && commandPolicy().allowSafeSplit();
     }
 
+    private void checkRole() {
+        if (!watermark.demoted())
+            return;
+        if (sourceProfile.mode() != WorkerClusterMode.SENTINEL)
+            throw new SyncBlockedException("BLOCKED_SOURCE_TRANSIENT",
+                    "directly configured source is no longer primary");
+        monitor.refresh();
+        disconnect();
+    }
+
     private void readLoop() {
         readerStarted = true;
-        while (!cancelled.get() && !stoppedByFailure.get()) {
-            try {
-                SourceReplicationSession currentSource = source;
-                if (currentSource == null)
+        try {
+            while (!cancelled.get() && !stoppedByFailure.get() && !disconnected) {
+                SourceReplicationSession current = source;
+                if (current == null)
                     return;
                 leaseGuard.assertValid();
-                // Finishing exits at the first boundary outside any transaction, rather than
-                // waiting for a 1s stream silence that a busy source never hits. Never cuts
-                // MULTI...EXEC: a MULTI still lying in the spool, not yet seen by the applier's
-                // assembler, is seen here by the stream's own state. What was read is on disk;
-                // the applier hands it all out before it ends (ADR-054).
-                if (finishing && !inbox.insideTransaction()
-                        && (transactionBatcher == null || !transactionBatcher.hasOpenTransaction()))
+                if (finishing && !inbox.insideTransaction())
                     return;
-                // Checked here, the last wait being over: the inbox never waits for the applier.
-                ReplicationCommand command = currentSource.readCommand();
+                ReplicationCommand command;
+                try {
+                    command = current.readCommand();
+                } catch (SocketTimeoutException timeout) {
+                    if (finishing)
+                        return;
+                    watermark.read();
+                    checkRole();
+                    continue;
+                } catch (IOException failure) {
+                    if (finishing || disconnected || cancelled.get())
+                        return;
+                    if (persistedOffset < 0)
+                        throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC",
+                                "source lost before full confirmation", failure);
+                    disconnect();
+                    return;
+                }
                 leaseGuard.assertValid();
-                long publishStart = System.nanoTime();
+                long started = System.nanoTime();
                 inbox.publish(command);
-                flowMetrics.published(command, publishStart);
-                currentSource.acknowledge(command.endOffset());
+                flowMetrics.published(command, started);
+                current.published(command.endOffset());
                 watermark.read();
-                refreshSourceMasterIfNeeded();
-                // The wait for room ends where the applier can catch up to. Never inside a transaction:
-                // its commands are applied as a whole, so what lies behind an open MULTI gives no space
-                // back until its EXEC is read. The rest of it is read on, within the tenth of the limit
-                // the wait leaves (more than that blocks the task, in the spool's append). What the wait
-                // seals comes back as soon as it is applied; the idle applier asks for it.
+                checkRole();
                 if (!inbox.insideTransaction())
-                    while (!cancelled.get() && !stoppedByFailure.get() && !finishing
+                    while (!cancelled.get() && !stoppedByFailure.get() && !finishing && !disconnected
                             && spool.bytes() >= spoolHighWaterBytes()) {
                         leaseGuard.assertValid();
                         inbox.sealForPressure();
                         Thread.sleep(100);
                     }
                 updateChannelThrottled("RUNNING");
-            } catch (SocketTimeoutException timeout) {
-                // The connection owns the ACK heartbeat independently of reads.
-                if (finishing)
-                    return;
-                // Read-only, and it keeps its failures to itself: only the master refresh may
-                // fail the task from here.
-                watermark.read();
-                try {
-                    refreshSourceMasterIfNeeded();
-                } catch (IOException refreshFailure) {
-                    fail(refreshFailure);
-                    return;
-                }
-            } catch (RespProtocolException | SyncBlockedException unsafe) {
-                fail(unsafe);
-                return;
-            } catch (InterruptedException interrupted) {
-                Thread.currentThread().interrupt();
-                return;
-            } catch (LeaseGuard.LeaseLostException error) {
-                // Nothing is left to renew the lease, so a reader that reconnected here would ask
-                // the source for a PSYNC every turn until the control loop notices. The failure path
-                // steps aside as every lease loss does (2026-12-20, live ⑧ of ADR-055).
-                fail(error);
-                return;
-            } catch (Exception error) {
-                if (cancelled.get() || stoppedByFailure.get())
-                    return;
-                if (finishing)
-                    return;
-                lastFailure = "source read interrupted: " + safe(error);
-                try {
-                    reconnect("source backlog cannot continue after disconnect");
-
-                } catch (Exception reconnectFailure) {
-                    fail(reconnectFailure);
-                    return;
-                }
             }
+        } catch (Exception failure) {
+            if (!cancelled.get() && !stoppedByFailure.get() && !disconnected)
+                fail(failure);
         }
     }
 
-    private void replaySpool() throws IOException {
-        // Every path here has the full data and its checkpoint on the target.
-        live = true;
+    /** Only the applier may change the input generation, after all writes from the old one. */
+    private void disconnect() {
+        synchronized (applyGate) {
+            disconnected = true;
+        }
+        closeSource();
+    }
+
+    private void stopInput() throws Exception {
+        closeSource();
+        if (reader != null) {
+            reader.get(15, TimeUnit.SECONDS);
+            reader = null;
+        }
+        if (outage.unconfirmedWrite())
+            throw new SyncBlockedException("BLOCKED_PAUSE_UNCONFIRMED", "target outcome is unknown");
+        flushDeferredCursor();
+        if (inbox != null)
+            inbox.close();
+        closeQuietly(spool);
+        watermark.reset();
+        if (transactionBatcher != null)
+            transactionBatcher = new SourceExecutionBatcher(replicationLimits.transactionMaxCommands(),
+                    replicationLimits.transactionMaxBytes());
+    }
+
+    private void restartInput() throws IOException {
         leaseGuard.assertValid();
-        var batch = new java.util.ArrayList<ReplicationCommand>(incrementalBatchSize());
-        spool.forEachCommandAfter(appliedOffset.get(), command -> {
-            batch.add(command);
-            if (batch.size() >= incrementalBatchSize()) {
-                applyBatchWhenAllowed(batch);
-                batch.clear();
-            }
-        });
-        if (!batch.isEmpty())
-            applyBatchWhenAllowed(batch);
+        reopenTarget(); // readControlState caches the last CAS on a live connection.
+        var state = target.readControlState(leaseGuard);
+        if (state.fence().isEmpty() || !state.fence().get().ownedBy(targetFence))
+            throw new TargetCommandSession.FencingException("target fence changed before source reconnect");
+        TargetCheckpoint c = state.cursor().orElseThrow(() -> new SyncBlockedException(
+                "BLOCKED_REQUIRES_FULL_RESYNC", "missing confirmed target checkpoint"));
+        TargetCheckpoint expected = outage.previous();
+        if (expected == null || !c.epoch().equals(targetFence.epoch()) || c.generation() != generation
+                || !c.replicationId().equals(expected.replicationId())
+                || c.sourceDatabase() != expected.sourceDatabase()
+                || c.appliedOffset() != persistedOffset)
+            throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC",
+                    "target checkpoint changed during reconnect");
+        prepareSpool();
+        attachInput(c);
+    }
+
+    private void attachInput(TargetCheckpoint cursor) throws IOException {
+        replicationId = cursor.replicationId();
+        sourceDatabase = cursor.sourceDatabase();
+        persistedOffset = cursor.appliedOffset();
+        appliedOffset.set(persistedOffset);
+        receivedOffset.set(persistedOffset);
+        caughtUp = false;
+        disconnected = false;
+        try {
+            source = openSource();
+            var reply = source.resumeFrom(replicationId, persistedOffset);
+            if (reply.replicationId() != null)
+                replicationId = reply.replicationId();
+            source.startCommands(persistedOffset, persistedOffset);
+            startInput(source);
+        } catch (IOException failure) {
+            throw new SyncBlockedException("BLOCKED_SOURCE_TRANSIENT", "incremental source unreachable", failure);
+        }
+    }
+
+    private void startInput(SourceReplicationSession session) throws IOException {
+        session.startAckSender(flowMetrics);
+        session.readTimeout(Duration.ofSeconds(1));
+        if (spoolIncremental)
+            reader = workers.submit(this::readLoop);
     }
 
     private void applyLive() throws Exception {
         live = true;
-        if (streaming)
+        while (!cancelled.get() && !stoppedByFailure.get()) {
+            try {
+                consumeInput();
+                return;
+            } catch (InputDetached detached) {
+                stopInput();
+                if (detachedPause)
+                    return;
+                if (finishing)
+                    throw new SyncBlockedException("BLOCKED_FINAL_OFFSET_UNCONFIRMED", "source changed during finish");
+                restartInput();
+            }
+        }
+    }
+
+    private void checkInput() {
+        if (disconnected)
+            throw new InputDetached();
+    }
+
+    private void consumeInput() throws Exception {
+        if (!spoolIncremental)
             readerStarted = true;
         while (!cancelled.get() && !stoppedByFailure.get()) {
+            checkInput();
             if (paused.get()) {
                 pausedTurn();
                 continue;
             }
-            List<ReplicationCommand> batch = streaming
+            List<ReplicationCommand> batch = !spoolIncremental
                     ? StreamingCommands.read(source, incrementalBatchSize(), true,
                             () -> stoppedByFailure.get() || cancelled.get() || paused.get()
                                     || (finishing && !inbox.insideTransaction()),
                             inbox, flowMetrics, leaseGuard, watermark,
-                            () -> reconnect("source backlog cannot continue after disconnect"),
-                            this::refreshSourceMasterIfNeeded)
+                            this::disconnect, () -> {
+                            })
                     : inbox.next(incrementalBatchSize(), TimeUnit.MILLISECONDS.toNanos(250));
+            if (!spoolIncremental)
+                checkRole();
+            checkInput();
             if (batch.isEmpty()) {
                 flushDeferredCursorIfDue();
                 // The prune behind the last batch may have been throttled, and a reader waiting on the
                 // spool limit for the space of what it sealed has nothing else to wait for.
-                if (!streaming)
+                if (spoolIncremental)
                     spool.pruneCommandsThrough(persistedOffset);
             } else
                 applyBatchWhenAllowed(batch);
             if (finishing && (reader == null || reader.isDone()) && inbox.drained()
-                    && (!streaming || !inbox.insideTransaction())) {
+                    && (spoolIncremental || !inbox.insideTransaction())) {
                 assertCompleteTransactionInput();
                 flushDeferredCursor();
                 if (appliedOffset.get() >= receivedOffset.get())
@@ -931,6 +927,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
      * (ADR-043), because the source moves on while nothing is applied.
      */
     private void pausedTurn() throws IOException {
+        checkInput();
         flushDeferredCursor();
         LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(50));
         saveMetricThrottled();
@@ -1064,11 +1061,13 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         while (true) {
             while (paused.get() && !cancelled.get() && !stoppedByFailure.get())
                 pausedTurn();
+            checkInput();
             if (cancelled.get() || stoppedByFailure.get())
                 throw new CancellationException("sync runner stopped before target apply");
             leaseGuard.assertValid();
             boolean acquired = applyPacer.acquire(operations, sourceBytes, limits.rateLimitOps(),
                     limits.bandwidthLimitBytesPerSecond(), () -> {
+                        checkInput();
                         if (paused.get() || cancelled.get() || stoppedByFailure.get())
                             return true;
                         leaseGuard.assertValid();
@@ -1124,57 +1123,13 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         }
         updateChannelThrottled("RUNNING");
         saveMetricThrottled();
-        if (!streaming)
+        if (spoolIncremental)
             spool.pruneCommandsThrough(persistedOffset);
-    }
-
-    /**
-     * Asks the source to continue at {@code continuation} - on a resume, the spool's end, asked for
-     * before the backlog is applied (ADR-052) - and starts the reader behind the answer.
-     */
-    private void connectPartial(long continuation) throws IOException {
-        leaseGuard.assertValid();
-        closeSource();
-        source = openSource();
-        continueFrom(source, continuation, "source backlog no longer contains the requested offset");
-        if (!streaming)
-            reader = workers.submit(this::readLoop);
-    }
-
-    private void reconnect(String refusal) throws IOException {
-        leaseGuard.assertValid();
-        long offset = receivedOffset.get();
-        closeSource();
-        source = openSource();
-        continueFrom(source, offset, refusal);
-    }
-
-    /**
-     * PSYNC at {@code offset} and switches the session to the command stream. A FULLRESYNC answer
-     * past {@code offset} under the replication id the task stopped at is retried for the byte
-     * behind it first (see {@link SourceReplicationSession#startContinuation(String, long)}); a
-     * FULLRESYNC that remains blocks with {@code refusal} unless it starts at {@code offset} under
-     * that id, in which case the session drains the RDB and continues.
-     */
-    private void continueFrom(SourceReplicationSession session, long offset, String refusal) throws IOException {
-        ReplicationReply reply = session.startContinuation(replicationId, offset);
-        if (reply instanceof ReplicationReply.FullResync full) {
-            if (!SourceReplicationSession.startsAtOurOffset(full, replicationId, offset))
-                throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC", refusal);
-            log.info(
-                    "Standalone sync task {}: the source offers a full resync at offset {} where the task stopped, discarded the RDB ({} bytes)",
-                    originalTask.id(), offset, session.drainRdb(full));
-        }
-        if (reply instanceof ReplicationReply.Continue continued && continued.replicationId() != null)
-            replicationId = continued.replicationId();
-        session.startCommands(offset, appliedOffset.get());
-        session.startAckSender(flowMetrics);
-        session.readTimeout(Duration.ofSeconds(1));
     }
 
     private void markCaughtUpIfNeeded() {
         if (!stoppedByFailure.get() && !caughtUp && appliedOffset.get() == receivedOffset.get()
-                && inbox.drained() && (!streaming || !inbox.insideTransaction())) {
+                && inbox.drained() && (spoolIncremental || !inbox.insideTransaction())) {
             caughtUp = true;
             phase = "CAUGHT_UP";
             reporter.transition(originalTask.id(), SyncContractStatus.CAUGHT_UP, 0L, null, null,
@@ -1222,7 +1177,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         // applied, which are more than the reader has taken in so far.
         long gap = Math.max(0, currentReceived - currentApplied);
         SourceOffsetWatermark.Watermark reading = watermark == null ? null : watermark.watermark();
-        if (live && !streaming)
+        if (live && spoolIncremental)
             spoolPressure.observe(originalTask.id(), CHANNEL, spoolHighWaterBytes(), new SpoolPressure.Sample(
                     System.nanoTime(), now, spool.usage(), currentReceived, currentApplied, persistedOffset,
                     replicationId, reading));
@@ -1305,7 +1260,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         SourceReplicationSession session = new SourceReplicationSession(sourceProfile, sourceEndpoint,
                 connectTimeout);
         session.configureFrameLimits(replicationLimits.maxFrameBytes(), replicationLimits.maxArguments());
-        session.acknowledgeUpTo(spool, appliedOffset::get, leaseGuard);
+        session.acknowledgeUpTo(spool, () -> persistedOffset, leaseGuard);
         return session;
     }
 
@@ -1330,7 +1285,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                     sourceDatabase, Instant.now()));
             persistedOffset = committed.appliedOffset();
             deferredCursor.written(committed.appliedOffset());
-            if (!streaming)
+            if (spoolIncremental)
                 spool.pruneCommandsThrough(persistedOffset);
         } finally {
             targetApplyFinished();
@@ -1344,7 +1299,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
 
     private TargetCheckpoint applyTarget(List<CommandPlan.PlannedCommand> commands, TargetCheckpoint checkpoint,
             boolean transaction) throws IOException {
-        TargetCheckpoint previous = live && !streaming ? outage.previous() : null;
+        TargetCheckpoint previous = live && spoolIncremental ? outage.previous() : null;
         TargetCheckpoint confirmed = targetBatches.apply(
                 new TargetBatchApplier.SessionBatch(() -> target, commands, transaction),
                 checkpoint, targetFence, leaseGuard, previous, this::awaitTarget);
@@ -1395,29 +1350,6 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         }
     }
 
-    private void refreshSourceMasterIfNeeded() throws IOException {
-        if (sourceProfile.mode() != WorkerClusterMode.SENTINEL)
-            return;
-        long now = System.nanoTime();
-        if (now - lastSourceMasterCheckNanos < TimeUnit.SECONDS.toNanos(1))
-            return;
-        lastSourceMasterCheckNanos = now;
-        RedisEndpoint current = endpoints.resolvePrimary(sourceProfile);
-        if (current.equals(sourceEndpoint))
-            return;
-        long offset = receivedOffset.get();
-        closeSource();
-        RedisEndpoint previous = sourceEndpoint;
-        sourceEndpoint = current;
-        source = openSourceSession();
-        continueFrom(source, offset, "new Sentinel master cannot continue from the current replication offset");
-        // The watermark's connection still points at the old master: drop it, the next reading
-        // reopens against sourceEndpoint.
-        watermark.reset();
-        sync.appendTaskEvent(originalTask.id(), "sync:" + targetFence.workerId(),
-                "SOURCE_MASTER_CHANGED from=" + address(previous) + " to=" + address(sourceEndpoint));
-    }
-
     private static String address(RedisEndpoint endpoint) {
         return endpoint.host() + ":" + endpoint.port();
     }
@@ -1439,7 +1371,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     }
 
     private void requirePrepared() {
-        if ((!streaming && spool == null) || target == null || generation < 1)
+        if ((spoolIncremental && spool == null) || target == null || generation < 1)
             throw new IllegalStateException("sync runner is not prepared and leased");
     }
 
@@ -1463,6 +1395,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         while (!cancelled.get() && !stoppedByFailure.get()) {
             leaseGuard.assertValid();
             synchronized (applyGate) {
+                checkInput();
                 if (!paused.get()) {
                     activeApplies.incrementAndGet();
                     return;
@@ -1494,8 +1427,14 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     }
 
     private void fail(Throwable error) {
-        if (cancelled.get())
+        if (cancelled.get() || !stoppedByFailure.compareAndSet(false, true))
             return;
+        closeQuietly(monitor);
+        if (!recovery && persistedOffset < 0 && "FULL_SYNCING".equals(phase)
+                && !(error instanceof LeaseGuard.LeaseLostException)
+                && !(error instanceof TargetCommandSession.FencingException))
+            error = new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC",
+                    "full import failed; manual restart required", error);
         if (error instanceof TransientReplicationException transientSource)
             error = new SyncBlockedException("BLOCKED_SOURCE_TRANSIENT", transientSource.getMessage());
         // The phase the failure happened in: every record of it names it (ADR-041 §2).
@@ -1602,7 +1541,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                     () -> target.publishFence(targetFence, leaseGuard), this::reopenTarget, leaseGuard,
                     this::targetEvent).publish();
             checkpointAtFence = publication.checkpoint();
-            String action = spoolFallback ? "RECOVERING_PSYNC" : recoveryAction;
+            String action = recoveryAction;
             sync.updateRuntimeObservation(new WorkerRuntimeObservation(originalTask.id(), targetFence.workerId(),
                     "FENCE_PUBLISHED", targetFence.generation(), targetFence.publishedAt(), action, null));
             sync.appendTaskEvent(originalTask.id(), "sync:" + targetFence.workerId(),
@@ -1627,38 +1566,11 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     }
 
     private void prepareSpool() throws IOException {
-        // The spool directory is bound to the full sync epoch (ADR-047): a fresh full sync never
-        // reads the previous epoch's segments, and a recovery continues only its own epoch's.
-        openSpool(recovery);
-    }
-
-    /**
-     * Opens the task's spool and the reader's inbox over it. {@code continuing} false is a start that
-     * begins the epoch and also the full sync a resume starts over (ADR-052): the directory is wiped
-     * under its lock, and whatever is in it belongs to the attempt that is left behind.
-     */
-    private void openSpool(boolean continuing) throws IOException {
-        if (streaming) {
-            inbox = newInbox();
-            return;
-        }
-        EncryptedSpool primary = newSpool(dataDirectory, continuing);
-        try {
-            primary.prepare();
-            spool = primary;
-        } catch (EncryptedSpool.SpoolLockedException error) {
-            primary.close();
-            if (!recovery)
-                throw error;
-            spoolFallback = true;
-            Path takeoverDirectory = dataDirectory.resolve("takeover-" + java.util.UUID.randomUUID());
-            spool = newSpool(takeoverDirectory, continuing);
+        if (spoolIncremental) {
+            spool = newSpool();
             spool.prepare();
         }
         inbox = newInbox();
-        // What the process before left of the receive-time index, as far as the spool holds durably
-        // (ADR-053): the commands it replays first keep their absolute TTLs. A wiped directory has none.
-        inbox.load();
     }
 
     private void notifyAck() {
@@ -1667,10 +1579,10 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             session.progressChanged();
     }
 
-    private EncryptedSpool newSpool(Path directory, boolean continuing) {
-        EncryptedSpool spool = new EncryptedSpool(directory, originalTask.id(), null,
-                originalTask.fullSyncEpoch(), continuing, spoolKeys.taskKey(originalTask.id()),
-                spoolKeys.encryption(), applyLimits.segmentBytes(), originalTask.spoolLimitBytes());
+    private EncryptedSpool newSpool() {
+        EncryptedSpool spool = new EncryptedSpool(dataDirectory, originalTask.id(), null,
+                originalTask.fullSyncEpoch(), false, spoolKeys.taskKey(originalTask.id()),
+                spoolKeys.encryption(), applyLimits.segmentBytes(), originalTask.spoolLimitBytes()).runtimeOnly();
         spool.limitCommandReads(replicationLimits.spoolRecordReadLimitBytes(), replicationLimits.maxArguments());
         spool.metrics(flowMetrics);
         spool.onDurable(this::notifyAck);

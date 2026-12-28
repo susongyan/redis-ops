@@ -83,7 +83,7 @@ class SyncPrecheckClusterLabelTest {
             verify(clusters, times(run)).get(1L);
             verify(clusters, times(run)).get(2L);
             // Two live versions, the 7.x -> 5.x FUNCTION probe, history, size and the fresh namespace check.
-            assertEquals(6 * run, profilesRead.get());
+            assertEquals(7 * run, profilesRead.get());
         }
     }
 
