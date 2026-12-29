@@ -45,6 +45,27 @@ class RunnerFailureBoundaryTest {
             List.of("INCR".getBytes(US_ASCII), "k".getBytes(US_ASCII)), 1, 21);
 
     @Test
+    void emptyReplacementQueueCannotReportCaughtUpUntilTheSourceWatermarkIsCovered() throws Exception {
+        try (var runner = runner(false)) {
+            var watermark = mock(SourceOffsetWatermark.class, withSettings().mockMaker("mock-maker-inline"));
+            setField(runner, "watermark", watermark);
+            setField(runner, "replicationId", "history");
+            setField(runner, "awaitingResumeWatermark", true);
+            ((AtomicLong) getField(runner, "appliedOffset")).set(100);
+            ((AtomicLong) getField(runner, "receivedOffset")).set(100);
+            invokeMethod(runner, "markCaughtUpIfNeeded");
+            when(watermark.watermark()).thenReturn(new SourceOffsetWatermark.Watermark(
+                    new SourceOffsetWatermark.MasterOffset("history", 200), Instant.now()));
+            invokeMethod(runner, "markCaughtUpIfNeeded");
+            verifyNoInteractions(reporter);
+            ((AtomicLong) getField(runner, "appliedOffset")).set(200);
+            ((AtomicLong) getField(runner, "receivedOffset")).set(200);
+            invokeMethod(runner, "markCaughtUpIfNeeded");
+            verify(reporter).transition(eq(17L), eq(SyncContractStatus.CAUGHT_UP), eq(0L), isNull(), isNull(), any());
+        }
+    }
+
+    @Test
     void revocationCancelsPendingWritesWithoutFailingOrPurgingTheSuccessor() throws Exception {
         try (var runner = runner(true);
                 var server = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {

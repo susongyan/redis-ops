@@ -122,6 +122,8 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     private Instant lastMetricAt = Instant.now();
     /** Cleared by {@link #resume()} from the control thread; the applier is the only one to set it. */
     private volatile boolean caughtUp;
+    /** A freshly attached queue starts empty, even when the source has a backlog. Applier only. */
+    private boolean awaitingResumeWatermark;
     /**
      * The full data is on the target and the applier works on the stream: only now does {@code appliedOffset}
      * mean what the offset watermark compares it with.
@@ -869,6 +871,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             var reply = next.resumeFrom(replicationId, persistedOffset);
             if (reply.replicationId() != null)
                 replicationId = reply.replicationId();
+            awaitingResumeWatermark = true;
             next.startCommands(persistedOffset, persistedOffset);
             startInput(next);
         } catch (IOException | RespProtocolException failure) {
@@ -1166,6 +1169,10 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         if (!stoppedByFailure.get() && !disconnected && !paused.get() && !caughtUp
                 && appliedOffset.get() == receivedOffset.get()
                 && inbox.drained() && (spoolIncremental || !inbox.insideTransaction())) {
+            if (awaitingResumeWatermark && !SourceOffsetWatermark.provesZero(
+                    watermark.watermark(), replicationId, appliedOffset.get(), Instant.now()))
+                return;
+            awaitingResumeWatermark = false;
             caughtUp = true;
             phase = "CAUGHT_UP";
             reporter.transition(originalTask.id(), SyncContractStatus.CAUGHT_UP, 0L, null, null,

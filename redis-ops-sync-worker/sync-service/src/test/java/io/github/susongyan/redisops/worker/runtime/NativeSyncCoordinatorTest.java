@@ -129,6 +129,30 @@ class NativeSyncCoordinatorTest {
     }
 
     @Test
+    void coldResumeDiscoveryFailurePreservesTheCursorUnderTheOriginalDispatch() {
+        var service = mock(WorkerSyncStatePort.class);
+        var runners = mock(NativeSyncRunnerManager.class);
+        var janitor = mock(SyncReservedKeyJanitor.class);
+        var task = task(SyncContractStatus.RESUMING, 7);
+        var job = control("SYNC_RESUME", null);
+        var coordinator = new NativeSyncCoordinator(service, mock(SyncPrecheckExecutor.class),
+                mock(TargetResetter.class), runners, janitor, "test", 30);
+        when(service.get(1)).thenReturn(task);
+        doThrow(new io.github.susongyan.redisops.worker.protocol.RespProtocolException("CLUSTER SLOTS refused"),
+                new java.io.UncheckedIOException(new java.io.IOException("source unavailable")),
+                new SyncBlockedException("BLOCKED_CLUSTER_TOPOLOGY_CHANGED", "ambiguous source channels"))
+                .when(runners).prepareForResume(eq(task), anyString(), anyLong(), eq(job));
+        for (int i = 0; i < 3; i++)
+            coordinator.resume(job);
+        verify(service, times(2)).blockPendingResume(eq(1L), eq(7L), eq(coordinator.instanceId()), eq(job),
+                eq("BLOCKED_RESUME_PRECHECK"), anyString());
+        verify(service).blockPendingResume(eq(1L), eq(7L), eq(coordinator.instanceId()), eq(job),
+                eq("BLOCKED_CLUSTER_TOPOLOGY_CHANGED"), anyString());
+        verify(runners, never()).abort(anyLong(), any());
+        verifyNoInteractions(janitor);
+    }
+
+    @Test
     void resumeFailureAbortsAndFailsClosed() {
         WorkerSyncStatePort service = mock(WorkerSyncStatePort.class);
         NativeSyncRunnerManager runners = mock(NativeSyncRunnerManager.class);

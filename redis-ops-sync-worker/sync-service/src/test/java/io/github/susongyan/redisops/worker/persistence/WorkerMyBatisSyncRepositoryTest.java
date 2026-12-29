@@ -20,6 +20,21 @@ import static org.mockito.Mockito.*;
 
 class WorkerMyBatisSyncRepositoryTest {
     @Test
+    void onlyTheCurrentResumeDispatchCanReportPreparationBlocked() {
+        var job = new WorkerControlJob(41, "SYNC_RESUME", 7, "token", "epoch");
+        when(mapper.lockRuntimeClaim(7, "owner", job)).thenReturn(7L);
+        when(mapper.pendingStartupVersion(7, 3, "owner", job)).thenReturn(null, 3L);
+        when(mapper.findTask(7)).thenReturn(task(SyncContractStatus.RESUMING, 3));
+        when(mapper.transitionTask(7, 3, "BLOCKED", null, "BLOCKED_RESUME_PRECHECK", "unavailable"))
+                .thenReturn(1);
+        assertThatThrownBy(() -> repository.blockPendingResume(7, 3, "owner", job, "BLOCKED_RESUME_PRECHECK",
+                "unavailable")).isInstanceOf(SyncRuntimeLeasedException.class);
+        verify(mapper, never()).transitionTask(anyLong(), anyLong(), anyString(), any(), any(), any());
+        repository.blockPendingResume(7, 3, "owner", job, "BLOCKED_RESUME_PRECHECK", "unavailable");
+        verify(mapper).transitionTask(7, 3, "BLOCKED", null, "BLOCKED_RESUME_PRECHECK", "unavailable");
+    }
+
+    @Test
     void clusterObservationsAreReadFromTheLatestStartAndUpdatedOnlyByItsLiveGeneration() {
         var observation = new WorkerSyncChannelCheckpoint(7, "master-a", "a:6379", "[\"0-9\"]", "id",
                 123, 120, "RUNNING", null, Instant.now());

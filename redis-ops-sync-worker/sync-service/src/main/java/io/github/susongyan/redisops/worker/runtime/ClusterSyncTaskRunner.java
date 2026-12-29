@@ -859,6 +859,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
          */
         private volatile boolean live;
         private volatile boolean caughtUp;
+        private boolean awaitingResumeWatermark;
         /** What the last sample concluded about an RPO of zero; read by {@link #mirrorRpo()} of any channel. */
         private volatile boolean rpoProvenZero;
         private volatile int sourceDatabase;
@@ -1079,6 +1080,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                 }
                 if (detachedPause)
                     return;
+                awaitingResumeWatermark = true;
                 source.startCommands(persisted, persisted);
                 startInput();
             } catch (IOException | RespProtocolException failure) {
@@ -1108,7 +1110,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                     throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC",
                             "target cursor changed while source disconnected");
                 return cursor;
-            } catch (IOException failure) {
+            } catch (IOException | RespProtocolException failure) {
                 throw new SyncBlockedException("BLOCKED_TARGET_UNREACHABLE", "cannot check target cursor", failure);
             }
         }
@@ -1513,6 +1515,9 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             live = false;
             caughtUp = false;
             rpoProvenZero = false;
+            // A disconnect invalidates the previous sample even inside the metrics throttle window.
+            if (!detachedPause && !finishing)
+                sync.updateTaskRpo(task.id(), null);
             if (reader != null) {
                 reader.get(30, TimeUnit.SECONDS);
                 reader = null;
@@ -1634,8 +1639,11 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                     if (applied.get() >= received.get())
                         return;
                 }
-                if (!caughtUp && applied.get() == received.get() && inbox.drained()
-                        && (spoolIncremental || !inbox.insideTransaction())) {
+                if (!caughtUp && !disconnecting && applied.get() == received.get() && inbox.drained()
+                        && (spoolIncremental || !inbox.insideTransaction())
+                        && (!awaitingResumeWatermark || SourceOffsetWatermark.provesZero(
+                                watermark.watermark(), replicationId, applied.get(), Instant.now()))) {
+                    awaitingResumeWatermark = false;
                     caughtUp = true;
                     channelCaughtUp();
                 }

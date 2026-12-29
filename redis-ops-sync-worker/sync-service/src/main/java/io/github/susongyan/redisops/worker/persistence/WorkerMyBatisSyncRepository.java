@@ -192,11 +192,26 @@ public class WorkerMyBatisSyncRepository implements WorkerSyncStatePort, WorkerS
     @Transactional
     public void failPendingStartup(long taskId, long version, String owner, WorkerControlJob job, String error,
             String message) {
+        requirePendingDispatch(taskId, version, owner, job);
+        engineTransition(taskId, version, SyncContractStatus.FAILED, null, null, error, message,
+                startupOperator(owner, null));
+    }
+
+    @Override
+    @Transactional
+    public void blockPendingResume(long taskId, long version, String owner, WorkerControlJob job, String reason,
+            String error) {
+        requirePendingDispatch(taskId, version, owner, job);
+        if (get(taskId).status() != SyncContractStatus.RESUMING || !"SYNC_RESUME".equals(job.type()))
+            throw new SyncRuntimeLeasedException();
+        engineTransition(taskId, version, SyncContractStatus.BLOCKED, null, reason, error, error,
+                startupOperator(owner, null));
+    }
+
+    private void requirePendingDispatch(long taskId, long version, String owner, WorkerControlJob job) {
         if (mapper.lockRuntimeClaim(taskId, owner, job) == null
                 || mapper.pendingStartupVersion(taskId, version, owner, job) == null)
             throw new SyncRuntimeLeasedException();
-        engineTransition(taskId, version, SyncContractStatus.FAILED, null, null, error, message,
-                startupOperator(owner, null));
     }
 
     @Override

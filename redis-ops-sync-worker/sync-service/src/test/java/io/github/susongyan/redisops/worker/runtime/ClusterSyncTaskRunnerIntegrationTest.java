@@ -1094,8 +1094,13 @@ class ClusterSyncTaskRunnerIntegrationTest {
                         runner);
                 assertTrue("1".equals(target.sync().get(counter)));
                 int before = resolutions.get();
+                var endpoint = new RedisEndpoint(anchorNode.endpoint().host(), proxy.port());
+                assertTrue(hasSharedChannel(runner, endpoint), "warm write did not use the proxy");
                 long cut = System.nanoTime();
                 proxy.close();
+                // This scenario covers an outage BEFORE a write, not loss of an INCR reply.
+                // If the writer races the idle EOF it must block on the unknown outcome.
+                await(() -> !hasSharedChannel(runner, endpoint), runner);
                 var confirmed = channelCursor(anchor, task.id(), channel, first.slotStart());
                 long spoolBefore = runner.spoolBytes();
                 source.sync().incr(counter);
@@ -3009,6 +3014,14 @@ class ClusterSyncTaskRunnerIntegrationTest {
                 spoolDirectory, segmentBytes, Duration.ofSeconds(5), Duration.ofSeconds(10), 4, 32, 8, 100,
                 4 * 1024 * 1024L, 64 * 1024 * 1024L, Duration.ofSeconds(2), Duration.ofMillis(200), split,
                 probeMeters);
+    }
+
+    private static boolean hasSharedChannel(ClusterSyncTaskRunner runner, RedisEndpoint endpoint) {
+        var pool = org.springframework.test.util.ReflectionTestUtils.getField(runner, "targetChannels");
+        synchronized (pool) {
+            var channels = (Map<?, ?>) org.springframework.test.util.ReflectionTestUtils.getField(pool, "channels");
+            return channels.containsKey(endpoint);
+        }
     }
 
     /**

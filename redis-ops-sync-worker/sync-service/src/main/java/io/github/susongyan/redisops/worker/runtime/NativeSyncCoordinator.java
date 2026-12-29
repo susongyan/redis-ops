@@ -4,12 +4,14 @@ import io.github.susongyan.redisops.sync.contract.SyncContractStatus;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncTask;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncPrecheckReport;
 import io.github.susongyan.redisops.worker.persistence.WorkerSyncStatePort;
+import io.github.susongyan.redisops.worker.protocol.RespProtocolException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
+import java.io.UncheckedIOException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -166,6 +168,7 @@ public class NativeSyncCoordinator {
             return;
         }
         boolean preparedHere = false;
+        boolean preparingColdResume = false;
         try {
             if (task.fullSyncEpoch() == null || task.fullSyncEpoch().isBlank()
                     || "BLOCKED_REQUIRES_FULL_RESYNC".equals(task.blockedReason())
@@ -178,7 +181,9 @@ public class NativeSyncCoordinator {
             boolean alreadyResumable = runners.resumableInPlace(taskId);
             // Prepare before mutating the task row so capacity backpressure or a competing recovery
             // takeover never leaves the task in INCR_SYNCING with no runner (ADR-050).
+            preparingColdResume = !alreadyResumable;
             runners.prepareForResume(task, instanceId, leaseSeconds, job);
+            preparingColdResume = false;
             preparedHere = !alreadyResumable;
             slotWaitSince.remove(taskId);
             WorkerSyncTask current = service.get(taskId);
@@ -207,6 +212,17 @@ public class NativeSyncCoordinator {
             log.info("Sync task {} resume skipped: runtime is already leased by another worker", taskId);
         } catch (RuntimeException error) {
             slotWaitSince.remove(taskId);
+            if (preparingColdResume && (error instanceof RespProtocolException
+                    || error instanceof UncheckedIOException || error instanceof SyncBlockedException)) {
+                // The manager closed its uninstalled candidate. Never abort a concurrent owner
+                // or fail the task and purge its cursor merely because discovery failed.
+                String reason = error instanceof SyncBlockedException blocked
+                        ? blocked.reason()
+                        : "BLOCKED_RESUME_PRECHECK";
+                service.blockPendingResume(taskId, task.version(), instanceId, job, reason,
+                        "incremental resume preparation blocked: " + error.getClass().getSimpleName());
+                return;
+            }
             runners.abort(taskId, error);
             failIfPossible(taskId, error, "sync runner failed");
             throw error;

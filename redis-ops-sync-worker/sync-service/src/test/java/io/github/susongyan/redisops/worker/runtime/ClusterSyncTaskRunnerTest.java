@@ -186,6 +186,23 @@ class ClusterSyncTaskRunnerTest {
     }
 
     @Test
+    void aRefusedTargetCursorReadAfterDisconnectDoesNotPurgeTheCheckpoint(@TempDir Path data) throws Exception {
+        try (var fixture = new Recovery(data, true)) {
+            var channels = (List<?>) org.springframework.test.util.ReflectionTestUtils.getField(fixture.runner,
+                    "channels");
+            var outage = (SpoolTargetRecovery) org.springframework.test.util.ReflectionTestUtils
+                    .getField(channels.getFirst(), "outage");
+            outage.confirmed(fixture.cursor);
+            doThrow(new RespProtocolException("GET checkpoint refused")).when(fixture.router).readWindowState(any());
+            fixture.runner.resume();
+            verify(fixture.reporter, timeout(3000)).transition(eq(17L), eq(SyncContractStatus.BLOCKED),
+                    isNull(), eq("BLOCKED_TARGET_UNREACHABLE"), any(), any());
+            verify(fixture.router, never()).publishFences(any(), any(), any());
+            verify(fixture.reporter, never()).purgeTargetIfTerminal(anyLong());
+        }
+    }
+
+    @Test
     void continuationProtocolRefusalKeepsTargetCursor(@TempDir Path data) throws Exception {
         try (var fixture = new Recovery(data, true)) {
             when(fixture.router.publishFences(any(), any(), any()))
