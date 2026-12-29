@@ -295,7 +295,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
             for (Channel channel : channels)
                 channel.awaitPaused(deadline);
-            sync.updateTaskRpo(task.id(), null);
+            SyncRunnerStateReporter.recordRpo(() -> sync.updateTaskRpo(task.id(), null));
         }
         leaseGuard.assertValid();
         if (cancelled.get() || channels.stream().anyMatch(channel -> channel.outage.unconfirmedWrite()))
@@ -1517,7 +1517,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             rpoProvenZero = false;
             // A disconnect invalidates the previous sample even inside the metrics throttle window.
             if (!detachedPause && !finishing)
-                sync.updateTaskRpo(task.id(), null);
+                SyncRunnerStateReporter.recordRpo(() -> sync.updateTaskRpo(task.id(), null));
             if (reader != null) {
                 reader.get(30, TimeUnit.SECONDS);
                 reader = null;
@@ -2213,10 +2213,11 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             boolean provenZero = live
                     && SourceOffsetWatermark.provesZero(reading, replicationId, appliedNow, now);
             Long eta = targetRate > sourceRate ? outstanding / Math.max(1, targetRate - sourceRate) : null;
-            sync.saveMetric(new WorkerSyncMetricSnapshot(task.id(), spec.channel(), provenZero ? 0L : null,
+            var sample = new WorkerSyncMetricSnapshot(task.id(), spec.channel(), provenZero ? 0L : null,
                     targetRate == 0 ? null : outstanding / targetRate, gap, outstanding, sourceRate, targetRate, eta,
                     provenZero ? "OFFSET_WATERMARK" : "OFFSET_THROUGHPUT", provenZero ? "HIGH" : "MEDIUM",
-                    now));
+                    now);
+            SyncRunnerStateReporter.recordRpo(() -> sync.saveMetric(sample));
             lastMetricAt = now;
             lastReceivedMetric = received.get();
             lastAppliedMetric = applied.get();
@@ -2234,7 +2235,8 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             long last = lastRpoMirrorNanos.get();
             if (nowNanos - last < metricInterval.toNanos() || !lastRpoMirrorNanos.compareAndSet(last, nowNanos))
                 return;
-            sync.updateTaskRpo(task.id(), channels.stream().allMatch(channel -> channel.rpoProvenZero) ? 0L : null);
+            boolean proven = channels.stream().allMatch(channel -> channel.rpoProvenZero);
+            SyncRunnerStateReporter.recordRpo(() -> sync.updateTaskRpo(task.id(), proven ? 0L : null));
         }
 
         private void finish() {

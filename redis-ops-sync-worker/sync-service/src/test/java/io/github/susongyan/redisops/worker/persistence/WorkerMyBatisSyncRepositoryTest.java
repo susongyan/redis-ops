@@ -148,8 +148,8 @@ class WorkerMyBatisSyncRepositoryTest {
         configuration.addMapper(WorkerSyncMapper.class);
         String sql = configuration.getMappedStatement(WorkerSyncMapper.class.getName() + ".updateTaskRpo")
                 .getBoundSql(java.util.Map.of("taskId", 7L)).getSql();
-        // One column of the sampler's own: no status, no version (ADR-043).
-        assertThat(sql).contains("UPDATE sync_task SET last_rpo_seconds=? WHERE id=?").doesNotContain("status")
+        // The sampler only writes RPO and a late sample cannot undo a block (ADR-088).
+        assertThat(sql).contains("UPDATE sync_task SET last_rpo_seconds=? WHERE id=? AND status<>'BLOCKED'")
                 .doesNotContain("version");
 
         repository.updateTaskRpo(7, 0L);

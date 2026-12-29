@@ -244,7 +244,8 @@ public interface WorkerSyncMapper {
                (status IN ('FULL_SYNCING','INCR_SYNCING','CAUGHT_UP') AND #{status}='RESUMING'))
               THEN NULL ELSE desired_action END,
               status=#{status},blocked_reason=#{blockedReason},
-              last_rpo_seconds=COALESCE(#{rpoSeconds},last_rpo_seconds),last_error=#{error},
+              last_rpo_seconds=CASE WHEN #{status}='BLOCKED' THEN NULL ELSE COALESCE(#{rpoSeconds},last_rpo_seconds) END,
+              last_error=#{error},
               finished_at=CASE WHEN #{status} IN ('FINISHED','CANCELLED') THEN CURRENT_TIMESTAMP(3) ELSE NULL END,
               version=version+1
             WHERE id=#{taskId} AND version=#{version}
@@ -259,7 +260,7 @@ public interface WorkerSyncMapper {
      * earlier catch-up on the task (ADR-043).
      */
     @Update("""
-            UPDATE sync_task SET last_rpo_seconds=#{rpoSeconds} WHERE id=#{taskId}
+            UPDATE sync_task SET last_rpo_seconds=#{rpoSeconds} WHERE id=#{taskId} AND status<>'BLOCKED'
             """)
     int updateTaskRpo(@Param("taskId") long taskId, @Param("rpoSeconds") Long rpoSeconds);
 

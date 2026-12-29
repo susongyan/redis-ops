@@ -84,6 +84,18 @@ class WorkerPolicyMysqlTest {
         }
     }
     @Test
+    void blockingClearsStaleRpoAndRejectsAnInflightSample() throws Exception {
+        insert(1, "{}");
+        var tasks = session.getMapper(WorkerSyncMapper.class);
+        assertEquals(1, tasks.transitionTask(1, 0, "CAUGHT_UP", 0L, null, null));
+        assertEquals(0L, tasks.findTask(1).lastRpoSeconds());
+        assertEquals(1, tasks.transitionTask(1, 1, "BLOCKED", null, "BLOCKED_RPO_UPDATE", null));
+        assertNull(tasks.findTask(1).lastRpoSeconds());
+        assertEquals(0, tasks.updateTaskRpo(1, 0L));
+        assertNull(tasks.findTask(1).lastRpoSeconds());
+    }
+
+    @Test
     void unknownVersionsAreExcludedFromJobsRecoveryAndRuntimeClaims() throws Exception {
         List<String> incompatible = List.of("{\"policyVersion\":\"v999\"}", "{\"policyVersion\":\"V1\"}",
                 "{\"policyVersion\":1}", "{\"policyVersion\":\"null\"}", "[]", "null");

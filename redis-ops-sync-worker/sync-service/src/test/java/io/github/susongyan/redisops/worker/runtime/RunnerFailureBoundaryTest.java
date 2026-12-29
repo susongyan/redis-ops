@@ -89,6 +89,31 @@ class RunnerFailureBoundaryTest {
     }
 
     @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void sourceLossWithFailedRpoInvalidationPreservesTheConfirmedCursor(boolean cluster) throws Exception {
+        try (var runner = runner(cluster)) {
+            var input = channel(runner);
+            setField(runner, "phase", "CAUGHT_UP");
+            setField(input, "caughtUp", true);
+            setField(input, cluster ? "disconnecting" : "disconnected", true);
+            if (cluster)
+                setField(input, "incremental", true);
+            else
+                setField(input, "persistedOffset", 0L);
+            doThrow(new IllegalStateException("lock timeout")).doNothing().when(sync).updateTaskRpo(17L, null);
+            var blocked = assertThrows(SyncBlockedException.class, () -> invokeMethod(input, "applyLive"));
+            if (cluster)
+                invokeMethod(runner, "channelFailed", input, blocked);
+            else
+                invokeMethod(runner, "fail", blocked);
+            assertEquals("BLOCKED", runner.phase());
+            verify(reporter).transition(eq(17L), eq(SyncContractStatus.BLOCKED), isNull(),
+                    eq("BLOCKED_RPO_UPDATE"), anyString(), anyString());
+            verify(reporter, never()).purgeTargetIfTerminal(anyLong());
+        }
+    }
+
+    @ParameterizedTest
     @org.junit.jupiter.params.provider.CsvSource({"false,true", "true,true", "false,false", "true,false"})
     void failedForceAfterWritingARecordBlocksInsteadOfReconnecting(boolean cluster, boolean incremental)
             throws Exception {

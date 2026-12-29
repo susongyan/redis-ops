@@ -354,7 +354,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             throw new SyncBlockedException("BLOCKED_PAUSE_UNCONFIRMED", "could not confirm the final target cursor");
         leaseGuard.assertValid();
         if (detachedPause)
-            sync.updateTaskRpo(originalTask.id(), null);
+            SyncRunnerStateReporter.recordRpo(() -> sync.updateTaskRpo(originalTask.id(), null));
         phase = "PAUSED";
     }
 
@@ -902,7 +902,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             }
             if (!detachedPause && !finishing) {
                 leaseGuard.assertValid();
-                sync.updateTaskRpo(originalTask.id(), null);
+                SyncRunnerStateReporter.recordRpo(() -> sync.updateTaskRpo(originalTask.id(), null));
                 leaveCaughtUp("incremental source disconnected");
             }
             stopInput();
@@ -1230,14 +1230,17 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                 && SourceOffsetWatermark.provesZero(reading, replicationId, currentApplied, now);
         Long estimatedLag = targetBytesPerSecond > 0 ? outstanding / targetBytesPerSecond : null;
         Long eta = calculateCatchUpEta(outstanding, sourceBytesPerSecond, targetBytesPerSecond);
-        sync.saveMetric(new WorkerSyncMetricSnapshot(originalTask.id(), CHANNEL,
+        var sample = new WorkerSyncMetricSnapshot(originalTask.id(), CHANNEL,
                 provenZero ? 0L : null, estimatedLag, gap, outstanding,
                 sourceBytesPerSecond, targetBytesPerSecond, eta,
                 provenZero ? "OFFSET_WATERMARK" : "OFFSET_THROUGHPUT", provenZero ? "HIGH" : "MEDIUM",
-                now));
+                now);
         // The task's RPO is the latest observation (ADR-043): a transition alone carried it before,
         // which left the zero of the catch-up on the task through backlogs and pauses.
-        sync.updateTaskRpo(originalTask.id(), provenZero ? 0L : null);
+        SyncRunnerStateReporter.recordRpo(() -> {
+            sync.saveMetric(sample);
+            sync.updateTaskRpo(originalTask.id(), provenZero ? 0L : null);
+        });
         lastMetricReceived = currentReceived;
         lastMetricApplied = currentApplied;
         lastMetricAt = now;

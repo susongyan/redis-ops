@@ -49,6 +49,8 @@ REDIS_OPS_CREDENTIAL_KEYS=v2:<base64-32-byte>,v1:<base64-32-byte>
 
 人工恢复时，若新执行者在申请租约前无法完成拓扑或连接检查，当前派单可报告 `BLOCKED_RESUME_PRECHECK`。核对源、目标连接和 Worker 本地存储后可再次恢复。此时保留目标游标，禁止清库。恢复连接刚建立时，即使本地队列为空，也要等新源端水位证明已追平后才报告 `CAUGHT_UP`。
 
+增量阶段出现 `BLOCKED_RPO_UPDATE` 表示 Worker 无法更新任务的 RPO。检查控制库连接、锁等待和更新权限。阻塞保留目标游标，修复后按增量恢复流程重新核对水位。若控制库持续不可写，以任务租约和目标游标为准，不能依据旧 RPO 判断已追平。
+
 - 不手工修改 `lease_owner` 或 `fencing_generation`。
 - 等待旧运行租约释放或自然到期。包内默认租期 60 秒、每 10 秒续租，按实际部署值核对。新执行者取得更高 generation 并发布目标 Fence。
 - 同机与跨机均按原通道核对目标 checkpoint 的轮次、复制 ID、源 DB 与最后确认字节 C，检查在途结果。仅从 C + 1 请求源增量，不读取旧 RDB 或拼接旧队列。
