@@ -26,7 +26,6 @@
 | `lease-safety-margin-ms` | `SYNC_ENGINE_LEASE_SAFETY_MARGIN_MS` | `2000` | `2000` | ≥0 ms，从剩余租期扣除，余量非正会拒绝授权，0 无额外保护。 |
 | `recovery-scan-batch-size` | `SYNC_ENGINE_RECOVERY_SCAN_BATCH_SIZE` | `10` | `—` | ≥1 条，单轮定向恢复扫描，调大不能突破本机槽位。 |
 | `recovery-scan-interval-ms` | `SYNC_ENGINE_RECOVERY_SCAN_INTERVAL_MS` | `2000` | `2000` | 正 ms，定向恢复 fixedDelay，不改变原租约到期时间。 |
-
 | `absolute-expiry` | `SYNC_ENGINE_ABSOLUTE_EXPIRY` | `true` | `true` | 布尔。旧源相对过期改写，关掉可能在积压回放时延长寿命。 |
 | `shutdown-drain-ms` | `SYNC_ENGINE_SHUTDOWN_DRAIN_MS` | `10000` | `—` | ≥0 ms，停机所有任务共享排空时间，0 不留等待。容器宽限需更长。 |
 | `metric-interval-ms` | `SYNC_ENGINE_METRIC_INTERVAL_MS` | `1000` | `1000` | ≥1 ms，通道观测节流。过小增加 DB 压力，过大使判零和延迟信息陈旧。 |

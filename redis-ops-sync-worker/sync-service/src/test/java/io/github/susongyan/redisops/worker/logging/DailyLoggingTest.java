@@ -12,7 +12,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.time.ZoneId;
-import org.junit.jupiter.api.Test;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.RepeatedTest;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.boot.logging.LoggingInitializationContext;
 import org.springframework.mock.env.MockEnvironment;
@@ -21,7 +23,7 @@ class DailyLoggingTest {
     @TempDir
     Path directory;
 
-    @Test
+    @RepeatedTest(20)
     void activeLogMovesToNextDateWithoutRestart() throws Exception {
         var environment = new MockEnvironment()
                 .withProperty("log-dir", directory.toString())
@@ -43,6 +45,12 @@ class DailyLoggingTest {
             assertTrue(appender.isStarted());
             var policy = (SizeAndTimeBasedRollingPolicy<ILoggingEvent>) appender.getRollingPolicy();
             assertEquals(14, policy.getMaxHistory());
+            // Complete startup retention before jumping the clock a whole day. Logback 1.5.11
+            // shares the rolling calendar with its asynchronous archive remover.
+            assertTrue(policy.isCleanHistoryOnStart());
+            var cleanup = ch.qos.logback.core.rolling.TimeBasedRollingPolicy.class.getDeclaredField("cleanUpFuture");
+            cleanup.setAccessible(true);
+            ((Future<?>) cleanup.get(policy)).get(10, TimeUnit.SECONDS);
             var clock = policy.getTimeBasedFileNamingAndTriggeringPolicy();
             var today = Instant.ofEpochMilli(clock.getCurrentTime()).atZone(ZoneId.systemDefault()).toLocalDate();
             var logger = context.getLogger("daily-test");
