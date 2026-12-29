@@ -262,6 +262,15 @@ final class SourceOffsetWatermark implements AutoCloseable {
             current.close();
     }
 
+    /** Called after the old reader exits. A new replication input cannot reuse its proof of zero lag. */
+    void retireInput() {
+        reset();
+        watermark = null;
+        clockReading = null;
+        attempted = false;
+        retryNotBeforeNanos = 0;
+    }
+
     /** The error word for events and logs: a Redis reply's first word, or an IO failure's exception name. */
     static String describe(Throwable error) {
         if (error instanceof RedisErrorException reply)

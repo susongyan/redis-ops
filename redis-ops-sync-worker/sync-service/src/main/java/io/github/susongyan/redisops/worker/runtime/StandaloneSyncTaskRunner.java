@@ -801,6 +801,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             disconnected = true;
         }
         closeSource();
+        inbox.wakeApplier();
     }
 
     private void stopInput() throws Exception {
@@ -815,7 +816,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         if (inbox != null)
             inbox.close();
         closeQuietly(spool);
-        watermark.reset();
+        watermark.retireInput();
         if (transactionBatcher != null)
             transactionBatcher = new SourceExecutionBatcher(replicationLimits.transactionMaxCommands(),
                     replicationLimits.transactionMaxBytes());
@@ -890,14 +891,23 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
             try {
                 consumeInput();
                 return;
+            } catch (SpoolGapException gap) {
+                disconnect();
+                log.warn("Sync task {} retiring incomplete incremental spool: {}", originalTask.id(), gap.getMessage());
             } catch (InputDetached detached) {
-                stopInput();
-                if (detachedPause)
-                    return;
-                if (finishing)
-                    throw new SyncBlockedException("BLOCKED_FINAL_OFFSET_UNCONFIRMED", "source changed during finish");
-                restartInput();
+                // Source disconnect and missing spool data both retire the entire input generation.
             }
+            if (!detachedPause && !finishing) {
+                leaseGuard.assertValid();
+                sync.updateTaskRpo(originalTask.id(), null);
+                leaveCaughtUp("incremental source disconnected");
+            }
+            stopInput();
+            if (detachedPause)
+                return;
+            if (finishing)
+                throw new SyncBlockedException("BLOCKED_FINAL_OFFSET_UNCONFIRMED", "source changed during finish");
+            restartInput();
         }
     }
 
@@ -922,7 +932,7 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
                             inbox, flowMetrics, leaseGuard, watermark,
                             this::disconnect, () -> {
                             })
-                    : inbox.next(incrementalBatchSize(), TimeUnit.MILLISECONDS.toNanos(250));
+                    : inbox.next(incrementalBatchSize(), TimeUnit.MILLISECONDS.toNanos(250), () -> disconnected);
             if (!spoolIncremental)
                 checkRole();
             checkInput();
@@ -1153,7 +1163,8 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
     }
 
     private void markCaughtUpIfNeeded() {
-        if (!stoppedByFailure.get() && !caughtUp && appliedOffset.get() == receivedOffset.get()
+        if (!stoppedByFailure.get() && !disconnected && !paused.get() && !caughtUp
+                && appliedOffset.get() == receivedOffset.get()
                 && inbox.drained() && (spoolIncremental || !inbox.insideTransaction())) {
             caughtUp = true;
             phase = "CAUGHT_UP";
@@ -1329,14 +1340,19 @@ public final class StandaloneSyncTaskRunner implements SyncTaskRunner {
         return confirmed;
     }
 
+    private void leaveCaughtUp(String reason) {
+        synchronized (applyGate) {
+            if (!caughtUp || !"CAUGHT_UP".equals(phase))
+                return;
+            caughtUp = false;
+            phase = "INCR_SYNCING";
+        }
+        reporter.transition(originalTask.id(), SyncContractStatus.INCR_SYNCING, null, null, null, reason);
+    }
+
     private void awaitTarget(int attempt, boolean pendingWrite) {
         if (attempt == 1) {
-            if (caughtUp && "CAUGHT_UP".equals(phase)) {
-                caughtUp = false;
-                phase = "INCR_SYNCING";
-                reporter.transition(originalTask.id(), SyncContractStatus.INCR_SYNCING, null, null, null,
-                        "incremental target disconnected");
-            }
+            leaveCaughtUp("incremental target disconnected");
             log.warn("Sync task {} waiting for target connectivity", originalTask.id());
         }
         outage.await(attempt, pendingWrite);

@@ -358,15 +358,15 @@ public interface WorkerSyncMapper {
     Integer latestPrecheckExpired(@Param("taskId") long taskId);
 
     // The table has no epoch column. Use the same DB-clock lower bound as Platform's
-    // progress scan. Re-entering RESUMING or editing a STARTING task never resets it.
+    // progress scan. Missing STARTING evidence must not admit a previous round's observations.
     @Select("""
             SELECT c.task_id,c.channel_id,c.source_node_id AS source_node,c.slot_ranges AS slot_ranges_json,
               c.replication_id,c.received_offset,c.applied_offset,c.status,NULL AS started_at,c.updated_at
             FROM sync_channel_checkpoint c JOIN sync_task t ON t.id=c.task_id
             WHERE c.task_id=#{taskId}
-              AND c.updated_at>=COALESCE((SELECT MAX(e.created_at) FROM sync_task_event e
+              AND c.updated_at>=(SELECT MAX(e.created_at) FROM sync_task_event e
                   WHERE e.task_id=t.id AND e.to_status='STARTING'
-                    AND (e.from_status IS NULL OR e.from_status<>e.to_status)),t.created_at)
+                    AND (e.from_status IS NULL OR e.from_status<>e.to_status))
             """)
     List<WorkerSyncChannelCheckpoint> sourceChannels(@Param("taskId") long taskId);
 
@@ -392,7 +392,8 @@ public interface WorkerSyncMapper {
               AND r.lease_until>CURRENT_TIMESTAMP(3)
             ON DUPLICATE KEY UPDATE source_node_id=VALUES(source_node_id),slot_ranges=VALUES(slot_ranges),
               replication_id=VALUES(replication_id),received_offset=VALUES(received_offset),
-              applied_offset=VALUES(applied_offset),status=VALUES(status),last_heartbeat_at=VALUES(last_heartbeat_at)
+              applied_offset=VALUES(applied_offset),status=VALUES(status),last_heartbeat_at=VALUES(last_heartbeat_at),
+              updated_at=CURRENT_TIMESTAMP(3)
             """)
     void upsertOwnedChannel(@Param("c") WorkerSyncChannelCheckpoint checkpoint, @Param("epoch") String epoch,
             @Param("generation") long generation);

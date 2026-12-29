@@ -463,7 +463,8 @@ class SyncServiceTest {
     @Test
     void rejectsFlushModeWithoutFlushConfirmation() {
         Fixture fixture = new Fixture();
-        when(fixture.sync.findTask(8)).thenReturn(Optional.of(unstarted(SyncTaskStatus.READY, "SPOOL")));
+        when(fixture.sync.findTask(8)).thenReturn(
+                Optional.of(unstarted(SyncTaskStatus.READY, "SPOOL").withResetMode("FLUSH")));
         when(fixture.sync.findLatestPrecheck(8)).thenReturn(Optional.of(new SyncPrecheckReport(1L, 8, "PASSED",
                 "{}", Instant.now(), Instant.now().plusSeconds(600))));
 
@@ -472,8 +473,42 @@ class SyncServiceTest {
                         null, "operator", "request-1"));
 
         assertEquals("INVALID_ARGUMENT", error.code());
+        assertTrue(error.getMessage().contains("allowTargetFlush"));
         verify(fixture.sync, never()).lockTargetAndFindFlushConflict(anyLong(), anyLong(), anyInt(), anyBoolean());
         verify(fixture.sync, never()).updateTask(any(), anyLong(), anyString(), anyString());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"FLUSH,,PRESERVE", "FLUSH,PRESERVE,PRESERVE", "PRESERVE,FLUSH,FLUSH"})
+    void newRoundChecksTheRequestedPolicyAndCannotChangeItAtStart(String previous, String requested,
+            String planned) {
+        Fixture fixture = new Fixture();
+        var failed = fixture.task(SyncTaskStatus.FAILED).withResetMode(previous);
+        when(fixture.sync.findTask(8)).thenReturn(Optional.of(failed));
+        when(fixture.sync.updateTask(any(), anyLong(), anyString(), anyString())).thenReturn(true);
+        fixture.service.requestPrecheck(8, 2, null, requested, "operator", "check");
+        var captured = ArgumentCaptor.forClass(SyncTask.class);
+        verify(fixture.sync).updateTask(captured.capture(), eq(2L), eq("operator"), anyString());
+        var checking = captured.getValue();
+        assertEquals(SyncTaskStatus.CHECKING, checking.status());
+        assertEquals(planned, checking.resetMode());
+        assertFalse(checking.writeFenced());
+        assertEquals("{\"taskId\":8}", fixture.enqueuedPayload("SYNC_PRECHECK", 8));
+
+        when(fixture.sync.findTask(8)).thenReturn(
+                Optional.of(checking.withStatus(SyncTaskStatus.READY, null, null, null, null)));
+        when(fixture.sync.findLatestPrecheck(8)).thenReturn(Optional.of(new SyncPrecheckReport(1L, 8,
+                "PASSED", "{}", Instant.now(), Instant.now().plusSeconds(600))));
+        var mismatch = assertThrows(BusinessException.class, () -> fixture.service.requestStart(8, 4, true, null,
+                previous, "FLUSH".equals(previous), null, false, "SYNC-X", "operator", "change"));
+        assertTrue(mismatch.getMessage().contains("重新预检"));
+        verify(fixture.jobs, never()).enqueue(eq("SYNC_START"), anyLong(), anyString(), anyString());
+
+        boolean flush = "FLUSH".equals(planned);
+        fixture.service.requestStart(8, 4, true, null, planned, flush, null, false, "SYNC-X", "operator", "start");
+        verify(fixture.sync).updateTask(argThat(task -> task.status() == SyncTaskStatus.STARTING
+                && planned.equals(task.resetMode())), eq(4L), eq("operator"), anyString());
+        assertTrue(fixture.enqueuedPayload("SYNC_START", 8).contains("\"allowTargetFlush\":" + flush));
     }
 
     @ParameterizedTest
@@ -481,12 +516,12 @@ class SyncServiceTest {
     void rejectsTargetFlushConflictBeforeChangingTaskOrQueue(SyncAction action, SyncTaskStatus status, boolean flush) {
         Fixture fixture = new Fixture();
         SyncTask task = action == SyncAction.START ? unstarted(status, "SPOOL") : fixture.task(status);
-        when(fixture.sync.findTask(8)).thenReturn(Optional.of(task.withResetMode("FLUSH")));
+        String mode = flush ? "FLUSH" : "PRESERVE";
+        when(fixture.sync.findTask(8)).thenReturn(
+                Optional.of(task.withResetMode(action == SyncAction.START ? mode : "FLUSH")));
         when(fixture.sync.findLatestPrecheck(8)).thenReturn(Optional.of(new SyncPrecheckReport(1L, 8, "PASSED",
                 "{}", Instant.now(), Instant.now().plusSeconds(600))));
         when(fixture.sync.lockTargetAndFindFlushConflict(8, 22, 0, flush)).thenReturn(Optional.of(99L));
-        String mode = flush ? "FLUSH" : "PRESERVE";
-
         BusinessException error = assertThrows(BusinessException.class, () -> {
             switch (action) {
                 case START -> fixture.service.requestStart(8, 2, true, "fenced", mode, flush, null, "op", "req");

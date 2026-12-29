@@ -115,6 +115,9 @@ class ClusterSyncTaskRunnerIntegrationTest {
     @TempDir
     Path dataDirectory;
 
+    // Stand in for the worker's control DB. Cold runners use only what the fresh runner registered.
+    private final java.util.Map<String, List<WorkerSyncChannelCheckpoint>> assignments = new java.util.HashMap<>();
+
     private final io.micrometer.core.instrument.simple.SimpleMeterRegistry probeMeters = new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
 
     /** Only the disposable baseline spool moves to tmpfs. JUnit owns and cleans the new directory. */
@@ -211,6 +214,15 @@ class ClusterSyncTaskRunnerIntegrationTest {
                             + "tail_visible_ms=%.3f split_streams=%d%n",
                     count, bytes, (ready - start) / 1e6, (written - ready) / 1e6, (visible - written) / 1e6,
                     splitStreams);
+            if (System.getenv("SYNC_IT_ASSIGNMENT_DIR") != null) {
+                // The outage probe is a second JVM on the same disposable clusters.
+                var json = new ObjectMapper();
+                var saved = json.createObjectNode().put("epoch", task.fullSyncEpoch());
+                var anchors = saved.putObject("anchors");
+                for (var row : assignments.get(task.fullSyncEpoch()))
+                    anchors.put(row.channelId(), row.slotRangesJson());
+                Files.writeString(assignmentPath(), saved.toString(), java.nio.file.StandardOpenOption.CREATE_NEW);
+            }
             if (probe) {
                 rateBurst(runner, task, source, target, masters, values);
                 rateBurst(runner, burstLimits(task, 1000), source, target, masters, values);
@@ -1003,7 +1015,19 @@ class ClusterSyncTaskRunnerIntegrationTest {
     @Test
     @EnabledIfEnvironmentVariable(named = "SYNC_CLUSTER_OUTAGE_PROBE", matches = "true")
     void spoolsThroughAnAnchorOutageAndResumes() throws Exception {
-        verifyAnchorOutage(task(901, 1, 2, "epoch-cluster-spool-baseline"));
+        var task = task(901, 1, 2, "epoch-cluster-spool-baseline");
+        var saved = new ObjectMapper().readTree(Files.readString(assignmentPath()));
+        assertEquals(task.fullSyncEpoch(), saved.path("epoch").asText());
+        List<WorkerSyncChannelCheckpoint> records = new ArrayList<>();
+        saved.path("anchors").fields().forEachRemaining(e -> records.add(new WorkerSyncChannelCheckpoint(
+                task.id(), e.getKey(), null, e.getValue().asText(), null, -1, -1, "FULL_SYNCING", null, null)));
+        assertTrue(!records.isEmpty());
+        assignments.put(task.fullSyncEpoch(), records);
+        verifyAnchorOutage(task);
+    }
+
+    private static Path assignmentPath() {
+        return Path.of(System.getenv("SYNC_IT_ASSIGNMENT_DIR"), "anchors.json");
     }
 
     @Test
@@ -2969,6 +2993,17 @@ class ClusterSyncTaskRunnerIntegrationTest {
             WorkerRedisConnectionProfilePort profiles, String keyRing, WorkerSyncExecutionPort sync,
             SyncRunnerStateReporter reporter, RedisDataEndpointResolver resolver, SplitKeySettings split,
             long segmentBytes, Path spoolDirectory) {
+        if (recovery) {
+            if (sync.sourceChannels(task.id()).isEmpty())
+                org.mockito.Mockito.when(sync.sourceChannels(task.id()))
+                        .thenReturn(assignments.getOrDefault(task.fullSyncEpoch(), List.of()));
+        } else {
+            org.mockito.Mockito.doAnswer(call -> {
+                List<WorkerSyncChannelCheckpoint> rows = call.getArgument(0);
+                assignments.put(task.fullSyncEpoch(), List.copyOf(rows));
+                return null;
+            }).when(sync).registerSourceChannels(any(), eq(task.fullSyncEpoch()), anyLong());
+        }
         return new ClusterSyncTaskRunner(task, recovery, profiles, sync, reporter,
                 new SpoolKeyProvider(keyRing), resolver, new ObjectMapper(),
                 spoolDirectory, segmentBytes, Duration.ofSeconds(5), Duration.ofSeconds(10), 4, 32, 8, 100,

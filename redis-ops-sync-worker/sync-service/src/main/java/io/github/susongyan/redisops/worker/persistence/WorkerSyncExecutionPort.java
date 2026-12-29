@@ -18,10 +18,11 @@ public interface WorkerSyncExecutionPort {
      */
     void deleteFullProgress(long taskId, String fullSyncEpoch, String channelId);
 
-    /** Observation only. A previously published slot assignment can veto an unsafe takeover. */
-    default java.util.List<WorkerSyncChannelCheckpoint> sourceChannels(long taskId) {
-        return java.util.List.of();
-    }
+    /** Persist and verify all source anchors in one transaction before the first Cluster import. */
+    void registerSourceChannels(java.util.List<WorkerSyncChannelCheckpoint> channels, String epoch, long generation);
+
+    /** Identity only. The target checkpoint still decides whether a channel can continue. */
+    java.util.List<WorkerSyncChannelCheckpoint> sourceChannels(long taskId);
 
     void upsertChannel(WorkerSyncChannelCheckpoint checkpoint);
 

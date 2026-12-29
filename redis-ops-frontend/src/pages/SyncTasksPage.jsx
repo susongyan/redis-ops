@@ -52,6 +52,7 @@ import {
   canResumeSync,
   fullRestartReason,
   pauseNote,
+  startConfirmation,
   BUFFER_MODE_SPOOL,
   bufferModeEditable,
   bufferModeLabel,
@@ -217,7 +218,7 @@ export default function SyncTasksPage() {
   const [startForm] = Form.useForm()
   const [precheckForm] = Form.useForm()
   const [finishForm] = Form.useForm()
-  const startResetMode = Form.useWatch('resetMode', startForm)
+  const startResetMode = startTask?.resetMode ?? 'PRESERVE'
   const startWorkerInstance = Form.useWatch('workerInstance', startForm)
   const relationId = Form.useWatch('relationId', form)
   const selectedSourceClusterId = Form.useWatch('sourceClusterId', form)
@@ -631,7 +632,7 @@ export default function SyncTasksPage() {
 
   const openStart = (task) => {
     startForm.resetFields()
-    startForm.setFieldsValue({ resetMode: task.fullSyncEpoch ? undefined : 'PRESERVE', workerInstance: task.assignedWorker || undefined })
+    startForm.setFieldsValue({ workerInstance: task.assignedWorker || undefined })
     setStartTask(task)
     api.syncWorkers().then((list) => {
       setRegistry(list)
@@ -646,10 +647,7 @@ export default function SyncTasksPage() {
       const values = await startForm.validateFields()
       const workerPayload = buildStartWorkerPayload(values.workerInstance, startTask.assignedWorker)
       await api.startSyncTask(startTask.id, startTask.version, {
-        resetMode: values.resetMode,
-        writeFenced: values.writeFenced,
-        ...(startTask.fullSyncEpoch ? { confirmTaskNo: values.confirmTaskNo } : {}),
-        allowTargetFlush: values.resetMode === 'FLUSH' ? values.allowTargetFlush : false,
+        ...startConfirmation(startTask, values),
         ...workerPayload,
       })
       setStartTask(null)
@@ -661,7 +659,7 @@ export default function SyncTasksPage() {
 
   const openPrecheck = (task) => {
     precheckForm.resetFields()
-    precheckForm.setFieldsValue({ workerInstance: task.assignedWorker || undefined })
+    precheckForm.setFieldsValue({ resetMode: task.fullSyncEpoch ? undefined : 'PRESERVE', workerInstance: task.assignedWorker || undefined })
     setPrecheckTask(task)
   }
 
@@ -669,6 +667,7 @@ export default function SyncTasksPage() {
     try {
       const values = await precheckForm.validateFields()
       await api.precheckSyncTask(precheckTask.id, precheckTask.version, {
+        resetMode: values.resetMode,
         workerInstance: values.workerInstance || null,
       })
       setPrecheckTask(null)
@@ -1193,13 +1192,13 @@ export default function SyncTasksPage() {
           type={startResetMode === 'FLUSH' ? 'warning' : 'info'}
           showIcon
           message={startResetMode === 'FLUSH'
-            ? '该操作会清空目标端所选 DB'
-            : startResetMode === 'PRESERVE'
-              ? '启动时保留存量数据，同步数据将与存量数据并存'
-              : '请选择本轮启动时如何处理目标数据'}
-          description={startTask?.fullSyncEpoch
-            ? RESTART_NOTE
-            : '启动前请确认目标写入已经隔离。预检查结果需在 10 分钟有效期内。'}
+            ? `启动时将清空目标集群「${name(startTask.targetClusterId)}」的 DB ${startTask.targetDb}`
+            : '启动时保留目标数据，同步数据将与存量数据并存'}
+          description={startResetMode === 'FLUSH'
+            ? '该库内的全部数据都会被删除，包括同步范围以外的键。请先核对目标和已有写入。'
+            : startTask?.fullSyncEpoch
+              ? RESTART_NOTE
+              : '启动前请确认目标写入已经隔离。预检查结果需在 10 分钟有效期内。'}
           style={{ marginBottom: 16 }}
         />
         <Form form={startForm} layout="vertical">
@@ -1229,12 +1228,7 @@ export default function SyncTasksPage() {
               description="直接启动会被后端拒绝（WORKER_UNAVAILABLE）；请改选其他在线 Worker，或点击上方清除按钮改为自动分配。"
             />
           )}
-          <Form.Item name="resetMode" label="目标数据处理" rules={[{ required: true, message: '请选择目标数据处理方式' }]}>
-            <Radio.Group optionType="button" buttonStyle="solid">
-              <Radio.Button value="PRESERVE">保留（不清空）</Radio.Button>
-              <Radio.Button value="FLUSH">清空目标 DB</Radio.Button>
-            </Radio.Group>
-          </Form.Item>
+          <p className="muted">如需更改目标数据处理方式，请返回任务重新预检。</p>
           {startTask?.fullSyncEpoch && (
             <Form.Item
               name="confirmTaskNo"
@@ -1253,18 +1247,16 @@ export default function SyncTasksPage() {
           >
             <Checkbox>目标端业务写入已经隔离</Checkbox>
           </Form.Item>
-          <Form.Item noStyle shouldUpdate={(prev, cur) => prev.resetMode !== cur.resetMode}>
-            {({ getFieldValue }) => getFieldValue('resetMode') === 'FLUSH' ? (
-              <Form.Item
-                name="allowTargetFlush"
-                preserve={false}
-                valuePropName="checked"
-                rules={[{ validator: (_, value) => value ? Promise.resolve() : Promise.reject(new Error('请确认允许清空目标')) }]}
-              >
-                <Checkbox>我确认允许清空目标 DB</Checkbox>
-              </Form.Item>
-            ) : null}
-          </Form.Item>
+          {startResetMode === 'FLUSH' && (
+            <Form.Item
+              name="allowTargetFlush"
+              preserve={false}
+              valuePropName="checked"
+              rules={[{ validator: (_, value) => value ? Promise.resolve() : Promise.reject(new Error('请确认允许清空目标')) }]}
+            >
+              <Checkbox>我确认允许清空目标 DB</Checkbox>
+            </Form.Item>
+          )}
         </Form>
       </Modal>
 
@@ -1287,6 +1279,17 @@ export default function SyncTasksPage() {
           style={{ marginBottom: 16 }}
         />
         <Form form={precheckForm} layout="vertical">
+          <Form.Item
+            name="resetMode"
+            label="本轮启动时如何处理目标数据"
+            extra="预检不会清空数据。选择清空后，启动时仍需单独确认。"
+            rules={[{ required: true, message: '请选择目标数据处理方式' }]}
+          >
+            <Radio.Group optionType="button" buttonStyle="solid">
+              <Radio.Button value="PRESERVE">保留（不清空）</Radio.Button>
+              <Radio.Button value="FLUSH">清空目标 DB</Radio.Button>
+            </Radio.Group>
+          </Form.Item>
           <Form.Item
             name="workerInstance"
             label="执行 Worker"

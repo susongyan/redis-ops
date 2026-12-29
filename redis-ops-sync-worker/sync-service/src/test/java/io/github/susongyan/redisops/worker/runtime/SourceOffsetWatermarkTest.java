@@ -75,6 +75,24 @@ class SourceOffsetWatermarkTest {
     }
 
     @Test
+    void aReplacementInputMustProveItsOwnOffsetAndClockImmediately() throws Exception {
+        when(session.replicationOffset()).thenReturn(Optional.of(READING));
+        when(session.sourceTimeMillis()).thenReturn(OptionalLong.of(START.toEpochMilli()));
+        when(reopened.replicationOffset()).thenReturn(Optional.of(
+                new SourceOffsetWatermark.MasterOffset(REPLICATION_ID, 900)));
+        var watermark = newWatermark();
+        watermark.read();
+        assertNotNull(watermark.watermark());
+        assertEquals(0, watermark.clockOffsetMillis());
+        watermark.retireInput();
+        assertNull(watermark.watermark());
+        assertEquals(SourceOffsetWatermark.NO_READING, watermark.clockOffsetMillis());
+        watermark.read();
+        assertEquals(900, watermark.watermark().offset().offset());
+        verify(session).close();
+    }
+
+    @Test
     void readsAtMostOnceASecondAndKeepsTheLatestAnswer() throws Exception {
         when(session.replicationOffset()).thenReturn(Optional.of(READING),
                 Optional.of(new SourceOffsetWatermark.MasterOffset(REPLICATION_ID, 700)));

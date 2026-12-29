@@ -24,10 +24,19 @@ target_container="redis-ops-sync-cluster-target-$$"
 standalone_container="redis-ops-sync-cluster-standalone-$$"
 redis_image="${REDIS_SYNC_CLUSTER_IMAGE:-redis:7.4-alpine}"
 
+assignment_dir=""
 cleanup() {
+  if [[ -n "${assignment_dir}" ]]; then
+    rm -f -- "${assignment_dir}/anchors.json"
+    rmdir -- "${assignment_dir}"
+  fi
   docker rm -f "${source_container}" "${target_container}" "${standalone_container}" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
+if [[ "${1:-}" == --spool-baseline && "${SYNC_CLUSTER_OUTAGE_PROBE:-}" == true ]]; then
+  assignment_dir="$(mktemp -d)"
+  export SYNC_IT_ASSIGNMENT_DIR="${assignment_dir}"
+fi
 
 start_cluster_container() {
   local name="$1"

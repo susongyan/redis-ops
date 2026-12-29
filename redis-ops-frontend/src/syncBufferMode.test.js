@@ -7,6 +7,7 @@ import {
   canResumeSync,
   fullRestartReason,
   pauseNote,
+  startConfirmation,
   RESUME_NOTE,
   BUFFER_MODE_HELP,
   isMemoryBuffer,
@@ -15,6 +16,19 @@ import {
 } from './syncBufferMode.js'
 
 const started = { status: 'PAUSED', fullSyncEpoch: 'epoch-7', bufferMode: 'MEMORY' }
+
+test('starting confirms the checked policy and never carries over a stale flush choice', () => {
+  const values = { resetMode: 'FLUSH', writeFenced: true, allowTargetFlush: true, confirmTaskNo: 'SYNC-1' }
+  assert.deepEqual(startConfirmation({}, values), {
+    resetMode: 'PRESERVE', writeFenced: true, allowTargetFlush: false,
+  })
+  assert.deepEqual(startConfirmation({ ...started, resetMode: 'PRESERVE' }, values), {
+    resetMode: 'PRESERVE', writeFenced: true, allowTargetFlush: false, confirmTaskNo: 'SYNC-1',
+  })
+  const flush = { ...started, resetMode: 'FLUSH' }
+  assert.equal(startConfirmation(flush, { writeFenced: true }).allowTargetFlush, false)
+  assert.equal(startConfirmation(flush, values).allowTargetFlush, true)
+})
 
 test('a task without a mode, or with an unknown one, is not shown as memory', () => {
   assert.equal(isMemoryBuffer(null), false)

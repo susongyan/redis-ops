@@ -1,5 +1,6 @@
 # Architecture Decision Records
 
+- [ADR-088 同步恢复前验证日志、槽集合和本轮预检](ADR-088-sync-recovery-continuity.md)
 - [ADR-087 暂停断开增量源连接并主动检查复制源](ADR-087-sync-pause-and-master-probe.md)
 - [ADR-086 增量 Spool 只用于运行期缓冲](ADR-086-sync-runtime-spool.md)
 - [ADR-085 全量失败后由人工重新启动](ADR-085-sync-manual-full-restart.md)

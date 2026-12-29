@@ -71,6 +71,8 @@ migration 是不可变历史；任何 schema 演进均新增版本化 migration�
    下一字节请求续传。缺少基准、复制历史不符或已出 backlog 时阻塞，禁止自动清空或重做全量
    （[ADR-086](adr/ADR-086-sync-runtime-spool.md)）。全部通道进入增量后暂停会断源，恢复仍需
    核对原通道、角色及历史。查主和故障检测没有切换业务流量的权限（[ADR-087](adr/ADR-087-sync-pause-and-master-probe.md)）。
+   [ADR-088](adr/ADR-088-sync-recovery-continuity.md) 将预检绑定本轮目标处理方式。Cluster 源须在导入前记录完整槽集合，
+   恢复时原清单缺失或不符即阻塞。运行中日志缺口不得推进游标，只可从已核实的目标确认位置续接增量。
 4. 旧 Worker 在 GC、租约丢失或 generation 落后后，必须停止源读取、ACK、目标写入和
    checkpoint 更新；新 Worker 先发布更高 generation fence，后恢复。
 5. 默认未知命令、Module 数据、未知 RDB 编码、不安全过滤边界和不等价跨 slot 命令均失败关闭，

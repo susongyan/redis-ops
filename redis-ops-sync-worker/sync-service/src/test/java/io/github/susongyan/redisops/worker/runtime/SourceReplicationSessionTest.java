@@ -34,7 +34,7 @@ import java.util.concurrent.TimeUnit;
 import static org.junit.jupiter.api.Assertions.*;
 
 class SourceReplicationSessionTest {
-    private static final String REPLICATION_ID = "8f3a1c9d0b7e6a5f4c3d2b1a0f9e8d7c";
+    static final String REPLICATION_ID = "8f3a1c9d0b7e6a5f4c3d2b1a0f9e8d7c";
 
     @Test
     void freshFullSyncReportsSeparateWaitsAndOnlyTheFailingStageWithoutReplyData() throws Exception {
@@ -593,12 +593,13 @@ class SourceReplicationSessionTest {
      * {@link #psyncReplies} in order (then with the last one queued), so a test can script a
      * FULLRESYNC on the first link and a CONTINUE on the next.
      */
-    private static final class ScriptedMaster implements AutoCloseable {
+    static final class ScriptedMaster implements AutoCloseable {
         private final ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress());
         private final BlockingQueue<String> received = new LinkedBlockingQueue<>();
         private final BlockingQueue<PsyncAnswer> psyncReplies = new LinkedBlockingQueue<>();
         private final List<String> psyncRequests = java.util.Collections.synchronizedList(new ArrayList<>());
         private final AtomicInteger acks = new AtomicInteger();
+        final java.util.concurrent.CountDownLatch historyChecked = new java.util.concurrent.CountDownLatch(1);
         private final Thread thread;
         private volatile Socket accepted;
         private volatile OutputStream out;
@@ -701,6 +702,7 @@ class SourceReplicationSessionTest {
                         String info = "role:master\r\nmaster_replid:" + REPLICATION_ID + "\r\nrepl_backlog_active:1\r\n"
                                 + "repl_backlog_first_byte_offset:1\r\nrepl_backlog_histlen:2000000\r\n";
                         reply("$" + info.length() + "\r\n" + info + "\r\n");
+                        historyChecked.countDown();
                     } else if (command.startsWith("PING"))
                         reply("+PONG\r\n");
                     else if (command.startsWith("REPLCONF listening-port")

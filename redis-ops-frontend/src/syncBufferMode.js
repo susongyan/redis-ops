@@ -26,6 +26,17 @@ export const STREAM_FULL_WARNING = '导入期间源端会积压增量。目标�
 export const RESUME_NOTE = '重启、接管或源连接断开后，只从目标确认位点续传。源端复制历史不足时，需要重新预检并手动启动新一轮全量同步。'
 export const RESTART_NOTE = '请先核对上一轮可能写入的目标数据。保留模式不会清除残留数据，启动后还需校验多余对象和同名对象的内容。'
 
+// A new start can only confirm the policy checked for this READY version.
+export function startConfirmation(task, values) {
+  const resetMode = task.resetMode ?? 'PRESERVE'
+  return {
+    resetMode,
+    writeFenced: values.writeFenced,
+    ...(task.fullSyncEpoch ? { confirmTaskNo: values.confirmTaskNo } : {}),
+    allowTargetFlush: resetMode === 'FLUSH' && values.allowTargetFlush === true,
+  }
+}
+
 export function canResumeSync(task) {
   return ['PAUSED', 'BLOCKED'].includes(task?.status) && !!task.fullSyncEpoch?.trim()
     && !['BLOCKED_REQUIRES_FULL_RESYNC', 'BLOCKED_CLUSTER_TOPOLOGY_CHANGED'].includes(task.blockedReason)

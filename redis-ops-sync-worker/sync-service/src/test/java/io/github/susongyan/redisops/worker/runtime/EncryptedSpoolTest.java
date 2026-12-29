@@ -1246,6 +1246,26 @@ class EncryptedSpoolTest {
     }
 
     @Test
+    void replayRechecksPlainHeaderBeforeSeekingToTheLiveTail(@TempDir Path directory) throws Exception {
+        try (var spool = plain(directory, 116, 1024 * 1024)) {
+            spool.prepare();
+            var cursor = new EncryptedSpool.ReplayCursor();
+            spool.append(command("SET", "key", 1, 10, new byte[512 * 1024]));
+            assertEquals(1, spool.replayCommands(cursor, 0, 10, 1, command -> assertEquals(10, command.endOffset())));
+            spool.append(sized(11, 20));
+            assertEquals(1, spool.replayCommands(cursor, 10, 20, 1, command -> assertEquals(20, command.endOffset())));
+            long position = cursor.position();
+            spool.append(sized(21, 30));
+            Path segment = spool.directory().resolve(segmentName(SpoolEncryption.NONE, 0));
+            Files.write(segment, new byte[]{0}, StandardOpenOption.WRITE);
+            var error = assertThrows(RespProtocolException.class, () -> spool.replayCommands(cursor, 20, 30, 1,
+                    command -> fail("delivered from a segment with a corrupt header")));
+            assertEquals("invalid plaintext spool segment header", error.getMessage());
+            assertEquals(position, cursor.position());
+        }
+    }
+
+    @Test
     void sealedReplayChecksTheFileBoundaryBeforeUsingItsCachedSize(@TempDir Path path) throws Exception {
         for (SpoolEncryption mode : MODES) {
             try (var spool = spool(forMode(path, mode), 115, mode)) {
@@ -1262,9 +1282,10 @@ class EncryptedSpoolTest {
                 }
                 org.junit.jupiter.api.function.Executable replay = () -> spool.replayCommands(cursor, 1, 3, 1, 1,
                         command -> fail("skipped a missing record"));
-                assertEquals("BLOCKED_REQUIRES_FULL_RESYNC", assertThrows(SyncBlockedException.class, replay).reason());
+                assertEquals("BLOCKED_REQUIRES_FULL_RESYNC",
+                        assertThrowsExactly(SyncBlockedException.class, replay).reason());
                 Files.delete(sealed);
-                assertEquals("BLOCKED_REQUIRES_FULL_RESYNC", assertThrows(SyncBlockedException.class, replay).reason());
+                assertEquals("BLOCKED_REQUIRES_FULL_RESYNC", assertThrows(SpoolGapException.class, replay).reason());
                 assertEquals(position, cursor.position());
             }
         }
@@ -1288,10 +1309,11 @@ class EncryptedSpoolTest {
                 }
                 org.junit.jupiter.api.function.Executable replay = () -> spool.replayCommands(cursor, 1, 2, 1,
                         LIMIT_BYTES, command -> fail("lost record delivered"));
-                assertEquals("BLOCKED_REQUIRES_FULL_RESYNC", assertThrows(SyncBlockedException.class, replay).reason());
+                assertEquals("BLOCKED_REQUIRES_FULL_RESYNC",
+                        assertThrowsExactly(SyncBlockedException.class, replay).reason());
                 assertEquals(position, cursor.position());
                 Files.delete(path);
-                assertEquals("BLOCKED_REQUIRES_FULL_RESYNC", assertThrows(SyncBlockedException.class, replay).reason());
+                assertEquals("BLOCKED_REQUIRES_FULL_RESYNC", assertThrows(SpoolGapException.class, replay).reason());
                 assertEquals(position, cursor.position());
             }
         }

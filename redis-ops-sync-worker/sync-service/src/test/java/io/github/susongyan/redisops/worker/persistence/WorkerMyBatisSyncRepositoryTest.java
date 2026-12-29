@@ -32,13 +32,39 @@ class WorkerMyBatisSyncRepositoryTest {
         configuration.addMapper(WorkerSyncMapper.class);
         var read = configuration.getMappedStatement(WorkerSyncMapper.class.getName() + ".sourceChannels")
                 .getBoundSql(java.util.Map.of("taskId", 7L));
-        assertThat(read.getSql()).contains("c.task_id=?", "c.updated_at>=COALESCE", "MAX(e.created_at)",
+        assertThat(read.getSql()).contains("c.task_id=?", "c.updated_at>=(SELECT MAX(e.created_at)",
                 "e.to_status='STARTING'", "e.from_status<>e.to_status");
         var write = configuration.getMappedStatement(WorkerSyncMapper.class.getName() + ".upsertOwnedChannel")
                 .getBoundSql(java.util.Map.of("c", observation, "epoch", "epoch", "generation", 3L));
         assertThat(write.getSql()).contains("t.full_sync_epoch=CAST(? AS BINARY)", "r.fencing_generation=?",
-                "r.lease_until>CURRENT_TIMESTAMP(3)");
+                "r.lease_until>CURRENT_TIMESTAMP(3)", "updated_at=CURRENT_TIMESTAMP(3)",
+                "slot_ranges=VALUES(slot_ranges)", "source_node_id=VALUES(source_node_id)");
         assertThat(write.getParameterMappings()).extracting("property").endsWith("c.taskId", "epoch", "generation");
+    }
+
+    @Test
+    void beforeImportReadBackAllOriginalAnchorsInOneTransaction() throws Exception {
+        var method = WorkerMyBatisSyncRepository.class.getMethod("registerSourceChannels", java.util.List.class,
+                String.class, long.class);
+        assertThat(method.isAnnotationPresent(Transactional.class)).isTrue();
+        var a = new WorkerSyncChannelCheckpoint(7, "master-a", "a:6379", "[\"0-9\"]", null,
+                -1, -1, "FULL_SYNCING", null, Instant.now());
+        var b = new WorkerSyncChannelCheckpoint(7, "master-b", "b:6379", "[\"10-16383\"]", null,
+                -1, -1, "FULL_SYNCING", null, Instant.now());
+        var stale = new WorkerSyncChannelCheckpoint(7, "master-b", "b:6379", b.slotRangesJson(), "id",
+                100, 100, "RUNNING", null, Instant.now());
+        var rows = java.util.List.of(a, b);
+        when(mapper.sourceChannels(7)).thenReturn(java.util.List.of(b, a))
+                .thenReturn(java.util.List.of(a)).thenReturn(java.util.List.of(a, stale));
+        repository.registerSourceChannels(rows, "epoch", 3);
+        InOrder order = inOrder(mapper);
+        order.verify(mapper).upsertOwnedChannel(a, "epoch", 3);
+        order.verify(mapper).upsertOwnedChannel(b, "epoch", 3);
+        order.verify(mapper).sourceChannels(7);
+        assertThatThrownBy(() -> repository.registerSourceChannels(rows, "epoch", 3))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("incomplete");
+        assertThatThrownBy(() -> repository.registerSourceChannels(rows, "epoch", 3))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("changed");
     }
 
     @Test

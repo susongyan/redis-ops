@@ -35,8 +35,10 @@ Platform 配置 `sync.hybrid-enabled`（环境变量 `SYNC_HYBRID_ENABLED`）默
 ## 启动与人工重新全量
 
 1. 如果已有轮次，先核对可能已生效的目标写入和清空结果。保留模式不会清理残值，还需校验多余对象及同名对象的内容。
-2. 从 `CREATED`、`BLOCKED`、`FAILED` 或 `READY` 发起 `POST /precheck`。等待任务从 `CHECKING` 进入 `READY`，重新读取任务版本。预检只做检查，不下发目标写入授权。
-3. 在最新预检通过后的 10 分钟内且报告未过期时，调用 `POST /start`。必须确认目标业务写入已隔离（`writeFenced=true`）。首次启动无需输入任务号，省略 `resetMode` 默认保留。已有 `fullSyncEpoch` 时，须提供与 `taskNo` 完全一致的 `confirmTaskNo` 并显式选择 `PRESERVE` 或 `FLUSH`。只有选用 `FLUSH` 并另行确认 `allowTargetFlush=true` 才授权清空目标 DB。未传 `workerInstance` 时沿用预检指派，显式 `clearWorkerAssignment=true` 可恢复自动分配。
+2. 从 `CREATED`、`BLOCKED`、`FAILED` 或 `READY` 发起 `POST /prechecks`。请求体可包含 `workerInstance` 和本轮 `resetMode`，取值为 `PRESERVE` 或 `FLUSH`。省略策略时默认保留目标数据，即使上一轮为 `FLUSH`。预检时选择 `FLUSH` 会检查各目标主节点的 `FLUSHDB` 命令是否可用，不授权清空目标。等待任务从 `CHECKING` 进入 `READY`，重新读取任务版本和 `resetMode`，可通过 `GET /precheck` 查看报告。
+3. 在最新预检通过后的 10 分钟内且报告未过期时，调用 `POST /start`。必须确认目标业务写入已隔离（`writeFenced=true`）。首次启动无需输入任务号，省略 `resetMode` 默认保留。已有 `fullSyncEpoch` 时，须提供与 `taskNo` 完全一致的 `confirmTaskNo` 并显式传入本轮策略。启动策略必须与预检一致，更改策略请重新预检。仅当预检和启动均选择 `FLUSH` 且启动时另行确认 `allowTargetFlush=true` 才授权清空目标 DB。未传 `workerInstance` 时沿用预检指派，显式 `clearWorkerAssignment=true` 可恢复自动分配。
+
+升级前已提交但响应丢失的请求，请保留原请求体与幂等键重试。未传 `confirmTaskNo` 的启动请求和未传 `resetMode` 的预检请求沿用旧版幂等摘要。原客户端如需清空目标，须升级为在预检时即选择 `FLUSH`。
 
 保留目标数据、手动新建一轮的示例请求体如下。
 

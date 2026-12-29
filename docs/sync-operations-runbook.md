@@ -37,7 +37,7 @@ REDIS_OPS_CREDENTIAL_KEYS=v2:<base64-32-byte>,v1:<base64-32-byte>
 1. 备份 MySQL 并核对 Flyway 版本。M1 复用 V50 的模式列，不修改历史迁移。
 2. 保持所有 Platform 实例的 `SYNC_HYBRID_ENABLED=false`。暂停新派单，核对待清空轮次及遗留控制作业，确认全量已完成或已明确失败。
 3. 先排空旧队列，核实目标游标、未决写入和源端历史。仍依赖旧文件的任务留在兼容版本处理。停止旧 Worker 领取并确认旧实例退出，禁止新旧版本共用数据目录。
-4. 启动新版 Worker 前按[授权模板](../redis-ops-platform/sql/10-worker-grants.sql.template)补充并核验 `sync_channel_checkpoint` 的 `SELECT` 和 `sync_task_event` 的列级 `SELECT (task_id, created_at, from_status, to_status)`。无需增加写入、删除或读取事件正文的权限。
+4. 启动新版 Worker 前按[授权模板](../redis-ops-platform/sql/10-worker-grants.sql.template)补充并核验 `sync_channel_checkpoint` 的 `SELECT`、`sync_task_event` 的列级 `SELECT (task_id, created_at, from_status, to_status)` 和 `sync_precheck_report` 的列级 `SELECT (task_id, id, status, valid_until)`。无需增加写入、删除或读取事件正文的权限。
 5. 部署能识别三种模式与新恢复语义的全部 Worker、Platform 和备用进程。检查 `/actuator/health/readiness`、运行租约、目标 Fence、任务事件和混合模式列表。
 6. 在隔离环境验证同机和跨机接管、暂停及人工重启。通过后在全部 Platform 实例开启 `SYNC_HYBRID_ENABLED=true`，确认 `GET /api/v1/sync-buffer-modes` 包含 HYBRID 再开放前端。
 
@@ -50,13 +50,13 @@ REDIS_OPS_CREDENTIAL_KEYS=v2:<base64-32-byte>,v1:<base64-32-byte>
 - 不手工修改 `lease_owner` 或 `fencing_generation`。
 - 等待旧运行租约释放或自然到期。包内默认租期 60 秒、每 10 秒续租，按实际部署值核对。新执行者取得更高 generation 并发布目标 Fence。
 - 同机与跨机均按原通道核对目标 checkpoint 的轮次、复制 ID、源 DB 与最后确认字节 C，检查在途结果。仅从 C + 1 请求源增量，不读取旧 RDB 或拼接旧队列。
-- 缺少有效基准或 backlog 不足时进入 `BLOCKED_REQUIRES_FULL_RESYNC`。源槽集冲突按 `BLOCKED_CLUSTER_TOPOLOGY_CHANGED` 处理。普通 RESUME 不能授权全量。
+- 缺少有效基准或 backlog 不足时进入 `BLOCKED_REQUIRES_FULL_RESYNC`。Cluster 源在导入前记录全部原通道及槽集合。缺少本轮清单、通道不全或源槽集冲突按 `BLOCKED_CLUSTER_TOPOLOGY_CHANGED` 处理。普通 RESUME 不能授权全量。
 
 ### 暂停、恢复与人工新轮次
 
 - 所有通道进入增量后暂停会断开源连接、停止 ACK 并核对在途写和延迟游标。暂停期间不自动重连。恢复时依赖源端保留的复制历史，整任务恢复必须等待全部通道通过校验并返回 `CONTINUE`。
 - 还有全量未完成时，只允许原执行者和会话有效时原地暂停并继续。出现 `BLOCKED_PAUSE_UNCONFIRMED` 先核对旧实例、目标写入结果、租约与 Fence。
-- 全量失败后，即使有完整快照也不得自动重做。核对目标残值、同名对象和未决清空结果，重新预检。进入 `READY` 后，在预检通过的 10 分钟有效期内确认目标业务写入已隔离，准确输入任务号，显式选择 `PRESERVE` 或 `FLUSH` 并调用 START。
+- 全量失败后，即使有完整快照也不得自动重做。核对目标残值、同名对象和未决清空结果，选择本轮 `PRESERVE` 或 `FLUSH` 后重新预检。进入 `READY` 后，在预检通过的 10 分钟有效期内确认目标业务写入已隔离，准确输入任务号，按预检时的策略调用 START。变更策略需重新预检。
 - 保留模式不清理业务残值。清空目标 DB 需另行授权。禁止通过作业重投、直接 `restart-full` 或删除 checkpoint 强行恢复。详见[接口与确认流程](sync-buffer-api.md)。
 
 ### MySQL 中断
@@ -69,7 +69,8 @@ REDIS_OPS_CREDENTIAL_KEYS=v2:<base64-32-byte>,v1:<base64-32-byte>
 
 - 对照 `SYNC_LIMITS` 中通道额度与高水位、`SYNC_SPOOL` 中实际用量，以及源端输出积压和目标吞吐。Cluster 按源通道均分额度，每通道至少一段。额外检查旧目录占用和磁盘剩余空间。
 - 事务外达到通道额度 90% 时暂停接收。增量 ACK 受完整接收位置和目标连续确认游标的较小值限制。仅目标暂时断联时，原复制会话、租约与队列仍有效才可继续缓冲。
-- 磁盘满、刷盘失败、记录缺口、GCM 或 CRC 校验失败时停止并保留诊断信息。禁止删除目标元数据或旧文件强行续跑。
+- 若日志出现 `retiring incomplete incremental spool`，检查是否有外部清理、目录异常或存储故障。运行时发现缺段后会停止交付这一批，核对在途写与目标游标，隔离旧队列。仅在历史校验通过、源端接受续传时恢复，详见 [ADR-088](adr/ADR-088-sync-recovery-continuity.md)。
+- 磁盘满、刷盘失败、GCM 或 CRC 校验失败时停止并保留诊断信息。禁止删除目标元数据或旧文件强行续跑。
 
 ### 源端切主
 

@@ -2011,6 +2011,70 @@ class StandaloneSyncTaskRunnerIntegrationTest {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"SPOOL", "HYBRID"})
+    void recoversAMissingInteriorSegmentFromTheConfirmedCursor(String mode) throws Exception {
+        RedisClient sourceClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6390"));
+        RedisClient targetClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6391"));
+        var task = withBuffer(task(220, "missing-segment"), mode);
+        WorkerRedisConnectionProfilePort profiles = id -> new WorkerRedisConnectionProfile(id,
+                WorkerClusterMode.STANDALONE, List.of("127.0.0.1:" + (id == 1 ? 6390 : 6391)),
+                null, null, "NONE", null);
+        var sync = mock(WorkerSyncExecutionPort.class);
+        var reporter = mock(SyncRunnerStateReporter.class);
+        var held = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        // Freeze the applier just after the baseline, leaving the independent reader active.
+        doAnswer(call -> {
+            held.countDown();
+            if (!release.await(20, java.util.concurrent.TimeUnit.SECONDS))
+                throw new IllegalStateException("test did not release the applier");
+            return null;
+        }).when(reporter).transition(eq(task.id()), eq(SyncContractStatus.CAUGHT_UP), any(),
+                isNull(), isNull(), anyString());
+        try (var source = sourceClient.connect();
+                var target = targetClient.connect();
+                var runner = new StandaloneSyncTaskRunner(task, false, profiles, sync, reporter,
+                        new SpoolKeyProvider("", "NONE"), new RedisDataEndpointResolver(5000),
+                        new ObjectMapper(), dataDirectory, 1024, Duration.ofSeconds(5), Duration.ofSeconds(10),
+                        4, 32, 8, 100, 4 * 1024 * 1024L, 64 * 1024 * 1024L, Duration.ofSeconds(2),
+                        Duration.ofSeconds(1), splitSettings(),
+                        new io.micrometer.core.instrument.simple.SimpleMeterRegistry())) {
+            source.sync().flushall();
+            target.sync().flushall();
+            source.sync().set("counter", "10");
+            long full = fullSyncs(source.sync());
+            long partial = Long.parseLong(infoField(source.sync().info("stats"), "sync_partial_ok"));
+            runner.prepare();
+            runner.leaseAcquired(runtime(task.id(), 1));
+            runner.prepareFreshTarget();
+            runner.start();
+            try {
+                assertTrue(held.await(15, java.util.concurrent.TimeUnit.SECONDS), runner.diagnostics());
+                for (int i = 0; i < 64; i++)
+                    source.sync().incr("counter");
+                awaitReceived(runner, source.sync().info("replication"));
+                var spool = (EncryptedSpool) org.springframework.test.util.ReflectionTestUtils.getField(runner,
+                        "spool");
+                spool.flushDurable();
+                assertTrue(Files.exists(spool.directory().resolve("commands-00000002.pseg")));
+                Files.delete(spool.directory().resolve("commands-00000001.pseg"));
+                assertEquals("10", target.sync().get("counter"));
+            } finally {
+                release.countDown();
+            }
+            await(() -> "74".equals(target.sync().get("counter")) && "CAUGHT_UP".equals(runner.phase()), runner);
+            assertEquals(full + 1, fullSyncs(source.sync()));
+            assertEquals(partial + 1, Long.parseLong(infoField(source.sync().info("stats"), "sync_partial_ok")));
+            verify(reporter).transition(eq(task.id()), eq(SyncContractStatus.INCR_SYNCING), isNull(), isNull(),
+                    isNull(), eq("incremental source disconnected"));
+            verify(sync, atLeastOnce()).updateTaskRpo(eq(task.id()), isNull());
+        } finally {
+            sourceClient.shutdown();
+            targetClient.shutdown();
+        }
+    }
+
     @Test
     void hybridWaitsForTheFinalRestoreAndRecoversALostFirstAckFromTheTarget() throws Exception {
         RedisClient sourceClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6390"));

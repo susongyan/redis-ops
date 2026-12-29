@@ -358,6 +358,17 @@ class WorkerPolicyMysqlTest {
             assertTrue(count.next());
             assertEquals(2, count.getInt(1), "the history filter must not delete a prior observation");
         }
+        var anchor = new WorkerSyncChannelCheckpoint(1, "master-a", "a:6379", "[\"0-16383\"]", null,
+                -1, -1, "FULL_SYNCING", null, java.time.Instant.now());
+        repository.registerSourceChannels(List.of(anchor), "epoch-a", 2);
+        repository.registerSourceChannels(List.of(anchor), "epoch-a", 2);
+        var registered = repository.sourceChannels(1).getFirst();
+        assertEquals(anchor.slotRangesJson(), registered.slotRangesJson());
+        assertEquals(anchor.sourceNode(), registered.sourceNode());
+        assertNull(registered.replicationId());
+        assertEquals(-1, registered.appliedOffset());
+        execute("DELETE FROM sync_task_event WHERE task_id=1");
+        assertTrue(repository.sourceChannels(1).isEmpty(), "no start evidence must admit no old channels");
     }
 
     private boolean beginFlush(WorkerSyncTask expected, String runtime, String owner) throws SQLException {

@@ -325,8 +325,32 @@ public class WorkerMyBatisSyncRepository implements WorkerSyncStatePort, WorkerS
     public boolean hasUnfinishedFullProgress(long taskId, String fullSyncEpoch) {
         return fullSyncEpoch != null && mapper.countUnfinishedFullProgress(taskId, fullSyncEpoch) > 0;
     }
+
     @Override
-    public java.util.List<WorkerSyncChannelCheckpoint> sourceChannels(long taskId) {
+    @Transactional
+    public void registerSourceChannels(List<WorkerSyncChannelCheckpoint> channels, String epoch, long generation) {
+        long taskId = channels.getFirst().taskId();
+        var expected = new java.util.HashMap<String, WorkerSyncChannelCheckpoint>();
+        for (var channel : channels) {
+            if (channel.taskId() != taskId || expected.put(channel.channelId(), channel) != null)
+                throw new IllegalArgumentException("invalid Cluster source assignment");
+            mapper.upsertOwnedChannel(channel, epoch, generation);
+        }
+        // A duplicate-key update can report zero affected rows even for an idempotent success.
+        // Read back the assignment in the same transaction, filtered to this start by the DB clock.
+        for (var row : mapper.sourceChannels(taskId)) {
+            var channel = expected.remove(row.channelId());
+            if (channel == null || !channel.slotRangesJson().equals(row.slotRangesJson())
+                    || !channel.sourceNode().equals(row.sourceNode()) || !"FULL_SYNCING".equals(row.status())
+                    || row.replicationId() != null || row.receivedOffset() != -1 || row.appliedOffset() != -1)
+                throw new IllegalStateException("Cluster source assignment changed before import");
+        }
+        if (!expected.isEmpty())
+            throw new IllegalStateException("incomplete Cluster source assignment before import");
+    }
+
+    @Override
+    public List<WorkerSyncChannelCheckpoint> sourceChannels(long taskId) {
         return mapper.sourceChannels(taskId);
     }
 

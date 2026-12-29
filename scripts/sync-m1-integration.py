@@ -32,6 +32,7 @@ SUITES = {
             "recoversWhenNothingWasConsumedAfterTheFullSync": 1,
             "copiesTheWritesTheSourceTookWhileTheTaskWasDownAfterAFullSync": 1,
             "hybridWaitsForTheFinalRestoreAndRecoversALostFirstAckFromTheTarget": 1,
+            "recoversAMissingInteriorSegmentFromTheConfirmedCursor": 2,
             "blocksAnUnconfirmedFullEvenAfterTheSourceBacklogExpires": 1,
             "blockedTakeoverNeitherReplaysNorDownloadsAFreshRdb": 1,
             "aPausedTaskDisconnectsAndClearsRpoBeforeTheSourceMoves": 3,

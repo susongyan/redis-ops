@@ -28,7 +28,7 @@ import static org.springframework.test.util.ReflectionTestUtils.*;
 
 class ClusterSyncTaskRunnerReadAheadTest {
     enum Boundary {
-        MIXED, TRANSACTION, PACED, FAMILY_CHANGE, HASH, MEMBERS, ZSET, ABSOLUTE_SET, DELETE;
+        MIXED, TRANSACTION, PACED, FAMILY_CHANGE, HASH, MEMBERS, ZSET, ABSOLUTE_SET, DELETE, GAP;
 
         boolean coalesces() {
             return switch (this) {
@@ -87,6 +87,8 @@ class ClusterSyncTaskRunnerReadAheadTest {
             var fence = (TargetFence) getField(channel, "channelFence");
             outage.confirmed(new TargetCheckpoint("epoch", 1, "repl", 0, 0, now));
             setField(channel, "replicationId", "repl");
+            ((AtomicLong) getField(channel, "applied")).set(0);
+            ((AtomicLong) getField(channel, "received")).set(0);
             setField(channel, "live", true);
             var events = new ArrayList<String>();
             var router = mock(ClusterTargetRouter.class);
@@ -97,6 +99,8 @@ class ClusterSyncTaskRunnerReadAheadTest {
                     Optional.of(fence), Optional.of(outage.previous())));
             doAnswer(call -> {
                 events.add("cursor " + call.<TargetCheckpoint>getArgument(0).appliedOffset());
+                if (boundary == Boundary.GAP)
+                    ((java.util.concurrent.atomic.AtomicBoolean) getField(channel, "stopped")).set(true);
                 setField(runner, "finishing", true);
                 return null;
             }).when(router).writeWindowCursor(any(), any());
@@ -123,8 +127,13 @@ class ClusterSyncTaskRunnerReadAheadTest {
                         return null;
                     }
                     // The ordinary path must retain the read even when the target is now ready.
-                    assertNotNull(getField(channel, "readAhead"));
-                    assertEquals(boundary != Boundary.TRANSACTION, inbox.drained());
+                    if (boundary == Boundary.GAP) {
+                        assertEquals(true, getField(channel, "disconnecting"));
+                        assertNull(getField(channel, "readAhead"));
+                    } else {
+                        assertNotNull(getField(channel, "readAhead"));
+                        assertEquals(boundary != Boundary.TRANSACTION, inbox.drained());
+                    }
                     assertEquals(0, clock.get());
                     assertFalse(isDone());
                     complete(null);
@@ -145,7 +154,9 @@ class ClusterSyncTaskRunnerReadAheadTest {
                     return CompletableFuture.completedFuture(null);
                 }
                 // Publish only after the first SET has left the inbox. The window has two slots left.
-                if (boundary == Boundary.TRANSACTION) {
+                if (boundary == Boundary.GAP) {
+                    inbox.publish(boundary.write(3));
+                } else if (boundary == Boundary.TRANSACTION) {
                     inbox.publish(command(2, "MULTI"));
                     inbox.publish(command(3, "SET", "k", "2"));
                     inbox.publish(command(4, "EXEC"));
@@ -160,6 +171,7 @@ class ClusterSyncTaskRunnerReadAheadTest {
             invokeMethod(channel, "applyLive");
 
             assertEquals(switch (boundary) {
+                case GAP -> List.of("shared 1", "cursor 1");
                 case MIXED -> List.of("shared 1", "cursor 1", "ordinary [SET, INCR] through 3");
                 case TRANSACTION -> List.of("shared 1", "cursor 1", "ordinary [SET] through 4");
                 case FAMILY_CHANGE -> List.of("shared 1", "cursor 1", "shared 2", "cursor 2");
@@ -168,7 +180,7 @@ class ClusterSyncTaskRunnerReadAheadTest {
             assertEquals(0, clock.get());
             assertEquals(getField(channel, "persisted"), outage.previous().appliedOffset());
             assertNull(getField(channel, "readAhead"));
-            assertTrue(inbox.drained());
+            assertEquals(boundary != Boundary.GAP, inbox.drained());
         } finally {
             meters.close();
         }
@@ -181,6 +193,6 @@ class ClusterSyncTaskRunnerReadAheadTest {
 
     private static ReplicationCommand command(long offset, String... words) {
         return new ReplicationCommand(words[0], Arrays.stream(words)
-                .map(word -> word.getBytes(StandardCharsets.US_ASCII)).toList(), offset - 1, offset);
+                .map(word -> word.getBytes(StandardCharsets.US_ASCII)).toList(), offset, offset);
     }
 }

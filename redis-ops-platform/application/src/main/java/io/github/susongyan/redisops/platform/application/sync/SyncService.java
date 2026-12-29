@@ -293,15 +293,24 @@ public class SyncService {
     @Transactional
     public SyncTask requestPrecheck(long id, long version, String workerInstance, String operator,
             String requestKey) {
+        return requestPrecheck(id, version, workerInstance, null, operator, requestKey);
+    }
+
+    @Transactional
+    public SyncTask requestPrecheck(long id, long version, String workerInstance, String resetMode, String operator,
+            String requestKey) {
         var old = get(id);
         if (!(old.status() == SyncTaskStatus.CREATED || old.status() == SyncTaskStatus.FAILED ||
                 old.status() == SyncTaskStatus.BLOCKED || old.status() == SyncTaskStatus.READY))
             throw invalid("precheck is not allowed from " + old.status());
+        // The worker reads the policy from the CHECKING row. A new round must never inherit
+        // permission to flush from a previous attempt. START still requires explicit consent.
+        String mode = normalizeResetMode(resetMode);
         String worker = normalizeWorker(workerInstance);
         if (worker != null)
             requireOnlineWorker(worker);
         var updated = replace(old, SyncTaskStatus.CHECKING, SyncAction.PRECHECK.name(), false, null, null, null, null)
-                .withAssignedWorker(worker);
+                .withResetMode(mode).withAssignedWorker(worker);
         update(updated, version, operator, worker == null
                 ? "precheck requested; worker assignment cleared"
                 : "precheck requested; assigned to worker " + worker);
@@ -341,12 +350,10 @@ public class SyncService {
             throw invalid("请准确输入任务号，确认启动新的全量轮次");
         if (old.fullSyncEpoch() != null && (resetMode == null || resetMode.isBlank()))
             throw invalid("启动新轮次需要明确选择目标数据处理方式");
-        String mode = resetMode == null || resetMode.isBlank()
-                ? SyncTask.RESET_MODE_PRESERVE
-                : resetMode.trim().toUpperCase(Locale.ROOT);
+        String mode = normalizeResetMode(resetMode);
+        if (!mode.equals(old.resetMode()))
+            throw invalid("启动时的目标数据处理方式与预检不一致，请按本轮策略重新预检");
         boolean flush = SyncTask.RESET_MODE_FLUSH.equals(mode);
-        if (!flush && !SyncTask.RESET_MODE_PRESERVE.equals(mode))
-            throw invalid("resetMode must be PRESERVE or FLUSH");
         if (flush && !allowTargetFlush)
             throw invalid("FLUSH reset mode requires allowTargetFlush=true");
         // 契约 3: workerInstance=null keeps the assignment chosen at precheck time; clearing requires
@@ -365,7 +372,7 @@ public class SyncService {
         guardTargetFlush(old, flush);
         String epoch = UUID.randomUUID().toString();
         var updated = replace(old, SyncTaskStatus.STARTING, SyncAction.START.name(), writeFenced, writeFenceNote,
-                null, epoch, null).withResetMode(mode).withAssignedWorker(assigned);
+                null, epoch, null).withAssignedWorker(assigned);
         String baseMessage = flush
                 ? "full sync start confirmed; target reset authorized"
                 : "full sync start confirmed; target data preserved";
@@ -798,6 +805,14 @@ public class SyncService {
             throw invalid("key patterns must be nonblank and at most 1024 UTF-8 bytes");
         return List.copyOf(result);
     }
+    private static String normalizeResetMode(String value) {
+        try {
+            return SyncTask.normalizeResetMode(value);
+        } catch (IllegalArgumentException invalidMode) {
+            throw invalid("resetMode must be PRESERVE or FLUSH");
+        }
+    }
+
     private static String normalizeBufferMode(String value) {
         try {
             return SyncTask.normalizeBufferMode(value);

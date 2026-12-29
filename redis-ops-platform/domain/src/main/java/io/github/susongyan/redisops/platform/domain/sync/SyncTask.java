@@ -78,7 +78,7 @@ public record SyncTask(Long id, String taskNo, Long relationId, long sourceClust
                 updatedAt, finishedAt);
     }
 
-    private static String normalizeResetMode(String value) {
+    public static String normalizeResetMode(String value) {
         if (value == null || value.isBlank())
             return RESET_MODE_PRESERVE;
         String normalized = value.trim().toUpperCase(Locale.ROOT);

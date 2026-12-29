@@ -6,8 +6,17 @@
 
 - 保留 SPOOL 默认值。HYBRID 直接解析全量 RDB，目标确认后才独立接收增量并写本次运行的日志。MEMORY 不落盘。三模式的全量失败均须核对目标、重新预检并确认新轮次，旧作业、旧日志、普通恢复和自动接管均不能再次授权全量。
 - 仅临时目标断联可保留当前积压。主动暂停增量会停止 ACK 和接收，恢复、断源重连和接管仅使用目标确认字节 C。检查源角色、复制历史与 backlog 后才请求 C+1。任何通道不满足整任务恢复条件时阻塞。仍有全量时只允许原执行者保留原传输原地继续。
-- 先排空旧积压并停旧执行者。按[最小权限模板](../../redis-ops-platform/sql/10-worker-grants.sql.template)给 Worker 增加 `sync_channel_checkpoint` 的 SELECT 和 `sync_task_event` 指定四列的 SELECT。只用通道观测找回原通道身份，目标 Redis 的 fence 与 checkpoint 决定写入和恢复资格。没有新增表或修改历史迁移。
+- 先排空旧积压并停旧执行者。按[最小权限模板](../../redis-ops-platform/sql/10-worker-grants.sql.template)给 Worker 增加 `sync_channel_checkpoint` 的 SELECT，以及 `sync_task_event` 和 `sync_precheck_report` 各自指定四列的 SELECT。只用通道观测找回原通道身份，目标 Redis 的 fence 与 checkpoint 决定写入和恢复资格。没有新增表或修改历史迁移。
 - Platform 的 `SYNC_HYBRID_ENABLED` 默认关闭。所有读写实例升级、完成目标隔离与回退演练后再决定是否开启。回退必须保留三值读取和全量人工授权，禁止降到会自动重放的旧版。详见[运维手册](../sync-operations-runbook.md)。
+
+## 评审修复复验
+
+[ADR-088](../adr/ADR-088-sync-recovery-continuity.md) 在初验后补充了恢复约束。以下为本地隔离复验，后文历史数据仍对应原候选版本。
+
+- Redis 7.4.2 单机 18、Cluster 20、Sentinel 2 项通过，零跳过。单机 SPOOL、HYBRID 在基准确认后暂缓消费，写入 64 次 INCR 并刷盘，移除中间段。两者目标计数均从 10 到 74，源端只有一次初始全量和一次额外增量续接。该故障注入未涉及目标未知写入，不能推断所有异常都恰好执行一次。
+- 明文与 AES_GCM 队列测试覆盖首段、中段、跨批缺失和非零起点。Cluster 预取缺口等待在途确认。双源模拟协议测试覆盖冷恢复在历史检查和 PSYNC 屏障上的暂停、协议拒绝保留游标。
+- 合成 JFR 对照在 128 次预热后逐条追加并读取 1,024 条 8 KiB 数据。明文逻辑读取从 264.06 MiB 降至 8.06 MiB，AES_GCM 约 8.09 MiB。此为小批读放大复测，不能外推物理盘吞吐。
+- 目标策略在预检时确定，启动须与预检一致。旧版无新增字段的幂等请求有重放测试。升级时按模板授予最小读取权限，无需授予 Worker 读取预检正文的权限。
 
 ## 版本和证据
 

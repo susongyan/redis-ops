@@ -769,10 +769,10 @@ public final class EncryptedSpool implements AutoCloseable {
         }
 
         /** Only the applier uses this cursor. Reuse its scratch array across scans, with fresh stream state. */
-        private InputStream open(Path path) throws IOException {
+        private InputStream buffered(InputStream source) {
             if (readBuffer == null)
                 readBuffer = new byte[READ_BUFFER_BYTES];
-            return new ReplayInputStream(Files.newInputStream(path), readBuffer);
+            return new ReplayInputStream(source, readBuffer);
         }
 
         /** The segment the cursor stands in, -1 when it stands nowhere. */
@@ -943,7 +943,7 @@ public final class EncryptedSpool implements AutoCloseable {
                 throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC",
                         "spool segment size changed outside the writer");
         } catch (NoSuchFileException missing) {
-            throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC", "spool segment is missing", missing);
+            throw new SpoolGapException("spool segment is missing", missing);
         }
         return new Standing(List.of(path), new int[]{cursor.segment}, new long[]{size});
     }
@@ -1609,19 +1609,22 @@ public final class EncryptedSpool implements AutoCloseable {
             throws IOException {
         boolean plainSegment = isPlainSegment(path);
         long position = 0;
-        try (DataInputStream input = new DataInputStream(cursor == null
-                ? new BufferedInputStream(Files.newInputStream(path), READ_BUFFER_BYTES)
-                : cursor.open(path))) {
+        try (InputStream source = Files.newInputStream(path)) {
+            // Check the header on every open, but seek before enabling read-ahead. Otherwise each
+            // small batch at the live tail also reads the first 256 KiB of the segment.
             if (plainSegment) {
-                byte[] magic = input.readNBytes(RDB_MAGIC_PLAIN.length);
+                byte[] magic = source.readNBytes(RDB_MAGIC_PLAIN.length);
                 if (!Arrays.equals(magic, RDB_MAGIC_PLAIN))
                     throw new RespProtocolException("invalid plaintext spool segment header");
                 position = RDB_MAGIC_PLAIN.length;
             }
             if (start > position) {
-                skipFully(input, start - position);
+                source.skipNBytes(start - position);
                 position = start;
             }
+            var input = new DataInputStream(cursor == null
+                    ? new BufferedInputStream(source, READ_BUFFER_BYTES)
+                    : cursor.buffered(source));
             int fileSegment = segmentNumber(path);
             while (position < size) {
                 if (!scan.wantsMore())

@@ -259,6 +259,13 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         phase = "FULL_SYNCING";
         reporter.transition(task.id(), SyncContractStatus.FULL_SYNCING, null, null, null,
                 "Cluster source channels started");
+        if (sourceProfile.mode() == WorkerClusterMode.CLUSTER) {
+            // Record the complete assignment before any channel can publish a fence or import an RDB.
+            // These rows identify the original anchors only. A target cursor is still mandatory.
+            sync.registerSourceChannels(channels.stream().map(c -> c.observation("FULL_SYNCING")).toList(),
+                    task.fullSyncEpoch(), generation);
+            leaseGuard.assertValid();
+        }
         for (Channel channel : channels)
             channel.start(null);
         startMonitor();
@@ -266,15 +273,21 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
 
     @Override
     public void pause() {
-        synchronized (applyGate) {
-            leaseGuard.assertValid();
-            paused.set(true);
-            phase = "PAUSING";
+        // Do not snapshot a half-submitted continuation batch. Release the runner monitor before
+        // waiting for the pipelines, since they report phase changes under that monitor.
+        synchronized (this) {
+            synchronized (applyGate) {
+                leaseGuard.assertValid();
+                paused.set(true);
+                phase = "PAUSING";
+                // Cold recovery is incremental even while the first target cursor is still in flight.
+                detachedPause = recovery;
+            }
         }
         // The last RDB checkpoint can be in flight when the gate closes. Decide whether
         // every channel may detach only after that write has settled.
         waitForApplies();
-        detachedPause = channels.stream().allMatch(Channel::incremental);
+        detachedPause = recovery || channels.stream().allMatch(Channel::incremental);
         // A partially imported RDB has no safe restart point. Keep the original transport in
         // that case only. Completed tasks end each pipeline at its confirmed cursor.
         if (detachedPause) {
@@ -365,14 +378,17 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             accepted = new CountDownLatch(count);
         }
 
-        void await(CountDownLatch gate) throws InterruptedException {
+        boolean await(CountDownLatch gate) throws InterruptedException {
             gate.countDown();
-            while (!gate.await(100, TimeUnit.MILLISECONDS)) {
+            // A peer may have retired before reaching this barrier. PAUSED still waits for every
+            // channel to close its source and confirm its cursor, including late target replies.
+            while (!detachedPause && !gate.await(100, TimeUnit.MILLISECONDS)) {
                 leaseGuard.assertValid();
                 if (cancelled.get())
                     throw new CancellationException("Cluster continuation cancelled");
             }
             leaseGuard.assertValid();
+            return !detachedPause;
         }
     }
 
@@ -384,11 +400,14 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             try {
                 var endpoint = channel.owner(primary, slots);
                 if (!endpoint.equals(channel.sourceEndpoint)) {
-                    if (!channel.incremental)
+                    if (!channel.incremental && !recovery)
                         throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC",
                                 "source primary changed during full sync");
                     channel.nextEndpoint = endpoint;
-                    channel.disconnect();
+                    // A cold channel awaiting its target anchor has no old stream to close.
+                    // Its upcoming handshake will check the new owner's history.
+                    if (channel.incremental)
+                        channel.disconnect();
                 }
             } catch (RuntimeException failure) {
                 channelFailed(channel, failure);
@@ -544,7 +563,21 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                         "one Cluster master identity resolved to multiple endpoints");
             builder.slots.set(range.slotStart(), range.slotEnd() + 1);
         }
-        return grouped.values().stream().map(SourceSpecBuilder::build).toList();
+        List<SourceSpec> sources = grouped.values().stream().map(SourceSpecBuilder::build).toList();
+        requireCompleteAssignment(sources);
+        return sources;
+    }
+
+    private static void requireCompleteAssignment(List<SourceSpec> sources) {
+        var owners = new TreeSet<String>(String.CASE_INSENSITIVE_ORDER);
+        var covered = new BitSet();
+        for (var spec : sources) {
+            if (!owners.add(spec.channel()) || spec.slots().isEmpty() || covered.intersects(spec.slots()))
+                throw new SyncBlockedException("BLOCKED_CLUSTER_TOPOLOGY_CHANGED", "ambiguous Cluster assignment");
+            covered.or(spec.slots());
+        }
+        if (!covered.equals(ClusterTargetRouter.allSlots()))
+            throw new SyncBlockedException("BLOCKED_CLUSTER_TOPOLOGY_CHANGED", "incomplete Cluster assignment");
     }
 
     /**
@@ -554,10 +587,11 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
      */
     static List<SourceSpec> recoverySources(List<SourceSpec> current,
             List<WorkerSyncChannelCheckpoint> observed, ObjectMapper json) {
+        requireCompleteAssignment(current);
         if (observed.isEmpty())
-            return current;
+            throw new SyncBlockedException("BLOCKED_CLUSTER_TOPOLOGY_CHANGED", "missing original Cluster assignment");
         var original = new HashMap<com.fasterxml.jackson.databind.JsonNode, String>();
-        var names = new HashSet<String>();
+        var names = new TreeSet<String>(String.CASE_INSENSITIVE_ORDER);
         var mapped = new ArrayList<SourceSpec>();
         try {
             for (var row : observed) {
@@ -1021,25 +1055,40 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             outage.confirmed(cursor);
             incremental = true;
             try {
+                if (detachedPause)
+                    return;
                 reconnectEndpoint(batch);
                 watermark.reset();
+                if (detachedPause)
+                    return;
                 replaceSource();
                 leaseGuard.assertValid();
+                if (detachedPause)
+                    return;
                 source.checkContinuation(replicationId, persisted);
-                batch.await(batch.checked);
+                if (!batch.await(batch.checked))
+                    return;
                 var continued = source.resumeFrom(replicationId, persisted);
                 if (continued.replicationId() != null)
                     replicationId = continued.replicationId();
-                batch.await(batch.accepted);
+                if (!batch.await(batch.accepted))
+                    return;
                 synchronized (ClusterSyncTaskRunner.this) {
                     if ("RESUMING".equals(phase))
                         channelIncremental();
                 }
+                if (detachedPause)
+                    return;
                 source.startCommands(persisted, persisted);
                 startInput();
-            } catch (IOException failure) {
+            } catch (IOException | RespProtocolException failure) {
+                if (detachedPause)
+                    return;
                 throw new SyncBlockedException("BLOCKED_SOURCE_TRANSIENT",
                         "could not continue the source from its confirmed cursor", failure);
+            } finally {
+                if (detachedPause)
+                    disconnect();
             }
         }
 
@@ -1474,7 +1523,7 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             if (persisted < 0 || persisted != applied.get())
                 throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC", "source has no confirmed cursor");
             readAhead = null;
-            watermark.reset();
+            watermark.retireInput();
             leaseGuard.assertValid();
             saveMetric();
         }
@@ -1523,6 +1572,8 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                     consumeInput();
                     if (!disconnecting)
                         return;
+                } catch (SpoolGapException gap) {
+                    retireIncompleteSpool(gap);
                 } catch (RetiredInput boundary) {
                     // Nothing in this batch was admitted. Request it again after the cursor.
                 }
@@ -1718,6 +1769,12 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
             windowReads.record(input.writes().size());
         }
 
+        private void retireIncompleteSpool(SpoolGapException gap) {
+            disconnect();
+            log.warn("Cluster sync task {} channel {} retiring incomplete incremental spool: {}",
+                    task.id(), spec.channel(), gap.getMessage());
+        }
+
         private boolean stopReadAhead() {
             return paused.get() || disconnecting || finishing || stopped.get() || cancelled.get();
         }
@@ -1735,6 +1792,11 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
                 if (commands.isEmpty())
                     return List.of();
                 readAhead = commands;
+            } catch (SpoolGapException gap) {
+                // The target may still owe replies. End the feed, let the window confirm all
+                // admitted writes, then reconnect from its final cursor in applyLive().
+                retireIncompleteSpool(gap);
+                return List.of();
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
                 throw new CancellationException("Cluster applier interrupted");
@@ -2092,10 +2154,13 @@ final class ClusterSyncTaskRunner implements SyncTaskRunner {
         }
 
         private void updateChannel(String status) {
-            sync.upsertChannel(new WorkerSyncChannelCheckpoint(task.id(), spec.channel(),
+            sync.upsertChannel(observation(status), task.fullSyncEpoch(), generation);
+        }
+
+        private WorkerSyncChannelCheckpoint observation(String status) {
+            return new WorkerSyncChannelCheckpoint(task.id(), spec.channel(),
                     sourceNode(sourceEndpoint), slotRangesJson(spec.slots()),
-                    replicationId, received.get(), applied.get(), status, Instant.now(), Instant.now()),
-                    task.fullSyncEpoch(), generation);
+                    replicationId, received.get(), applied.get(), status, Instant.now(), Instant.now());
         }
 
         /**
