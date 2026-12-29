@@ -37,7 +37,7 @@ while (($#)); do
   esac
 done
 
-for command in java mvn node npm tar; do
+for command in java mvn node npm tar python3; do
   command -v "${command}" >/dev/null 2>&1 || {
     printf 'Required command not found: %s\n' "${command}" >&2
     exit 1
@@ -54,7 +54,7 @@ node_major="$(node --version | sed 's/^v//' | cut -d. -f1)"
 
 cd "${PROJECT_DIR}"
 # Local multi-repository bundle; production repositories publish independently.
-mvn --batch-mode --no-transfer-progress -f redis-ops-sync-contract/pom.xml clean install
+mvn --batch-mode --no-transfer-progress -f redis-ops-sync-contract/pom.xml org.apache.maven.plugins:maven-clean-plugin:3.3.2:clean install
 if [[ "${SKIP_TESTS}" == true ]]; then
   "${SCRIPT_DIR}/build-platform.sh" -DskipTests
   "${SCRIPT_DIR}/build-sync-worker.sh" -DskipTests
@@ -97,7 +97,7 @@ cp -R redis-ops-frontend/dist/. "${stage}/frontend/"
 cp deploy/bin/redis-opsctl "${stage}/bin/"
 cp deploy/conf/redis-ops.env.example deploy/conf/nginx.conf.template "${stage}/conf/"
 cp deploy/systemd/*.template "${stage}/systemd/"
-cp docs/platform-deployment.md docs/sync-worker-deployment.md "${stage}/"
+python3 scripts/release-integrity.py --stage "${stage}"
 chmod 0755 "${stage}/bin/redis-opsctl"
 
 mkdir -p "${OUTPUT_DIR}"

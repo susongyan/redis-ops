@@ -76,7 +76,12 @@ public interface SyncDispatchMapper extends SyncDispatchRepository {
                     FROM candidates c JOIN sync_task t ON t.id=c.task_id
                     LEFT JOIN controls j ON j.biz_id=t.id AND j.seq=1
                     LEFT JOIN sync_runtime r ON r.task_id=t.id
-                    LEFT JOIN sync_worker_registry manual ON manual.instance_name=t.assigned_worker
+                    LEFT JOIN sync_worker_registry manual ON
+                      CASE COLLATION(manual.instance_name)
+                        WHEN 'utf8mb4_unicode_ci' THEN manual.instance_name=t.assigned_worker COLLATE utf8mb4_unicode_ci
+                        WHEN 'utf8mb4_0900_ai_ci' THEN manual.instance_name=t.assigned_worker COLLATE utf8mb4_0900_ai_ci
+                        ELSE BINARY manual.instance_name=BINARY t.assigned_worker
+                      END
                       AND manual.heartbeat_at>=DATE_SUB(CURRENT_TIMESTAMP(3),INTERVAL #{staleSeconds} SECOND)
                     WHERE (j.lease_until>=CURRENT_TIMESTAMP(3) OR j.next_run_at<=CURRENT_TIMESTAMP(3)
                       OR (j.id IS NULL AND t.status IN ('STARTING','FULL_SYNCING','INCR_SYNCING','CAUGHT_UP','RESUMING')

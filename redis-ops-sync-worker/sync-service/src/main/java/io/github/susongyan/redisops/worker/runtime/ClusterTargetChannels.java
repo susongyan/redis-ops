@@ -278,10 +278,10 @@ final class ClusterTargetChannels implements ClusterWriteWindow.Sender, AutoClos
             return partial == null;
         }
 
-        private Group pollWrite() throws InterruptedException {
+        private Group pollWrite() {
             synchronized (ClusterTargetChannels.this) {
                 if (closed || stopped)
-                    throw new InterruptedException();
+                    throw new CancellationException("Cluster target channels stopped");
                 return writes.pollFirst();
             }
         }

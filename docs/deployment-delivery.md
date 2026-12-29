@@ -90,7 +90,7 @@ npm run build
 1. DBA 按[数据库手册](../redis-ops-platform/sql/README.md)准备数据库与账号；可以选择
    [最新完整 SQL 初始化包](../redis-ops-platform/sql/latest/README.md)，或空库以
    `PLATFORM_FLYWAY_ENABLED=true` 由 Flyway 逐条迁移，二选一。运行时迁移默认关闭。
-   完整 SQL 已包含建库和 BASELINE，不再重复建库或执行 V1–V30；先不启动 Worker。
+   完整 SQL 已包含建库和 BASELINE，不再重复建库或执行 V1–V56；先不启动 Worker。
 2. 将两个示例配置分别复制到各自部署目录的 `config/application.yml`（JAR 启动目录下解析），
    替换所有占位符；接 Apollo 的部署可不放本地文件，改由发布值覆盖同名键。
 3. 两边配置同一数据库和同一 Redis 凭据密钥环；不要每次启动生成新密钥。

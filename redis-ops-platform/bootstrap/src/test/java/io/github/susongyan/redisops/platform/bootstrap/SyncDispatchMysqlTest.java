@@ -120,6 +120,19 @@ class SyncDispatchMysqlTest {
     }
 
     @Test
+    void baselineMixedCollationsPreserveManualAssignment() throws Exception {
+        sql.execute(
+                "ALTER TABLE sync_worker_registry MODIFY instance_name VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL");
+        sql.execute(
+                "ALTER TABLE sync_task MODIFY assigned_worker VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci");
+        sql.execute("UPDATE sync_task SET assigned_worker='b' WHERE id=1");
+        sql.execute("INSERT INTO async_job(id,biz_id,job_type) VALUES (21,1,'SYNC_START')");
+        assertEquals("b", mapper.pending(60).getFirst().manual());
+        assertEquals(1, service.dispatch());
+        assertEquals("b-process", read("SELECT dispatch_owner FROM sync_task WHERE id=1"));
+    }
+
+    @Test
     void reservationsAndLeaseOccupancyAreNotDoubleCounted() throws Exception {
         sql.execute("UPDATE sync_task SET assigned_worker='b',updated_at=updated_at WHERE id=1");
         sql.execute("UPDATE sync_worker_registry SET region_code='ignored',idc_code='ignored' WHERE instance_name='a'");

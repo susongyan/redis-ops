@@ -27,6 +27,8 @@ jobs:
           cache: maven
       - name: Verify Platform modules
         run: mvn -B -f redis-ops-sync-contract/pom.xml install && ./scripts/build-platform.sh
+      - name: Verify DBA snapshot against packaged Flyway bytes
+        run: python3 scripts/test-release-integrity.py
 
   sync-worker:
     runs-on: ubuntu-latest

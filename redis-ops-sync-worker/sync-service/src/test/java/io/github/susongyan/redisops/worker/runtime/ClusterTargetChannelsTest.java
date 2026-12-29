@@ -384,7 +384,7 @@ class ClusterTargetChannelsTest {
         }
     }
 
-    @Test
+    @org.junit.jupiter.api.RepeatedTest(20)
     void blocksDestructiveGroupsBeforeSendingAndCloseReleasesOutstandingReads() throws Exception {
         try (var server = listen(); var channels = channels(() -> 10)) {
             var endpoint = endpoint(server);
