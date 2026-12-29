@@ -35,9 +35,9 @@ public class ExecutionRecordDatabase {
                 var result = new AnalysisResult("delete-fixture", AnalysisProtocol.RULE,"fixture","COMPLETED","fixture result",0.5,List.of(),List.of(),Instant.now());
                 var run = analyses.save(new AnalysisRun(null,new AnalysisRequest(AnalysisType.RISK_SCAN,"RISK_SCAN_TASK","920001", java.util.Map.of(),List.of(),List.of()),result));
                 check(run.version()==0,"AI immutable result starts at version zero");
-                jdbc.update("INSERT INTO async_job(job_type,biz_id,payload_json,status,idempotency_key) VALUES('DATA_VALIDATION',920002,'{}','RUNNING','delete-fixture-job')");
-                check(records.lock(Type.VALIDATION,920002).executing(),"correct DATA_VALIDATION job type protected");
-                jdbc.update("UPDATE async_job SET status='SUCCEEDED' WHERE biz_id=920002 AND job_type='DATA_VALIDATION'");
+                jdbc.update("INSERT INTO validation_run(task_id,run_no,status,started_at) VALUES(920002,'delete-fixture-run','RUNNING',CURRENT_TIMESTAMP(3))");
+                check(records.lock(Type.VALIDATION,920002).executing(),"running local validation protects terminal task");
+                jdbc.update("UPDATE validation_run SET status='PASSED' WHERE task_id=920002");
                 for (var type : Type.values()) {
                     long id = switch(type) { case RISK_SCAN -> 920001; case VALIDATION -> 920002; case KEY_DISTRIBUTION -> 920003; case ANALYSIS -> run.id(); };
                     var snapshot = records.lock(type,id);
