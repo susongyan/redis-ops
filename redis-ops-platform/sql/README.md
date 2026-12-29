@@ -4,7 +4,7 @@
 
 新环境使用 [最新完整初始化包](latest/README.md) 中的
 `latest/redis-governance-init.sql`，包含建库、最终完整 DDL、必需种子数据以及
-由 Flyway 实际生成的 BASELINE，当前为 V37。只看完整表定义时使用 `latest/schema.sql`。
+由 Flyway 实际生成的 BASELINE，当前为 V56。只看完整表定义时使用 `latest/schema.sql`。
 完整包导入与下文“空库运行全部 migration”是两个替代方案，不能重复执行。
 
 ## 唯一 schema 来源
@@ -12,7 +12,7 @@
 业务 DDL/DML 在 `../bootstrap/src/main/resources/db/migration/`，随 Platform JAR 发布。
 本目录 `.sql.template` 仅用于 DBA 建库/授权，不会自动执行；完整快照由隔离迁移生成，不手工维护第二套 schema。
 已发布 migration 禁止修改/重编号。完整快照维护在 `latest/`，历史迭代变化保留在上述 migration 目录，不复制第二套增量 SQL。
-当前最新快照为 V37，初始化后跳过 V1–V37；`baseline-v26/` 只用于历史归档和升级回归。
+当前最新快照为 V56，初始化后跳过 V1–V56；`baseline-v26/` 只用于历史归档和升级回归。
 以所选 commit/tag 的 JAR 和 `latest/manifest.json` 为准：
 
 ```bash
@@ -54,7 +54,7 @@ FROM redis_governance.flyway_schema_history ORDER BY installed_rank;
 ## 升级和回滚
 
 - 备份数据库并演练恢复；审核新 migration 和 Worker 逐表授权差异。
-- 暂停/结束活跃同步任务，先迁移 Platform schema，再启动匹配版本 Worker。
+- 按 [ADR-091](../../docs/adr/ADR-091-sync-three-modes.md) 停派、排空旧执行与连接，再迁移 schema，升级全部读写端，禁止混跑。Worker 对 sync_full_progress 需要 DELETE，范围由任务、轮次与通道 SQL 约束。
 - Worker 无 DDL 权限、资产表只读；表级权限不能限制 async_job 的某类行，不是行级隔离。
 - MySQL DDL 不保证整批事务回滚；失败后核对已执行语句，不盲目重复启动。
 - 回滚 JAR 不等于回滚 schema；旧版兼容性必须验证，禁止删库重建或修改已执行 SQL 处理升级失败。

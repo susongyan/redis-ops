@@ -142,6 +142,11 @@ def links():
     files = [ROOT / 'README.md', WORKER / 'README.md', DOCS / 'architecture-contract.md',
              DOCS / 'architecture.md', DOCS / 'deployment-delivery.md', DOCS / 'cross-idc-sync.md',
              DOCS / 'worker-doc-acceptance.md', *DOCS.glob('sync-*.md'), *DOCS.glob('benchmarks/worker/*.md')]
+    files.extend((DOCS / 'adr').glob('*.md'))
+    files.append(DOCS / 'reports/hybrid-m1-release.md')
+    for number in range(83, 92):
+        matches = list((DOCS / 'adr').glob(f'ADR-{number:03d}-*.md'))
+        check(len(matches) == 1, f'expected exactly one ADR {number}: {matches}')
     count = 0
     for p in files:
         for link in re.findall(r'\]\(([^)\s]+)\)', p.read_text()):

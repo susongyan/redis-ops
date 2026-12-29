@@ -1,5 +1,7 @@
 # Redis Ops · Redis 运维治理平台
 
+[Hybrid M1 整合候选 · 隔离验收与发布限制](docs/reports/hybrid-m1-release.md)
+
 面向授权运维人员的 Redis 旁路管理平台，提供资产、同步、观测分析和治理能力，不承载业务 Redis 流量。
 
 **[功能介绍与截图](docs/demo/README.md)** · **[测试 / 生产部署](docs/deployment-delivery.md)** · **[用户登录与权限](docs/user-access.md)**

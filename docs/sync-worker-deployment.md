@@ -77,9 +77,7 @@ Worker 的运行参数由 Spring Config Data 管理。可将 Worker 专属 YAML 
 可直接配置为 Spring 属性，由外部配置中心负责存储安全，不要求只能通过环境变量注入。
 - Worker Actuator 端口只应向监控系统和管理网开放，不对外提供业务控制 API。
 
-建议为 Sync Worker 使用独立 MySQL 账号：集群资产和秘密表只读，同步任务、runtime、事件、
-checkpoint 与指标相关表按运行需要授权读写。具体最小授权应随 migration 的表结构变更一同
-维护和评审。
+使用 [独立 Worker 授权模板](../redis-ops-platform/sql/10-worker-grants.sql.template)，替换受控来源主机。事件和预检只给指定列读取，不授正文读取。通道 checkpoint 要可读写。sync_full_progress 需 DELETE，MySQL 表级权限无法限制行，删除条件必须限定任务、全量轮次和通道。每次升级按真实 Mapper 复核。
 
 ## 3. 启动、健康和停止
 

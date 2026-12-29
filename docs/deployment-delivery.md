@@ -153,7 +153,7 @@ Cluster 检查全部主节点通道；生产前另测优雅停机、租约接管
 `X-Operator` 不再作为身份来源；脚本须携带真实登录会话及 CSRF。企业 SSO/LDAP 仅预留扩展。
 
 升级前备份数据库并演练恢复，检查 schema 兼容性，冻结新操作、排空活跃同步并确认所有旧 Worker 已退出。暂停本身不能证明停写。
-先完成 Platform migration，再启动匹配版本 Worker；滚动/混版本运行需单独验证，不默认保证。
+M1 按 [ADR-091](adr/ADR-091-sync-three-modes.md) 停止旧领取、确认连接排空，先完成 Platform migration 和独立授权，所有读写端、备用及定时任务支持三值后再恢复服务。禁止混跑。回退同样要求排空与三模式、当前恢复协议兼容，禁止改写历史模式或重放旧日志。
 Worker spool 不随发布删除，不能让两个实例共享目录。回滚应用不代表回滚 schema，不随意执行 DROP 或 Flyway repair。
 
 ## 7. 常见故障

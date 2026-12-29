@@ -1,5 +1,7 @@
 # Redis 同步 Worker 详细设计
 
+[Hybrid M1 整合候选 · 隔离验收与发布限制](reports/hybrid-m1-release.md)
+
 当前为 [M1 三模式](sync-hybrid-design.md)，按 [控制接口](sync-buffer-api.md) 和 ADR-084 至 088、091 执行，覆盖早期 ACK、自动恢复与暂停约定。新同事先按[部署](sync-worker-deployment.md)和[运行手册](sync-operations-runbook.md)准备独立环境，再按本文追踪一次请求。[参数](sync-worker-parameters.md) · [指标](sync-worker-metrics.md) · [实例](sync-worker-visibility.md) · [性能排查](sync-worker-performance.md) · [历史实测](benchmarks/worker/README.md) · [验收与维护](worker-doc-acceptance.md)
 
 从以下源码目录按类名定位。方法名指生产入口，测试名对应同模块 src/test。以下图从[图源](../scripts/worker-sequences.py)生成，展示因果和互斥分支，不能当作耗时比例或一条必经链。
