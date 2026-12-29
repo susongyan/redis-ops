@@ -599,9 +599,7 @@ final class IncrementalInbox {
                     }
                     // Every published command was on disk before it counted as received: a range the
                     // reader did publish and the spool does not hold is a hole, not a quiet moment.
-                    throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC",
-                            "the sync spool is missing the commands between offsets " + after + " and "
-                                    + through);
+                    throw new SpoolGapException(after, through);
                 }
                 // Caught up as far as received. Looked at under the lock the reader signals under: a
                 // command published while the lock was off for the read above is seen here, on the
@@ -618,7 +616,14 @@ final class IncrementalInbox {
 
     private List<ReplicationCommand> replay(long after, long through, int maxCommands) throws IOException {
         List<ReplicationCommand> batch = new ArrayList<>(Math.min(maxCommands, 1024));
-        spool.replayCommands(cursor, after, through, maxCommands, batch::add);
+        // Replication offsets are inclusive. A scan can return a nonempty batch even when
+        // the first or an interior segment disappeared. Never publish even its prefix on a gap.
+        spool.replayCommands(cursor, after, through, maxCommands, command -> {
+            long previous = batch.isEmpty() ? after : batch.getLast().endOffset();
+            if (command.startOffset() != previous + 1 || command.endOffset() < command.startOffset())
+                throw new SpoolGapException(previous, through);
+            batch.add(command);
+        });
         return batch;
     }
 

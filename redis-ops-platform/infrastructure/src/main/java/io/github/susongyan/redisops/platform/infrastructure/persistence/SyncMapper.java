@@ -337,9 +337,10 @@ public interface SyncMapper {
               applied_offset=VALUES(applied_offset),status=VALUES(status),last_heartbeat_at=VALUES(last_heartbeat_at)
             """)
     void upsertChannel(SyncChannelCheckpoint checkpoint);
+    // Match WorkerSyncMapper.latestPrecheckExpired even when successive workers' clocks differ.
     @Select("""
             SELECT id,task_id,status,CAST(report_json AS CHAR) report_json,checked_at,valid_until
-            FROM sync_precheck_report WHERE task_id=#{taskId} ORDER BY checked_at DESC LIMIT 1
+            FROM sync_precheck_report WHERE task_id=#{taskId} ORDER BY id DESC LIMIT 1
             """)
     SyncPrecheckReport findLatestPrecheck(long taskId);
     @Insert("""

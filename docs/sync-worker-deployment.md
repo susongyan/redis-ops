@@ -137,11 +137,11 @@ Cluster 预检和新全量启动各自并行扫描最多四个主节点，按节
 |---|---|
 | `SOURCE_OPEN` | 打开源端复制连接 |
 | `HANDSHAKE_TO_RDB_HEADER` | 复制握手到读取 RDB 头，含等待源端返回快照的时间 |
-| `RDB_STREAM_AND_CHECKPOINT` | MEMORY 流式解析、应用并确认基准 |
+| `RDB_STREAM_AND_CHECKPOINT` | MEMORY 和 HYBRID 流式解析、应用并确认基准 |
 | `RDB_RECEIVE_AND_SPOOL` | 接收快照并写入本地 Spool |
 | `RDB_APPLY_AND_CHECKPOINT` | 从本地快照应用数据到完成该阶段的检查点 |
 
-从本地快照恢复时可以只看到应用阶段。仅凭握手耗时无法判断 Redis 生成快照用了多久。
+旧快照禁止用于恢复。仅凭握手耗时无法判断 Redis 生成快照用了多久。
 
 ### Cluster 增量分发（已实现）
 
@@ -170,13 +170,15 @@ Worker 机器只要能访问共享 MySQL、源 Redis 和目标 Redis，即可与
 
 ## 5. 升级和回滚
 
+冻结新任务与派单，排空旧积压和在途写，核对各通道游标、源 backlog 和已登记清空，停旧领取、执行进程和连接。完成或撤销旧预检。升级所有 Platform、Worker、备用实例、定时读取和前端，核验三值读取与恢复后统一恢复服务。派单不做模式协商。回退也须排空并使用兼容三值和当前恢复协议的版本，禁止混跑、改写历史模式、复用旧日志。 启动前执行[最小权限模板](../redis-ops-platform/sql/10-worker-grants.sql.template)，限定管理网访问 workerload。M1 使用 V50 模式列，整合版要求 V56。
+
 本版每次领取控制作业均使用独立标识。运行租约续租、释放及停机保留都匹配领取时的
 `runtime_id` 和持有者，运行观测更新匹配领取代次。复用同一 Worker 名称时，旧执行实例的
 延迟更新不会覆盖新实例。该保护依赖 Worker 执行的 SQL，混合版本期间旧进程仍执行旧 SQL。
 升级需对应版本的完整 schema，禁止由单个 SQL 变更推断兼容性。
 
-先排空并停旧 Worker，再升级 Platform 和匹配的 Worker。Platform 调速时保留正在执行的启动、暂停、恢复和重启
-意图。Worker 对收到的 `SYNC_START`、`SYNC_RESTART_FULL` 比对作业和任务的 `fullSyncEpoch`，
+先排空并停旧 Worker，再升级 Platform 和匹配的 Worker。Platform 调速时保留正在执行的启动、暂停和恢复
+意图。Worker 对收到的 `SYNC_START` 比对作业和任务的 `fullSyncEpoch`，
 过期或缺少轮次的作业不执行目标重置。升级前检查遗留的待执行作业，尤其是旧版调速后仍停在
 `RESUMING` 且意图已被覆盖的任务。普通恢复不能授权重新全量。
 
@@ -189,7 +191,7 @@ Worker 机器只要能访问共享 MySQL、源 Redis 和目标 Redis，即可与
 3. 复制原配置并保持密钥环与 instance ID。
 4. 执行 `doctor worker` 后启动新版本。
 5. 检查 Actuator、运行实例、租约、generation、spool 和任务事件。
-6. 分批升级其他 Worker。
+6. 核对全部副本后统一恢复服务。
 
 若需回滚，先确认数据库 migration 与旧版本兼容，再停止新版本并从旧目录启动。不得让使用
 同一个 instance ID 和数据目录的新旧进程同时运行。
@@ -201,7 +203,7 @@ Worker 机器只要能访问共享 MySQL、源 Redis 和目标 Redis，即可与
 - `SYNC_ENGINE_DATA_DIR` 可写，磁盘告警和容量限制符合部署预期。
 - Platform 页面显示唯一 worker ID、运行阶段、generation、心跳和指标。
 - 停止后核对在途请求，接管时 generation 上升且旧代游标 CAS 被拒。
-- 跨机逐源检查目标 checkpoint 与 backlog，无游标重做边界按设计核对，禁止自动清空目标。
+- 跨机逐源检查目标 checkpoint 与 backlog，无游标阻断并由人工重新预检授权，禁止自动清空目标。
 
 更深入的运行和恢复操作参见 [同步服务部署与恢复手册](sync-operations-runbook.md) 与
 [Worker 停顿、崩溃与安全接管](sync-worker-failure-takeover.md)。

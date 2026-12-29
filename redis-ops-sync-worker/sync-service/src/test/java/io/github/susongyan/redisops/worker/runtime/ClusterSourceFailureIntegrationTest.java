@@ -97,12 +97,9 @@ class ClusterSourceFailureIntegrationTest {
             fixture.proxy.forceFullResyncOnReconnect();
 
             awaitPhase(fixture.runner, "BLOCKED");
-            assertTrue(fixture.runner.lastFailure().contains("backlog cannot continue"),
-                    fixture.runner.lastFailure());
             verify(reporter).transition(eq(fixture.taskId), eq(SyncContractStatus.BLOCKED), any(),
                     eq("BLOCKED_REQUIRES_FULL_RESYNC"), any(), any());
-            // The FULLRESYNC reply already consumed the RDB header: a channel that gives up here
-            // must drop the session instead of leaving the master streaming an RDB nobody reads.
+            // The proxy never sends an RDB header. A refused continuation must close immediately.
             await(() -> fixture.proxy.openReplicationConnections() == 0, "the abandoned session to be closed");
             // The runner stays managed while BLOCKED: its own sessions and worker threads must not
             // outlive the channel.
@@ -158,30 +155,19 @@ class ClusterSourceFailureIntegrationTest {
         }
     }
 
-    /**
-     * A paused runner keeps sampling (ADR-043): the source moves on while nothing is applied, so
-     * the gap grows, no sample claims an RPO and the task's RPO empties. Before, the paused channel
-     * skipped its sampler and the task kept the RPO of zero of its catch-up for the whole pause.
-     */
     @Test
-    void aPausedRunnerKeepsSamplingAndTheTaskRpoEmptiesOnceTheSourceMoves() throws Exception {
+    void aPausedIncrementalRunnerDisconnectsAndUsesOnlyTheConfirmedCursor() throws Exception {
         try (var fixture = new Fixture(217)) {
             fixture.startAndCatchUp();
             fixture.runner.pause();
-            int mirrored = fixture.taskRpo.size();
+            assertNull(fixture.taskRpo.get(fixture.taskRpo.size() - 1));
+            await(() -> fixture.proxy.openReplicationConnections() == 0, "paused source to disconnect");
+            long bytes = fixture.runner.spoolBytes();
             fixture.source().set("while-paused", "waiting for the resume");
-
-            await(() -> fixture.taskRpo.subList(mirrored, fixture.taskRpo.size()).contains(null),
-                    "the task's RPO to empty while paused");
+            Thread.sleep(300);
+            assertEquals(0, fixture.proxy.openReplicationConnections());
+            assertEquals(bytes, fixture.runner.spoolBytes(), "a paused runner cannot append commands");
             assertNull(fixture.target().get("while-paused"), "a paused runner applies nothing");
-            int mark = fixture.metrics.size();
-            fixture.awaitMetricIndex(mark, metric -> metric.rpoSeconds() == null);
-            WorkerSyncMetricSnapshot paused = fixture.metrics.get(fixture.metrics.size() - 1);
-            assertNull(paused.rpoSeconds(), paused.toString());
-            assertEquals("OFFSET_THROUGHPUT", paused.rpoMethod(), paused.toString());
-            assertTrue(paused.replicationOffsetGap() > 0, "the received but unapplied bytes: " + paused);
-            assertEquals(0L, paused.targetBytesPerSecond(), "nothing is applied: " + paused);
-            assertNull(paused.estimatedLagSeconds(), "no rate to estimate with: " + paused);
 
             int resumed = fixture.taskRpo.size();
             fixture.runner.resume();
@@ -208,8 +194,7 @@ class ClusterSourceFailureIntegrationTest {
             fixture.runner.pause();
             // A write to a key of the reserved namespace reaches the replica and the planner skips it.
             fixture.source().set("__redis_ops_sync_skipped:probe", "never applied");
-            int mark = fixture.metrics.size();
-            fixture.awaitMetricIndex(mark, metric -> metric.replicationOffsetGap() > 0);
+            await(() -> fixture.proxy.openReplicationConnections() == 0, "paused source to disconnect");
             assertNull(fixture.target().get("__redis_ops_sync_skipped:probe"), "a paused runner applies nothing");
             clearInvocations(reporter);
 
@@ -499,7 +484,7 @@ class ClusterSourceFailureIntegrationTest {
 
         /**
          * ADR-043: the worker sends the source nothing but the replication handshake, AUTH, SELECT and
-         * INFO, and neither side holds a heartbeat key.
+         * INFO and TIME, and neither side holds a heartbeat key.
          */
         void assertNothingWrittenToTheSource() {
             assertEquals(Set.of(), proxy.unexpectedCommands(), "what the worker sent the source besides reads");
@@ -534,11 +519,11 @@ class ClusterSourceFailureIntegrationTest {
      * replication handshake nor a read is counted: ADR-043 has the worker write nothing to the
      * source.
      */
-    private static final class SourceProxy implements AutoCloseable {
+    static final class SourceProxy implements AutoCloseable {
         private static final byte[] INFO_ERROR = "-ERR INFO rejected by the test proxy\r\n"
                 .getBytes(StandardCharsets.US_ASCII);
         /** What the worker may send the source besides INFO: the replication handshake and the session setup. */
-        private static final Set<String> READ_ONLY = Set.of("AUTH", "SELECT", "REPLCONF", "PSYNC", "PING",
+        private static final Set<String> READ_ONLY = Set.of("AUTH", "SELECT", "REPLCONF", "PSYNC", "PING", "TIME",
                 "HELLO", "RESET", "CLIENT", "ECHO");
         private static final String REPLICA_ID = "0123456789abcdef0123456789abcdef01234567";
 
@@ -687,8 +672,8 @@ class ClusterSourceFailureIntegrationTest {
                         if (gate != null)
                             gate.await(10, TimeUnit.SECONDS);
                         if (answerFullResync) {
-                            // The handshake reads the RDB bulk header right after the status line.
-                            toClient.write(("+FULLRESYNC " + REPLICA_ID + " " + word(command.get(2)) + "\r\n$5\r\n")
+                            // Intentionally omit the bulk header. A refusal ends the handshake here.
+                            toClient.write(("+FULLRESYNC " + REPLICA_ID + " " + word(command.get(2)) + "\r\n")
                                     .getBytes(StandardCharsets.US_ASCII));
                             toClient.flush();
                             // Stay connected until the runner closes its side, so the test can

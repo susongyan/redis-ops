@@ -248,10 +248,23 @@ public final class EncryptedSpool implements AutoCloseable {
         this.limitBytes = limitBytes;
     }
 
+    private boolean runtimeOnly;
+
+    /** ADR-086. Never open or clear the files of a previous incarnation, even within one epoch. */
+    EncryptedSpool runtimeOnly() {
+        if (fullSyncEpoch == null || recovery || prepared)
+            throw new IllegalStateException("runtime buffer requires a fresh epoch directory");
+        runtimeOnly = true;
+        return this;
+    }
+
     public void prepare() throws IOException {
         if (fullSyncEpoch != null)
             directory = resolveEpochDirectory();
         createDirectoriesPinned(directory);
+        if (runtimeOnly) {
+            directory = Files.createDirectory(directory.resolve("run-" + java.util.UUID.randomUUID()));
+        }
         lockChannel = FileChannel.open(directory.resolve(".owner.lock"),
                 StandardOpenOption.CREATE, StandardOpenOption.WRITE);
         try {
@@ -265,7 +278,8 @@ public final class EncryptedSpool implements AutoCloseable {
             throw new SpoolLockedException("sync spool is already owned by another process");
         }
         try {
-            wipeFreshEpochDirectory();
+            if (!runtimeOnly)
+                wipeFreshEpochDirectory();
             // Before the tail check: a truncate and the force behind it stamp the last segment with now.
             lastAppendMillis = lastAppendMillis(existingSegments());
             Path marker = directory.resolve(CLEAN_CLOSE_MARKER);
@@ -755,10 +769,10 @@ public final class EncryptedSpool implements AutoCloseable {
         }
 
         /** Only the applier uses this cursor. Reuse its scratch array across scans, with fresh stream state. */
-        private InputStream open(Path path) throws IOException {
+        private InputStream buffered(InputStream source) {
             if (readBuffer == null)
                 readBuffer = new byte[READ_BUFFER_BYTES];
-            return new ReplayInputStream(Files.newInputStream(path), readBuffer);
+            return new ReplayInputStream(source, readBuffer);
         }
 
         /** The segment the cursor stands in, -1 when it stands nowhere. */
@@ -929,7 +943,7 @@ public final class EncryptedSpool implements AutoCloseable {
                 throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC",
                         "spool segment size changed outside the writer");
         } catch (NoSuchFileException missing) {
-            throw new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC", "spool segment is missing", missing);
+            throw new SpoolGapException("spool segment is missing", missing);
         }
         return new Standing(List.of(path), new int[]{cursor.segment}, new long[]{size});
     }
@@ -1199,6 +1213,17 @@ public final class EncryptedSpool implements AutoCloseable {
             fsyncDirectory();
     }
 
+    private void releaseRuntimeFiles() {
+        // Only the private, randomly allocated run directory, with its owner lock still held.
+        try (var files = Files.list(directory)) {
+            for (Path file : files.toList())
+                if (!file.getFileName().toString().equals(".owner.lock"))
+                    Files.deleteIfExists(file);
+        } catch (IOException failure) {
+            log.warn("Deferring cleanup of runtime buffer for task {}", taskId);
+        }
+    }
+
     @Override
     public void close() {
         synchronized (this) {
@@ -1231,9 +1256,21 @@ public final class EncryptedSpool implements AutoCloseable {
                 }
                 if (key != null)
                     Arrays.fill(key, (byte) 0);
-                if (prepared && durable && !incompleteAppend && directoryLock != null)
-                    markCleanLocked();
+                if (prepared && directoryLock != null) {
+                    if (runtimeOnly)
+                        releaseRuntimeFiles();
+                    else if (durable && !incompleteAppend)
+                        markCleanLocked();
+                }
                 closeLock();
+                if (runtimeOnly && prepared) {
+                    try {
+                        Files.deleteIfExists(directory.resolve(".owner.lock"));
+                        Files.deleteIfExists(directory);
+                    } catch (IOException error) {
+                        log.warn("Retaining closed runtime spool for task {}", taskId);
+                    }
+                }
             }
         } finally {
             flushLock.unlock();
@@ -1572,19 +1609,22 @@ public final class EncryptedSpool implements AutoCloseable {
             throws IOException {
         boolean plainSegment = isPlainSegment(path);
         long position = 0;
-        try (DataInputStream input = new DataInputStream(cursor == null
-                ? new BufferedInputStream(Files.newInputStream(path), READ_BUFFER_BYTES)
-                : cursor.open(path))) {
+        try (InputStream source = Files.newInputStream(path)) {
+            // Check the header on every open, but seek before enabling read-ahead. Otherwise each
+            // small batch at the live tail also reads the first 256 KiB of the segment.
             if (plainSegment) {
-                byte[] magic = input.readNBytes(RDB_MAGIC_PLAIN.length);
+                byte[] magic = source.readNBytes(RDB_MAGIC_PLAIN.length);
                 if (!Arrays.equals(magic, RDB_MAGIC_PLAIN))
                     throw new RespProtocolException("invalid plaintext spool segment header");
                 position = RDB_MAGIC_PLAIN.length;
             }
             if (start > position) {
-                skipFully(input, start - position);
+                source.skipNBytes(start - position);
                 position = start;
             }
+            var input = new DataInputStream(cursor == null
+                    ? new BufferedInputStream(source, READ_BUFFER_BYTES)
+                    : cursor.buffered(source));
             int fileSegment = segmentNumber(path);
             while (position < size) {
                 if (!scan.wantsMore())

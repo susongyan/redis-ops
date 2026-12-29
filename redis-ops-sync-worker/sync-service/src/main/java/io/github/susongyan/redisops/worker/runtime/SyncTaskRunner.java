@@ -58,14 +58,19 @@ public interface SyncTaskRunner extends AutoCloseable {
     void start();
 
     /**
-     * Stop target application only after all in-flight batches have committed their checkpoints.
+     * Stop target application at a confirmed boundary and disconnect live incremental inputs.
      */
     void pause();
 
     /**
-     * Resume from the target checkpoint and local spool.
+     * Resume an intact full import in place, or reconnect from the target checkpoint.
      */
     void resume();
+
+    /** Only a retained, live full-sync pipeline can resume without an incremental cursor. */
+    default boolean pausedDuringFull() {
+        return false;
+    }
 
     /**
      * Whether this live instance can serve resume() in place. A runner torn down by a failure keeps

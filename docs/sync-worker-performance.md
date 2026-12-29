@@ -11,7 +11,7 @@
 | 预检或启动迟迟不开始 | `SYNC_CONTROL` 的 action、attempt、ageMs、dueMs、executeMs、outcome | 作业总年龄、距计划执行的时间、Worker 本次执行与结算耗时 |
 | 预检久 | `precheck passed=`、`totalMs`、`checksMs` | 最慢检查。看不到完成记录时先核对控制作业领取、延后与 Worker 在线情况 |
 | 启动久 | `SYNC_START`、`SYNC_TARGET_RESET` | 资源准备、领取、旧保留键处理及已确认的目标重置耗时。`ownKeyCleanup=SKIPPED_PENDING_FLUSH` 只表示跳过同任务旧键扫描，重置结果另见逐节点 `TARGET_FLUSH` |
-| Cluster 进入全量久 | `SYNC_FULL_STAGE` | 按通道看 SOURCE_OPEN、HANDSHAKE_TO_RDB_HEADER，SPOOL 看 RDB_RECEIVE_AND_SPOOL 和 RDB_APPLY_AND_CHECKPOINT，MEMORY 看 RDB_STREAM_AND_CHECKPOINT。比较最慢通道 |
+| Cluster 进入全量久 | `SYNC_FULL_STAGE` | 按通道看 SOURCE_OPEN、HANDSHAKE_TO_RDB_HEADER，SPOOL 看 RDB_RECEIVE_AND_SPOOL 和 RDB_APPLY_AND_CHECKPOINT，MEMORY 和 HYBRID 看 RDB_STREAM_AND_CHECKPOINT。比较最慢通道 |
 | 调速没效果 | `SYNC_LIMITS` 的 PREPARE 和 UPDATE | 任务值、Worker 回退值及实际生效批量。只在准备完成和更新时输出 |
 | 同步积压 | 每通道 `offset_gap_bytes`、`backlog_bytes` 和源接收、目标应用字节率 | 前者是本地已接收与已应用之差。后者还考虑相同复制历史下观测到的源端位点。源端读取落后时，两者可能相差很大 |
 | Spool 快满 | `SYNC_SPOOL` 的 `highWaterRemainingBytes`、`estimatedHighWaterSeconds` | 查看哪个源通道可能最早停读。运行实例总量 `sync_runtime.spool_bytes` 可能掩盖热点通道 |
@@ -39,10 +39,10 @@ Cluster 启动准备复用初始槽表。每源的元数据连接独立，增量
 | 必需 | DISTINCT_CLUSTERS、SOURCE_ASSET、TARGET_ASSET、DATABASE_MAPPING、COMMAND_POLICY | 防止同资产互写、无效资产、DB 或命令策略错误。同一轮报告复用资产信息 |
 | 必需 | VERSION_COMPATIBILITY、RUNNER_TOPOLOGY | 逐主节点探测实时版本、路由和兼容性。必要时核实降级目标无法加载的 Function 库 |
 | 复用已有结果 | SOURCE_CONNECTION、TARGET_CONNECTION | 报告的节点数来自资产库。真实连通性在版本探测中验证，成功后复用主节点数并省去重复的凭据加载。保留原有报告和错误处理 |
-| 按模式 | WORKER_SPOOL_STORAGE、RESERVED_NAMESPACE | SPOOL 检查可用空间。保留键扫描复核归属和实时主节点，走完各主 SCAN |
+| 按模式 | WORKER_SPOOL_STORAGE、RESERVED_NAMESPACE | SPOOL 与 HYBRID 检查可用空间。保留键扫描复核归属和实时主节点，走完各主 SCAN |
 | 按模式必需 | TARGET_RESET_MODE、TARGET_BULK_LIMIT | 仅 FLUSH 核实清空命令可用性。启用拆分时核对目标协议上限，与采样开关独立 |
 | 仅提示 | SOURCE_COMMAND_HISTORY、TARGET_DATA_POLICY、SOURCE_KEY_SAMPLE | 历史写命令、保留模式目标存量以及大键和类型风险。历史统计和抽样都无法保证未来所有写入可同步 |
-| 条件提示 | DOWNGRADE_RISK、SOURCE_REPLICATION_BUFFER | 分别只在降级和 MEMORY 模式出现。降级风险复用命令历史 |
+| 条件提示 | DOWNGRADE_RISK、SOURCE_REPLICATION_BUFFER | 分别只在降级和流式全量模式出现。降级风险复用命令历史 |
 
 源端采样使用 `SYNC_ENGINE_FULL_APPLY_PRECHECK_SAMPLE_KEYS`，默认每主节点 500，设为 0 关闭。
 源节点并行，各自按配置数量取样，过滤前计数。SCAN COUNT 只是提示，单页请求沿用最多 1000，
@@ -117,7 +117,7 @@ INFO 输出首个样本、观察到的水位跨越，以及首样本后首次有
 [ADR-061](adr/ADR-061-cluster-pipeline-window.md) 移除 Worker 的
 `SYNC_ENGINE_INCREMENTAL_APPLY_BATCH_MAX_BYTES` 及 `sync.engine.incremental-apply-batch-max-bytes`。
 升级时请从旧部署配置移除这两项。原有按 OPS 除以五缩小 Pipeline 的逻辑也已移除。
-SPOOL 和 MEMORY 在有积压时均可取满任务配置的条数。源事务与同一源命令展开的多个操作保持原确认边界。
+三模式在有积压时均可取满任务配置的条数。源事务与同一源命令展开的多个操作保持原确认边界。
 
 [ADR-075](adr/ADR-075-sync-shared-command-transport.md) 将 [ADR-069](adr/ADR-069-sync-target-channels.md)
 的共享目标连接扩展到 Cluster 全部已通过规划的增量命令。每个 Master 有一个业务队列，
@@ -153,7 +153,7 @@ SPOOL 和 MEMORY 在有积压时均可取满任务配置的条数。源事务与
 
 - 1 MiB 的值每秒 1000 条仅净荷就需要 1000 MiB/s，1.25 MiB 则需要 1250 MiB/s。
   还要计入 RESP 和网络开销。带宽上限不能当成实测吞吐。
-- 复制 ACK 受租约及刷盘或已应用的安全位置限制。Spool 回收只认已确认的目标游标。
+- 增量 ACK 受租约和目标确认位置限制。Spool 回收只认已确认的目标游标。
   已有可信游标的 SPOOL 增量可在可识别的目标传输断开时等待，间隔从 1 秒逐次增加至 4 秒。
   重连不会增加业务重发预算。失租、游标不连续、磁盘故障和命令拒绝仍按各自规则处理。
 - 大值分配测试观察同一线程解析、写日志、读日志、规划和编码的分配字节。

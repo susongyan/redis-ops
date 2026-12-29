@@ -2,7 +2,10 @@ package io.github.susongyan.redisops.platform.bootstrap;
 
 import io.github.susongyan.redisops.platform.infrastructure.persistence.MyBatisSyncRepository;
 import io.github.susongyan.redisops.platform.infrastructure.persistence.SyncMapper;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.List;
 import java.util.Optional;
@@ -72,6 +75,58 @@ class SyncTargetFlushConflictMysqlTest {
         session.getConnection().setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);
         session.getConnection().setCatalog(database);
         return new MyBatisSyncRepository(session.getMapper(SyncMapper.class), null);
+    }
+
+    @Test
+    void workerGrantTemplateAllowsStartToCheckExpiryWithoutReadingReportContents() throws Exception {
+        var grants = Files.readAllLines(Path.of("..", "sql", "10-worker-grants.sql.template")).stream()
+                .filter(line -> line.startsWith("GRANT ")
+                        && line.contains(" ON redis_governance.sync_precheck_report "))
+                .toList();
+        assertFalse(grants.isEmpty());
+        var worker = "w_" + UUID.randomUUID().toString().replace("-", "").substring(0, 24);
+        var account = "'" + worker + "'@'%'";
+        var password = UUID.randomUUID().toString();
+        try (var admin = sessions.openSession(true); var sql = admin.getConnection().createStatement()) {
+            sql.execute("USE " + database);
+            sql.execute("""
+                    CREATE TABLE sync_precheck_report(id BIGINT AUTO_INCREMENT PRIMARY KEY,task_id BIGINT,
+                      status VARCHAR(32),report_json JSON,checked_at DATETIME(3),valid_until DATETIME(3))
+                    """);
+            sql.execute("CREATE USER " + account + " IDENTIFIED BY '" + password + "'");
+            try {
+                for (var grant : grants) {
+                    assertTrue(grant.endsWith(" TO 'redis_ops_worker'@'REPLACE_WORKER_HOST';"));
+                    sql.execute(grant.replace("redis_governance.", database + ".")
+                            .replace("'redis_ops_worker'@'REPLACE_WORKER_HOST'", account));
+                }
+                var restricted = new UnpooledDataSource("com.mysql.cj.jdbc.Driver",
+                        System.getenv("SYNC_POLICY_TEST_MYSQL") + database, worker, password);
+                try (var connection = restricted.getConnection(); var statement = connection.createStatement()) {
+                    // The previous attempt ran on a worker whose clock was ahead.
+                    statement.execute("""
+                            INSERT INTO sync_precheck_report(task_id,status,report_json,checked_at,valid_until)
+                            VALUES(1,'FAILED',JSON_OBJECT(),NOW(3)+INTERVAL 1 MINUTE,NULL),
+                                  (1,'PASSED',JSON_OBJECT(),NOW(3),NOW(3)+INTERVAL 10 MINUTE)
+                            """);
+                    assertEquals("PASSED", admin.getMapper(SyncMapper.class).findLatestPrecheck(1).status());
+                    // WorkerSyncMapper.latestPrecheckExpired, executed with the template's grants only.
+                    try (var rows = statement.executeQuery(
+                            """
+                                    SELECT CASE WHEN status<>'PASSED' OR valid_until IS NULL OR valid_until<=CURRENT_TIMESTAMP(3)
+                                      THEN 1 ELSE 0 END FROM sync_precheck_report WHERE task_id=1 ORDER BY id DESC LIMIT 1
+                                    """)) {
+                        assertTrue(rows.next());
+                        assertEquals(0, rows.getInt(1));
+                    }
+                    var denied = assertThrows(SQLException.class,
+                            () -> statement.executeQuery("SELECT report_json FROM sync_precheck_report"));
+                    assertEquals("42000", denied.getSQLState());
+                }
+            } finally {
+                sql.execute("DROP USER " + account);
+            }
+        }
     }
 
     @ParameterizedTest

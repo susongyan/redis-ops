@@ -1,6 +1,6 @@
 # 治理写入并发与未知影响验收
 
-2026-12-26，独立分支 `codex/governance-concurrency-lab`。适用 [ADR-084](adr/ADR-084-governance-writer.md)，[上一阶段](governance-concurrency-lab.md) 的并发双准入现象仅作为基准证据。没有修改 main 或基准分支，没有合并。
+2026-12-26，独立分支 `codex/governance-concurrency-lab`。适用 [ADR-089](adr/ADR-089-governance-writer.md)，[上一阶段](governance-concurrency-lab.md) 的并发双准入现象仅作为基准证据。没有修改 main 或基准分支，没有合并。
 
 | 版本 | SHA |
 | --- | --- |

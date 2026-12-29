@@ -23,7 +23,7 @@
 <path d="M110 144 H330" stroke="#006c70" stroke-width="2"/>
 <path d="M330 144 l-11 -6 v12 Z" fill="#006c70"/>
 <rect x="105" y="165" width="670" height="29" rx="5" fill="#ffffff"/>
-<text x="440" y="186" fill="#006c70" font-size="16">02  SPOOL 追加完整记录，阈值仅唤醒</text>
+<text x="440" y="186" fill="#006c70" font-size="16">02  SPOOL / HYBRID 追加完整记录，阈值仅唤醒</text>
 <path d="M330 201 H550" stroke="#006c70" stroke-width="2"/>
 <path d="M550 201 l-11 -6 v12 Z" fill="#006c70"/>
 <rect x="215" y="222" width="670" height="29" rx="5" fill="#ffffff"/>
@@ -59,7 +59,7 @@
 <path d="M770 657 H330" stroke="#006c70" stroke-width="2"/>
 <path d="M330 657 l11 -6 v12 Z" fill="#006c70"/>
 <rect x="15" y="678" width="670" height="29" rx="5" fill="#ffffff"/>
-<text x="350" y="699" fill="#006c70" font-size="16">11  租约有效时发 min(R, max(base,D,A))，可早于目标写</text>
+<text x="350" y="699" fill="#006c70" font-size="16">11  租约有效时增量 ACK 不超过 C 和 R，D 不授予 ACK</text>
 <path d="M330 714 H110" stroke="#006c70" stroke-width="2"/>
 <path d="M110 714 l11 -6 v12 Z" fill="#006c70"/>
 <rect x="15" y="735" width="670" height="29" rx="5" fill="#ffffff"/>

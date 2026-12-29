@@ -27,7 +27,7 @@
 <path d="M550 201 H330" stroke="#006c70" stroke-width="2"/>
 <path d="M330 201 l11 -6 v12 Z" fill="#006c70"/>
 <rect x="15" y="222" width="670" height="29" rx="5" fill="#ffffff"/>
-<text x="350" y="243" fill="#006c70" font-size="16">03  重新发现主节点，按可证明连续的位置 PSYNC</text>
+<text x="350" y="243" fill="#006c70" font-size="16">03  验角色、历史、原槽集后从 C+1 请求 PSYNC</text>
 <path d="M330 258 H110" stroke="#006c70" stroke-width="2"/>
 <path d="M110 258 l11 -6 v12 Z" fill="#006c70"/>
 <rect x="15" y="279" width="670" height="29" rx="5" fill="#ffffff"/>
@@ -43,11 +43,11 @@
 <path d="M330 429 H770" stroke="#ab332e" stroke-width="2"/>
 <path d="M770 429 l-11 -6 v12 Z" fill="#ab332e"/>
 <rect x="105" y="450" width="670" height="29" rx="5" fill="#ffffff"/>
-<text x="440" y="471" fill="#006c70" font-size="16">07  无游标且恢复策略允许时可同 epoch 重做，不清库</text>
-<path d="M330 486 H550" stroke="#006c70" stroke-width="2"/>
-<path d="M550 486 l-11 -6 v12 Z" fill="#006c70"/>
+<text x="440" y="471" fill="#ab332e" font-size="16">07  无已确认基准则阻断，不重放旧段和 RDB</text>
+<path d="M330 486 H550" stroke="#ab332e" stroke-width="2"/>
+<path d="M550 486 l-11 -6 v12 Z" fill="#ab332e"/>
 <rect x="415" y="507" width="670" height="29" rx="5" fill="#ffffff"/>
-<text x="750" y="528" fill="#006c70" font-size="16">08  对阻断任务明确选择 RESTART_FULL，核对覆盖范围</text>
+<text x="750" y="528" fill="#006c70" font-size="16">08  人工重新预检、核对目标、输入任务号后 START</text>
 <path d="M990 543 H770" stroke="#006c70" stroke-width="2"/>
 <path d="M770 543 l11 -6 v12 Z" fill="#006c70"/>
 <rect x="215" y="564" width="670" height="29" rx="5" fill="#ffffff"/>

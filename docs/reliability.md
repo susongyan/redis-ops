@@ -4,7 +4,7 @@
 
 ## 复现实验
 
-当前分支见[第三阶段清理验收记录](cleanup-mode-lab.md)和 [ADR-085](adr/ADR-085-cleanup-mode.md)。[第二阶段](governance-dispatch-lab.md)的互斥与影响账本继续生效。以下表格给出当前脚本的执行范围。
+当前分支见[第三阶段清理验收记录](cleanup-mode-lab.md)和 [ADR-090](adr/ADR-090-cleanup-mode.md)。[第二阶段](governance-dispatch-lab.md)的互斥与影响账本继续生效。以下表格给出当前脚本的执行范围。
 
 第一阶段的[TTL 与清理并发实验](governance-concurrency-lab.md)记录同键并发、扫描后业务变更、重复请求、清理重放和第二次真实切换。下方历史记录保留当时的版本与执行数。
 

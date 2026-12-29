@@ -29,11 +29,9 @@ import io.lettuce.core.pubsub.RedisPubSubAdapter;
 import io.lettuce.core.protocol.CommandArgs;
 import io.lettuce.core.protocol.ProtocolKeyword;
 import org.junit.jupiter.api.Test;
-import org.opentest4j.AssertionFailedError;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockito.ArgumentCaptor;
-import org.mockito.invocation.Invocation;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -68,7 +66,6 @@ import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.mockingDetails;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
@@ -253,8 +250,9 @@ class StandaloneSyncTaskRunnerIntegrationTest {
         }
     }
 
-    @Test
-    void copiesFullRdbAndContinuesWithNonIdempotentCommands() throws Exception {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"SPOOL", "HYBRID", "MEMORY"})
+    void copiesFullRdbAndContinuesWithNonIdempotentCommands(String bufferMode) throws Exception {
         RedisClient sourceClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6390"));
         RedisClient targetClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6391"));
         try (var source = sourceClient.connect(); var target = targetClient.connect()) {
@@ -279,7 +277,7 @@ class StandaloneSyncTaskRunnerIntegrationTest {
             source.sync().set("other-db-full", "must-not-copy");
             source.sync().select(0);
 
-            WorkerSyncTask task = task();
+            WorkerSyncTask task = withBuffer(task(), bufferMode);
             WorkerRedisConnectionProfilePort profiles = clusterId -> new WorkerRedisConnectionProfile(clusterId,
                     WorkerClusterMode.STANDALONE, List.of("127.0.0.1:" + (clusterId == 1 ? 6390 : 6391)),
                     null, null, "NONE", null);
@@ -2013,81 +2011,133 @@ class StandaloneSyncTaskRunnerIntegrationTest {
         }
     }
 
-    /**
-     * ADR-052: a task whose RDB was spooled but whose keys never reached the target (no cursor) is
-     * resumed after the source released its backlog. The resume asks the source to continue first;
-     * refused, it starts the full sync over inside the same epoch instead of re-applying the spooled
-     * RDB first - for hours, in production - only to be BLOCKED behind it. Nothing of the first
-     * attempt is applied before the source answered, its progress rows are dropped before the new
-     * attempt reports any, the event names the gap, and the write the source took while the task was
-     * down is on the target.
-     */
-    @Test
-    void resumesAFullSyncTheSourceCannotContinueByStartingItOver() throws Exception {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"SPOOL", "HYBRID"})
+    void recoversAMissingInteriorSegmentFromTheConfirmedCursor(String mode) throws Exception {
         RedisClient sourceClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6390"));
         RedisClient targetClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6391"));
-        try (var source = sourceClient.connect(); var target = targetClient.connect()) {
-            var sourceCommands = source.sync();
-            var targetCommands = target.sync();
-            WorkerSyncTask task = task(216, "epoch-redo-full");
-            WorkerRedisConnectionProfilePort profiles = clusterId -> new WorkerRedisConnectionProfile(clusterId,
-                    WorkerClusterMode.STANDALONE, List.of("127.0.0.1:" + (clusterId == 1 ? 6390 : 6391)),
-                    null, null, "NONE", null);
-            String keyRing = "v1:" + Base64.getEncoder().encodeToString(new byte[32]);
-            stopBehindTheRdb(task, profiles, keyRing, sourceCommands, targetCommands);
-            // The backlog the full sync created is gone, and the replication id with it: the source
-            // cannot continue the attempt, and the write below is in no backlog at all.
-            releaseReplicationBacklog(sourceCommands);
-            sourceCommands.set("while-down", "copied");
-
-            WorkerSyncExecutionPort sync = mock(WorkerSyncExecutionPort.class);
-            var recovered = runner(task, true, sync, profiles, keyRing);
+        var task = withBuffer(task(220, "missing-segment"), mode);
+        WorkerRedisConnectionProfilePort profiles = id -> new WorkerRedisConnectionProfile(id,
+                WorkerClusterMode.STANDALONE, List.of("127.0.0.1:" + (id == 1 ? 6390 : 6391)),
+                null, null, "NONE", null);
+        var sync = mock(WorkerSyncExecutionPort.class);
+        var reporter = mock(SyncRunnerStateReporter.class);
+        var held = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        // Freeze the applier just after the baseline, leaving the independent reader active.
+        doAnswer(call -> {
+            held.countDown();
+            if (!release.await(20, java.util.concurrent.TimeUnit.SECONDS))
+                throw new IllegalStateException("test did not release the applier");
+            return null;
+        }).when(reporter).transition(eq(task.id()), eq(SyncContractStatus.CAUGHT_UP), any(),
+                isNull(), isNull(), anyString());
+        try (var source = sourceClient.connect();
+                var target = targetClient.connect();
+                var runner = new StandaloneSyncTaskRunner(task, false, profiles, sync, reporter,
+                        new SpoolKeyProvider("", "NONE"), new RedisDataEndpointResolver(5000),
+                        new ObjectMapper(), dataDirectory, 1024, Duration.ofSeconds(5), Duration.ofSeconds(10),
+                        4, 32, 8, 100, 4 * 1024 * 1024L, 64 * 1024 * 1024L, Duration.ofSeconds(2),
+                        Duration.ofSeconds(1), splitSettings(),
+                        new io.micrometer.core.instrument.simple.SimpleMeterRegistry())) {
+            source.sync().flushall();
+            target.sync().flushall();
+            source.sync().set("counter", "10");
+            long full = fullSyncs(source.sync());
+            long partial = Long.parseLong(infoField(source.sync().info("stats"), "sync_partial_ok"));
+            runner.prepare();
+            runner.leaseAcquired(runtime(task.id(), 1));
+            runner.prepareFreshTarget();
+            runner.start();
             try {
-                recovered.prepare();
-                recovered.leaseAcquired(runtime(task.id(), 2));
-                recovered.resume();
-                await(() -> "value-499".equals(targetCommands.get("redo:499"))
-                        && "CAUGHT_UP".equals(recovered.phase()), recovered);
-                assertEquals("value-0", targetCommands.get("redo:0"));
-                assertEquals("copied", targetCommands.get("while-down"));
-                sourceCommands.set("after-recovery", "copied");
-                await(() -> "copied".equals(targetCommands.get("after-recovery")), recovered);
+                assertTrue(held.await(15, java.util.concurrent.TimeUnit.SECONDS), runner.diagnostics());
+                for (int i = 0; i < 64; i++)
+                    source.sync().incr("counter");
+                awaitReceived(runner, source.sync().info("replication"));
+                var spool = (EncryptedSpool) org.springframework.test.util.ReflectionTestUtils.getField(runner,
+                        "spool");
+                spool.flushDurable();
+                assertTrue(Files.exists(spool.directory().resolve("commands-00000002.pseg")));
+                Files.delete(spool.directory().resolve("commands-00000001.pseg"));
+                assertEquals("10", target.sync().get("counter"));
             } finally {
-                recovered.close();
+                release.countDown();
             }
-            verify(sync).deleteFullProgress(216L, "epoch-redo-full", "standalone");
-            List<Invocation> invocations = List.copyOf(mockingDetails(sync).getInvocations());
-            int probed = firstInvocation(invocations, "appendTaskEvent", "RECOVERY_FROM_PSYNC");
-            int redone = firstInvocation(invocations, "deleteFullProgress", null);
-            assertTrue(probed >= 0 && redone > probed, "the source is asked before anything is dropped");
-            assertTrue(invocations.subList(0, redone).stream()
-                    .noneMatch(invocation -> invocation.getMethod().getName().equals("upsertFullProgress")),
-                    "nothing of the first attempt was applied before the source answered");
-            List<String> events = invocations.stream().map(Invocation::getArguments)
-                    .filter(arguments -> arguments.length == 3 && arguments[2] instanceof String)
-                    .map(arguments -> (String) arguments[2]).toList();
-            String event = events.stream().filter(text -> text.startsWith("FULL_RESYNC_STARTED")).findFirst()
-                    .orElse("no FULL_RESYNC_STARTED among " + events);
-            assertTrue(event.startsWith("FULL_RESYNC_STARTED channel=standalone reason=SOURCE_BACKLOG_GAP"),
-                    event);
-            java.util.regex.Matcher ids = java.util.regex.Pattern
-                    .compile("fromReplId=(\\S+) toReplId=(\\S+)").matcher(event);
-            assertTrue(ids.find(), event);
-            assertNotEquals(ids.group(1), ids.group(2),
-                    "the released backlog changed the replication id: " + event);
+            await(() -> "74".equals(target.sync().get("counter")) && "CAUGHT_UP".equals(runner.phase()), runner);
+            assertEquals(full + 1, fullSyncs(source.sync()));
+            assertEquals(partial + 1, Long.parseLong(infoField(source.sync().info("stats"), "sync_partial_ok")));
+            verify(reporter).transition(eq(task.id()), eq(SyncContractStatus.INCR_SYNCING), isNull(), isNull(),
+                    isNull(), eq("incremental source disconnected"));
+            verify(sync, atLeastOnce()).updateTaskRpo(eq(task.id()), isNull());
         } finally {
             sourceClient.shutdown();
             targetClient.shutdown();
         }
     }
 
-    /**
-     * The same resume with the redo switched off ({@code sync.engine.resume-fresh-full-on-backlog-gap}
-     * false): BLOCKED_REQUIRES_FULL_RESYNC as before the ADR - but behind the probe, not behind hours
-     * of RESTORE: no progress row of the attempt is written and no RESTORE reaches the target.
-     */
     @Test
-    void blocksAFullSyncTheSourceCannotContinueWhenTheRedoIsSwitchedOff() throws Exception {
+    void hybridWaitsForTheFinalRestoreAndRecoversALostFirstAckFromTheTarget() throws Exception {
+        RedisClient sourceClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6390"));
+        RedisClient targetClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6391"));
+        var progress = mock(WorkerSyncExecutionPort.class);
+        var task = withBuffer(task(219, "hybrid-first-ack"), "HYBRID");
+        WorkerRedisConnectionProfilePort profiles = id -> new WorkerRedisConnectionProfile(id,
+                WorkerClusterMode.STANDALONE, List.of("127.0.0.1:" + (id == 1 ? 6390 : 6391)),
+                null, null, "NONE", null);
+        try (var source = sourceClient.connect();
+                var target = targetClient.connect();
+                var runner = runner(task, false, progress, profiles,
+                        "v1:" + Base64.getEncoder().encodeToString(new byte[32]))) {
+            source.sync().flushall();
+            target.sync().flushall();
+            source.sync().set("baseline", "one");
+            var parsed = new java.util.concurrent.CountDownLatch(1);
+            var cut = new java.util.concurrent.atomic.AtomicBoolean();
+            var link = new AtomicReference<SourceReplicationSession>();
+            doAnswer(call -> {
+                io.github.susongyan.redisops.worker.domain.WorkerSyncFullProgress row = call.getArgument(0);
+                if (row.totalKeys() != null && row.totalKeys() == 1 && "RESTORING".equals(row.stage()))
+                    parsed.countDown();
+                if ("COMPLETED".equals(row.status()) && cut.compareAndSet(false, true)) {
+                    // Target has committed. Lose the link and this observational update before ACK.
+                    link.get().close();
+                    throw new IllegalStateException("simulated progress outage");
+                }
+                return null;
+            }).when(progress).upsertFullProgress(any());
+            runner.prepare();
+            runner.leaseAcquired(runtime(task.id(), 1));
+            runner.prepareFreshTarget();
+            runner.pause();
+            long requests = fullSyncs(source.sync());
+            long restores = targetRestores(target);
+            runner.start();
+            assertTrue(parsed.await(10, java.util.concurrent.TimeUnit.SECONDS), runner.diagnostics());
+            link.set((SourceReplicationSession) org.springframework.test.util.ReflectionTestUtils
+                    .getField(runner, "source"));
+            source.sync().incr("after-snapshot");
+            assertTrue(link.get().lastAckOffset() < 0);
+            assertEquals(0, runner.spoolBytes());
+            assertNull(target.sync().get("baseline"));
+            assertNull(target.sync().get("after-snapshot"));
+            assertFalse(cut.get());
+
+            runner.resume();
+            await(() -> cut.get() && "CAUGHT_UP".equals(runner.phase())
+                    && "1".equals(target.sync().get("after-snapshot")), runner);
+            assertEquals("one", target.sync().get("baseline"));
+            assertEquals(requests + 1, fullSyncs(source.sync()));
+            assertEquals(restores + 1, targetRestores(target));
+            assertTrue(link.get().lastAckOffset() < 0, "the original connection never sent its first ACK");
+        } finally {
+            sourceClient.shutdown();
+            targetClient.shutdown();
+        }
+    }
+
+    /** ADR-085. No disk artifact can replace the missing target baseline. */
+    @Test
+    void blocksAnUnconfirmedFullEvenAfterTheSourceBacklogExpires() throws Exception {
         RedisClient sourceClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6390"));
         RedisClient targetClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6391"));
         try (var source = sourceClient.connect(); var target = targetClient.connect()) {
@@ -2105,13 +2155,12 @@ class StandaloneSyncTaskRunnerIntegrationTest {
             WorkerSyncExecutionPort sync = mock(WorkerSyncExecutionPort.class);
             var recovered = runner(task, true, sync, profiles, keyRing);
             try {
-                recovered.configureResumePolicy(false);
                 recovered.prepare();
                 recovered.leaseAcquired(runtime(task.id(), 2));
                 long restores = targetRestores(target);
                 recovered.resume();
                 awaitPhase("BLOCKED", recovered);
-                assertTrue(recovered.lastFailure().contains("source backlog no longer contains the requested offset"),
+                assertTrue(recovered.lastFailure().contains("full checkpoint missing"),
                         recovered.lastFailure());
                 verify(sync).appendTaskEvent(eq(217L), anyString(),
                         eq("FULL_RESYNC_REQUIRED generation=2 reason=BLOCKED_REQUIRES_FULL_RESYNC"));
@@ -2129,14 +2178,8 @@ class StandaloneSyncTaskRunnerIntegrationTest {
         }
     }
 
-    /**
-     * The same resume on a worker that holds nothing of the attempt: the directory of the epoch is
-     * still locked elsewhere (a worker that has not let go of the task), so the spool falls back to
-     * an empty takeover directory without metadata. The target has no cursor either: the full sync is
-     * all there is to do, and it starts over (SPOOL_METADATA_MISSING) where it used to be BLOCKED.
-     */
     @Test
-    void startsTheFullSyncOverWhenTheTakeoverDirectoryHoldsNothingOfTheAttempt() throws Exception {
+    void blockedTakeoverNeitherReplaysNorDownloadsAFreshRdb() throws Exception {
         RedisClient sourceClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6390"));
         RedisClient targetClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6391"));
         try (var source = sourceClient.connect(); var target = targetClient.connect()) {
@@ -2158,19 +2201,18 @@ class StandaloneSyncTaskRunnerIntegrationTest {
                 holder.prepare();
                 recovered.prepare();
                 recovered.leaseAcquired(runtime(task.id(), 2));
+                long restores = targetRestores(target);
+                long fullSyncs = fullSyncs(sourceCommands);
                 recovered.resume();
-                await(() -> "value-499".equals(targetCommands.get("redo:499"))
-                        && "CAUGHT_UP".equals(recovered.phase()), recovered);
-                assertEquals("value-0", targetCommands.get("redo:0"));
-                assertEquals("copied", targetCommands.get("while-down"));
-                sourceCommands.set("after-recovery", "copied");
-                await(() -> "copied".equals(targetCommands.get("after-recovery")), recovered);
+                awaitPhase("BLOCKED", recovered);
+                assertEquals(restores, targetRestores(target));
+                assertEquals(fullSyncs, fullSyncs(sourceCommands));
+                assertNull(targetCommands.get("redo:499"));
+                assertNull(targetCommands.get("while-down"));
+                verify(sync, never()).deleteFullProgress(anyLong(), anyString(), anyString());
             } finally {
                 recovered.close();
             }
-            verify(sync).deleteFullProgress(218L, "epoch-takeover-redo", "standalone");
-            verify(sync, atLeastOnce()).appendTaskEvent(eq(218L), anyString(), startsWith(
-                    "FULL_RESYNC_STARTED channel=standalone reason=SPOOL_METADATA_MISSING"));
         } finally {
             sourceClient.shutdown();
             targetClient.shutdown();
@@ -2197,8 +2239,15 @@ class StandaloneSyncTaskRunnerIntegrationTest {
             first.prepareFreshTarget();
             first.pause();
             first.start();
-            awaitFile(dataDirectory.resolve(Long.toString(task.id())).resolve("epoch-" + task.fullSyncEpoch())
-                    .resolve("full.meta"));
+            var current = (EncryptedSpool) org.springframework.test.util.ReflectionTestUtils.getField(first, "spool");
+            awaitFile(current.directory().resolve("full.meta"));
+            // Simulate a crashed process retaining its entire old directory.
+            Path retained = Files.createDirectory(current.directory().resolveSibling("run-crashed"));
+            try (var files = Files.list(current.directory())) {
+                for (Path file : files.toList())
+                    if (!file.getFileName().toString().equals(".owner.lock"))
+                        Files.copy(file, retained.resolve(file.getFileName()));
+            }
             assertNull(target.get("redo:0"), "no key may reach the target behind the pause");
         } finally {
             first.close();
@@ -2221,22 +2270,9 @@ class StandaloneSyncTaskRunnerIntegrationTest {
         return matcher.find() ? Long.parseLong(matcher.group(1)) : 0;
     }
 
-    /**
-     * The first recorded call of {@code method} with a String argument starting {@code text}; any call of it when
-     * {@code text} is null.
-     */
-    private static int firstInvocation(List<Invocation> invocations, String method, String text) {
-        for (int i = 0; i < invocations.size(); i++) {
-            Invocation invocation = invocations.get(i);
-            if (!invocation.getMethod().getName().equals(method))
-                continue;
-            if (text == null)
-                return i;
-            for (Object argument : invocation.getArguments())
-                if (argument instanceof String value && value.startsWith(text))
-                    return i;
-        }
-        return -1;
+    private static long fullSyncs(RedisCommands<String, String> source) {
+        return source.info("stats").lines().filter(line -> line.startsWith("sync_full:"))
+                .mapToLong(line -> Long.parseLong(line.substring("sync_full:".length()))).findFirst().orElseThrow();
     }
 
     /** Waits for one phase; a FAILED runner, or a BLOCKED one on the way to another phase, ends the wait. */
@@ -2420,14 +2456,10 @@ class StandaloneSyncTaskRunnerIntegrationTest {
         }
     }
 
-    /**
-     * ADR-043 on a pause: the paused runner keeps sampling, so the source moving on shows as a
-     * growing gap, no RPO on the sample and an empty RPO on the task; the resume catches up and both
-     * say zero again. Before, the paused applier skipped its sampler and the task kept the zero of
-     * its catch-up for the whole pause.
-     */
-    @Test
-    void aPausedTaskKeepsSamplingAndItsRpoEmptiesOnceTheSourceMoves() throws Exception {
+    /** ADR-087: a detached pause cannot keep reporting the last observed RPO. */
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"SPOOL", "HYBRID", "MEMORY"})
+    void aPausedTaskDisconnectsAndClearsRpoBeforeTheSourceMoves(String mode) throws Exception {
         RedisClient sourceClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6390"));
         RedisClient targetClient = RedisClient.create(RedisURI.create("redis://127.0.0.1:6391"));
         WorkerRedisConnectionProfilePort profiles = clusterId -> new WorkerRedisConnectionProfile(clusterId,
@@ -2448,7 +2480,7 @@ class StandaloneSyncTaskRunnerIntegrationTest {
             source.sync().flushall();
             target.sync().flushall();
             source.sync().set("base", "copied");
-            var runner = runner(task(186, "epoch-paused-rpo"), sync, profiles,
+            var runner = runner(withBuffer(task(186, "epoch-paused-rpo"), mode), sync, profiles,
                     "v1:" + Base64.getEncoder().encodeToString(new byte[32]), splitSettings());
             try {
                 runner.prepare();
@@ -2461,22 +2493,13 @@ class StandaloneSyncTaskRunnerIntegrationTest {
                 await(() -> !taskRpo.isEmpty() && taskRpo.get(taskRpo.size() - 1) != null, runner);
 
                 runner.pause();
-                int mirrored = taskRpo.size();
-                int samplesBeforePause = metrics.size();
+                assertNull(taskRpo.getLast(), "a disconnected reader cannot claim zero RPO");
+                long before = runner.spoolBytes();
                 source.sync().set("while-paused", "waiting for the resume");
-                try {
-                    await(() -> taskRpo.subList(mirrored, taskRpo.size()).contains(null), runner);
-                } catch (AssertionFailedError timeout) {
-                    fail(timeout.getMessage() + "; mirrored since the pause: "
-                            + taskRpo.subList(mirrored, taskRpo.size()) + "; samples since the pause: "
-                            + metrics.subList(samplesBeforePause, metrics.size()));
-                }
-                assertNull(target.sync().get("while-paused"), "a paused runner applies nothing");
-                WorkerSyncMetricSnapshot paused = metrics.get(metrics.size() - 1);
-                assertNull(paused.rpoSeconds(), paused.toString());
-                assertEquals(0L, paused.targetBytesPerSecond(), "nothing is applied: " + paused);
-                assertNull(paused.estimatedLagSeconds(), "no rate to estimate with: " + paused);
-
+                Thread.sleep(300);
+                assertEquals(before, runner.spoolBytes());
+                assertTrue(source.sync().info("replication").contains("connected_slaves:0"));
+                assertNull(target.sync().get("while-paused"));
                 int resumed = taskRpo.size();
                 runner.resume();
                 await(() -> "waiting for the resume".equals(target.sync().get("while-paused"))
@@ -2603,7 +2626,8 @@ class StandaloneSyncTaskRunnerIntegrationTest {
      */
     private static Burst burst(StandaloneSyncTaskRunner runner, StatefulRedisConnection<String, String> source,
             StatefulRedisConnection<String, String> target, String prefix, long appliedAfter) throws Exception {
-        runner.pause();
+        // Hold only the writer gate for this batching test. User PAUSE disconnects PSYNC.
+        assertTrue(runner.drain(Duration.ofSeconds(5)));
         for (int i = 0; i < 40; i++)
             source.sync().incr(prefix + ":" + i);
         awaitReceived(runner, source.sync().info("replication"));
@@ -2742,6 +2766,18 @@ class StandaloneSyncTaskRunnerIntegrationTest {
                         + runner.lastFailure() + ", " + runner.diagnostics());
             Thread.sleep(50);
         }
+    }
+
+    private static WorkerSyncTask withBuffer(WorkerSyncTask t, String mode) {
+        return new WorkerSyncTask(t.id(), t.taskNo(), t.relationId(), t.sourceClusterId(), t.targetClusterId(),
+                t.purpose(), t.syncMode(), t.status(), t.toolType(), t.sourceDb(), t.targetDb(),
+                t.includePatternsJson(),
+                t.excludePatternsJson(), t.commandPolicyJson(), t.resetMode(), t.rateLimitOps(),
+                t.bandwidthLimitBytesPerSecond(),
+                t.spoolLimitBytes(), t.fullApplyConcurrency(), t.fullApplyPipelineSize(),
+                t.incrementalApplyPipelineSize(),
+                mode, t.desiredAction(), t.writeFenced(), t.writeFenceNote(), t.blockedReason(), t.fullSyncEpoch(),
+                t.lastRpoSeconds(), t.lastError(), t.version(), t.createdAt(), t.updatedAt(), t.finishedAt());
     }
 
     private static WorkerSyncTask task() {

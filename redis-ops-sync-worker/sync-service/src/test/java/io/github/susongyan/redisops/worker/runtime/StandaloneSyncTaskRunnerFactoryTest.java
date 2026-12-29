@@ -159,26 +159,10 @@ class StandaloneSyncTaskRunnerFactoryTest {
                     new io.micrometer.core.instrument.simple.SimpleMeterRegistry(), Path.of("data"), 1024, 200,
                     1048576L, 1000, 300000, 4, 10, 1, 100, 4 * 1024 * 1024L, 64 * 1024 * 1024L,
                     new SplitKeySettingsConfig(0, 0, 128, 4 * 1024 * 1024L, 0, 0, "FAIL", 5000), config.limits(),
-                    2000, 1000, true, true);
+                    2000, 1000, true);
             SyncTaskRunner runner = factory.create(task(), false);
             assertEquals(custom,
                     org.springframework.test.util.ReflectionTestUtils.getField(runner, "replicationLimits"));
-        }
-    }
-
-    @Test
-    void resumePolicyReachesBothRunnersAndDefaultsOn() {
-        for (WorkerClusterMode mode : List.of(WorkerClusterMode.CLUSTER, WorkerClusterMode.STANDALONE)) {
-            // The legacy constructor: the policy is on, as it is without the setting.
-            SyncTaskRunner legacy = factory(profiles(mode, WorkerClusterMode.STANDALONE), 4, 10, 1).create(task(),
-                    false);
-            assertEquals(true,
-                    org.springframework.test.util.ReflectionTestUtils.getField(legacy, "freshFullOnResume"));
-            for (boolean fresh : new boolean[]{true, false}) {
-                SyncTaskRunner runner = factory(mode, fresh, true).create(task(), false);
-                assertEquals(fresh,
-                        org.springframework.test.util.ReflectionTestUtils.getField(runner, "freshFullOnResume"));
-            }
         }
     }
 
@@ -191,7 +175,7 @@ class StandaloneSyncTaskRunnerFactoryTest {
             assertEquals(true,
                     org.springframework.test.util.ReflectionTestUtils.getField(legacy, "absoluteExpiryEnabled"));
             for (boolean enabled : new boolean[]{true, false}) {
-                SyncTaskRunner runner = factory(mode, true, enabled).create(task(), false);
+                SyncTaskRunner runner = factory(mode, enabled).create(task(), false);
                 assertEquals(enabled,
                         org.springframework.test.util.ReflectionTestUtils.getField(runner, "absoluteExpiryEnabled"));
             }
@@ -199,18 +183,20 @@ class StandaloneSyncTaskRunnerFactoryTest {
     }
 
     @Test
-    void onlyMemoryTasksStreamDirectlyOnBothRunners() {
+    void bothRunnersKeepFullAndIncrementalStrategiesIndependent() {
         for (WorkerClusterMode mode : List.of(WorkerClusterMode.CLUSTER, WorkerClusterMode.STANDALONE)) {
-            var factory = factory(mode, true, true);
-            for (String buffer : List.of("MEMORY", "SPOOL")) {
+            var factory = factory(mode, true);
+            for (String buffer : List.of("MEMORY", "SPOOL", "HYBRID")) {
                 var runner = factory.create(task("{}", buffer), false);
-                assertEquals(buffer.equals("MEMORY"),
-                        org.springframework.test.util.ReflectionTestUtils.getField(runner, "streaming"));
+                assertEquals(!buffer.equals("SPOOL"),
+                        org.springframework.test.util.ReflectionTestUtils.getField(runner, "streamFull"));
+                assertEquals(!buffer.equals("MEMORY"),
+                        org.springframework.test.util.ReflectionTestUtils.getField(runner, "spoolIncremental"));
             }
         }
     }
 
-    private static StandaloneSyncTaskRunnerFactory factory(WorkerClusterMode mode, boolean freshFullOnResume,
+    private static StandaloneSyncTaskRunnerFactory factory(WorkerClusterMode mode,
             boolean absoluteExpiry) {
         return new StandaloneSyncTaskRunnerFactory(profiles(mode, WorkerClusterMode.STANDALONE), null, null, null,
                 new RedisDataEndpointResolver(1000), new com.fasterxml.jackson.databind.ObjectMapper(),
@@ -218,7 +204,7 @@ class StandaloneSyncTaskRunnerFactoryTest {
                 1048576L, 1000, 300000, 4, 10, 1, 100, 4 * 1024 * 1024L, 64 * 1024 * 1024L,
                 new SplitKeySettingsConfig(0, 0, 128, 4 * 1024 * 1024L, 0, 0, "FAIL", 5000),
                 new ReplicationLimitsConfig(1024, 100, 100, 1024, 1024).limits(), 2000, 1000,
-                freshFullOnResume, absoluteExpiry);
+                absoluteExpiry);
     }
 
     private static StandaloneSyncTaskRunnerFactory factory(int concurrency, int queueCapacity,

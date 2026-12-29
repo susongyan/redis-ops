@@ -2,6 +2,7 @@ package io.github.susongyan.redisops.worker.persistence;
 
 import io.github.susongyan.redisops.sync.contract.SyncContractStatus;
 import io.github.susongyan.redisops.worker.domain.WorkerRuntimeObservation;
+import io.github.susongyan.redisops.worker.domain.WorkerSyncChannelCheckpoint;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncPrecheckReport;
 import io.github.susongyan.redisops.worker.domain.WorkerSyncTask;
 import io.github.susongyan.redisops.worker.runtime.SyncRuntimeLeasedException;
@@ -18,6 +19,69 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.*;
 
 class WorkerMyBatisSyncRepositoryTest {
+    @Test
+    void onlyTheCurrentResumeDispatchCanReportPreparationBlocked() {
+        var job = new WorkerControlJob(41, "SYNC_RESUME", 7, "token", "epoch");
+        when(mapper.lockRuntimeClaim(7, "owner", job)).thenReturn(7L);
+        when(mapper.pendingStartupVersion(7, 3, "owner", job)).thenReturn(null, 3L);
+        when(mapper.findTask(7)).thenReturn(task(SyncContractStatus.RESUMING, 3));
+        when(mapper.transitionTask(7, 3, "BLOCKED", null, "BLOCKED_RESUME_PRECHECK", "unavailable"))
+                .thenReturn(1);
+        assertThatThrownBy(() -> repository.blockPendingResume(7, 3, "owner", job, "BLOCKED_RESUME_PRECHECK",
+                "unavailable")).isInstanceOf(SyncRuntimeLeasedException.class);
+        verify(mapper, never()).transitionTask(anyLong(), anyLong(), anyString(), any(), any(), any());
+        repository.blockPendingResume(7, 3, "owner", job, "BLOCKED_RESUME_PRECHECK", "unavailable");
+        verify(mapper).transitionTask(7, 3, "BLOCKED", null, "BLOCKED_RESUME_PRECHECK", "unavailable");
+    }
+
+    @Test
+    void clusterObservationsAreReadFromTheLatestStartAndUpdatedOnlyByItsLiveGeneration() {
+        var observation = new WorkerSyncChannelCheckpoint(7, "master-a", "a:6379", "[\"0-9\"]", "id",
+                123, 120, "RUNNING", null, Instant.now());
+        repository.upsertChannel(observation, "epoch", 3);
+        verify(mapper).upsertOwnedChannel(observation, "epoch", 3);
+        verify(mapper, never()).upsertChannel(any());
+        when(mapper.sourceChannels(7)).thenReturn(java.util.List.of(observation));
+        assertThat(repository.sourceChannels(7)).containsExactly(observation);
+        var configuration = new org.apache.ibatis.session.Configuration();
+        configuration.addMapper(WorkerSyncMapper.class);
+        var read = configuration.getMappedStatement(WorkerSyncMapper.class.getName() + ".sourceChannels")
+                .getBoundSql(java.util.Map.of("taskId", 7L));
+        assertThat(read.getSql()).contains("c.task_id=?", "c.updated_at>=(SELECT MAX(e.created_at)",
+                "e.to_status='STARTING'", "e.from_status<>e.to_status");
+        var write = configuration.getMappedStatement(WorkerSyncMapper.class.getName() + ".upsertOwnedChannel")
+                .getBoundSql(java.util.Map.of("c", observation, "epoch", "epoch", "generation", 3L));
+        assertThat(write.getSql()).contains("t.full_sync_epoch=CAST(? AS BINARY)", "r.fencing_generation=?",
+                "r.lease_until>CURRENT_TIMESTAMP(3)", "updated_at=CURRENT_TIMESTAMP(3)",
+                "slot_ranges=VALUES(slot_ranges)", "source_node_id=VALUES(source_node_id)");
+        assertThat(write.getParameterMappings()).extracting("property").endsWith("c.taskId", "epoch", "generation");
+    }
+
+    @Test
+    void beforeImportReadBackAllOriginalAnchorsInOneTransaction() throws Exception {
+        var method = WorkerMyBatisSyncRepository.class.getMethod("registerSourceChannels", java.util.List.class,
+                String.class, long.class);
+        assertThat(method.isAnnotationPresent(Transactional.class)).isTrue();
+        var a = new WorkerSyncChannelCheckpoint(7, "master-a", "a:6379", "[\"0-9\"]", null,
+                -1, -1, "FULL_SYNCING", null, Instant.now());
+        var b = new WorkerSyncChannelCheckpoint(7, "master-b", "b:6379", "[\"10-16383\"]", null,
+                -1, -1, "FULL_SYNCING", null, Instant.now());
+        var stale = new WorkerSyncChannelCheckpoint(7, "master-b", "b:6379", b.slotRangesJson(), "id",
+                100, 100, "RUNNING", null, Instant.now());
+        var rows = java.util.List.of(a, b);
+        when(mapper.sourceChannels(7)).thenReturn(java.util.List.of(b, a))
+                .thenReturn(java.util.List.of(a)).thenReturn(java.util.List.of(a, stale));
+        repository.registerSourceChannels(rows, "epoch", 3);
+        InOrder order = inOrder(mapper);
+        order.verify(mapper).upsertOwnedChannel(a, "epoch", 3);
+        order.verify(mapper).upsertOwnedChannel(b, "epoch", 3);
+        order.verify(mapper).sourceChannels(7);
+        assertThatThrownBy(() -> repository.registerSourceChannels(rows, "epoch", 3))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("incomplete");
+        assertThatThrownBy(() -> repository.registerSourceChannels(rows, "epoch", 3))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("changed");
+    }
+
     @Test
     void validatesExplicitMachineIpWithoutAcceptingNamesOrLoopback() {
         assertThat(WorkerMyBatisSyncRepository.resolveIp(" 10.0.0.12 ")).isEqualTo("10.0.0.12");
@@ -84,8 +148,8 @@ class WorkerMyBatisSyncRepositoryTest {
         configuration.addMapper(WorkerSyncMapper.class);
         String sql = configuration.getMappedStatement(WorkerSyncMapper.class.getName() + ".updateTaskRpo")
                 .getBoundSql(java.util.Map.of("taskId", 7L)).getSql();
-        // One column of the sampler's own: no status, no version (ADR-043).
-        assertThat(sql).contains("UPDATE sync_task SET last_rpo_seconds=? WHERE id=?").doesNotContain("status")
+        // The sampler only writes RPO and a late sample cannot undo a block (ADR-088).
+        assertThat(sql).contains("UPDATE sync_task SET last_rpo_seconds=? WHERE id=? AND status<>'BLOCKED'")
                 .doesNotContain("version");
 
         repository.updateTaskRpo(7, 0L);

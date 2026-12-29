@@ -41,7 +41,7 @@ record SyncApplyLimits(int workerFullConcurrency, int workerFullBatch, int worke
         long bandwidth = task.bandwidthLimitBytesPerSecond();
         return "SYNC_LIMITS taskId=" + task.id() + " event=" + (update ? "UPDATE" : "PREPARE")
                 + " targetMode=" + target + " sourceChannels=" + channels + " bufferMode="
-                + (memory ? "MEMORY" : "SPOOL")
+                + (memory ? "MEMORY" : task.bufferMode())
                 + " rateLimitOps=" + rate + " rateSource=" + (rate > 0 ? "TASK" : "UNLIMITED")
                 + " bandwidthBytesPerSecond=" + bandwidth + " bandwidthSource=" + (bandwidth > 0 ? "TASK" : "UNLIMITED")
                 + " effectiveBatchCommands=" + effective + " batchSource=" + source(task.incrementalApplyPipelineSize())

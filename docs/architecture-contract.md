@@ -63,13 +63,23 @@ migration 是不可变历史；任何 schema 演进均新增版本化 migration�
 ## 4. 同步安全契约
 
 1. 新全量同步仅允许 `FULL_AND_INCREMENTAL`；恢复增量必须拥有已有 checkpoint。
-2. START 要求 READY 且预检通过未超过 10 分钟。操作人落实写隔离、核对任务和备份。默认 PRESERVE，FLUSH 另需 allowTargetFlush 与冲突检查。writeFenced 是声明。BLOCKED 的 RESTART_FULL 单独授权新轮次，不能假定沿用 START 报告门禁。
-3. 有游标但历史不可续时阻断。无游标通道满足恢复条件可同轮重新全量，不重新清库。已登记清空而结果不明时禁止自动再清。
-4. 旧 Worker 失租后停止新读、ACK、业务写与游标推进。新 Worker 先发布更高代次 fence。目标同槽 CAS 保护元数据，不能撤回旧在途业务写。
+2. 启动全量前必须有 10 分钟内通过且仍有效的预检查和目标写隔离确认。选择清空时须单独确认。
+   已有全量轮次时还须明确选择目标处理方式并输入任务号。全量失败禁止自动重取或重放 RDB，
+   重新启动仅走人工预检、确认和新轮次（[ADR-085](adr/ADR-085-sync-manual-full-restart.md)）。
+3. [ADR-084](adr/ADR-084-sync-hybrid-buffer.md) 保留 SPOOL 默认值。HYBRID 确认全量后才开始增量落盘。
+   SPOOL 和 HYBRID 的日志只缓冲本次运行。增量 ACK 不超过目标确认位点，重建时只从目标位点
+   下一字节请求续传。缺少基准、复制历史不符或已出 backlog 时阻塞，禁止自动清空或重做全量
+   （[ADR-086](adr/ADR-086-sync-runtime-spool.md)）。全部通道进入增量后暂停会断源，恢复仍需
+   核对原通道、角色及历史。查主和故障检测没有切换业务流量的权限（[ADR-087](adr/ADR-087-sync-pause-and-master-probe.md)）。
+   [ADR-088](adr/ADR-088-sync-recovery-continuity.md) 将预检绑定本轮目标处理方式。Cluster 源须在导入前记录完整槽集合，
+   恢复时原清单缺失或不符即阻塞。运行中日志缺口不得推进游标，只可从已核实的目标确认位置续接增量。
+4. 旧 Worker 在 GC、租约丢失或 generation 落后后，必须停止源读取、ACK、目标写入和
+   checkpoint 更新；新 Worker 先发布更高 generation fence，后恢复。
 5. 默认未知命令、Module 数据、未知 RDB 编码、不安全过滤边界和不等价跨 slot 命令均失败关闭，
    记录命令名、offset、数量和 hash 摘要，禁止记录原始 key/value。
 6. 保留命名空间 `__redis_ops_sync_*` 不得同步为业务数据；发现业务冲突时预检查失败。
-7. 全量 `RESTORE ... REPLACE ABSTTL` 可以重放。发布 fence 后，各 lane 受本地租约约束，单机另查 owner。
+7. 全量写使用 `RESTORE ... REPLACE ABSTTL`。发布 fence 后，各 lane 受本地租约约束，单机另查 owner。
+   已在途写不能撤销，接管后需核对目标数据（ADR-076）。
 8. ADR-040、ADR-076 取代 ADR-025 新写 pending 的机制。单机默认最多一次业务重发，Cluster 源到单目标为零，Cluster 目标遇不可重放组结果不明时阻断。
    非幂等操作可能重复。旧 pending 阻塞。确认回复丢失时重读目标，禁止跳过未确认位置。
    增量 FLUSHDB/FLUSHALL 禁止执行，历史允许标记不再生效；首次全量经确认的初始化清空不受影响。
@@ -108,7 +118,7 @@ migration 是不可变历史；任何 schema 演进均新增版本化 migration�
 - 企业内部排障页面可保存并展示原始 Redis Key，以支持数据订正和慢命令定位；Key 不得进入日志、
   Prometheus 标签、审计、异步 payload、Webhook 或对外通知。必须设置保留期，并在 RBAC 接入后
   纳入资源级访问控制。
-- [ADR-085](adr/ADR-085-cleanup-mode.md) 规定清理默认 STRICT，当前仅允许只读预检。TTL 和显式按名清理按 ADR-027 支持两条路径：预检后审批执行，或填写原因并明确确认后跳过预检直接执行。两条写路径和恢复均按 [ADR-084](adr/ADR-084-governance-writer.md) 在 MySQL 中按资产和 DB 互斥。清理未知结果占用预算并阻断写入，不能靠超时接管。
+- [ADR-090](adr/ADR-090-cleanup-mode.md) 规定清理默认 STRICT，当前仅允许只读预检。TTL 和显式按名清理按 ADR-027 支持两条路径：预检后审批执行，或填写原因并明确确认后跳过预检直接执行。两条写路径和恢复均按 [ADR-089](adr/ADR-089-governance-writer.md) 在 MySQL 中按资产和 DB 互斥。清理未知结果占用预算并阻断写入，不能靠超时接管。
   两条路径都要求执行授权、影响上限、限速、暂停/取消及审计；跳过确认在同一事务内记录授权并入队。
   预检暂停只能通过预检恢复入口继续只读扫描，不能被普通执行恢复入口误用。删除优先 `UNLINK`。
 

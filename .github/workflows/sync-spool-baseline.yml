@@ -2,8 +2,14 @@ name: Sync spool baseline
 
 on:
   push:
-    branches: [codex/sync-throughput]
+    branches: [codex/sync-throughput, 'codex/m1-validation-*', 'codex/hybrid-m1-release-lab']
   workflow_dispatch:
+    inputs:
+      m1:
+        description: Run M1 isolated Redis integration tests and standalone import comparisons
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -45,9 +51,92 @@ jobs:
             grep -Eq 'Tests run: [1-9][0-9]*, Failures: 0, Errors: 0, Skipped: 0' bootstrap/target/surefire-reports/*"$suite".txt
           done
 
+  m1-integration:
+    name: M1 / Redis 7.4.2 / ${{ matrix.scenario }}
+    if: inputs.m1 || contains(github.event.head_commit.message, '[sync-m1]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [standalone, cluster, sentinel]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: Build isolated Redis binaries
+        run: bash scripts/sync-m1-build-redis.sh
+      - name: Install the shared contract
+        working-directory: redis-ops-sync-contract
+        run: mvn -B -ntp install
+      - name: Run selected tests and check each Surefire invocation
+        env:
+          SCENARIO: ${{ matrix.scenario }}
+        run: |
+          python3 scripts/sync-m1-integration.py "$SCENARIO"
+          echo "Verified M1 $SCENARIO on Redis 7.4.2 at $GITHUB_SHA. No selected tests skipped." >> "$GITHUB_STEP_SUMMARY"
+
+  m1:
+    name: M1 / H6 full import under writes
+    if: inputs.m1 || contains(github.event.head_commit.message, '[sync-m1]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      ORIGINAL: d9e19162b979fc740c90ae23b4217bb2cd52ddee
+      SYNC_M1_ROUNDS: '3'
+      SYNC_M1_AES: 'true'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.ORIGINAL }}
+          path: original
+          persist-credentials: false
+      - name: Build isolated Redis binaries
+        run: bash scripts/sync-m1-build-redis.sh
+      - name: Compare both revisions with the same probe and fresh loopback processes
+        shell: bash
+        run: |
+          set -euo pipefail
+          mvn -B -ntp -f redis-ops-sync-contract/pom.xml install
+          probe=redis-ops-sync-worker/sync-service/src/test/java/io/github/susongyan/redisops/worker/runtime/SyncHybridBenchmarkTest.java
+          cp "$probe" "original/$probe"
+          echo "M1 · $ORIGINAL vs $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          for version in baseline candidate; do
+            root=$GITHUB_WORKSPACE
+            if [[ "$version" == baseline ]]; then root="$root/original"; fi
+            (
+              cd "$root/redis-ops-sync-worker"
+              SYNC_M1_BENCH="$version" mvn -B -ntp -pl sync-service -am -Dtest=SyncHybridBenchmarkTest \
+                -Dsurefire.failIfNoSpecifiedTests=false -DargLine=-Xmx512m test
+            )
+            reports="$root/redis-ops-sync-worker/sync-service/target/surefire-reports"
+            python3 scripts/sync-m1-report.py "$reports"/TEST-*SyncHybridBenchmarkTest.xml \
+              "$version" "$RUNNER_TEMP/m1-$version.csv" >> "$GITHUB_STEP_SUMMARY"
+          done
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: sync-m1-${{ github.sha }}
+          path: ${{ runner.temp }}/m1-*.csv
+          retention-days: 7
+          if-no-files-found: error
+
   baseline:
     name: Performance comparison on disposable clusters
-    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[sync-bench]') || contains(github.event.head_commit.message, '[sync-storage]')
+    if: (github.event_name == 'workflow_dispatch' && !inputs.m1) || contains(github.event.head_commit.message, '[sync-bench]') || contains(github.event.head_commit.message, '[sync-storage]')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
@@ -220,7 +309,7 @@ jobs:
 
   split:
     name: Isolate target, channel, memory and spool
-    if: contains(github.event.head_commit.message, '[sync-stream]') || contains(github.event.head_commit.message, '[sync-split]') || contains(github.event.head_commit.message, '[sync-receive]')
+    if: contains(github.event.head_commit.message, '[sync-rtt]') || contains(github.event.head_commit.message, '[sync-path]') || contains(github.event.head_commit.message, '[sync-stream]') || contains(github.event.head_commit.message, '[sync-split]') || contains(github.event.head_commit.message, '[sync-receive]')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -238,6 +327,8 @@ jobs:
       - name: Compare paths on the same runner with fresh clusters
         shell: bash
         env:
+          RTT_ONLY: ${{ contains(github.event.head_commit.message, '[sync-rtt]') }}
+          PATH_ONLY: ${{ contains(github.event.head_commit.message, '[sync-path]') }}
           STREAM_ONLY: ${{ contains(github.event.head_commit.message, '[sync-stream]') }}
           RECEIVE_ONLY: ${{ contains(github.event.head_commit.message, '[sync-receive]') }}
           SYNC_PROBE_SECONDS: '8'
@@ -250,8 +341,32 @@ jobs:
           modes=(DIRECT CHANNEL MEMORY SPOOL TMPFS)
           if [[ "$STREAM_ONLY" == true ]]; then modes=(MEMORY SPOOL MEMORY-2x SPOOL-2x); fi
           if [[ "$RECEIVE_ONLY" == true ]]; then modes=(PSYNC MEMORY MEMORY_FAST SPOOL); fi
+          if [[ "$PATH_ONLY" == true ]]; then
+            modes=(DIRECT CHANNEL PSYNC MEMORY MEMORY_CAP MEMORY-10ms MEMORY)
+          fi
+          if [[ "$RTT_ONLY" == true ]]; then
+            modes=(MEMORY MEMORY-2ms SPOOL SPOOL-2ms MEMORY-2ms MEMORY)
+          fi
           for variant in "${modes[@]}"; do
             mode=${variant%-2x}
+            unset SYNC_TEST_WORKER_POM
+            if [[ "$variant" == *-2ms || "$variant" == MEMORY-10ms ]]; then
+              # Extra time between a real cursor CAS reply and the applier observing it.
+              # Only this temporary build uses the delay. Business sockets are unchanged.
+              mode=${variant%-*}
+              mkdir -p "$RUNNER_TEMP/cursor-delay"
+              git archive HEAD redis-ops-sync-worker | tar -x -C "$RUNNER_TEMP/cursor-delay"
+              export SYNC_TEST_WORKER_POM="$RUNNER_TEMP/cursor-delay/redis-ops-sync-worker/pom.xml"
+              window=$(find "$RUNNER_TEMP/cursor-delay" -name ClusterWriteWindow.java)
+              test "$(grep -Fc 'router.writeWindowCursor(next, lease);' "$window")" -eq 1
+              if [[ "$variant" == *-2ms ]]; then
+                # The two-ms floor includes the actual command time. Do not add it twice.
+                delay='TimeUnit.NANOSECONDS.sleep(2000000L - (System.nanoTime() - started));'
+              else
+                delay='Thread.sleep(10);'
+              fi
+              sed -i "/router.writeWindowCursor(next, lease);/a\            try { $delay } catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new java.io.InterruptedIOException(); }" "$window"
+            fi
             # Isolated comparison build only. Never change the socket credit or production default.
             if [[ "$variant" == MEMORY-2x ]]; then
               channel=$(find redis-ops-sync-worker/sync-service/src/main -name ClusterTargetChannels.java)
@@ -264,7 +379,7 @@ jobs:
             if ! SYNC_SPLIT_PROBE="$mode" SYNC_PROBE_TMPFS="$tmpfs" ./scripts/sync-cluster-it.sh --split-baseline 2>&1 | tee "$RUNNER_TEMP/$mode.log"; then
               failed=1
             fi
-            grep -E '^SYNC_(LOAD_RESULT|LOAD_SAMPLE|PATH|NODE|CPU|MEMORY_STREAM|QUEUE) ' "$RUNNER_TEMP/$mode.log" >> "$RUNNER_TEMP/split.txt" || failed=1
+            grep -E '^SYNC_(LOAD_RESULT|LOAD_SAMPLE|PATH|NODE|CPU|MEMORY_STREAM|QUEUE|TARGET) ' "$RUNNER_TEMP/$mode.log" >> "$RUNNER_TEMP/split.txt" || failed=1
             for size in 1024 1280; do
               grep -q "^SYNC_LOAD_RESULT mode=$mode size_KiB=$size .*verified_keys=72" "$RUNNER_TEMP/$mode.log" || failed=1
               grep -q "^SYNC_PATH mode=$mode size_KiB=$size " "$RUNNER_TEMP/$mode.log" || failed=1
@@ -273,7 +388,7 @@ jobs:
           {
             echo '### Synthetic split results'
             echo '```'
-            grep -E '^SYNC_(VARIANT|LOAD_RESULT|PATH|QUEUE) ' "$RUNNER_TEMP/split.txt" || echo 'Incomplete'
+            grep -E '^SYNC_(VARIANT|LOAD_RESULT|PATH|QUEUE|TARGET) ' "$RUNNER_TEMP/split.txt" || echo 'Incomplete'
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           exit "$failed"

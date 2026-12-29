@@ -13,7 +13,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.DataOutputStream;
 import java.io.FileOutputStream;
@@ -46,6 +45,27 @@ class RunnerFailureBoundaryTest {
             List.of("INCR".getBytes(US_ASCII), "k".getBytes(US_ASCII)), 1, 21);
 
     @Test
+    void emptyReplacementQueueCannotReportCaughtUpUntilTheSourceWatermarkIsCovered() throws Exception {
+        try (var runner = runner(false)) {
+            var watermark = mock(SourceOffsetWatermark.class, withSettings().mockMaker("mock-maker-inline"));
+            setField(runner, "watermark", watermark);
+            setField(runner, "replicationId", "history");
+            setField(runner, "awaitingResumeWatermark", true);
+            ((AtomicLong) getField(runner, "appliedOffset")).set(100);
+            ((AtomicLong) getField(runner, "receivedOffset")).set(100);
+            invokeMethod(runner, "markCaughtUpIfNeeded");
+            when(watermark.watermark()).thenReturn(new SourceOffsetWatermark.Watermark(
+                    new SourceOffsetWatermark.MasterOffset("history", 200), Instant.now()));
+            invokeMethod(runner, "markCaughtUpIfNeeded");
+            verifyNoInteractions(reporter);
+            ((AtomicLong) getField(runner, "appliedOffset")).set(200);
+            ((AtomicLong) getField(runner, "receivedOffset")).set(200);
+            invokeMethod(runner, "markCaughtUpIfNeeded");
+            verify(reporter).transition(eq(17L), eq(SyncContractStatus.CAUGHT_UP), eq(0L), isNull(), isNull(), any());
+        }
+    }
+
+    @Test
     void revocationCancelsPendingWritesWithoutFailingOrPurgingTheSuccessor() throws Exception {
         try (var runner = runner(true);
                 var server = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
@@ -69,10 +89,43 @@ class RunnerFailureBoundaryTest {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void failedForceAfterWritingARecordBlocksInsteadOfReconnecting(boolean cluster) throws Exception {
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void sourceLossWithFailedRpoInvalidationPreservesTheConfirmedCursor(boolean cluster) throws Exception {
+        try (var runner = runner(cluster)) {
+            var input = channel(runner);
+            setField(runner, "phase", "CAUGHT_UP");
+            setField(input, "caughtUp", true);
+            setField(input, cluster ? "disconnecting" : "disconnected", true);
+            if (cluster)
+                setField(input, "incremental", true);
+            else
+                setField(input, "persistedOffset", 0L);
+            doThrow(new IllegalStateException("lock timeout")).doNothing().when(sync).updateTaskRpo(17L, null);
+            var blocked = assertThrows(SyncBlockedException.class, () -> invokeMethod(input, "applyLive"));
+            if (cluster)
+                invokeMethod(runner, "channelFailed", input, blocked);
+            else
+                invokeMethod(runner, "fail", blocked);
+            assertEquals("BLOCKED", runner.phase());
+            verify(reporter).transition(eq(17L), eq(SyncContractStatus.BLOCKED), isNull(),
+                    eq("BLOCKED_RPO_UPDATE"), anyString(), anyString());
+            verify(reporter, never()).purgeTargetIfTerminal(anyLong());
+        }
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"false,true", "true,true", "false,false", "true,false"})
+    void failedForceAfterWritingARecordBlocksInsteadOfReconnecting(boolean cluster, boolean incremental)
+            throws Exception {
         try (var runner = runner(cluster)) {
             var reader = channel(runner);
+            // SPOOL starts the reader before RESTORE completes. A failure during that overlap
+            // needs fresh authorization even though a reader exists.
+            setField(runner, "phase", incremental ? "INCR_SYNCING" : "FULL_SYNCING");
+            if (cluster)
+                setField(reader, "incremental", incremental);
+            else if (incremental)
+                setField(reader, "persistedOffset", 0L);
             var source = mock(SourceReplicationSession.class, withSettings().mockMaker("mock-maker-inline"));
             when(source.readCommand()).thenReturn(increment);
             setField(reader, "source", source);
@@ -88,7 +141,8 @@ class RunnerFailureBoundaryTest {
 
             assertEquals("BLOCKED", runner.phase());
             verify(reporter).transition(eq(17L), eq(SyncContractStatus.BLOCKED), isNull(),
-                    eq("BLOCKED_SOURCE_READER_EXITED"), contains("spool"), anyString());
+                    eq(incremental ? "BLOCKED_SOURCE_READER_EXITED" : "BLOCKED_REQUIRES_FULL_RESYNC"),
+                    contains("spool"), anyString());
             verify(reporter, never()).purgeTargetIfTerminal(anyLong());
             verify(source, never()).acknowledge(anyLong());
             verifyNoInteractions(endpoints);

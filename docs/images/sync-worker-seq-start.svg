@@ -47,7 +47,7 @@
 <path d="M770 486 H550" stroke="#006c70" stroke-width="2"/>
 <path d="M550 486 l11 -6 v12 Z" fill="#006c70"/>
 <rect x="15" y="507" width="670" height="29" rx="5" fill="#ffffff"/>
-<text x="350" y="528" fill="#006c70" font-size="16">08  确认启动，显式选择 FLUSH 才授权清空</text>
+<text x="350" y="528" fill="#006c70" font-size="16">08  确认隔离与预检策略，旧轮次输入任务号，FLUSH 另授权</text>
 <path d="M110 543 H330" stroke="#006c70" stroke-width="2"/>
 <path d="M330 543 l-11 -6 v12 Z" fill="#006c70"/>
 <rect x="105" y="564" width="670" height="29" rx="5" fill="#ffffff"/>

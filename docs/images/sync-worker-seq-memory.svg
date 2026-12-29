@@ -1,8 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 807" width="1100" height="807">
-<title>03   MEMORY 全量直流</title>
+<title>03   MEMORY 与 HYBRID 流式全量</title>
 <rect width="100%" height="100%" fill="#f6f9fc"/>
 <g font-family="sans-serif" fill="#153550" text-anchor="middle">
-<text x="550" y="36" font-size="24" font-weight="bold">03   MEMORY 全量直流</text>
+<text x="550" y="36" font-size="24" font-weight="bold">03   MEMORY 与 HYBRID 流式全量</text>
 <rect x="15" y="56" width="190" height="40" rx="8" fill="#163954"/>
 <text x="110" y="82" fill="white" font-size="17">源 Master</text>
 <path d="M110 96 V755" stroke="#93aaba" stroke-dasharray="4 5"/>
@@ -55,7 +55,7 @@
 <path d="M330 600 H990" stroke="#006c70" stroke-width="2"/>
 <path d="M990 600 l-11 -6 v12 Z" fill="#006c70"/>
 <rect x="15" y="621" width="670" height="29" rx="5" fill="#ffffff"/>
-<text x="350" y="642" fill="#006c70" font-size="16">10  随后直接消费增量，恢复依赖目标游标与源历史</text>
+<text x="350" y="642" fill="#006c70" font-size="16">10  ACK 基准后 MEMORY 直读，HYBRID 开始增量落盘</text>
 <path d="M330 657 H110" stroke="#006c70" stroke-width="2"/>
 <path d="M110 657 l11 -6 v12 Z" fill="#006c70"/>
 <rect x="325" y="678" width="670" height="29" rx="5" fill="#ffffff"/>

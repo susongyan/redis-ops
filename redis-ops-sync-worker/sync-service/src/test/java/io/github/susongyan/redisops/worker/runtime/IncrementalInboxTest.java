@@ -180,7 +180,7 @@ class IncrementalInboxTest {
     void handsALargeCommandAndItsSuccessorTogether(@TempDir Path directory) throws Exception {
         try (Rig rig = new Rig(directory, SpoolEncryption.NONE)) {
             byte[] large = new byte[4 * (int) MIB];
-            rig.publish("SET", List.of(ascii("SET"), ascii("large"), large), 0, 1);
+            rig.publish("SET", List.of(ascii("SET"), ascii("large"), large), 1, 1);
             rig.publish(2);
             List<ReplicationCommand> batch = rig.inbox.next(16, NO_WAIT);
             assertEquals(List.of(1L, 2L), ends(batch));
@@ -219,6 +219,43 @@ class IncrementalInboxTest {
                 assertEquals("BLOCKED_REQUIRES_FULL_RESYNC", blocked.reason());
                 assertTrue(blocked.getMessage().contains("between offsets 4 and 5"), blocked.getMessage());
             }
+        }
+    }
+
+    @Test
+    void neverHandsOutACommandBeyondAMissingSegment(@TempDir Path directory) throws Exception {
+        for (SpoolEncryption mode : MODES) {
+            for (int missing : List.of(0, 1)) {
+                for (int firstBatch : List.of(0, 2)) {
+                    if (missing == 0 && firstBatch != 0)
+                        continue;
+                    var testDir = forMode(directory.resolve(missing + "-" + firstBatch), mode);
+                    try (Rig rig = new Rig(testDir, mode, TWO_RECORD_SEGMENT_BYTES)) {
+                        for (int end = 1; end <= 5; end++)
+                            rig.publishSized(end);
+                        rig.spool.flushDurable();
+                        if (firstBatch != 0)
+                            assertEquals(List.of(1L, 2L), ends(rig.inbox.next(firstBatch, NO_WAIT)));
+                        Files.delete(
+                                rig.spool.directory().resolve("commands-0000000" + missing + "." + extension(mode)));
+                        assertThrows(SpoolGapException.class, () -> rig.inbox.next(16, NO_WAIT));
+                        assertFalse(rig.inbox.drained(), "the cursor may not cross the gap");
+                        assertEquals(0, rig.applied.get());
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    void validatesInclusiveBytePositionsFromANonzeroCheckpoint(@TempDir Path directory) throws Exception {
+        try (Rig rig = new Rig(directory, SpoolEncryption.NONE)) {
+            rig.applied.set(120);
+            rig.publish("PING", List.of(ascii("PING")), 121, 134);
+            rig.publish("PING", List.of(ascii("PING")), 135, 148);
+            assertEquals(List.of(134L, 148L), ends(rig.inbox.next(2, NO_WAIT)));
+            rig.publish("PING", List.of(ascii("PING")), 148, 161);
+            assertThrows(SpoolGapException.class, () -> rig.inbox.next(2, NO_WAIT));
         }
     }
 
@@ -1154,11 +1191,11 @@ class IncrementalInboxTest {
 
         /** Command {@code endOffset} of the stream: a SET of key {@code k<endOffset>} ending there. */
         void publish(long endOffset) throws IOException {
-            publish("SET", List.of(ascii("SET"), ascii("k" + endOffset), ascii("v")), endOffset - 1, endOffset);
+            publish("SET", List.of(ascii("SET"), ascii("k" + endOffset), ascii("v")), endOffset, endOffset);
         }
 
         void publish(String name, long endOffset) throws IOException {
-            publish(name, List.of(ascii(name)), endOffset - 1, endOffset);
+            publish(name, List.of(ascii(name)), endOffset, endOffset);
         }
 
         void publish(String name, List<byte[]> arguments, long startOffset, long endOffset) throws IOException {
@@ -1167,13 +1204,13 @@ class IncrementalInboxTest {
 
         /** As {@link #publish(long)}, with a value sized to take half of a 1024-byte segment. */
         void publishSized(long endOffset) throws IOException {
-            publish("SET", List.of(ascii("SET"), ascii("k"), ascii("x".repeat(380))), endOffset - 1, endOffset);
+            publish("SET", List.of(ascii("SET"), ascii("k"), ascii("x".repeat(380))), endOffset, endOffset);
         }
 
         void publishLargeSets(int first, int last) throws IOException {
             byte[] value = new byte[1280 * 1024];
             for (int end = first; end <= last; end++)
-                publish("SET", List.of(ascii("SET"), ascii("k" + end), value), end - 1, end);
+                publish("SET", List.of(ascii("SET"), ascii("k" + end), value), end, end);
         }
 
         @Override

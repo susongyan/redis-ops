@@ -237,10 +237,18 @@ public class NativeSyncRunnerManager {
         ManagedRunner managed = prepared(taskId, runtimeId);
         try {
             managed.runner().pause();
+        } catch (RuntimeException error) {
+            // Stop renewing an uncertain pause. The captured claim must still be ours, and
+            // remove compares the instance again under slotLock before revoking its lease.
+            prepared(taskId, runtimeId);
+            remove(managed, "BLOCKED", safe(error), false);
+            throw new SyncBlockedException("BLOCKED_PAUSE_UNCONFIRMED",
+                    "could not confirm the pause boundary", error);
+        }
+        try {
             renewOrLose(managed);
         } catch (RuntimeException error) {
-            // A lost lease may surface as an interrupted pause or a failed renewal. Defer
-            // the control job so the new claimant can settle it without touching a successor.
+            // Renewal may already have removed a lost claim. Defer to its successor.
             prepared(taskId, runtimeId);
             throw error;
         }
@@ -352,6 +360,11 @@ public class NativeSyncRunnerManager {
     }
 
     /** True when this instance still manages the task with a runner that can continue in place. */
+    boolean pausedDuringFull(long taskId) {
+        ManagedRunner managed = active.get(taskId);
+        return managed != null && managed.runner().pausedDuringFull();
+    }
+
     public boolean resumableInPlace(long taskId) {
         ManagedRunner managed = active.get(taskId);
         return managed != null && managed.runner().resumableInPlace();

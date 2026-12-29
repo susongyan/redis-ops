@@ -101,8 +101,8 @@ public class SyncPrecheckExecutor {
         int namespacePosition = checks.size();
         run.durations.put("RESERVED_NAMESPACE", 0L);
         passed &= run.check("TARGET_RESET_MODE", () -> targetResetMode(task, masters));
-        if (!WorkerSyncTask.BUFFER_MODE_MEMORY.equals(task.bufferMode()))
-            passed &= run.check("WORKER_SPOOL_STORAGE", this::spoolStorage);
+        if (task.spoolIncremental())
+            passed &= run.check("WORKER_SPOOL_STORAGE", () -> spoolStorage(task, masters));
         SourceCommands source = sourceCommands(task, masters);
         commandHistoryRisk(checks, task, source, masters);
         run.completed("SOURCE_COMMAND_HISTORY");
@@ -495,12 +495,26 @@ public class SyncPrecheckExecutor {
             default -> true;
         }).findFirst();
     }
-    private String spoolStorage() throws Exception {
+    private String spoolStorage(WorkerSyncTask task, Masters masters) throws Exception {
         Files.createDirectories(dataDirectory);
         long usable = Files.getFileStore(dataDirectory).getUsableSpace();
         if (usable < segmentBytes)
             throw new IllegalStateException("worker data volume cannot hold one configured spool segment");
-        return "usableBytes=" + usable + ", segmentBytes=" + segmentBytes;
+        WorkerClusterMode source = masters.asset(task.sourceClusterId()).mode();
+        int channels = clusterMasters(task.sourceClusterId(), source, masters);
+        boolean clustered = source == WorkerClusterMode.CLUSTER
+                || masters.asset(task.targetClusterId()).mode() == WorkerClusterMode.CLUSTER;
+        long perChannel = clustered
+                ? Math.max(segmentBytes, task.spoolLimitBytes() / Math.max(1, channels))
+                : task.spoolLimitBytes();
+        long total = Math.multiplyExact(perChannel, channels);
+        return "usableBytes=" + usable + ", segmentBytes=" + segmentBytes
+                + ", sourceChannels=" + channels + ", spoolBytesPerChannel=" + perChannel
+                + ", highWaterBytesPerChannel=" + SyncApplyLimits.highWaterBytes(perChannel)
+                + ", effectiveTotalBytes=" + total
+                + (total > task.spoolLimitBytes() ? ", SEGMENT_FLOOR_EXCEEDS_TASK_LIMIT" : "")
+                + ", RDB=" + (task.streamFull() ? "STREAM" : "SPOOL")
+                + ", check=ONE_SEGMENT_ONLY";
     }
 
     private String targetResetMode(WorkerSyncTask task, Masters masters) throws Exception {
@@ -609,8 +623,6 @@ public class SyncPrecheckExecutor {
     }
 
     private void sourceReplicationBufferRisk(List<Map<String, Object>> checks, WorkerSyncTask task, Masters masters) {
-        if (!WorkerSyncTask.BUFFER_MODE_MEMORY.equals(task.bufferMode()))
-            return;
         long minBacklog = Long.MAX_VALUE;
         int nodes = 0;
         int unknown = 0;
@@ -639,7 +651,11 @@ public class SyncPrecheckExecutor {
                 + (unreadable ? ", the source nodes could not be listed" : "");
         checks.add(Map.of("name", "SOURCE_REPLICATION_BUFFER", "status",
                 nodes == 0 || unknown > 0 || unreadable ? "WARNING" : "PASSED", "message",
-                sizes + ". MEMORY resumes from the target checkpoint. Missing source history can require a fresh full sync."));
+                sizes + ". " + task.bufferMode()
+                        + " resumes from the target checkpoint. Missing history requires manual full restart."
+                        + (task.streamFull()
+                                ? " A slow restore delays incremental reads and can exhaust source output buffers."
+                                : "")));
     }
 
     /**

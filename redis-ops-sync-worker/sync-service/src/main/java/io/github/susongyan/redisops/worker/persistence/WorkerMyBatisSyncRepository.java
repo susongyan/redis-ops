@@ -192,11 +192,26 @@ public class WorkerMyBatisSyncRepository implements WorkerSyncStatePort, WorkerS
     @Transactional
     public void failPendingStartup(long taskId, long version, String owner, WorkerControlJob job, String error,
             String message) {
+        requirePendingDispatch(taskId, version, owner, job);
+        engineTransition(taskId, version, SyncContractStatus.FAILED, null, null, error, message,
+                startupOperator(owner, null));
+    }
+
+    @Override
+    @Transactional
+    public void blockPendingResume(long taskId, long version, String owner, WorkerControlJob job, String reason,
+            String error) {
+        requirePendingDispatch(taskId, version, owner, job);
+        if (get(taskId).status() != SyncContractStatus.RESUMING || !"SYNC_RESUME".equals(job.type()))
+            throw new SyncRuntimeLeasedException();
+        engineTransition(taskId, version, SyncContractStatus.BLOCKED, null, reason, error, error,
+                startupOperator(owner, null));
+    }
+
+    private void requirePendingDispatch(long taskId, long version, String owner, WorkerControlJob job) {
         if (mapper.lockRuntimeClaim(taskId, owner, job) == null
                 || mapper.pendingStartupVersion(taskId, version, owner, job) == null)
             throw new SyncRuntimeLeasedException();
-        engineTransition(taskId, version, SyncContractStatus.FAILED, null, null, error, message,
-                startupOperator(owner, null));
     }
 
     @Override
@@ -300,8 +315,8 @@ public class WorkerMyBatisSyncRepository implements WorkerSyncStatePort, WorkerS
         String status = orphaned ? SyncContractStatus.BLOCKED.name() : SyncContractStatus.PAUSED.name();
         String reason = orphaned ? "BLOCKED_PAUSE_UNCONFIRMED" : null;
         String message = orphaned
-                ? "Runtime lease lost during pause. Target writes unconfirmed. Inspect the target before manual resume."
-                : "target apply paused; source spool remains active";
+                ? "Pause ended without a live runtime. Target writes unconfirmed. Inspect the target before manual resume."
+                : "target writes paused at a safe boundary";
         if (mapper.transitionTask(taskId, version, status, null, reason, orphaned ? message : null) != 1)
             throw new IllegalStateException("sync task version conflict: " + taskId);
         mapper.insertEvent(taskId, SyncContractStatus.PAUSING.name(), status, startupOperator(owner, runtimeId),
@@ -325,9 +340,42 @@ public class WorkerMyBatisSyncRepository implements WorkerSyncStatePort, WorkerS
     public boolean hasUnfinishedFullProgress(long taskId, String fullSyncEpoch) {
         return fullSyncEpoch != null && mapper.countUnfinishedFullProgress(taskId, fullSyncEpoch) > 0;
     }
+
+    @Override
+    @Transactional
+    public void registerSourceChannels(List<WorkerSyncChannelCheckpoint> channels, String epoch, long generation) {
+        long taskId = channels.getFirst().taskId();
+        var expected = new java.util.HashMap<String, WorkerSyncChannelCheckpoint>();
+        for (var channel : channels) {
+            if (channel.taskId() != taskId || expected.put(channel.channelId(), channel) != null)
+                throw new IllegalArgumentException("invalid Cluster source assignment");
+            mapper.upsertOwnedChannel(channel, epoch, generation);
+        }
+        // A duplicate-key update can report zero affected rows even for an idempotent success.
+        // Read back the assignment in the same transaction, filtered to this start by the DB clock.
+        for (var row : mapper.sourceChannels(taskId)) {
+            var channel = expected.remove(row.channelId());
+            if (channel == null || !channel.slotRangesJson().equals(row.slotRangesJson())
+                    || !channel.sourceNode().equals(row.sourceNode()) || !"FULL_SYNCING".equals(row.status())
+                    || row.replicationId() != null || row.receivedOffset() != -1 || row.appliedOffset() != -1)
+                throw new IllegalStateException("Cluster source assignment changed before import");
+        }
+        if (!expected.isEmpty())
+            throw new IllegalStateException("incomplete Cluster source assignment before import");
+    }
+
+    @Override
+    public List<WorkerSyncChannelCheckpoint> sourceChannels(long taskId) {
+        return mapper.sourceChannels(taskId);
+    }
+
     @Override
     public void upsertChannel(WorkerSyncChannelCheckpoint checkpoint) {
         mapper.upsertChannel(checkpoint);
+    }
+    @Override
+    public void upsertChannel(WorkerSyncChannelCheckpoint checkpoint, String epoch, long generation) {
+        mapper.upsertOwnedChannel(checkpoint, epoch, generation);
     }
     @Override
     public void saveMetric(WorkerSyncMetricSnapshot metric) {

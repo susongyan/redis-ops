@@ -34,7 +34,7 @@ import java.util.concurrent.TimeUnit;
 import static org.junit.jupiter.api.Assertions.*;
 
 class SourceReplicationSessionTest {
-    private static final String REPLICATION_ID = "8f3a1c9d0b7e6a5f4c3d2b1a0f9e8d7c";
+    static final String REPLICATION_ID = "8f3a1c9d0b7e6a5f4c3d2b1a0f9e8d7c";
 
     @Test
     void freshFullSyncReportsSeparateWaitsAndOnlyTheFailingStageWithoutReplyData() throws Exception {
@@ -240,90 +240,50 @@ class SourceReplicationSessionTest {
         }
     }
 
-    /**
-     * A continuation whose PSYNC is answered FULLRESYNC past the channel's offset, under its id: the
-     * write the source took behind that offset sits in the backlog, one byte past it. The session
-     * opens a second link and PSYNCs for that byte; the answer is a partial resync it continues from,
-     * with the command stream starting right behind the channel's offset.
-     */
     @Test
-    void aFullResyncAnswerPastOurOffsetIsFollowedByAPsyncForTheNextByte() throws Exception {
-        byte[] rdb = new byte[8];
-        try (ScriptedMaster master = new ScriptedMaster()) {
-            master.answerPsyncWith("+FULLRESYNC " + REPLICATION_ID + " 1888828\r\n",
-                    concat(("$" + rdb.length + "\r\n").getBytes(StandardCharsets.US_ASCII), rdb));
-            // The second link answers the PSYNC for the next byte with a partial resync (the default).
-            WorkerRedisConnectionProfile profile = profile(master);
-            SourceReplicationSession session = new SourceReplicationSession(profile, Duration.ofSeconds(5));
-            try {
-                ReplicationReply reply = session.startContinuation(REPLICATION_ID, 1888801);
-                assertEquals(new ReplicationReply.Continue(REPLICATION_ID), reply);
-                session.continueCommands(1888801);
-                master.sendCommand("SET", "a", "b");
-                ReplicationCommand command = session.readCommand();
-                assertEquals(1888802, command.startOffset());
-                assertEquals(1888828, command.endOffset());
-                assertEquals(List.of("PSYNC " + REPLICATION_ID + " 1888801", "PSYNC " + REPLICATION_ID + " 1888802"),
-                        master.psyncsSoFar());
-            } finally {
-                session.close();
-            }
+    void recoveryUsesTheNextByteAndRejectsFullBeforeItsHeader() throws Exception {
+        try (var master = new ScriptedMaster();
+                var session = new SourceReplicationSession(profile(master), Duration.ofSeconds(3))) {
+            master.answerPsyncWith("+FULLRESYNC " + REPLICATION_ID + " 1888801\r\n", new byte[0]);
+            var denied = assertThrows(SyncBlockedException.class, () -> session.resumeFrom(REPLICATION_ID, 1888801));
+            assertEquals("BLOCKED_REQUIRES_FULL_RESYNC", denied.reason());
+            assertEquals(List.of("PSYNC " + REPLICATION_ID + " 1888802"), master.psyncsSoFar());
         }
     }
 
-    /**
-     * The retry is for the same id only. A FULLRESYNC under another replication id says nothing
-     * about the data; it is returned after the first link, for the caller to block on.
-     */
     @Test
-    void aFullResyncWithAnotherReplicationIdIsNotRetried() throws Exception {
-        try (ScriptedMaster master = new ScriptedMaster()) {
-            master.answerPsyncWith("+FULLRESYNC " + "0".repeat(40) + " 1888828\r\n",
-                    "$0\r\n".getBytes(StandardCharsets.US_ASCII));
-            WorkerRedisConnectionProfile profile = profile(master);
-            SourceReplicationSession session = new SourceReplicationSession(profile, Duration.ofSeconds(5));
-            try {
-                ReplicationReply reply = session.startContinuation(REPLICATION_ID, 1888801);
-                assertInstanceOf(ReplicationReply.FullResync.class, reply);
-                assertEquals("0".repeat(40), ((ReplicationReply.FullResync) reply).replicationId());
-                assertEquals(List.of("PSYNC " + REPLICATION_ID + " 1888801"), master.psyncsSoFar());
-            } finally {
-                session.close();
-            }
+    void recoveryReadsWholeFirstCommandAfterConfirmedCursor() throws Exception {
+        try (var master = new ScriptedMaster();
+                var session = new SourceReplicationSession(profile(master), Duration.ofSeconds(3))) {
+            session.checkContinuation(REPLICATION_ID, 1888801);
+            assertTrue(master.psyncsSoFar().isEmpty());
+            session.resumeFrom(REPLICATION_ID, 1888801);
+            session.continueCommands(1888801);
+            master.sendCommand("SET", "a", "b");
+            var command = session.readCommand();
+            assertEquals(1888802, command.startOffset());
+            assertEquals(1888828, command.endOffset());
         }
     }
 
-    /**
-     * The retries stop at {@code CONTINUATION_LINKS} links: a source that keeps answering FULLRESYNC
-     * past the offset (backlog rebuilt or shrunk, a ping period short enough to land in the window
-     * every time) has the last answer returned, and the caller blocks on it as before.
-     */
     @Test
-    void aFullResyncAnswerPastOurOffsetIsRetriedOnAtMostThreeLinks() throws Exception {
-        try (ScriptedMaster master = new ScriptedMaster()) {
-            String full = "+FULLRESYNC " + REPLICATION_ID + " 1888842\r\n";
-            for (int link = 0; link < 5; link++)
-                master.answerPsyncWith(full, ("$0\r\n").getBytes(StandardCharsets.US_ASCII));
-            WorkerRedisConnectionProfile profile = profile(master);
-            SourceReplicationSession session = new SourceReplicationSession(profile, Duration.ofSeconds(5));
-            try {
-                ReplicationReply reply = session.startContinuation(REPLICATION_ID, 1888801);
-                assertInstanceOf(ReplicationReply.FullResync.class, reply);
-                assertEquals(1888842, ((ReplicationReply.FullResync) reply).offset());
-                assertEquals(List.of("PSYNC " + REPLICATION_ID + " 1888801", "PSYNC " + REPLICATION_ID + " 1888802",
-                        "PSYNC " + REPLICATION_ID + " 1888802"), master.psyncsSoFar());
-            } finally {
-                session.close();
-            }
-        }
+    void onlyAnActiveBacklogAndMatchingReplicationHistoryCanResume() {
+        String info = "role:master\nmaster_replid:primary\nmaster_replid2:previous\nsecond_repl_offset:115\n"
+                + "repl_backlog_active:1\nrepl_backlog_first_byte_offset:100\nrepl_backlog_histlen:20\n";
+        SourceReplicationSession.requireHistory(info, "primary", 100);
+        SourceReplicationSession.requireHistory(info, "primary", 120);
+        SourceReplicationSession.requireHistory(info, "previous", 115);
+        for (long next : new long[]{99, 121})
+            assertThrows(SyncBlockedException.class,
+                    () -> SourceReplicationSession.requireHistory(info, "primary", next));
+        assertThrows(SyncBlockedException.class, () -> SourceReplicationSession.requireHistory(info, "previous", 116));
+        assertThrows(SyncBlockedException.class, () -> SourceReplicationSession.requireHistory(info, "other", 101));
+        for (String invalid : List.of(info.replace("active:1", "active:0"), info.replace("role:master", "role:slave"),
+                info.replace("histlen:20", "histlen:unknown")))
+            assertThrows(SyncBlockedException.class,
+                    () -> SourceReplicationSession.requireHistory(invalid, "primary", 100));
     }
 
-    /**
-     * Behind a diskless RDB the master takes an acknowledgement only once it has reaped the
-     * transfer's child, at its next cron tick: the first ACK, sent right behind the RDB, is ignored
-     * and the stream starts at a later one. While nothing has come the session acknowledges again
-     * at a short interval, so the first command does not wait out the read timeout as it used to.
-     */
     @Test
     void behindADisklessRdbTheFirstCommandDoesNotWaitOutTheReadTimeout() throws Exception {
         String marker = "0123456789abcdef0123456789abcdef01234567";
@@ -465,7 +425,7 @@ class SourceReplicationSessionTest {
                 long fourth = stream(master, session, spool);
                 spool.flushDurable();
                 session.acknowledge(fourth);
-                assertEquals("REPLCONF ACK " + fourth, master.nextCommand(2000), "the batch is on disk");
+                assertNull(master.nextCommand(150), "fsync does not authorize ACK");
                 long fifth = stream(master, session, spool);
                 session.acknowledge(fifth);
                 assertNull(master.nextCommand(200), "the fifth is in the page cache only");
@@ -486,7 +446,7 @@ class SourceReplicationSessionTest {
     }
 
     @Test
-    void idleReaderGetsPromptSafeProgressFromEitherProducer(@TempDir Path directory) throws Exception {
+    void idleReaderOnlyAcknowledgesConfirmedTargetProgress(@TempDir Path directory) throws Exception {
         try (var master = new ScriptedMaster();
                 var spool = new EncryptedSpool(directory, 1, null, null, SpoolEncryption.NONE, 1024, 16384);
                 var session = connect(master, 100)) {
@@ -511,10 +471,16 @@ class SourceReplicationSessionTest {
             spool.flushDurable();
             assertNull(master.nextCommand(50), "flush cannot pass the reader's published boundary");
             session.published(second);
+            assertNull(master.nextCommand(50));
+            applied.set(second);
+            session.progressChanged();
             assertEquals("REPLCONF ACK " + second, master.nextCommand(500));
             long third = stream(master, session, spool);
             session.published(third);
             spool.flushDurable();
+            assertNull(master.nextCommand(50));
+            applied.set(third);
+            session.progressChanged();
             assertEquals("REPLCONF ACK " + third, master.nextCommand(500));
             assertEquals(0, session.pendingAckBytes());
             long fourth = stream(master, session, spool);
@@ -544,7 +510,7 @@ class SourceReplicationSessionTest {
             lease.grant(Duration.ofMinutes(1));
             session.acknowledgeUpTo(spool, applied::get, lease);
             session.readTimeout(Duration.ofSeconds(2));
-            assertInstanceOf(ReplicationReply.Continue.class, session.startContinuation(REPLICATION_ID, 200));
+            assertInstanceOf(ReplicationReply.Continue.class, session.resumeFrom(REPLICATION_ID, 200));
             session.startCommands(200, applied.get());
             session.readTimeout(Duration.ofMillis(300));
 
@@ -557,6 +523,9 @@ class SourceReplicationSessionTest {
             session.acknowledge(end);
             assertEquals("REPLCONF ACK 200", master.nextCommand(2000));
             spool.flushDurable();
+            session.acknowledge(end);
+            assertNull(master.nextCommand(100));
+            applied.set(end);
             session.acknowledge(end);
             assertEquals("REPLCONF ACK 227", master.nextCommand(2000));
         }
@@ -624,12 +593,13 @@ class SourceReplicationSessionTest {
      * {@link #psyncReplies} in order (then with the last one queued), so a test can script a
      * FULLRESYNC on the first link and a CONTINUE on the next.
      */
-    private static final class ScriptedMaster implements AutoCloseable {
+    static final class ScriptedMaster implements AutoCloseable {
         private final ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress());
         private final BlockingQueue<String> received = new LinkedBlockingQueue<>();
         private final BlockingQueue<PsyncAnswer> psyncReplies = new LinkedBlockingQueue<>();
         private final List<String> psyncRequests = java.util.Collections.synchronizedList(new ArrayList<>());
         private final AtomicInteger acks = new AtomicInteger();
+        final java.util.concurrent.CountDownLatch historyChecked = new java.util.concurrent.CountDownLatch(1);
         private final Thread thread;
         private volatile Socket accepted;
         private volatile OutputStream out;
@@ -728,7 +698,12 @@ class SourceReplicationSessionTest {
                 out = link.getOutputStream();
                 String command;
                 while ((command = readCommand(in)) != null) {
-                    if (command.startsWith("PING"))
+                    if (command.equalsIgnoreCase("INFO replication")) {
+                        String info = "role:master\r\nmaster_replid:" + REPLICATION_ID + "\r\nrepl_backlog_active:1\r\n"
+                                + "repl_backlog_first_byte_offset:1\r\nrepl_backlog_histlen:2000000\r\n";
+                        reply("$" + info.length() + "\r\n" + info + "\r\n");
+                        historyChecked.countDown();
+                    } else if (command.startsWith("PING"))
                         reply("+PONG\r\n");
                     else if (command.startsWith("REPLCONF listening-port")
                             || command.startsWith("REPLCONF capa"))

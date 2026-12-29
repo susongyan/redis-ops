@@ -41,6 +41,10 @@ final class SourceOffsetWatermark implements AutoCloseable {
          */
         Optional<MasterOffset> replicationOffset() throws IOException;
 
+        default boolean demoted() {
+            return false;
+        }
+
         /**
          * Wall-clock time of the connected node in milliseconds since the epoch, as {@code TIME}
          * reports it; empty when it does not answer with one.
@@ -258,10 +262,23 @@ final class SourceOffsetWatermark implements AutoCloseable {
             current.close();
     }
 
+    /** Called after the old reader exits. A new replication input cannot reuse its proof of zero lag. */
+    void retireInput() {
+        reset();
+        watermark = null;
+        clockReading = null;
+        attempted = false;
+        retryNotBeforeNanos = 0;
+    }
+
     /** The error word for events and logs: a Redis reply's first word, or an IO failure's exception name. */
     static String describe(Throwable error) {
         if (error instanceof RedisErrorException reply)
             return TargetErrorClass.errorWord(new RespValue.Error(reply.errorText())).orElse("ERR");
         return error.getClass().getSimpleName();
+    }
+    boolean demoted() {
+        Session current = session;
+        return current != null && current.demoted();
     }
 }

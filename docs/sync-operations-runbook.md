@@ -4,6 +4,8 @@
 
 ## 1. 发布与回滚
 
+冻结新任务与派单，排空旧积压和在途写，核对各通道游标、源 backlog 和已登记清空，停旧领取、执行进程和连接。完成或撤销旧预检。升级所有 Platform、Worker、备用实例、定时读取和前端，核验三值读取与恢复后统一恢复服务。派单不做模式协商。回退也须排空并使用兼容三值和当前恢复协议的版本，禁止混跑、改写历史模式、复用旧日志。 见[三模式和人工启动请求](sync-buffer-api.md)。
+
 1. 仅在专用实验资产上练习。确认源、目标和控制库身份与网络隔离，检查 ACL、目标备份、源复制输出缓冲和 backlog。Platform 负责迁移与派单，Worker 用独立账号读资产、领取作业、维护运行状态与观测。两侧保护相同凭据密钥环。每个 Worker 独占持久目录，SPOOL 默认未加密，按数据分级配置卷与 AES_GCM。
 2. 升级先冻结操作，确认旧任务策略、旧 pending、清空登记和历史 MEMORY 数据。排空并停旧执行者，保存证据及 MySQL 备份。执行 Platform 迁移，再启动匹配 Worker 和前端。不要混用新旧派单、命令或缓冲协议。应用回滚需证明 schema、解密、命令与恢复兼容，不能回改已执行迁移。
 3. 核对健康端点、[实例页](sync-worker-visibility.md)、心跳、容量、管理网和有效配置。至少一台 Platform 开启 platform.jobs.enabled。区分机器注册、任务指派、控制领取与运行租约。
@@ -13,9 +15,9 @@
 同步任务页对应 SyncController 的 `/api/v1/sync-tasks`。使用有权限的账号，写请求带 Idempotency-Key。同一意图重试复用键和请求体，新的操作重新读详情取 version 作 If-Match（创建与显式 spool 清理例外）。不要用重试掩盖冲突。以下任务子路径均相对 `/{id}/`。
 
 1. POST 创建，核实方向、目的、DB、过滤、策略、模式、任务限速和容量。初次实验使用隔离空目标和 PRESERVE。GET 详情，确认 CREATED。
-2. POST prechecks，可指定 workerInstance。GET precheck 和 events。核对降级、类型、保留域、磁盘及拓扑。预检可能清理已失效的保留键。失败先解决再检。
-3. READY 后 10 分钟报告有效期内 POST start。确认目标隔离和备份，writeFenced 只记录声明。PRESERVE 可能覆盖同名、遗留旧键。FLUSH 须显式授权，可能逐主部分成功。检查 STARTING、FULL_SYNCING 和增量状态，GET runtime、channels、full-progress、metrics 与 events 核对各源。
-4. PUT limits 后核对 SYNC_LIMITS 与各主实际速率。POST pause 等待 PAUSED，核对原 runner 与源缓冲。POST resume 不能授权清库。BLOCKED 需人工决定是否 POST restart-full，重新评估前置条件与残留，不能假设复用 START 的十分钟门禁。
+2. POST prechecks，可指定 workerInstance 和本轮 resetMode。GET precheck 和 events。核对降级、类型、保留域、磁盘及拓扑。预检可能清理已失效的保留键。失败先解决再检。
+3. READY 后 10 分钟报告有效期内 POST start。确认目标隔离和备份，必须提交 writeFenced=true，仍须外部落实停写。PRESERVE 可能覆盖同名、遗留旧键。FLUSH 须显式授权，可能逐主部分成功。检查 STARTING、FULL_SYNCING 和增量状态，GET runtime、channels、full-progress、metrics 与 events 核对各源。
+4. PUT limits 后核对 SYNC_LIMITS 与各主实际速率。POST pause 等待 PAUSED，核对原 runner 与源缓冲。POST resume 不能授权清库。旧 restart-full 拒绝执行。已有轮次重做必须重新预检、显式使用同一策略并在 START 输入 confirmTaskNo。
 5. 停写、校验各源尾和目标后才考虑切流。POST finish 只排空已接收内容，POST cancel 无排空保证。终态保留证据，确认不再需要恢复后才考虑 POST spool-cleanup。不要删除目标游标来触发重做。
 
 ## 3. 故障处置

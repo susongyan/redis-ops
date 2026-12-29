@@ -49,6 +49,11 @@ public class SyncController {
         return wrap(service.list(relationId), request);
     }
 
+    @GetMapping("/api/v1/sync-buffer-modes")
+    ApiResponse<List<String>> bufferModes(HttpServletRequest request) {
+        return wrap(service.selectableBufferModes(), request);
+    }
+
     @GetMapping("/api/v1/sync-command-capabilities")
     ApiResponse<CommandCapabilityResponse> commandCapabilities(
             @RequestParam ClusterMode targetMode,
@@ -104,9 +109,9 @@ public class SyncController {
     ApiResponse<SyncTask> precheck(@PathVariable long id, @RequestHeader("Idempotency-Key") String key,
             @RequestHeader("If-Match") long version,
             @RequestBody(required = false) @Valid PrecheckRequest body, HttpServletRequest request) {
-        return action(request, key, "SYNC_PRECHECK", body == null ? Map.of("taskId", id) : body,
+        return action(request, key, "SYNC_PRECHECK", body == null ? Map.of("taskId", id) : body.idempotencyInput(),
                 () -> service.requestPrecheck(id, version, body == null ? null : body.workerInstance(),
-                        operator(request), key));
+                        body == null ? null : body.resetMode(), operator(request), key));
     }
 
     @GetMapping("/api/v1/sync-tasks/{id}/precheck")
@@ -119,9 +124,10 @@ public class SyncController {
     ApiResponse<SyncTask> start(@PathVariable long id, @RequestHeader("Idempotency-Key") String key,
             @RequestHeader("If-Match") long version, @Valid @RequestBody StartRequest body,
             HttpServletRequest request) {
-        return action(request, key, "SYNC_START", body, () -> service.requestStart(id, version, body.writeFenced,
-                body.writeFenceNote, body.resetMode, body.allowTargetFlush, body.workerInstance(),
-                body.clearWorkerAssignment(), operator(request), key));
+        return action(request, key, "SYNC_START", body.idempotencyInput(),
+                () -> service.requestStart(id, version, body.writeFenced,
+                        body.writeFenceNote, body.resetMode, body.allowTargetFlush, body.workerInstance(),
+                        body.clearWorkerAssignment(), body.confirmTaskNo(), operator(request), key));
     }
 
     @PostMapping("/api/v1/sync-tasks/{id}/pause")
@@ -242,7 +248,7 @@ public class SyncController {
             @Min(1) @Max(64) Integer fullApplyConcurrency,
             @Min(1) @Max(10000) Integer fullApplyPipelineSize,
             @Min(1) @Max(10000) Integer incrementalApplyPipelineSize,
-            @Pattern(regexp = "SPOOL|MEMORY") String bufferMode,
+            @Pattern(regexp = "SPOOL|MEMORY|HYBRID") String bufferMode,
             @Valid SyncCommandPolicyRequest commandPolicy, Boolean confirmFullKeyspace) {
         @AssertTrue(message = "full keyspace requires explicit confirmation")
         public boolean isFullKeyspaceConfirmed() {
@@ -263,13 +269,33 @@ public class SyncController {
             String unknownCommandPolicy,
             List<SyncCommandCapability> commands) {
     }
-    public record PrecheckRequest(@Size(max = 128) String workerInstance) {
+    // IdempotencyService hashes the record's string representation, including its simple
+    // name and component order. Keep completed requests replayable across the M1 upgrade.
+    private static final class LegacyInputs {
+        record PrecheckRequest(String workerInstance) {
+        }
+        record StartRequest(boolean writeFenced, String writeFenceNote, String resetMode, boolean allowTargetFlush,
+                String workerInstance, boolean clearWorkerAssignment) {
+        }
+    }
+    public record PrecheckRequest(@Size(max = 128) String workerInstance,
+            @Pattern(regexp = "PRESERVE|FLUSH") String resetMode) {
+        Object idempotencyInput() {
+            return resetMode == null ? new LegacyInputs.PrecheckRequest(workerInstance) : this;
+        }
     }
     // clearWorkerAssignment defaults to false when the field is omitted (CONTRACT.md 契约 3):
     // workerInstance = null keeps the assignment chosen at precheck time, it never clears it.
     public record StartRequest(boolean writeFenced, String writeFenceNote,
             @Pattern(regexp = "PRESERVE|FLUSH") String resetMode, boolean allowTargetFlush,
-            @Size(max = 128) String workerInstance, boolean clearWorkerAssignment) {
+            @Size(max = 128) String workerInstance, boolean clearWorkerAssignment,
+            @Size(max = 64) String confirmTaskNo) {
+        Object idempotencyInput() {
+            return confirmTaskNo == null
+                    ? new LegacyInputs.StartRequest(writeFenced, writeFenceNote, resetMode, allowTargetFlush,
+                            workerInstance, clearWorkerAssignment)
+                    : this;
+        }
     }
     public record RestartFullRequest(Boolean writeFenced, String writeFenceNote,
             @Pattern(regexp = "PRESERVE|FLUSH") String resetMode, boolean allowTargetFlush) {
@@ -285,7 +311,7 @@ public class SyncController {
             @Min(1) @Max(10000) Integer fullApplyPipelineSize,
             @Min(1) @Max(10000) Integer incrementalApplyPipelineSize,
             // null keeps the buffer as it is; a change is allowed before the precheck only (ADR-055).
-            @Pattern(regexp = "SPOOL|MEMORY") String bufferMode) {
+            @Pattern(regexp = "SPOOL|MEMORY|HYBRID") String bufferMode) {
     }
     public record TaskDetail(SyncTask task, List<SyncTaskEvent> events, long eventTotal, SyncRuntime runtime,
             List<SyncChannelCheckpoint> channels, SyncPrecheckReport precheck,

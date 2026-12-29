@@ -22,6 +22,28 @@ public final class ReplicationHandshake {
     /** Notify the caller before each wait, without exposing command arguments or server replies. */
     public ReplicationReply start(String username, char[] password, String replicationId, long offset,
             Runnable psyncSent, Runnable fullResyncReceived) throws IOException {
+        authenticate(username, password);
+        return negotiate(replicationId, offset, psyncSent, fullResyncReceived);
+    }
+
+    /** Inspect history on the very socket that will request the incremental stream. */
+    public String replicationInfo(String username, char[] password) throws IOException {
+        authenticate(username, password);
+        codec.writeCommand("INFO", "replication");
+        if (!(codec.read() instanceof RespValue.Bulk reply) || reply.value() == null)
+            throw new RespProtocolException("INFO replication unavailable");
+        return new String(reply.value(), StandardCharsets.US_ASCII);
+    }
+
+    public ReplicationReply.Continue resume(String replicationId, long nextByte, Runnable refused) throws IOException {
+        ReplicationReply reply = negotiate(replicationId, nextByte, NOOP, () -> {
+            refused.run();
+            throw new RespProtocolException("source refused partial resynchronization");
+        });
+        return (ReplicationReply.Continue) reply;
+    }
+
+    private void authenticate(String username, char[] password) throws IOException {
         if (password != null) {
             byte[] encoded = encode(password);
             try {
@@ -33,6 +55,10 @@ public final class ReplicationHandshake {
                 Arrays.fill(encoded, (byte) 0);
             }
         }
+    }
+
+    private ReplicationReply negotiate(String replicationId, long offset, Runnable psyncSent,
+            Runnable fullResyncReceived) throws IOException {
         commandExpect("PING", "PONG");
         commandExpectOk("REPLCONF", "listening-port", "0");
         commandExpectOk("REPLCONF", "capa", "eof", "capa", "psync2");
@@ -50,7 +76,7 @@ public final class ReplicationHandshake {
             fullResyncReceived.run();
             return new ReplicationReply.FullResync(parts[1], baseOffset, readRdbHeader());
         }
-        if (response.startsWith("CONTINUE")) {
+        if (response.equals("CONTINUE") || response.matches("CONTINUE [^ ]+")) {
             String[] parts = response.split(" ");
             return new ReplicationReply.Continue(parts.length > 1 ? parts[1] : replicationId);
         }

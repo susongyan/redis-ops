@@ -94,7 +94,6 @@ export const api={
   ,startSyncTask:(id,version,data)=>request(`/api/v1/sync-tasks/${id}/start`,{method:'POST',headers:{'Idempotency-Key':idempotencyKey(),'If-Match':String(version)},body:JSON.stringify(data)})
   ,pauseSyncTask:(id,version)=>request(`/api/v1/sync-tasks/${id}/pause`,{method:'POST',headers:{'Idempotency-Key':idempotencyKey(),'If-Match':String(version)},body:'{}'})
   ,resumeSyncTask:(id,version)=>request(`/api/v1/sync-tasks/${id}/resume`,{method:'POST',headers:{'Idempotency-Key':idempotencyKey(),'If-Match':String(version)},body:'{}'})
-  ,restartFullSyncTask:(id,version,data)=>request(`/api/v1/sync-tasks/${id}/restart-full`,{method:'POST',headers:{'Idempotency-Key':idempotencyKey(),'If-Match':String(version)},body:JSON.stringify(data)})
   ,finishSyncTask:(id,version,data)=>request(`/api/v1/sync-tasks/${id}/finish`,{method:'POST',headers:{'Idempotency-Key':idempotencyKey(),'If-Match':String(version)},body:JSON.stringify(data)})
   ,cancelSyncTask:(id,version)=>request(`/api/v1/sync-tasks/${id}/cancel`,{method:'POST',headers:{'Idempotency-Key':idempotencyKey(),'If-Match':String(version)},body:'{}'})
   ,cleanupSyncTaskSpool:id=>request(`/api/v1/sync-tasks/${id}/spool-cleanup`,{method:'POST',headers:{'Idempotency-Key':idempotencyKey()},body:'{}'})

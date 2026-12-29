@@ -1,4 +1,4 @@
-# Worker 文档验收与维护
+# Worker 文档验收与维护（整合前历史，数字不适用于 M1）
 
 适用生产基线 09dc4309ae8fb85226eb5ac6d30a7522e195bd62，独立分支 codex/governance-concurrency-lab，目录 /workspace/redis-ops。初始 HEAD 和远端同 SHA，工作区干净。仅更新 Markdown、历史日志数值摘录、SVG 和两个文档脚本。无生产代码、配置、SQL、权限、工作流或 ADR 决策修改。
 

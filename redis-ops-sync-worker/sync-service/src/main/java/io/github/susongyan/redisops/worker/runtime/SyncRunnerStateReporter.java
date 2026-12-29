@@ -18,6 +18,17 @@ public class SyncRunnerStateReporter {
         this.janitor = janitor;
     }
 
+    /** An observation failure must not turn a resumable interruption into a terminal cursor purge. */
+    static void recordRpo(Runnable write) {
+        try {
+            write.run();
+        } catch (LeaseGuard.LeaseLostException | TargetCommandSession.FencingException | SyncBlockedException error) {
+            throw error;
+        } catch (RuntimeException error) {
+            throw new SyncBlockedException("BLOCKED_RPO_UPDATE", "cannot persist RPO observation", error);
+        }
+    }
+
     public void transition(long taskId, SyncContractStatus target, Long rpo, String blockedReason, String error,
             String message) {
         WorkerSyncTask task = service.get(taskId);

@@ -34,7 +34,7 @@ export default function FailoverDialog({open,detail,reload,onClose,clusterName})
         {key:'desired',label:'目标 RPO',children:`${relation.desiredRpoSeconds}s`},
         {key:'domain',label:'域名指向',children:domainLoaded?domainTag||'—':<Spin size="small"/>}]}/>
       <Radio.Group value={mode} onChange={e=>setMode(e.target.value)} style={{marginBottom:12}}>
-        <Space direction="vertical"><Radio value="PLANNED">计划切换——分步执行，可中止恢复</Radio><Radio value="EMERGENCY">紧急切换——发起即取消全部正向任务，RPO 记为不可知</Radio></Space>
+        <Space direction="vertical"><Radio value="PLANNED">计划切换，分步执行，可中止恢复</Radio><Radio value="EMERGENCY">紧急切换——发起即取消全部正向任务，RPO 记为不可知</Radio></Space>
       </Radio.Group>
       <Input.TextArea value={note} onChange={e=>setNote(e.target.value)} placeholder="备注（切换原因/变更单号等）" rows={2} style={{marginBottom:12}}/>
       {mode==='EMERGENCY'&&<Alert type="error" showIcon style={{marginBottom:12}} message="紧急切换将在发起时立即取消全部正向同步任务"/>}
@@ -49,10 +49,10 @@ export default function FailoverDialog({open,detail,reload,onClose,clusterName})
         {!rpoOk&&<Checkbox checked={lossAccepted} onChange={e=>setLossAccepted(e.target.checked)}><span style={{color:'#cf1322'}}>我知晓当前未追平（或有损），停任务后这部分尾部写入将丢失</span></Checkbox>}
       </Space>
       <Radio.Group value={dataClass} onChange={e=>setDataClass(e.target.value)} style={{marginBottom:16}}>
-        <Space direction="vertical"><Radio value="STORAGE">存储型——暂停任务（PAUSE，可逆，中止时可恢复）</Radio><Radio value="CACHE">缓存型——取消任务（CANCEL，切回靠反向重建）</Radio></Space>
+        <Space direction="vertical"><Radio value="STORAGE">存储型，暂停增量同步会断开源连接。中止后若复制历史不足，需人工重新全量。</Radio><Radio value="CACHE">缓存型——取消任务（CANCEL，切回靠反向重建）</Radio></Space>
       </Radio.Group>
       <Space style={{width:'100%',justifyContent:'space-between'}}>
-        <Button danger loading={busy} onClick={()=>guard(()=>api.abortFailover(ticket.id,ticket.version,'operator abort from panel'),true)}>中止工单（恢复任务）</Button>
+        <Button danger loading={busy} onClick={()=>guard(()=>api.abortFailover(ticket.id,ticket.version,'operator abort from panel'),true)}>中止工单并尝试恢复任务</Button>
         <Button type="primary" loading={busy} disabled={!(stopWrite&&caughtUp&&(rpoOk||lossAccepted))} onClick={()=>guard(()=>api.pauseForwardFailover(ticket.id,ticket.version,dataClass==='CACHE'))}>拉保险丝（停正向任务）</Button>
       </Space></>}
     {step===2&&<><Alert type="info" showIcon style={{marginBottom:12}} message="正向任务已停，请完成外部切流量" description={ticket.mode==='EMERGENCY'?'紧急切换：保险丝已在发起时拉下，确认域名已切换到新承载集群后落账。':'计划切换：确认域名已切换到新承载集群后落账；落账会终止残余正向任务并翻转承载指针。'}/>
@@ -60,7 +60,7 @@ export default function FailoverDialog({open,detail,reload,onClose,clusterName})
       {domainLoaded&&domainTag&&<div style={{marginBottom:12}}>域名当前指向:{domainTag}</div>}
       <Checkbox checked={trafficDone} onChange={e=>setTrafficDone(e.target.checked)} style={{marginBottom:16}}>我已完成域名切换并验证业务流量进入新承载集群</Checkbox>
       <Space style={{width:'100%',justifyContent:'space-between'}}>
-        {ticket.mode==='PLANNED'&&!ticket.postHoc?<Button danger loading={busy} onClick={()=>guard(()=>api.abortFailover(ticket.id,ticket.version,'operator abort from panel'),true)}>中止（恢复原方向）</Button>:<span/>}
+        {ticket.mode==='PLANNED'&&!ticket.postHoc?<Button danger loading={busy} onClick={()=>guard(()=>api.abortFailover(ticket.id,ticket.version,'operator abort from panel'),true)}>中止并尝试恢复原方向</Button>:<span/>}
         <Button type="primary" loading={busy} disabled={!trafficDone} onClick={()=>guard(()=>api.confirmFailover(ticket.id,ticket.version),true)}>确认切换完成（落账）</Button>
       </Space></>}
     {precheck&&<Descriptions size="small" column={1} style={{marginTop:16}} title="预检快照（提示级，来自同步任务，平台不探测 Redis）" items={[

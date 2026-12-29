@@ -17,6 +17,49 @@ import static org.mockito.Mockito.*;
 
 class ClusterTransactionExecutionTest {
     @Test
+    void pauseWaitsForTheLastRdbCheckpointBeforeDecidingToDetach(@TempDir Path directory) throws Exception {
+        try (var fixture = new Fixture(directory);
+                var threads = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            fixture.registerChannel();
+            var active = (java.util.concurrent.atomic.AtomicInteger) ReflectionTestUtils.getField(fixture.runner,
+                    "activeApplies");
+            active.incrementAndGet();
+            var pause = threads.submit(fixture.runner::pause);
+            try {
+                long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+                while (!"PAUSING".equals(fixture.runner.phase()) && System.nanoTime() < deadline)
+                    Thread.sleep(10);
+                assertEquals("PAUSING", fixture.runner.phase());
+                ReflectionTestUtils.setField(fixture.channel, "incremental", true);
+                ReflectionTestUtils.setField(fixture.channel, "persisted", 42L);
+                ((java.util.concurrent.atomic.AtomicLong) ReflectionTestUtils.getField(fixture.channel, "applied"))
+                        .set(42);
+                ReflectionTestUtils.setField(fixture.channel, "pipeline",
+                        java.util.concurrent.CompletableFuture.completedFuture(null));
+            } finally {
+                active.decrementAndGet();
+            }
+            pause.get(5, java.util.concurrent.TimeUnit.SECONDS);
+            assertFalse(fixture.runner.pausedDuringFull());
+            assertEquals(true, ReflectionTestUtils.getField(fixture.channel, "disconnecting"));
+        }
+    }
+
+    @Test
+    void mixedStagePauseCannotConfirmAnUnknownIncrementalWrite(@TempDir Path directory) throws Exception {
+        try (var full = new Fixture(directory); var incremental = new Fixture(directory)) {
+            full.registerChannel();
+            full.channels().add(incremental.channel);
+            ReflectionTestUtils.setField(incremental.channel, "incremental", true);
+            ReflectionTestUtils.setField(ReflectionTestUtils.getField(incremental.channel, "outage"),
+                    "unconfirmed", true);
+            var failed = assertThrows(SyncBlockedException.class, full.runner::pause);
+            assertEquals("BLOCKED_PAUSE_UNCONFIRMED", failed.reason());
+            assertNotEquals("PAUSED", full.runner.phase());
+        }
+    }
+
+    @Test
     void sourceTransactionAcrossBatchesIsOneRoutedCommit(@TempDir Path directory) throws Exception {
         try (var fixture = new Fixture(directory)) {
             fixture.apply(command(1, "MULTI"), command(2, "INCR", "{biz}:a"));
@@ -152,6 +195,7 @@ class ClusterTransactionExecutionTest {
         }
         Fixture(Path directory, ReplicationLimits replicationLimits, int incrementalBatchSize) throws Exception {
             when(task.id()).thenReturn(17L);
+            when(task.spoolIncremental()).thenReturn(true);
             when(task.fullSyncEpoch()).thenReturn("test-epoch");
             when(task.commandPolicyJson()).thenReturn("{\"policyVersion\":\"v3\",\"allowSafeSplit\":true}");
             when(task.incrementalApplyPipelineSize()).thenReturn(incrementalBatchSize);
@@ -187,6 +231,13 @@ class ClusterTransactionExecutionTest {
         }
         void apply(ReplicationCommand... commands) {
             ReflectionTestUtils.invokeMethod(channel, "applyBatch", List.of(commands));
+        }
+        @SuppressWarnings("unchecked")
+        List<Object> channels() {
+            return (List<Object>) ReflectionTestUtils.getField(runner, "channels");
+        }
+        void registerChannel() {
+            channels().add(channel);
         }
         public void close() {
             ReflectionTestUtils.invokeMethod(channel, "close");

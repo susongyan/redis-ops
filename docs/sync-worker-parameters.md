@@ -26,7 +26,7 @@
 | `lease-safety-margin-ms` | `SYNC_ENGINE_LEASE_SAFETY_MARGIN_MS` | `2000` | `2000` | ≥0 ms，从剩余租期扣除，余量非正会拒绝授权，0 无额外保护。 |
 | `recovery-scan-batch-size` | `SYNC_ENGINE_RECOVERY_SCAN_BATCH_SIZE` | `10` | `—` | ≥1 条，单轮定向恢复扫描，调大不能突破本机槽位。 |
 | `recovery-scan-interval-ms` | `SYNC_ENGINE_RECOVERY_SCAN_INTERVAL_MS` | `2000` | `2000` | 正 ms，定向恢复 fixedDelay，不改变原租约到期时间。 |
-| `resume-fresh-full-on-backlog-gap` | `SYNC_ENGINE_RESUME_FRESH_FULL_ON_BACKLOG_GAP` | `true` | `true` | 布尔。恢复时无目标游标且源无法续传可同 epoch 重做该通道全量。有游标仍阻断，重做不清库。 |
+
 | `absolute-expiry` | `SYNC_ENGINE_ABSOLUTE_EXPIRY` | `true` | `true` | 布尔。旧源相对过期改写，关掉可能在积压回放时延长寿命。 |
 | `shutdown-drain-ms` | `SYNC_ENGINE_SHUTDOWN_DRAIN_MS` | `10000` | `—` | ≥0 ms，停机所有任务共享排空时间，0 不留等待。容器宽限需更长。 |
 | `metric-interval-ms` | `SYNC_ENGINE_METRIC_INTERVAL_MS` | `1000` | `1000` | ≥1 ms，通道观测节流。过小增加 DB 压力，过大使判零和延迟信息陈旧。 |
@@ -61,6 +61,8 @@
 | `full-apply-precheck-sample-keys` | `SYNC_ENGINE_FULL_APPLY_PRECHECK_SAMPLE_KEYS` | `500` | `—` | ≥0 个键每源节点，0 关闭抽样，不能关闭启用拆分时的 bulk 校验。漏样不代表安全。 |
 | `precheck-socket-timeout-ms` | `SYNC_ENGINE_PRECHECK_SOCKET_TIMEOUT_MS` | `30000` | `—` | 建议正 ms，预检命令连接读等待，与长写连接独立。过长占用预检槽。 |
 | `precheck-downgrade-migration` | `SYNC_ENGINE_PRECHECK_DOWNGRADE_MIGRATION` | `false` | `—` | 布尔。仅放宽迁移源高于目标的版本门禁，DR 仍要求主次版本一致，不能消除命令降级风险。 |
+
+旧的缺口自动重全量参数已移除。三种模式均禁止自动重新全量。HYBRID 全量不写 RDB，增量沿用 SPOOL 的段、刷盘、加密和水位参数。
 
 ## 仅 Java 绑定的项
 
@@ -100,12 +102,12 @@ SyncService.create → SyncTask 常量 → sync_task（驼峰转下划线，命�
 | syncMode / sourceDb / targetDb | 新建 FULL_AND_INCREMENTAL。Cluster 仅 0，可省。单机和 Sentinel 必填非负 | 按端校验，恢复用原任务 |
 | includePatterns / excludePatterns / confirmFullKeyspace | 各 ≤100 条，每条非空且 ≤1024 UTF-8 B。包含默认全选，排除默认空。包含缺省、空列表或有纯星号项须显式确认 | KeyFilter 按二进制 glob，命中任一包含且无排除。确认不能放开保留域 |
 | workerInstance / clearWorkerAssignment | ≤128 字符。预检可指定，启动省略继承，显式清除与指定互斥 | 指定实例须在线，按稳定名称限制派单 |
-| resetMode / allowTargetFlush / writeFenced / writeFenceNote | START 与 RESTART_FULL 默认 PRESERVE，FLUSH 需显式允许。重做省略隔离声明时继承原声明 | 每次新 epoch，清空需排除目标冲突。声明不能替代外部停写 |
+| resetMode / allowTargetFlush / writeFenced / writeFenceNote | 预检默认 PRESERVE。START 必须确认隔离、匹配策略，FLUSH 另授权。已有轮次必须显式给策略及 confirmTaskNo | 每次新 epoch，清空需排除目标冲突。声明不能替代外部停写 |
 | rateLimitOps / bandwidthLimitBytesPerSecond | 创建 50000 条/s、1073741824 B/s，更新明确给出，分别 0 不限、负数拒绝 | 增量动态。Cluster 目标每任务每 Master 共享，按发送命令和目标 RESP 字节，重发、广播逐节点计。单目标走 ApplyPacer，按源处理计量。全量不由此限速 |
-| spoolLimitBytes | 创建 53687091200 B，更新提供正数 | SPOOL 硬限在创建本地对象时确定。Standalone 高水随当前任务值变，Cluster 通道按 prepare 分配固定。调参后必须检查日志及磁盘，不能当在线扩盘。MEMORY 仍需合法字段 |
+| spoolLimitBytes | 创建 53687091200 B，更新提供正数 | SPOOL / HYBRID 增量硬限在创建本地对象时确定。Standalone 高水随当前任务值变，Cluster 通道按 prepare 分配固定。调参后必须检查日志及磁盘，不能当在线扩盘。MEMORY 仍需合法字段 |
 | fullApplyConcurrency / fullApplyPipelineSize | 4、1000，范围 1…64、1…10000 | 仅 CREATED、CHECKING、READY、FAILED、BLOCKED 可能允许变动，按下一次准备或建池规划，暂停不开放 |
 | incrementalApplyPipelineSize | 1000，1…10000 | 动态，缩小等在途回落，放大唤醒，按命令而非字节 |
-| bufferMode | SPOOL 或 MEMORY，创建默认 SPOOL | 仅 fullSyncEpoch 为空且不在 CHECKING、READY 时可改，启动后换模式需新任务 |
+| bufferMode | SPOOL、MEMORY 或 HYBRID，创建默认 SPOOL | 仅 fullSyncEpoch 为空且不在 CHECKING、READY 时可改，启动后换模式需新任务 |
 | policyVersion / allowDestructiveCommands / allowSafeSplit / additionalBlockedCommands | 新建默认 v3、false、true、空集合 | 固化策略。旧缺省按 strict v1，不能靠修改 Worker 参数扩权 |
 
 例如 4 个持续活跃目标 Master，设置 5000 条/s、26214400 B/s 时名义总上限约 20000 条/s、100 MiB/s。首批可突发，热点不能借用空闲节点额度。三个源通道分 3 GiB 时，每通道 max(段大小, 3 GiB / 3) 即 1 GiB，90% 为读取高水线。若总预算只有 300 MiB 而段为 256 MiB，则三通道硬限合计可达 768 MiB。额外预留 RDB、索引、保留段、其他任务和文件系统余量。单个 128 MiB 帧、事务展开、排队和在途引用可同时占堆，不能用命令窗口代替堆预算。

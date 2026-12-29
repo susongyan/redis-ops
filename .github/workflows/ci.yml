@@ -3,7 +3,7 @@ name: ci
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, 'codex/m1-validation-*', 'codex/hybrid-m1-release-lab']
 
 permissions:
   contents: read
@@ -13,6 +13,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Check Worker documentation
+        run: |
+          python3 -m pip install PyYAML==6.0.2
+          python3 scripts/worker-sequences.py --check
+          python3 scripts/check-worker-docs.py
       - name: Check module boundaries
         run: python3 scripts/check-architecture.py
       - uses: actions/setup-java@v4
@@ -47,6 +52,9 @@ jobs:
       - name: Install frontend dependencies
         working-directory: redis-ops-frontend
         run: npm ci
+      - name: Test sync buffer selection and recovery actions
+        working-directory: redis-ops-frontend
+        run: node --test src/syncBufferMode.test.js
       - name: Build frontend
         working-directory: redis-ops-frontend
         run: npm run build

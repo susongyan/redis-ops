@@ -18,7 +18,16 @@ public interface WorkerSyncExecutionPort {
      */
     void deleteFullProgress(long taskId, String fullSyncEpoch, String channelId);
 
+    /** Persist and verify all source anchors in one transaction before the first Cluster import. */
+    void registerSourceChannels(java.util.List<WorkerSyncChannelCheckpoint> channels, String epoch, long generation);
+
+    /** Identity only. The target checkpoint still decides whether a channel can continue. */
+    java.util.List<WorkerSyncChannelCheckpoint> sourceChannels(long taskId);
+
     void upsertChannel(WorkerSyncChannelCheckpoint checkpoint);
+
+    /** A late report from a superseded runtime must not overwrite a Cluster slot assignment. */
+    void upsertChannel(WorkerSyncChannelCheckpoint checkpoint, String epoch, long generation);
 
     void saveMetric(WorkerSyncMetricSnapshot metric);
     /** Mirrors the latest RPO observation into the task; {@code null} empties it (ADR-043). */

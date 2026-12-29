@@ -9,6 +9,7 @@ import {
   Descriptions,
   Drawer,
   Form,
+  Grid,
   Input,
   InputNumber,
   message,
@@ -44,8 +45,14 @@ import {
   BUFFER_MODE_HELP,
   BUFFER_MODE_LOCKED_NOTE,
   BUFFER_MODE_MEMORY,
-  BUFFER_MODE_MEMORY_UNFIT,
+  STREAM_FULL_WARNING,
+  RESTART_NOTE,
+  RESUME_NOTE,
   BUFFER_MODE_OPTIONS,
+  canResumeSync,
+  fullRestartReason,
+  pauseNote,
+  startConfirmation,
   BUFFER_MODE_SPOOL,
   bufferModeEditable,
   bufferModeLabel,
@@ -116,7 +123,7 @@ const LIMIT_SECTION_NOTE = '仅限制增量写入。Cluster 每个目标 Master 
 const LIMIT_FIELD_HELP = {
   ops: '每秒命令数，填 0 不限',
   bandwidth: '每秒 MiB，填 0 不限。Cluster 按发往目标的命令字节计',
-  spool: '仅落盘模式使用，达到上限的 90% 时暂停接收',
+  spool: 'Cluster 按源通道均分，每个通道至少一段。事务外达到通道上限的 90% 时暂停接收。',
 }
 const PIPELINE_HELP = 'Cluster 每个目标 Master 的排队和已发未回命令共用此额度。收到一条回复就释放一个位置，无需攒满再发。'
 const capabilityMeta = {
@@ -168,6 +175,7 @@ function TipLabel({ label, tip }) {
 }
 
 export default function SyncTasksPage() {
+  const narrow = !Grid.useBreakpoint().md
   const [rows, setRows] = useState([])
   // 列表筛选；支持 #/syncTasks?taskNo=…&worker=… 直达（从 Worker 页跳转过来）
   const [filters, setFilters] = useState(() => {
@@ -199,7 +207,6 @@ export default function SyncTasksPage() {
   const [registry, setRegistry] = useState([])
   const [registryUnavailable, setRegistryUnavailable] = useState(false)
   const [finishTask, setFinishTask] = useState(null)
-  const [restartTask, setRestartTask] = useState(null)
   const [capabilities, setCapabilities] = useState(null)
   const [capabilitiesOpen, setCapabilitiesOpen] = useState(false)
   const [capabilityLoading, setCapabilityLoading] = useState(false)
@@ -210,10 +217,8 @@ export default function SyncTasksPage() {
   const [startForm] = Form.useForm()
   const [precheckForm] = Form.useForm()
   const [finishForm] = Form.useForm()
-  const [restartForm] = Form.useForm()
-  const startResetMode = Form.useWatch('resetMode', startForm) || 'PRESERVE'
+  const startResetMode = startTask?.resetMode ?? 'PRESERVE'
   const startWorkerInstance = Form.useWatch('workerInstance', startForm)
-  const restartResetMode = Form.useWatch('resetMode', restartForm) || 'PRESERVE'
   const relationId = Form.useWatch('relationId', form)
   const selectedSourceClusterId = Form.useWatch('sourceClusterId', form)
   const selectedTargetClusterId = Form.useWatch('targetClusterId', form)
@@ -255,7 +260,7 @@ export default function SyncTasksPage() {
   const blockedReasonLabel = (reason) => ({
     BLOCKED_UNSUPPORTED_COMMAND: '检测到不兼容或被策略屏蔽的 Redis 命令',
     BLOCKED_FILTER_BOUNDARY: '命令跨越 Key 过滤边界，无法保证等价同步',
-    BLOCKED_REQUIRES_FULL_RESYNC: '复制积压不足，需要人工确认重新全量同步',
+    BLOCKED_REQUIRES_FULL_RESYNC: '请先重新预检，再确认启动新一轮全量同步',
     BLOCKED_RESERVED_NAMESPACE: '目标端保留命名空间存在冲突',
     BLOCKED_OUTSIDE_INPUT_DEPENDENCY: '范围内结果依赖范围外 Key，无法完整复制',
     BLOCKED_CROSS_SCOPE_WRITE: '同一命令同时修改范围内外 Key',
@@ -271,7 +276,7 @@ export default function SyncTasksPage() {
     BLOCKED_TRANSACTION_INCOMPLETE: '源输入结束时事务尚未闭合，未提交半事务',
     BLOCKED_TRANSACTION_STRUCTURE: '复制流事务结构异常',
     BLOCKED_TARGET_BATCH_UNCONFIRMED: '目标批次执行结果待核实，禁止自动重放',
-    BLOCKED_SPOOL_LIMIT_EXCEEDED: '单条记录或未闭合事务的余下部分放不进 Spool 上限的剩余空间，请调大 Spool 上限后再恢复',
+    BLOCKED_SPOOL_LIMIT_EXCEEDED: 'Spool 容量不足，请核对磁盘空间、积压量和源端复制历史',
   }[reason] || reason || '同步任务执行失败')
 
   const precheckChecks = (report) => {
@@ -481,7 +486,7 @@ export default function SyncTasksPage() {
         sourceDb: sourceDbRequired ? values.sourceDb : 0,
         targetDb: targetDbRequired ? values.targetDb : 0,
         bandwidthLimitBytesPerSecond: values.bandwidthLimitMiB * mib,
-        spoolLimitBytes: values.spoolLimitGiB * gib,
+        spoolLimitBytes: values.bufferMode === BUFFER_MODE_MEMORY ? undefined : values.spoolLimitGiB * gib,
       }
       delete payload.bandwidthLimitMiB
       delete payload.spoolLimitGiB
@@ -565,7 +570,7 @@ export default function SyncTasksPage() {
       await api.updateSyncLimits(tuning.id, tuning.version, {
         rateLimitOps: values.rateLimitOps,
         bandwidthLimitBytesPerSecond: values.bandwidthLimitMiB * mib,
-        spoolLimitBytes: values.spoolLimitGiB * gib,
+        spoolLimitBytes: values.bufferMode === BUFFER_MODE_MEMORY ? tuning.spoolLimitBytes : values.spoolLimitGiB * gib,
         fullApplyConcurrency: values.fullApplyConcurrency,
         fullApplyPipelineSize: values.fullApplyPipelineSize,
         incrementalApplyPipelineSize: values.incrementalApplyPipelineSize,
@@ -625,7 +630,7 @@ export default function SyncTasksPage() {
 
   const openStart = (task) => {
     startForm.resetFields()
-    startForm.setFieldsValue({ resetMode: 'PRESERVE', workerInstance: task.assignedWorker || undefined })
+    startForm.setFieldsValue({ workerInstance: task.assignedWorker || undefined })
     setStartTask(task)
     api.syncWorkers().then((list) => {
       setRegistry(list)
@@ -640,9 +645,7 @@ export default function SyncTasksPage() {
       const values = await startForm.validateFields()
       const workerPayload = buildStartWorkerPayload(values.workerInstance, startTask.assignedWorker)
       await api.startSyncTask(startTask.id, startTask.version, {
-        resetMode: values.resetMode,
-        writeFenced: values.writeFenced,
-        allowTargetFlush: values.resetMode === 'FLUSH' ? values.allowTargetFlush : false,
+        ...startConfirmation(startTask, values),
         ...workerPayload,
       })
       setStartTask(null)
@@ -654,7 +657,7 @@ export default function SyncTasksPage() {
 
   const openPrecheck = (task) => {
     precheckForm.resetFields()
-    precheckForm.setFieldsValue({ workerInstance: task.assignedWorker || undefined })
+    precheckForm.setFieldsValue({ resetMode: task.fullSyncEpoch ? undefined : 'PRESERVE', workerInstance: task.assignedWorker || undefined })
     setPrecheckTask(task)
   }
 
@@ -662,31 +665,11 @@ export default function SyncTasksPage() {
     try {
       const values = await precheckForm.validateFields()
       await api.precheckSyncTask(precheckTask.id, precheckTask.version, {
+        resetMode: values.resetMode,
         workerInstance: values.workerInstance || null,
       })
       setPrecheckTask(null)
       await refreshAfterAction(precheckTask.id, '预检查命令已提交')
-    } catch (error) {
-      if (!error.errorFields) message.error(error.message)
-    }
-  }
-
-  const openRestart = (task) => {
-    restartForm.resetFields()
-    restartForm.setFieldsValue({ resetMode: task.resetMode || 'PRESERVE' })
-    setRestartTask(task)
-  }
-
-  const submitRestart = async () => {
-    try {
-      const values = await restartForm.validateFields()
-      await api.restartFullSyncTask(restartTask.id, restartTask.version, {
-        resetMode: values.resetMode,
-        writeFenced: values.writeFenced,
-        allowTargetFlush: values.resetMode === 'FLUSH' ? values.allowTargetFlush : false,
-      })
-      setRestartTask(null)
-      await refreshAfterAction(restartTask.id, '重开全量命令已提交')
     } catch (error) {
       if (!error.errorFields) message.error(error.message)
     }
@@ -725,21 +708,29 @@ export default function SyncTasksPage() {
       <Button onClick={() => { window.location.hash = `/validations?syncTaskId=${task.id}` }}>数据校验</Button>
       <Button onClick={() => analyzeTask(task)}>辅助分析</Button>
       {['CREATED', 'READY', 'FAILED', 'BLOCKED'].includes(task.status) && (
-        <Button onClick={() => openPrecheck(task)}>
-          {task.status === 'READY' ? '重新预检' : '预检查'}
+        <Button type={fullRestartReason(task) ? 'primary' : 'default'} onClick={() => openPrecheck(task)}>
+          {task.status === 'READY' || task.fullSyncEpoch ? '重新预检' : '预检查'}
         </Button>
       )}
-      {task.status === 'READY' && <Button type="primary" onClick={() => openStart(task)}>启动</Button>}
-      {['FULL_SYNCING', 'INCR_SYNCING', 'CAUGHT_UP'].includes(task.status) && (
-        <Button onClick={() => runAction(task, api.pauseSyncTask, '暂停命令已提交')}>暂停</Button>
+      {task.status === 'READY' && (
+        <Button type="primary" onClick={() => openStart(task)}>{task.fullSyncEpoch ? '启动新轮次' : '启动'}</Button>
       )}
-      {(task.status === 'PAUSED' || (task.status === 'BLOCKED' && task.blockedReason !== 'BLOCKED_REQUIRES_FULL_RESYNC')) && (
+      {['FULL_SYNCING', 'INCR_SYNCING', 'CAUGHT_UP'].includes(task.status) && (
+        <Popconfirm
+          title="暂停同步任务？"
+          description={pauseNote(task)}
+          styles={{ root: { maxWidth: 'min(340px, calc(100vw - 32px))' } }}
+          okText="确认暂停"
+          cancelText="取消"
+          onConfirm={() => runAction(task, api.pauseSyncTask, '暂停命令已提交')}
+        >
+          <Button>暂停</Button>
+        </Popconfirm>
+      )}
+      {canResumeSync(task) && (
         <Button type="primary" onClick={() => runAction(task, api.resumeSyncTask, '恢复命令已提交')}>
           恢复
         </Button>
-      )}
-      {task.status === 'BLOCKED' && task.blockedReason === 'BLOCKED_REQUIRES_FULL_RESYNC' && (
-        <Button type="primary" onClick={() => openRestart(task)}>重开全量</Button>
       )}
       {['INCR_SYNCING', 'CAUGHT_UP'].includes(task.status) && (
         <Button onClick={() => openFinish(task)}>结束同步</Button>
@@ -834,7 +825,7 @@ export default function SyncTasksPage() {
   const modeEditable = bufferModeEditable(tuning)
   const tuningBufferMode = Form.useWatch('bufferMode', tuningForm) || BUFFER_MODE_SPOOL
   // Where each MEMORY channel's buffer stands, read off the newest page of events only.
-  const memoryStates = eventPage === 1 ? memoryBufferStates(eventRows) : {}
+  const memoryStates = isMemoryBuffer(detail?.task) && eventPage === 1 ? memoryBufferStates(eventRows) : {}
 
   return (
     <>
@@ -1004,12 +995,12 @@ export default function SyncTasksPage() {
           <Form.Item name="bufferMode" label="同步缓冲" extra={BUFFER_MODE_HELP[bufferMode]} rules={[{ required: true }]}>
             <Radio.Group options={BUFFER_MODE_OPTIONS} />
           </Form.Item>
-          {bufferMode === BUFFER_MODE_MEMORY && (
+          {bufferMode !== BUFFER_MODE_SPOOL && (
             <Alert type="warning" showIcon style={{ marginBottom: 16 }}
-              message="这些场景不适合内存直通，请留在落盘 Spool"
-              description={BUFFER_MODE_MEMORY_UNFIT} />
+              message={STREAM_FULL_WARNING} />
           )}
 
+          <div className="muted">{RESUME_NOTE}</div>
           <h3>限速与存储</h3>
           <div className="muted" style={{ marginBottom: 16 }}>{LIMIT_SECTION_NOTE}</div>
           <Row gutter={16}>
@@ -1024,7 +1015,8 @@ export default function SyncTasksPage() {
               </Form.Item>
             </Col>
             <Col xs={24} md={8}>
-              <Form.Item name="spoolLimitGiB" label="Spool 上限 GiB" extra={LIMIT_FIELD_HELP.spool} rules={[{ required: true }]}>
+              <Form.Item hidden={bufferMode === BUFFER_MODE_MEMORY} name="spoolLimitGiB" label="Spool 上限 GiB"
+                extra={LIMIT_FIELD_HELP.spool} rules={[{ required: bufferMode !== BUFFER_MODE_MEMORY }]}>
                 <InputNumber min={1} style={{ width: '100%' }} />
               </Form.Item>
             </Col>
@@ -1158,10 +1150,9 @@ export default function SyncTasksPage() {
           >
             <Radio.Group options={BUFFER_MODE_OPTIONS} disabled={!modeEditable} />
           </Form.Item>
-          {modeEditable && tuningBufferMode === BUFFER_MODE_MEMORY && (
+          {modeEditable && tuningBufferMode !== BUFFER_MODE_SPOOL && (
             <Alert type="warning" showIcon style={{ marginBottom: 16 }}
-              message="这些场景不适合内存直通，请留在落盘 Spool"
-              description={BUFFER_MODE_MEMORY_UNFIT} />
+              message={STREAM_FULL_WARNING} />
           )}
           <div className="muted" style={{ marginBottom: 16 }}>{LIMIT_SECTION_NOTE}</div>
           <Row gutter={16}>
@@ -1176,7 +1167,8 @@ export default function SyncTasksPage() {
               </Form.Item>
             </Col>
             <Col xs={24} md={8}>
-              <Form.Item name="spoolLimitGiB" label="Spool GiB" extra={LIMIT_FIELD_HELP.spool} rules={[{ required: true }]}>
+              <Form.Item hidden={tuningBufferMode === BUFFER_MODE_MEMORY} name="spoolLimitGiB" label="Spool GiB"
+                extra={LIMIT_FIELD_HELP.spool} rules={[{ required: tuningBufferMode !== BUFFER_MODE_MEMORY }]}>
                 <InputNumber min={1} style={{ width: '100%' }} />
               </Form.Item>
             </Col>
@@ -1189,6 +1181,7 @@ export default function SyncTasksPage() {
         open={!!startTask}
         width={620}
         okText={startResetMode === 'FLUSH' ? '确认清空目标并启动' : '确认启动'}
+        cancelText="取消"
         okButtonProps={{ danger: startResetMode === 'FLUSH' }}
         onCancel={() => setStartTask(null)}
         onOk={submitStart}
@@ -1197,9 +1190,13 @@ export default function SyncTasksPage() {
           type={startResetMode === 'FLUSH' ? 'warning' : 'info'}
           showIcon
           message={startResetMode === 'FLUSH'
-            ? '该操作会清空目标端所选 DB'
-            : '保留模式：启动时不清空目标端所选 DB，同步数据将与存量数据并存'}
-          description="启动前请确认目标写入已经隔离。预检查结果需在 10 分钟有效期内。"
+            ? `启动时将清空目标集群「${name(startTask.targetClusterId)}」的 DB ${startTask.targetDb}`
+            : '启动时保留目标数据，同步数据将与存量数据并存'}
+          description={startResetMode === 'FLUSH'
+            ? '该库内的全部数据都会被删除，包括同步范围以外的键。请先核对目标和已有写入。'
+            : startTask?.fullSyncEpoch
+              ? RESTART_NOTE
+              : '启动前请确认目标写入已经隔离。预检查结果需在 10 分钟有效期内。'}
           style={{ marginBottom: 16 }}
         />
         <Form form={startForm} layout="vertical">
@@ -1229,12 +1226,18 @@ export default function SyncTasksPage() {
               description="直接启动会被后端拒绝（WORKER_UNAVAILABLE）；请改选其他在线 Worker，或点击上方清除按钮改为自动分配。"
             />
           )}
-          <Form.Item name="resetMode" label="目标数据处理" rules={[{ required: true }]}>
-            <Radio.Group optionType="button" buttonStyle="solid">
-              <Radio.Button value="PRESERVE">保留（不清空）</Radio.Button>
-              <Radio.Button value="FLUSH">清空目标 DB</Radio.Button>
-            </Radio.Group>
-          </Form.Item>
+          <p className="muted">如需更改目标数据处理方式，请返回任务重新预检。</p>
+          {startTask?.fullSyncEpoch && (
+            <Form.Item
+              name="confirmTaskNo"
+              label="确认任务号"
+              extra={`请准确输入 ${startTask.taskNo}，确认启动新的全量轮次`}
+              rules={[{ validator: (_, value) => value === startTask.taskNo
+                ? Promise.resolve() : Promise.reject(new Error('任务号不匹配')) }]}
+            >
+              <Input autoComplete="off" placeholder="输入当前任务号" />
+            </Form.Item>
+          )}
           <Form.Item
             name="writeFenced"
             valuePropName="checked"
@@ -1242,63 +1245,16 @@ export default function SyncTasksPage() {
           >
             <Checkbox>目标端业务写入已经隔离</Checkbox>
           </Form.Item>
-          <Form.Item noStyle shouldUpdate={(prev, cur) => prev.resetMode !== cur.resetMode}>
-            {({ getFieldValue }) => getFieldValue('resetMode') === 'FLUSH' ? (
-              <Form.Item
-                name="allowTargetFlush"
-                valuePropName="checked"
-                rules={[{ validator: (_, value) => value ? Promise.resolve() : Promise.reject(new Error('请确认允许清空目标')) }]}
-              >
-                <Checkbox>我确认允许清空目标 DB</Checkbox>
-              </Form.Item>
-            ) : null}
-          </Form.Item>
-        </Form>
-      </Modal>
-
-      <Modal
-        title={`重开全量同步 · ${restartTask?.taskNo || ''}`}
-        open={!!restartTask}
-        width={620}
-        okText={restartResetMode === 'FLUSH' ? '确认清空目标并重开' : '确认重开'}
-        okButtonProps={{ danger: restartResetMode === 'FLUSH' }}
-        onCancel={() => setRestartTask(null)}
-        onOk={submitRestart}
-      >
-        <Alert
-          type={restartResetMode === 'FLUSH' ? 'warning' : 'info'}
-          showIcon
-          message={restartResetMode === 'FLUSH'
-            ? '该操作会清空目标端所选 DB，并从头重做全量同步'
-            : '保留模式：不清空目标端，重开的全量将与目标存量数据（含上次尝试已写入的数据）并存'}
-          description="重开会更换同步 epoch、清理本任务的围栏与断点键，并从头执行全量同步；执行 Worker 沿用当前任务运行时。"
-          style={{ marginBottom: 16 }}
-        />
-        <Form form={restartForm} layout="vertical">
-          <Form.Item name="resetMode" label="目标数据处理" rules={[{ required: true }]}>
-            <Radio.Group optionType="button" buttonStyle="solid">
-              <Radio.Button value="PRESERVE">保留（不清空）</Radio.Button>
-              <Radio.Button value="FLUSH">清空目标 DB</Radio.Button>
-            </Radio.Group>
-          </Form.Item>
-          <Form.Item
-            name="writeFenced"
-            valuePropName="checked"
-            rules={[{ validator: (_, value) => value ? Promise.resolve() : Promise.reject(new Error('请确认目标写入已隔离')) }]}
-          >
-            <Checkbox>目标端业务写入已经隔离</Checkbox>
-          </Form.Item>
-          <Form.Item noStyle shouldUpdate={(prev, cur) => prev.resetMode !== cur.resetMode}>
-            {({ getFieldValue }) => getFieldValue('resetMode') === 'FLUSH' ? (
-              <Form.Item
-                name="allowTargetFlush"
-                valuePropName="checked"
-                rules={[{ validator: (_, value) => value ? Promise.resolve() : Promise.reject(new Error('请确认允许清空目标')) }]}
-              >
-                <Checkbox>我确认允许清空目标 DB</Checkbox>
-              </Form.Item>
-            ) : null}
-          </Form.Item>
+          {startResetMode === 'FLUSH' && (
+            <Form.Item
+              name="allowTargetFlush"
+              preserve={false}
+              valuePropName="checked"
+              rules={[{ validator: (_, value) => value ? Promise.resolve() : Promise.reject(new Error('请确认允许清空目标')) }]}
+            >
+              <Checkbox>我确认允许清空目标 DB</Checkbox>
+            </Form.Item>
+          )}
         </Form>
       </Modal>
 
@@ -1307,16 +1263,31 @@ export default function SyncTasksPage() {
         open={!!precheckTask}
         width={520}
         okText="提交预检查"
+        cancelText="取消"
         onCancel={() => setPrecheckTask(null)}
         onOk={submitPrecheck}
       >
         <Alert
           type="info"
           showIcon
-          message="预检查会扫描源端键空间与风险命令，可指定执行 Worker"
+          message={precheckTask?.fullSyncEpoch
+            ? '预检通过后需在 10 分钟内确认启动新轮次，无法再恢复上一轮'
+            : '预检查会扫描源端键空间与风险命令，可指定执行 Worker'}
+          description={precheckTask?.fullSyncEpoch ? RESTART_NOTE : null}
           style={{ marginBottom: 16 }}
         />
         <Form form={precheckForm} layout="vertical">
+          <Form.Item
+            name="resetMode"
+            label="本轮启动时如何处理目标数据"
+            extra="预检不会清空数据。选择清空后，启动时仍需单独确认。"
+            rules={[{ required: true, message: '请选择目标数据处理方式' }]}
+          >
+            <Radio.Group optionType="button" buttonStyle="solid">
+              <Radio.Button value="PRESERVE">保留（不清空）</Radio.Button>
+              <Radio.Button value="FLUSH">清空目标 DB</Radio.Button>
+            </Radio.Group>
+          </Form.Item>
           <Form.Item
             name="workerInstance"
             label="执行 Worker"
@@ -1383,6 +1354,7 @@ export default function SyncTasksPage() {
 
       <Drawer
         title={detail?.task?.taskNo}
+        styles={{ header: { flexDirection: narrow ? 'column' : 'row', alignItems: narrow ? 'stretch' : 'center', rowGap: 8, overflowWrap: 'anywhere' } }}
         extra={detail?.task && lifecycleActions(detail.task)}
         open={!!detail}
         width={980}
@@ -1390,19 +1362,19 @@ export default function SyncTasksPage() {
       >
         {detail?.task && (
           <>
-            {(detail.task.blockedReason || detail.task.lastError) && (
+            {detail.task.status === 'PAUSED' && (
+              <Alert type="warning" showIcon message="全量暂停仅能原地继续。增量暂停会断开源连接，暂停过久可能无法续传。"
+                description={RESUME_NOTE} style={{ marginBottom: 16 }} />
+            )}
+            {(detail.task.blockedReason || detail.task.lastError || fullRestartReason(detail.task)) && (
               <Alert
                 type="error"
                 showIcon
-                message={blockedReasonLabel(detail.task.blockedReason)}
+                message={fullRestartReason(detail.task) || blockedReasonLabel(detail.task.blockedReason)}
                 description={<>
                   {detail.task.lastError}
-                  {isMemoryBuffer(detail.task) && detail.task.blockedReason === 'BLOCKED_REQUIRES_FULL_RESYNC' && (
-                    <div>
-                      内存直通任务从“已收到”处续传，内存里未应用的命令随进程消失：缺口 = 停机时长 × 源端写入速率 + 丢失的积压，
-                      全部要由源端 repl-backlog 覆盖。请按“预期最长停机 × 写入速率”调大源端 repl-backlog-size 后重新全量，
-                      或把任务留在落盘 Spool 重建。
-                    </div>
+                  {fullRestartReason(detail.task) && (
+                    <div>{RESTART_NOTE}重新预检通过后，请在 10 分钟内确认启动新轮次。</div>
                   )}
                 </>}
                 style={{ marginBottom: 16 }}
@@ -1410,7 +1382,7 @@ export default function SyncTasksPage() {
             )}
             <Descriptions
               bordered
-              column={2}
+              column={narrow ? 1 : 2}
               items={[
                 { key: 'direction', label: '同步方向', children: `${name(detail.task.sourceClusterId)} → ${name(detail.task.targetClusterId)}` },
                 { key: 'status', label: '状态', children: renderStatus(detail.task.status) },
@@ -1421,19 +1393,18 @@ export default function SyncTasksPage() {
                 },
                 { key: 'db', label: 'DB 映射', children: `${detail.task.sourceDb} → ${detail.task.targetDb}` },
                 { key: 'desired', label: '期望动作', children: detail.task.desiredAction || '-' },
-                { key: 'includes', label: '包含规则', span: 2, children: <span style={{ overflowWrap: 'anywhere' }}>{patternLabel(detail.task.includePatternsJson, '全部 Key')}</span> },
-                { key: 'excludes', label: '排除规则', span: 2, children: <span style={{ overflowWrap: 'anywhere' }}>{patternLabel(detail.task.excludePatternsJson, '无')}</span> },
+                { key: 'includes', label: '包含规则', span: 'filled', children: <span style={{ overflowWrap: 'anywhere' }}>{patternLabel(detail.task.includePatternsJson, '全部 Key')}</span> },
+                { key: 'excludes', label: '排除规则', span: 'filled', children: <span style={{ overflowWrap: 'anywhere' }}>{patternLabel(detail.task.excludePatternsJson, '无')}</span> },
                 { key: 'concurrency', label: 'RESTORE 并发', children: detail.task.fullApplyConcurrency },
                 { key: 'pipeline', label: 'Pipeline', children: detail.task.fullApplyPipelineSize },
                 { key: 'incrementalPipeline', label: '增量 Pipeline', children: detail.task.incrementalApplyPipelineSize ?? DEFAULT_APPLY_PIPELINE_SIZE },
                 {
                   key: 'bufferMode',
-                  label: <TipLabel label="同步缓冲" tip={isMemoryBuffer(detail.task)
-                    ? BUFFER_MODE_HELP[BUFFER_MODE_MEMORY]
-                    : '增量命令先写本地 Spool 再回放到目标，重启后从 Spool 末尾续传。'} />,
+                  label: <TipLabel label="同步缓冲" tip={BUFFER_MODE_HELP[detail.task.bufferMode || BUFFER_MODE_SPOOL]} />,
                   children: (
                     <Space wrap>
                       <Tag color={isMemoryBuffer(detail.task) ? 'geekblue' : 'default'}>{bufferModeLabel(detail.task.bufferMode)}</Tag>
+                      {!isMemoryBuffer(detail.task) && <span>Spool 配置 {detail.task.spoolLimitBytes / gib} GiB。{LIMIT_FIELD_HELP.spool}</span>}
                       {Object.entries(memoryStates).filter(([, state]) => state).map(([channel, state]) => (
                         <Tag key={channel} color="warning">{channel}：{memoryBufferStateLabel(state)}</Tag>
                       ))}
@@ -1483,7 +1454,7 @@ export default function SyncTasksPage() {
             <Descriptions
               bordered
               size="small"
-              column={3}
+              column={narrow ? 1 : 3}
               items={[
                 {
                   key: 'status',
@@ -1549,7 +1520,7 @@ export default function SyncTasksPage() {
               <Descriptions
                 bordered
                 size="small"
-                column={3}
+                column={narrow ? 1 : 3}
                 items={[
                   {
                     key: 'overall',
@@ -1571,7 +1542,7 @@ export default function SyncTasksPage() {
                   ...(splitKeys > 0 || splitSkippedKeys > 0 ? [{
                     key: 'split',
                     label: <TipLabel label="拆分大 Key" tip="超过拆分阈值的集合类 key 按元素级重建的个数与 wire 大小汇总（独立于已解析/已写入 Key 计数）；跳过 = 超硬上限或类型不支持，目标端缺这些数据。" />,
-                    span: 3,
+                    span: 'filled',
                     children: `${splitKeys} 个 / ${bytesLabel(splitBytes)}${splitSkippedKeys > 0 ? `（跳过 ${splitSkippedKeys} 个 / ${bytesLabel(splitSkippedBytes)}）` : ''}`,
                   }] : []),
                 ]}
@@ -1689,7 +1660,7 @@ export default function SyncTasksPage() {
 
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: 16 }}>
           <h3 style={{ margin: 0 }}>运行实例</h3>
-          {detail && ['FINISHED', 'CANCELLED', 'FAILED'].includes(detail.task.status) && (
+          {detail && !isMemoryBuffer(detail.task) && ['FINISHED', 'CANCELLED', 'FAILED'].includes(detail.task.status) && (
             <Popconfirm
               title="清理该任务的残留 spool？"
               description="持有该任务 spool 目录的各台 worker 将在下一轮清扫（约 30 秒内）删除本地目录并释放磁盘。"
@@ -1706,7 +1677,7 @@ export default function SyncTasksPage() {
           <Descriptions
             bordered
             size="small"
-            column={3}
+            column={narrow ? 1 : 3}
             items={[
               { key: 'phase', label: '阶段', children: detail.runtime.phase },
               { key: 'owner', label: 'Worker / 机器 IP', children: renderWorker(detail.task.id) },
@@ -1737,7 +1708,7 @@ export default function SyncTasksPage() {
               },
               {
                 key: 'recovery',
-                label: <TipLabel label="恢复来源" tip="接管时优先使用本地加密 Spool；不可用时从目标 Checkpoint 发起 PSYNC。" />,
+                label: <TipLabel label="恢复来源" tip={RESUME_NOTE} />,
                 children: detail.runtime.recoveryAction || '-',
               },
               {
@@ -1747,8 +1718,8 @@ export default function SyncTasksPage() {
               },
               {
                 key: 'spool',
-                label: <TipLabel label="Spool" tip="Worker 本地加密保存、已从源端接收但可能尚未应用到目标端的数据量。" />,
-                children: `${(detail.runtime.spoolBytes / mib).toFixed(1)} MiB`,
+                label: <TipLabel label="Spool" tip="当前运行的本地文件占用。落盘 Spool 模式全量期间还包括 RDB，增量积压请查看各通道的位点差。" />,
+                children: isMemoryBuffer(detail.task) ? '未启用' : `${(detail.runtime.spoolBytes / mib).toFixed(1)} MiB`,
               },
             ]}
           />
@@ -1778,7 +1749,7 @@ export default function SyncTasksPage() {
                 ellipsis: true,
               },
               {
-                title: <TipLabel label="接收 Offset" tip="Worker 已从源 Redis 持久化接收的复制流字节位置。" />,
+                title: <TipLabel label="接收 Offset" tip="Worker 从源 Redis 接收到的复制流字节位置。重连时只使用目标确认位点。" />,
                 dataIndex: 'receivedOffset',
               },
               {
@@ -1825,7 +1796,7 @@ export default function SyncTasksPage() {
             <Descriptions
               bordered
               size="small"
-              column={3}
+              column={narrow ? 1 : 3}
               items={[
                 {
                   key: 'rpo',

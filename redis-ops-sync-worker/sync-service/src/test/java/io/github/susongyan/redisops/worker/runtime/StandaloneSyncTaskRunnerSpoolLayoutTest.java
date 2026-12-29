@@ -10,7 +10,6 @@ import org.springframework.test.util.ReflectionTestUtils;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
-import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -19,59 +18,29 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
 
-/**
- * Which spool directory {@code StandaloneSyncTaskRunner.prepareSpool()} picks (ADR-047): a start that
- * begins the epoch uses its own directory, a recovery falls back to the legacy layout only while the
- * task has no epoch directory yet.
- */
+/** No old segment or clock index can enter a live queue. */
 class StandaloneSyncTaskRunnerSpoolLayoutTest {
     @TempDir
     Path dataDir;
 
     @Test
-    void freshStartUsesItsEpochDirectoryAndWipesOnlyItsOwnLeftovers() throws Exception {
-        Path taskDirectory = Files.createDirectories(dataDir.resolve("17"));
-        Path legacySegment = Files.write(taskDirectory.resolve("commands-00000000.seg"), new byte[4096]);
-        Path epochDirectory = Files.createDirectories(taskDirectory.resolve("epoch-test-epoch"));
-        Path ownLeftover = Files.write(epochDirectory.resolve("commands-00000000.seg"), new byte[4096]);
-
-        try (var fixture = new Fixture(dataDir, false)) {
-            assertEquals(epochDirectory, fixture.prepareSpool());
-
-            assertFalse(Files.exists(ownLeftover));
-            try (var entries = Files.list(epochDirectory)) {
-                assertEquals(List.of(".owner.lock"),
-                        entries.map(entry -> entry.getFileName().toString()).sorted().toList());
-            }
-            assertTrue(Files.exists(legacySegment));
+    void freshAndRecoveryNeverOpenOrEraseAnOldBuffer() throws Exception {
+        Path task = Files.createDirectories(dataDir.resolve("17"));
+        Path epoch = Files.createDirectories(task.resolve("epoch-test-epoch"));
+        Path old = Files.write(epoch.resolve("commands-00000000.seg"), new byte[32]);
+        Path legacy = Files.write(task.resolve("commands-00000000.seg"), new byte[32]);
+        Path run;
+        try (var first = new Fixture(dataDir, false); var second = new Fixture(dataDir, true)) {
+            run = first.prepareSpool();
+            var next = second.prepareSpool();
+            assertEquals(epoch, run.getParent());
+            assertEquals(epoch, next.getParent());
+            assertFalse(run.equals(next));
+            assertTrue(Files.exists(run.resolve(".owner.lock")));
         }
-    }
-
-    @Test
-    void recoveryFallsBackToTheLegacyLayoutBeforeAnyEpochDirectory() throws Exception {
-        Path taskDirectory = Files.createDirectories(dataDir.resolve("17"));
-        Path legacySegment = Files.write(taskDirectory.resolve("commands-00000000.seg"), new byte[4096]);
-
-        try (var fixture = new Fixture(dataDir, true)) {
-            assertEquals(taskDirectory, fixture.prepareSpool());
-            assertTrue(Files.exists(legacySegment));
-        }
-    }
-
-    @Test
-    void recoveryUsesItsEpochDirectoryOnceAnyEpochDirectoryExists() throws Exception {
-        Path taskDirectory = Files.createDirectories(dataDir.resolve("17"));
-        Path legacySegment = Files.write(taskDirectory.resolve("commands-00000000.seg"), new byte[4096]);
-        Path otherEpoch = Files.createDirectories(taskDirectory.resolve("epoch-other"));
-        Path otherSegment = Files.write(otherEpoch.resolve("commands-00000000.seg"), new byte[4096]);
-
-        try (var fixture = new Fixture(dataDir, true)) {
-            assertEquals(taskDirectory.resolve("epoch-test-epoch"), fixture.prepareSpool());
-
-            // Both are older than the current epoch and are left for the retention sweep.
-            assertTrue(Files.exists(legacySegment));
-            assertTrue(Files.exists(otherSegment));
-        }
+        assertFalse(Files.exists(run));
+        assertEquals(32, Files.size(old));
+        assertEquals(32, Files.size(legacy));
     }
 
     private static final class Fixture implements AutoCloseable {
@@ -79,6 +48,7 @@ class StandaloneSyncTaskRunnerSpoolLayoutTest {
 
         Fixture(Path dataDir, boolean recovery) {
             WorkerSyncTask task = mock(WorkerSyncTask.class, withSettings().mockMaker("mock-maker-inline"));
+            when(task.spoolIncremental()).thenReturn(true);
             when(task.id()).thenReturn(17L);
             when(task.fullSyncEpoch()).thenReturn("test-epoch");
             // 0 (the mock's default) would refuse to start over the leftovers on disk.

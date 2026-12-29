@@ -350,6 +350,24 @@ class NativeSyncRunnerManagerTest {
     }
 
     @Test
+    void unconfirmedPauseStopsTheCapturedRunnerBeforeSettlingTheJob() {
+        var sync = mock(WorkerSyncStatePort.class);
+        stubRuntimeClaim(sync);
+        var runner = mock(SyncTaskRunner.class);
+        var manager = new NativeSyncRunnerManager(sync, (task, recovery) -> runner, 1);
+        String runtimeId = manager.prepare(task(1), "worker", 30, startJob(1));
+        doThrow(new IllegalStateException("checkpoint timeout")).when(runner).pause();
+
+        var failure = assertThrows(SyncBlockedException.class, () -> manager.pause(1, runtimeId));
+        assertEquals("BLOCKED_PAUSE_UNCONFIRMED", failure.reason());
+        var order = inOrder(runner, sync);
+        order.verify(runner).revokeLease();
+        order.verify(sync).releaseRuntime(eq(1L), eq(runtimeId), eq("worker"), eq("BLOCKED"), anyString());
+        order.verify(runner).close();
+        assertFalse(manager.isManaged(1));
+    }
+
+    @Test
     void losingTheRuntimeDuringPauseDefersSettlementWithoutReleasingTheSuccessorsLease() {
         var sync = mock(WorkerSyncStatePort.class);
         stubRuntimeClaim(sync);

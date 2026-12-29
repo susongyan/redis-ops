@@ -19,11 +19,6 @@ import java.util.function.LongSupplier;
 public final class SourceReplicationSession implements AutoCloseable {
     private static final Logger log = LoggerFactory.getLogger(SourceReplicationSession.class);
     /**
-     * Links a continuation opens at the most: the PSYNC at the channel's offset, then one at
-     * {@code offset + 1} for every FULLRESYNC the source answers past it.
-     */
-    private static final int CONTINUATION_LINKS = 3;
-    /**
      * How long the read of the first command behind a diskless RDB waits before it acknowledges
      * the source again and goes on waiting: the default period of the source's cron loop, the
      * ticks at which Redis 5 reaps the transfer's child and starts taking acknowledgements. Redis
@@ -41,8 +36,6 @@ public final class SourceReplicationSession implements AutoCloseable {
     private OutputStream output;
     private ReplicationHandshake handshake;
     private ReplicationCommandReader commands;
-    /** The end offset of the last spool record on disk, or -1 while none is known (ADR-048 §2). */
-    private volatile LongSupplier durableEnd = () -> -1L;
     /** The offset the target has applied, or -1 while none is known. */
     private volatile LongSupplier appliedEnd = () -> -1L;
     /** Whether {@link #acknowledgeUpTo} bound this session to a spool and a target. */
@@ -135,31 +128,66 @@ public final class SourceReplicationSession implements AutoCloseable {
         }
     }
 
-    /**
-     * PSYNCs for a channel that stops at {@code offset}; a FULLRESYNC the source answers past that
-     * offset, under the channel's replication id, is retried for the byte behind it. Redis only
-     * answers a partial resync from the first byte of its backlog, and the backlog starts one byte
-     * past the offset a full resync was asked at; a write the channel has not seen, or on a diskless
-     * source the master's periodic PING, moves the source's offset into that byte, and the full
-     * resync's reply then carries the moved offset. Nothing is missing as long as the id is the
-     * channel's: the backlog still starts right behind the channel's offset, so a PSYNC for that
-     * byte resumes inside it. At most {@link #CONTINUATION_LINKS} links are opened; a source that
-     * keeps answering FULLRESYNC past the offset, or with another id, has the last answer returned
-     * and the caller blocks on it as before.
-     */
-    public ReplicationReply startContinuation(String replicationId, long offset) throws IOException {
-        ReplicationReply reply = start(profile, replicationId, offset);
-        for (int links = 1; links < CONTINUATION_LINKS && isFullResyncPast(reply, replicationId, offset); links++) {
-            close();
-            open();
-            reply = start(profile, replicationId, offset + 1);
+    private String checkedId;
+    private long checkedOffset;
+
+    void checkContinuation(String id, long offset) throws IOException {
+        if (id == null || id.isBlank() || offset < 0 || offset == Long.MAX_VALUE)
+            throw historyGap();
+        readTimeout(connectTimeout);
+        String info;
+        try {
+            info = handshake.replicationInfo(profile.username(), profile.password());
+        } catch (RespProtocolException invalid) {
+            throw new SyncBlockedException("BLOCKED_SOURCE_TRANSIENT", "cannot check source replication history",
+                    invalid);
         }
-        return reply;
+        requireHistory(info, id, offset + 1);
+        checkedId = id;
+        checkedOffset = offset;
     }
 
-    private static boolean isFullResyncPast(ReplicationReply reply, String replicationId, long offset) {
-        return reply instanceof ReplicationReply.FullResync full && full.replicationId().equals(replicationId)
-                && full.offset() > offset;
+    static void requireHistory(String info, String id, long next) {
+        var fields = new java.util.HashMap<String, String>();
+        info.lines().forEach(line -> {
+            int sep = line.indexOf(':');
+            if (sep > 0)
+                fields.put(line.substring(0, sep), line.substring(sep + 1).strip());
+        });
+        try {
+            if (!"master".equals(fields.get("role")))
+                throw new SyncBlockedException("BLOCKED_SOURCE_TRANSIENT", "source is not a primary");
+            if (!id.equals(fields.get("master_replid")) &&
+                    !(id.equals(fields.get("master_replid2")) && !id.equals("0".repeat(40))
+                            && next <= Long.parseLong(fields.get("second_repl_offset"))))
+                throw historyGap();
+            long first = Long.parseLong(fields.get("repl_backlog_first_byte_offset"));
+            long length = Long.parseLong(fields.get("repl_backlog_histlen"));
+            if (!"1".equals(fields.get("repl_backlog_active")) || first < 0 || next < first || next - first > length)
+                throw historyGap();
+        } catch (NumberFormatException invalid) {
+            throw new SyncBlockedException("BLOCKED_SOURCE_TRANSIENT", "incomplete source history information");
+        }
+    }
+
+    private static SyncBlockedException historyGap() {
+        return new SyncBlockedException("BLOCKED_REQUIRES_FULL_RESYNC",
+                "source replication history cannot continue from the confirmed target checkpoint");
+    }
+
+    ReplicationReply.Continue resumeFrom(String id, long offset) throws IOException {
+        try {
+            if (checkedId == null || !checkedId.equals(id) || checkedOffset != offset)
+                checkContinuation(id, offset);
+            if (acknowledgementLease != null)
+                acknowledgementLease.assertValid();
+            return handshake.resume(id, offset + 1, () -> {
+                throw historyGap();
+            });
+        } catch (RuntimeException | IOException error) {
+            close();
+            throw error;
+        }
     }
 
     RdbTransferInput streamRdb(ReplicationReply.FullResync full, LongConsumer progress) {
@@ -198,7 +226,7 @@ public final class SourceReplicationSession implements AutoCloseable {
         startCommands(initialOffset, initialOffset);
     }
 
-    /** Resume at received, even if the previous link left an unflushed or memory-only tail. */
+    /** Keep the parser position separate from the base eligible for the first ACK. */
     void startCommands(long initialOffset, long confirmedBase) {
         CountingInputStream counting = new CountingInputStream(input);
         commands = new ReplicationCommandReader(new RespCodec(counting, output), counting, initialOffset,
@@ -207,15 +235,9 @@ public final class SourceReplicationSession implements AutoCloseable {
         publishedEnd = initialOffset;
     }
 
-    /**
-     * Binds the session to where its commands are made safe: the spool they are appended to and the
-     * target's progress. From here an acknowledgement to the source passes no record that is neither
-     * on disk nor applied on the target (ADR-048 §2); a spool or a progress that is null counts for
-     * nothing.
-     */
+    /** The spool can veto ACK on a flush error, but only a target-confirmed cursor advances it. */
     public void acknowledgeUpTo(EncryptedSpool spool, LongSupplier appliedEnd) {
         ackSpool = spool;
-        durableEnd = spool == null ? () -> -1L : spool::durableEndOffset;
         this.appliedEnd = appliedEnd == null ? () -> -1L : appliedEnd;
         acknowledgementBounded = true;
     }
@@ -226,24 +248,7 @@ public final class SourceReplicationSession implements AutoCloseable {
         acknowledgeUpTo(spool, appliedEnd);
     }
 
-    /**
-     * Whether a FULLRESYNC answer needs no full sync: it names the replication id the channel
-     * stopped at and starts exactly at the offset the channel stopped at, so nothing was written
-     * on the source since and the RDB it offers is what the target already holds. Redis refuses a
-     * partial resync whenever the requested offset is before the first byte of its backlog, and a
-     * backlog is created one byte past the offset a full resync was requested at. A channel that
-     * consumed nothing after its full sync - a shard without writes, a worker that stopped right
-     * behind the RDB - is therefore always answered this way when it PSYNCs again, while the
-     * backlog exists; the caller then {@link #drainRdb(ReplicationReply.FullResync) drains} it.
-     *
-     * <p>
-     * The id is what makes this safe. It changes whenever the backlog is created or released,
-     * and no write is counted while there is none, so the same id means every write since the
-     * channel's full sync is in the offset it stopped at. A different id at the same offset says
-     * nothing about the data and stays a full resync. The same id at a greater offset is handled
-     * by {@link #startContinuation(String, long)}, which asks for the byte behind the channel's
-     * offset instead; what that returns is decided here.
-     */
+    /** Protocol diagnostic only. M1 recovery never accepts a full sync. */
     public static boolean startsAtOurOffset(ReplicationReply.FullResync full, String replicationId,
             long offset) {
         return offset == full.offset() && full.replicationId().equals(replicationId);
@@ -344,10 +349,8 @@ public final class SourceReplicationSession implements AutoCloseable {
     }
 
     /**
-     * Acknowledges {@code offset}, or less: never past the last record on disk or applied on the
-     * target, whichever is further (ADR-048 §2). The source takes an acknowledgement for what is
-     * received - WAIT returns on it, and the backlog may move on - so one past a record that is
-     * neither would be a promise a power loss breaks.
+     * Incremental ACKs cannot exceed the target cursor (ADR-086). The base is eligible only
+     * after SPOOL has staged the entire snapshot or a streaming import has committed it.
      *
      * <p>
      * The same end goes out once, not once per command: at the reader's pace that is a socket write
@@ -442,7 +445,7 @@ public final class SourceReplicationSession implements AutoCloseable {
             return limit;
         // Nothing on disk or applied yet behind the stream's base, as behind a fresh full sync until
         // its first flush: the base stands for all of it - the RDB or the cursor behind it.
-        long safe = Math.max(Math.max(durableEnd.getAsLong(), appliedEnd.getAsLong()), streamBaseOffset);
+        long safe = Math.max(appliedEnd.getAsLong(), streamBaseOffset);
         return Math.min(limit, safe);
     }
 

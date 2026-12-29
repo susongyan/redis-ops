@@ -27,7 +27,7 @@
 <path d="M330 201 H550" stroke="#006c70" stroke-width="2"/>
 <path d="M550 201 l-11 -6 v12 Z" fill="#006c70"/>
 <rect x="325" y="222" width="670" height="29" rx="5" fill="#ffffff"/>
-<text x="660" y="243" fill="#006c70" font-size="16">03  条件领取，关闭新应用批次入口</text>
+<text x="660" y="243" fill="#006c70" font-size="16">03  增量暂停停止接收、ACK、握手和新应用</text>
 <path d="M770 258 H550" stroke="#006c70" stroke-width="2"/>
 <path d="M550 258 l11 -6 v12 Z" fill="#006c70"/>
 <rect x="415" y="279" width="670" height="29" rx="5" fill="#ffffff"/>
@@ -39,7 +39,7 @@
 <path d="M770 372 H990" stroke="#006c70" stroke-width="2"/>
 <path d="M990 372 l-11 -6 v12 Z" fill="#006c70"/>
 <rect x="325" y="393" width="670" height="29" rx="5" fill="#ffffff"/>
-<text x="660" y="414" fill="#006c70" font-size="16">06  进入 PAUSED，活 runner 仍续租和占槽</text>
+<text x="660" y="414" fill="#006c70" font-size="16">06  断源隔离队列后 PAUSED，全量仅原会话可续</text>
 <path d="M770 429 H550" stroke="#006c70" stroke-width="2"/>
 <path d="M550 429 l11 -6 v12 Z" fill="#006c70"/>
 <rect x="15" y="450" width="670" height="29" rx="5" fill="#ffffff"/>
@@ -63,7 +63,7 @@
 <path d="M770 714 H550" stroke="#ab332e" stroke-width="2"/>
 <path d="M550 714 l11 -6 v12 Z" fill="#ab332e"/>
 <rect x="325" y="735" width="670" height="29" rx="5" fill="#ffffff"/>
-<text x="660" y="756" fill="#006c70" font-size="16">12  应用继续后重新判断追平</text>
+<text x="660" y="756" fill="#006c70" font-size="16">12  整任务所有通道 CONTINUE 后才恢复增量应用</text>
 <path d="M770 771 H550" stroke="#006c70" stroke-width="2"/>
 <path d="M550 771 l11 -6 v12 Z" fill="#006c70"/>
 <text x="550" y="840" font-size="15">自上而下为因果或分支示例　·　红色为失败边界　·　间距不表示实际时长</text>

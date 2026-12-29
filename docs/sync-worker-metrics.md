@@ -64,6 +64,8 @@ SyncFlowMetrics 与 NativeSyncRunnerManager.bindMetrics 对活跃 runner 和通�
 
 ## MySQL、租约与负载
 
+M1 的增量 ACK 受目标已确认游标限制，force 完成不能提前 ACK。HYBRID 在全量确认后才产生增量段。旧日志不参与恢复。任务 RPO 写回失败进入 BLOCKED_RPO_UPDATE，保留目标游标，阻塞时清除旧 RPO 并拒绝迟到更新。源水位读取失败只表示未知。
+
 - WorkerSyncMapper.upsertChannel 写 sync_channel_checkpoint 的 replication_id、received_offset、applied_offset、status、last_heartbeat_at。采样可能滞后，未持久保存每次 ACK 和刷盘上界。SYNC_SPOOL 及上表用于解释本地差值。源 INFO replication 中 master_repl_offset、repl_backlog_first_byte_offset、repl_backlog_histlen 及副本 ACK 用于判定历史覆盖，需逐 Master 对齐复制 ID。目标恢复查 Redis checkpoint。
 - insertMetric → sync_metric_snapshot，按 task_id、channel_id、collected_at 取样。offset_gap_bytes 为接收减应用的正差。backlog_bytes 取该差与同 replId 源采样位点减应用的正差之大者，和源 backlog 环形缓冲区容量不同。source_bytes_per_second、target_apply_bytes_per_second 是相邻采样的接收与应用复制 offset 非负增量折算 B/s，不等于业务净荷或网卡流量。
 - estimated_lag_seconds 为 backlog / 应用速率，应用为零时空。catch_up_eta_seconds 以净追赶速率估算，不能净追赶时不要外推。整除截断到 0 不证明追平。SourceOffsetWatermark.provesZero 要求 live、同 replId、采样距今 ≤3 s 且应用覆盖源水位。此时 rpoSeconds → timestamp_lag_seconds 为 0，rpoMethod → calculation_method 为 OFFSET_WATERMARK，confidence 为 HIGH。否则 RPO 为空，OFFSET_THROUGHPUT、MEDIUM。Cluster 镜像 sync_task.last_rpo_seconds 取所有通道最近判零的交集，检查缺报及陈旧样本。状态 CAUGHT_UP 或 FINISHED 不能授权切流。

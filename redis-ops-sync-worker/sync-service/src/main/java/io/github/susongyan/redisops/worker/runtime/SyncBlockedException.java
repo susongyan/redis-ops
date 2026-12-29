@@ -1,6 +1,6 @@
 package io.github.susongyan.redisops.worker.runtime;
 
-public final class SyncBlockedException extends RuntimeException {
+public sealed class SyncBlockedException extends RuntimeException permits SpoolGapException {
     private final String reason;
 
     public SyncBlockedException(String reason, String message) {

@@ -7,10 +7,16 @@ GRANT SELECT, UPDATE ON redis_governance.async_job TO 'redis_ops_worker'@'REPLAC
 GRANT SELECT, UPDATE ON redis_governance.sync_task TO 'redis_ops_worker'@'REPLACE_WORKER_HOST';
 GRANT SELECT, INSERT, UPDATE ON redis_governance.sync_runtime TO 'redis_ops_worker'@'REPLACE_WORKER_HOST';
 GRANT INSERT ON redis_governance.sync_task_event TO 'redis_ops_worker'@'REPLACE_WORKER_HOST';
+-- M1 升级时必须先授予以下读取权限，再启动新 Worker。
+-- Cluster 接管按最近一次进入 STARTING 的数据库时间过滤通道观测，无需读取事件正文或删除旧行。
+GRANT SELECT (task_id, created_at, from_status, to_status) ON redis_governance.sync_task_event TO 'redis_ops_worker'@'REPLACE_WORKER_HOST';
+GRANT SELECT, INSERT, UPDATE ON redis_governance.sync_channel_checkpoint TO 'redis_ops_worker'@'REPLACE_WORKER_HOST';
 GRANT INSERT ON redis_governance.sync_precheck_report TO 'redis_ops_worker'@'REPLACE_WORKER_HOST';
-GRANT INSERT, UPDATE ON redis_governance.sync_channel_checkpoint TO 'redis_ops_worker'@'REPLACE_WORKER_HOST';
+-- START 领取及目标初始化前都要核验最新预检，禁止读取报告正文。
+GRANT SELECT (task_id, id, status, valid_until) ON redis_governance.sync_precheck_report TO 'redis_ops_worker'@'REPLACE_WORKER_HOST';
 GRANT INSERT ON redis_governance.sync_metric_snapshot TO 'redis_ops_worker'@'REPLACE_WORKER_HOST';
 -- Upsert 使用已有列计算 GREATEST/COALESCE，需要 SELECT。
-GRANT SELECT, INSERT, UPDATE ON redis_governance.sync_full_progress TO 'redis_ops_worker'@'REPLACE_WORKER_HOST';
+-- 删除仅用于清理本任务本轮通道进度。MySQL 表权限不能限制行，行范围由 Mapper 条件保证。
+GRANT SELECT, INSERT, UPDATE, DELETE ON redis_governance.sync_full_progress TO 'redis_ops_worker'@'REPLACE_WORKER_HOST';
 -- Worker 心跳注册与按 assignment 认领控制作业（V39）。
 GRANT SELECT, INSERT, UPDATE ON redis_governance.sync_worker_registry TO 'redis_ops_worker'@'REPLACE_WORKER_HOST';

@@ -1,6 +1,13 @@
 # Architecture Decision Records
 
+- [ADR-091 三种缓冲模式统一开放](ADR-091-sync-three-modes.md)
+
 - [ADR-083 TTL 治理在写入时检查过期条件](ADR-083-ttl-conditional-write.md)
+- [ADR-088 同步恢复前验证日志、槽集合和本轮预检](ADR-088-sync-recovery-continuity.md)
+- [ADR-087 暂停断开增量源连接并主动检查复制源](ADR-087-sync-pause-and-master-probe.md)
+- [ADR-086 增量 Spool 只用于运行期缓冲](ADR-086-sync-runtime-spool.md)
+- [ADR-085 全量失败后由人工重新启动](ADR-085-sync-manual-full-restart.md)
+- [ADR-084 全量流式导入，增量使用 Spool](ADR-084-sync-hybrid-buffer.md)
 - [ADR-082 增量限速按目标 Master 生效](ADR-082-sync-target-rate.md)
 - [ADR-081 MEMORY 流式同步与目标通道容量](ADR-081-sync-memory-stream.md)
 - [ADR-080 源通道后台刷盘与复制 ACK](ADR-080-sync-async-flush-ack.md)
@@ -135,5 +142,5 @@ ADR 记录会长期影响代码结构、运行方式、安全边界或迁移成�
 ## 落地与验证
 ```
 
-- [ADR-084 治理写入互斥和不可逆操作记账](ADR-084-governance-writer.md)
-- [ADR-085 清理身份保护与按名授权](ADR-085-cleanup-mode.md)
+- [ADR-089 治理写入互斥和不可逆操作记账](ADR-089-governance-writer.md)
+- [ADR-090 清理身份保护与按名授权](ADR-090-cleanup-mode.md)

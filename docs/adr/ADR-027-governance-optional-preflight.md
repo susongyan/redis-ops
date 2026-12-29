@@ -2,7 +2,7 @@
 
 状态：Active。范围：Platform TTL 治理、数据清理，不涉及 Sync Worker。
 
-清理适用范围已由 [ADR-085](ADR-085-cleanup-mode.md) 收紧。仅显式按名清理可跳过并授权执行，严格模式不可跳过。TTL 不变。
+清理适用范围已由 [ADR-090](ADR-090-cleanup-mode.md) 收紧。仅显式按名清理可跳过并授权执行，严格模式不可跳过。TTL 不变。
 
 ## 决策
 

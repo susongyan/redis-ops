@@ -1,6 +1,6 @@
 # 第三阶段清理模式与升级验收
 
-2026-12-26，Codex Cloud redis-ops，独立分支 `codex/governance-concurrency-lab`。工作树起始干净，本地与远端同为 `f2c078d2a352b9d34b11b569b7d2e16deaa0a419`。代码、ADR、测试和隔离脚本候选为 `0d838c01c4281281aa65a8f88cd140ff626a45cf`。后续文档提交不改变运行文件。范围见 [ADR-085](adr/ADR-085-cleanup-mode.md)、[接口与操作](governance-preflight.md)、[上一阶段](governance-dispatch-lab.md)。
+2026-12-26，Codex Cloud redis-ops，独立分支 `codex/governance-concurrency-lab`。工作树起始干净，本地与远端同为 `f2c078d2a352b9d34b11b569b7d2e16deaa0a419`。代码、ADR、测试和隔离脚本候选为 `0d838c01c4281281aa65a8f88cd140ff626a45cf`。后续文档提交不改变运行文件。范围见 [ADR-090](adr/ADR-090-cleanup-mode.md)、[接口与操作](governance-preflight.md)、[上一阶段](governance-dispatch-lab.md)。
 
 ## 影响矩阵及验收计划
 

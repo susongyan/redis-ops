@@ -1,6 +1,6 @@
 # Redis 同步 Worker 详细设计
 
-适用于本分支生产代码 `09dc4309ae8fb85226eb5ac6d30a7522e195bd62`。新同事先按[部署](sync-worker-deployment.md)和[运行手册](sync-operations-runbook.md)准备独立环境，再按本文追踪一次请求。[参数](sync-worker-parameters.md) · [指标](sync-worker-metrics.md) · [实例](sync-worker-visibility.md) · [性能排查](sync-worker-performance.md) · [历史实测](benchmarks/worker/README.md) · [验收与维护](worker-doc-acceptance.md)
+当前为 [M1 三模式](sync-hybrid-design.md)，按 [控制接口](sync-buffer-api.md) 和 ADR-084 至 088、091 执行，覆盖早期 ACK、自动恢复与暂停约定。新同事先按[部署](sync-worker-deployment.md)和[运行手册](sync-operations-runbook.md)准备独立环境，再按本文追踪一次请求。[参数](sync-worker-parameters.md) · [指标](sync-worker-metrics.md) · [实例](sync-worker-visibility.md) · [性能排查](sync-worker-performance.md) · [历史实测](benchmarks/worker/README.md) · [验收与维护](worker-doc-acceptance.md)
 
 从以下源码目录按类名定位。方法名指生产入口，测试名对应同模块 src/test。以下图从[图源](../scripts/worker-sequences.py)生成，展示因果和互斥分支，不能当作耗时比例或一条必经链。
 
@@ -23,26 +23,28 @@
 
 **选址**。SyncDispatchService.allowed/select 在有效租约下优先保持实际归属，fresh 的手工实例约束按稳定名匹配。已准备任务可以继承预检指派，清除须 clearWorkerAssignment。过期后考虑同进程和原实例盘亲和，旧进程无新心跳、上轮未领取授权则降优先级，随后按容量负载、名称排序。region/idc 只展示。Worker 无未指派兜底。检查 SyncDispatchMapper、WorkerPolicySql 和 WorkerMyBatisControlJobRepositoryTest。
 
-**预检**。新建仅 FULL_AND_INCREMENTAL。SyncPrecheckExecutor.inspect 逐项检查不同资产、活动状态、版本、DB、拓扑、策略、连接、重置模式、协议大小及 SPOOL 空间。命令历史、降级风险、目标已有数据、复制输出缓冲和抽样是风险提示，不能证明未来每条都可回放。DR 校验 major.minor，迁移降级需显式放开。读报告顺序与执行顺序有别，RESERVED_NAMESPACE 最后执行。带 current 校验的控制预检可在其他必需检查通过后清理失效任务的保留键，删除前复核所有者与控制权。未知归属或活跃冲突阻断。不能把这一入口描述为完全只读。见 SyncPrecheckReservedKeysTest、SyncPrecheckDowngradeRiskTest。
+**预检**。新建仅 FULL_AND_INCREMENTAL。SyncPrecheckExecutor.inspect 逐项检查不同资产、活动状态、版本、DB、拓扑、策略、连接、重置模式、协议大小及 SPOOL / HYBRID 空间。命令历史、降级风险、目标已有数据、复制输出缓冲和抽样是风险提示，不能证明未来每条都可回放。DR 校验 major.minor，迁移降级需显式放开。读报告顺序与执行顺序有别，RESERVED_NAMESPACE 最后执行。带 current 校验的控制预检可在其他必需检查通过后清理失效任务的保留键，删除前复核所有者与控制权。未知归属或活跃冲突阻断。不能把这一入口描述为完全只读。见 SyncPrecheckReservedKeysTest、SyncPrecheckDowngradeRiskTest。
 
-**START**。SyncService.requestStart 检查 READY 和十分钟内通过的报告，核对手工指派、清空冲突并分配新 epoch。NativeSyncCoordinator.start/startFresh 拒绝缺失或错轮次，延后领取再查有效期。NativeSyncRunnerManager.prepare 先占本地槽、领取 runtime、纳入续租，再进行耗时准备。startPrepared 复核当前意图、租约和 START 报告。PRESERVE 默认不清库，仍会清理符合条件的自有保留元数据，业务同名键可能覆盖，源已删除的旧键可能残留。FLUSH 要求 allowTargetFlush 和冲突检查。TargetResetter 按实时主节点遍历，首次 DBSIZE 后、首条 FLUSHDB 前用独立事务 beginTargetFlush 记录 flush_started_epoch，逐主再查意图和租约。中途失败可能只清了部分节点，已有登记不足以证明结果，禁止自动再清一次。目标隔离、备份和变更确认由操作人落实，writeFenced 字段不能阻断外部业务流量。见 NativeSyncCoordinatorTest、TargetResetterTest。
+**START**。SyncService.requestStart 检查 READY、十分钟内通过的报告、writeFenced=true 和预检一致的目标策略。已有轮次需输入 confirmTaskNo 并显式指定策略，核对手工指派、清空冲突并分配新 epoch。NativeSyncCoordinator.start/startFresh 拒绝缺失或错轮次，延后领取再查有效期。NativeSyncRunnerManager.prepare 先占本地槽、领取 runtime、纳入续租，再进行耗时准备。startPrepared 复核当前意图、租约和 START 报告。PRESERVE 默认不清库，仍会清理符合条件的自有保留元数据，业务同名键可能覆盖，源已删除的旧键可能残留。FLUSH 要求 allowTargetFlush 和冲突检查。TargetResetter 按实时主节点遍历，首次 DBSIZE 后、首条 FLUSHDB 前用独立事务 beginTargetFlush 记录 flush_started_epoch，逐主再查意图和租约。中途失败可能只清了部分节点，已有登记不足以证明结果，禁止自动再清一次。目标隔离、备份和变更确认由操作人落实，writeFenced 字段不能阻断外部业务流量。见 NativeSyncCoordinatorTest、TargetResetterTest。
 
 ### 状态与并发
 
 - WorkerSyncTransitionPolicy 的常规链为 CREATED → CHECKING → READY → STARTING → FULL_SYNCING → INCR_SYNCING ↔ CAUGHT_UP。部分恢复可直达增量。检查失败可从 FAILED 重新预检，BLOCKED 需核对原因。两者不能按重试次数推断目标是否生效。
-- FULL_SYNCING、INCR_SYNCING、CAUGHT_UP 可经 PAUSING → PAUSED → RESUMING。RESUMING 还承载 RESTART_FULL，必须区分 desiredAction 和 epoch。调速不能覆盖过渡中的意图。INCR_SYNCING 或 CAUGHT_UP 可走 STOPPING → FINISHED。取消到 CANCELLED 的可用状态以控制器和状态策略为准，FINISHED、CANCELLED 无后继。详见 WorkerSyncTransitionPolicyTest。
-- Spring 定时池默认 2。SyncControlWorker 轮询，按任务防后台动作重叠，预检有独立并发上限，START 和 RESTART_FULL 用虚拟线程，其他动作可能占用轮询线程。每个作业另有续租虚拟线程。NativeSyncRunnerManager 有独立单线程 fixedDelay 轮询续租，准备中计入容量。活暂停仍占槽，已拆连接的 runner 可仍持租。容量和租约不是同一个计数。见 RunnerSlotOccupancyTest、SyncControlWorkerTest。
+- FULL_SYNCING、INCR_SYNCING、CAUGHT_UP 可经 PAUSING → PAUSED → RESUMING。旧 RESTART_FULL 被拒，重新全量走人工预检和 START。调速不能覆盖过渡中的意图。INCR_SYNCING 或 CAUGHT_UP 可走 STOPPING → FINISHED。取消到 CANCELLED 的可用状态以控制器和状态策略为准，FINISHED、CANCELLED 无后继。详见 WorkerSyncTransitionPolicyTest。
+- Spring 定时池默认 2。SyncControlWorker 轮询，按任务防后台动作重叠，预检有独立并发上限，START 用虚拟线程，其他动作可能占用轮询线程。每个作业另有续租虚拟线程。NativeSyncRunnerManager 有独立单线程 fixedDelay 轮询续租，准备中计入容量。活暂停仍占槽，已拆连接的 runner 可仍持租。容量和租约不是同一个计数。见 RunnerSlotOccupancyTest、SyncControlWorkerTest。
 - StandaloneSyncTaskRunnerFactory.create 在任一端为 Cluster 时选 ClusterSyncTaskRunner，其他使用 StandaloneSyncTaskRunner，Sentinel 由 RedisDataEndpointResolver 解析。Standalone 一个、Cluster 每源通道一个两线程池，流式模式不要求两个线程都活跃。Cluster 每源可用任务全量并发数，池的线程数、队列、网络和内存随通道数放大，不能用 max-concurrent-tasks 当作线程数。ACK、刷盘、目标节点读写另有虚拟线程。
 
 ## 2　全量路径及共同的对象边界
 
 ![落盘全量](images/sync-worker-seq-spool.svg)
 
-SPOOL 按任务、轮次与通道组织本机文件。握手后先接收 RDB，完成边界检查后可向源确认基准并并行追加增量。恢复先判断本机元数据、快照、复制历史和目标游标是否相容，能续传则先接上源，再回放已验证的连续历史。用 EncryptedSpool 核对分段、长度、完整性与开关，名称不说明启用加密。异常关闭须验证跨段连续性并重新刷盘。不能拼接另一代的尾段，也不能按字节占用推导复制位点。见 EncryptedSpoolEpochLayoutTest、EncryptedSpoolTest。
+SPOOL 按任务、轮次与通道组织本机文件。握手后先接收 RDB，完成边界检查后可向源确认基准并并行追加增量。本地文件仅服务本次运行，重建执行者时从目标确认位置续接，禁止重放旧段或 RDB。用 EncryptedSpool 核对分段、长度、完整性与开关，名称不说明启用加密。运行中逐批检查跨段、跨批与批内连续性。不能拼接另一代的尾段，也不能按字节占用推导复制位点。见 EncryptedSpoolEpochLayoutTest、EncryptedSpoolTest。
 
 ![内存全量](images/sync-worker-seq-memory.svg)
 
 MEMORY 在 RdbTransferInput 有界流上直接解析并写目标，无任务 RDB、命令段或接收时间 sidecar。校验 RDB 与长度或 EOF 标记、排空该通道写入并确认基准游标，才进入增量。可能先写入后发现尾部错误。增量由源应用线程按需拉取，慢目标直接反压复制链路。暂停或重启没有持久本地积压兜底。旧版 MEMORY 升级前先排空并停旧执行者，不依赖新代码接续旧格式。见 RdbTransferInputTest、MemoryBackpressureTest。
+
+HYBRID 采用 MEMORY 全量路径。确认目标基准后才 ACK 快照并开始接收增量，此后使用与 SPOOL 相同的独立接收和运行期分段。全量期间监控源输出缓冲。三模式缺少有效基准时都禁止自动重取或重放 RDB。
 
 共同约束由 RdbStreamParser、TargetEncodingResolver、FullRestorePool、ClusterFullRestorePool、SplitKeyRestoreWriter 实现。按目标能力选择 RDB 编码，检查数据库、二进制过滤、保留域、过期和 Function 兼容。常规 RESTORE REPLACE 使用绝对到期语义。条数、编码字节、在途和事务上限分别控制。可拆大集合需策略允许，按元素写临时键，最终在同槽切换并处理到期，单元素仍受限。整值回退受 hard cap，流式集合另受 stream cap。MODULE_2 等按策略失败或跳过，未知编码不能盲跳。降级编码不能保证未来所有命令兼容。出现 skipped、fallback 或部分恢复错误要按事件和校验任务对账。全量池进度只用于观察，不是断点提交。参照 RdbStreamParserSplitTest、RdbLegacyEncoderTest、FullRestoreQueueBudgetTest、SplitKeyRestoreWriterTest。
 
@@ -51,8 +53,8 @@ MEMORY 在 RdbTransferInput 有界流上直接解析并写目标，无任务 RDB
 ![增量确认](images/sync-worker-seq-ack.svg)
 
 1. SourceReplicationSession 区分 FULLRESYNC 与 CONTINUE，核对 replId、复制字节和所选 DB。偏移按协议字节累计，续传请求要区分最后完整字节与下一字节。ReplicationCommandReader 限制单帧和参数数；SourceTransactionAssembler 另限事务条数、字节。命令、片段、整组和事务不是同一个提交单位。
-2. 新建默认 v3，历史缺策略走 strict v1。v2 开放已规划多键，v3 才支持源 MULTI/EXEC，版本门禁也有差异。CommandPlanner、MultiKeyCommandPlanner、SourceTransactionPlanner 依据 KeyFilter、额外禁令、目标槽和安全拆分能力决策。跨范围事务、跨槽不可等价操作、未知脚本及增量 FLUSH 系列不能静默放行。事务不跨 EXEC 提交，Cluster 同槽成组不代表跨节点事务。旧源相对到期由 RelativeExpiryRewriter 结合源时钟和命令接收时刻处理，SPOOL 由 ReceiveTimeJournal 维持回放时间依据。接收时刻只能近似源写入时刻。EXPIRE 类转 PEXPIREAT，目标 ≥6.2 可用 SET PXAT，旧目标可能拆 SET 和 PEXPIREAT，NX 或 GET 等不安全拆分保留相对时间。无时钟时仅计候选，日志缺失可能使用估算，核对过期差异。见 SourceTransactionPlannerTest、RelativeExpiryRewriterTest。
-3. IncrementalInbox 接收完整帧。SPOOL 每通道独立刷盘，时间、切段和字节触发可合并。同步模式每次追加刷，异步模式 force 成功只发布已覆盖的完整记录，未刷段不得回收。处于事务外达到读取高水可停读，硬限仍独立。MEMORY 没有独立持久化上界。源 ACK 发送线程检查本地租约，safeEnd 取本连接发布上界和 max(复制基准、已刷、已应用) 的较小值。后台 force 和应用可交叠，消费无需等待每帧刷盘。首次全量握手另计，后台合并及心跳可能滞后。已刷未应用也能 ACK，因此 ACK 不证明目标写入，更不能证明源数据可丢弃。
+2. 新建默认 v3，历史缺策略走 strict v1。v2 开放已规划多键，v3 才支持源 MULTI/EXEC，版本门禁也有差异。CommandPlanner、MultiKeyCommandPlanner、SourceTransactionPlanner 依据 KeyFilter、额外禁令、目标槽和安全拆分能力决策。跨范围事务、跨槽不可等价操作、未知脚本及增量 FLUSH 系列不能静默放行。事务不跨 EXEC 提交，Cluster 同槽成组不代表跨节点事务。旧源相对到期由 RelativeExpiryRewriter 结合源时钟和命令接收时刻处理，落盘模式由 ReceiveTimeJournal 维持回放时间依据。接收时刻只能近似源写入时刻。EXPIRE 类转 PEXPIREAT，目标 ≥6.2 可用 SET PXAT，旧目标可能拆 SET 和 PEXPIREAT，NX 或 GET 等不安全拆分保留相对时间。无时钟时仅计候选，日志缺失可能使用估算，核对过期差异。见 SourceTransactionPlannerTest、RelativeExpiryRewriterTest。
+3. IncrementalInbox 接收完整帧。SPOOL 与 HYBRID 每通道独立刷盘，时间、切段和字节触发可合并。同步模式每次追加刷，异步模式 force 成功只发布已覆盖的完整记录，未刷段不得回收。处于事务外达到读取高水可停读，硬限仍独立。MEMORY 没有独立持久化上界。源 ACK 发送线程检查本地租约，增量 ACK 受本连接接收上界和目标已确认 C 限制。刷盘和应用可交叠，force 或延迟提交的过滤批次都不能单独推进 ACK。首次快照握手另计。
 4. 对完全过滤的批次，DeferredCursor 允许应用位点先走，随携带批次、约 5 秒空闲或暂停、结束、排空补写。Spool 回收依据目标已确认位点，不能拿最新观测替代。DB 摘要和 RPO 判定见[指标](sync-worker-metrics.md)。
 
 ![共享窗口](images/sync-worker-seq-cluster.svg)
@@ -65,15 +67,15 @@ ClusterWriteWindow 允许同一可重放族的一对一连续写预读。其他�
 
 ![暂停恢复](images/sync-worker-seq-pause.svg)
 
-暂停关闭新应用入口，已发组仍可能在限速下排空。SPOOL 读侧可继续直到背压，MEMORY 会受源缓冲约束。失去原 runner 时不新建 runner 伪造成功暂停，finishPause 可能进入 BLOCKED_PAUSE_UNCONFIRMED。正常恢复保留 epoch，活 runner 优先原地恢复，重建才需重新验证连续性。FINISH 停止接收并排空已接收内容和游标，CANCEL 没有排空保证。两者都不替业务停写、核对源尾或切流。
+所有通道进入增量后，暂停关闭新派发、接收、握手和 ACK。处理在途回复与延迟游标，断源并隔离队列。确认不了则暂停未确认。未完成全量只能保留原会话原地续跑。整任务恢复要求全部原通道确认身份、连续性并收到 CONTINUE 后才应用。FINISH 排空已接收内容，CANCEL 无排空保证。
 
 ![失租与接管](images/sync-worker-failure-takeover.svg)
 
-LeaseGuard 使用单调时钟，续期按请求耗时扣减后再扣安全余量。超时或撤销不可复活，旧进程停止读取、ACK 和新写。DB 时钟决定另一进程何时能领取，调度与恢复另有等待。新 fence 阻止旧代元数据确认，不能撤销旧在途业务写。停机共享 shutdown-drain-ms，排空超时按未知处置。NativeSyncRecoveryWorker.recoverExpiredRuntimes 只处理本进程已获授权且存在容量的任务，STARTING 恢复还核对清空登记。见 LeaseGuardTest、NativeSyncRunnerManagerTest、NativeSyncRecoveryWorkerTest。
+LeaseGuard 使用单调时钟，续期按请求耗时扣减后再扣安全余量。超时或撤销不可复活，旧进程停止读取、ACK 和新写。DB 时钟决定另一进程何时能领取，调度与恢复另有等待。新 fence 阻止旧代元数据确认，不能撤销旧在途业务写。停机共享 shutdown-drain-ms，排空超时按未知处置。NativeSyncRecoveryWorker.recoverExpiredRuntimes 只处理本进程已获授权且存在容量的任务，STARTING 恢复核对清空登记，不能重新授权全量。见 LeaseGuardTest、NativeSyncRunnerManagerTest、NativeSyncRecoveryWorkerTest。
 
 ![主节点变化](images/sync-worker-seq-gap.svg)
 
-重连先解析角色与槽路由。MOVED / ASK 可触发重建和刷新，不能预设迁槽期有 ASKING 直通保证，不能将任意错误当作未发送。检查每个源能否 CONTINUE，本机有可验证连续段时可用其末端续读，否则从目标 checkpoint 续读。已存在目标游标但历史缺口必须阻断。恢复时仅无游标的通道在策略允许且满足重做条件时可同 epoch 重新全量，不额外清库。PRESERVE 会遗留旧键。BLOCKED 下 requestRestartFull 产生新 epoch，显式判断清空风险，不能将普通 RESUME 升格。目标故障切换可能丢已回包但未复制的数据或元数据，必须另做对账。
+Sentinel 每 3 秒、Cluster 每 5 秒异步查主，失败不推定换主。核对本轮 STARTING 后原通道和完整槽集，缺失或改变即阻断。同槽换主需从目标 C 核验复制历史、角色、backlog，PSYNC C+1。MOVED / ASK 不证明未发出。缺口或无基准禁止自动全量。人工重做要重新预检、核对残留与清空登记并确认新轮次。目标切主可能丢失已回包数据，仍须对账。
 
 ![业务或游标丢回包](images/sync-worker-seq-loss.svg)
 

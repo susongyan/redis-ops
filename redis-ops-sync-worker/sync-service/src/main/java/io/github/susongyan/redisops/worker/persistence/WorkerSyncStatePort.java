@@ -53,6 +53,10 @@ public interface WorkerSyncStatePort {
     void failPendingStartup(long taskId, long version, String owner, WorkerControlJob job, String error,
             String message);
 
+    /** A cold resume can lose its source before it has a runtime. Do not retire the target cursor. */
+    void blockPendingResume(long taskId, long version, String owner, WorkerControlJob job, String reason,
+            String error);
+
     /** Publish a start or takeover only under its own live runtime lease. */
     void startupTransition(long taskId, long version, SyncContractStatus status, String runtimeId,
             String owner, String error, String message);
